@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from release_version import NUMBER, parse_release_tag
 from upgrade_evidence import SHA, require, validate_receipt
 
 
@@ -20,8 +21,6 @@ REPO = "https://github.com/SparkAIUR/storage-provider-opennebula"
 CHARTS = "https://sparkaiur.github.io/storage-provider-opennebula/charts"
 IMAGE_REPOS = ("ghcr.io/sparkaiur/opennebula-csi", "docker.io/nudevco/opennebula-csi")
 HEX256 = r"[0-9a-f]{64}"
-NUMBER = r"(?:0|[1-9][0-9]*)"
-TAG = rf"v({NUMBER}\.{NUMBER}\.{NUMBER})(-rc\.[1-9][0-9]*)?"
 PROFILE = "opennebula-74-upgrade/v1"
 
 
@@ -48,14 +47,17 @@ def chart_metadata(data):
 def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     require(sha256(readback_bytes) == readback_sha256, "approved readback hash differs")
     readback = json.loads(readback_bytes)
-    tag = readback["csiTag"]
-    match = re.fullmatch(TAG, tag)
-    require(match, "expected a canonical CSI release tag")
-    stable_version, rc = match.groups()
+    release = parse_release_tag(readback["csiTag"])
+    tag, stable = release.tag, release.stable
     version = tag[1:]
-    stable = rc is None
     provider = readback["openNebulaVersion"]
     require(re.fullmatch(rf"7\.4\.{NUMBER}", provider), "expected exact OpenNebula patch")
+    # A canonical candidate names its own target. Legacy -rc.N tags carry none and
+    # take the target from the approved readback alone.
+    require(
+        release.target in (None, provider),
+        "CSI tag targets a different OpenNebula patch",
+    )
     exclusions = ["detached-disk-growth", "disk-snapshots"]
     if not stable and provider == "7.4.0":
         exclusions.append("affected-persistent-system-self-growth-reattach")
@@ -97,17 +99,26 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
             candidate["sourceCommit"] == commit and candidate["sourceTree"] == tree,
             "qualified source identity differs",
         )
-        candidate_tag = re.fullmatch(TAG, "v" + candidate["chartVersion"])
+        try:
+            qualified = parse_release_tag("v" + candidate["chartVersion"])
+        except ValueError:
+            qualified = None
         require(
-            candidate_tag and candidate_tag[1] == stable_version and candidate_tag[2],
+            qualified
+            and qualified.stable_version == release.stable_version
+            and not qualified.stable,
             "qualified candidate is outside the stable release line",
+        )
+        require(
+            qualified.target in (None, provider),
+            "qualified candidate targets a different OpenNebula patch",
         )
         require(
             candidate["images"]["opennebula-csi"]
             in (*images, images[1].removeprefix("docker.io/")),
             "qualified image differs",
         )
-        require(metadata["appVersion"] == candidate_tag[0], "promoted appVersion differs")
+        require(metadata["appVersion"] == qualified.tag, "promoted appVersion differs")
         try:
             validate_receipt(receipt, candidate, stable=True)
         except (ValueError, TypeError, KeyError) as exc:
@@ -141,7 +152,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         "openNebulaVersion": provider,
         "profile": PROFILE,
         "exclusions": exclusions,
-        "discoveryRef": f"{provider}-csi.{version}",
+        "discoveryRef": f"{provider}-csi.{release.base_version}",
         "csiTag": tag,
         "sourceCommit": commit,
         "sourceTree": tree,

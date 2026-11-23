@@ -5,6 +5,7 @@ The installed validation target is OpenNebula **7.4.0**. A compatibility record 
 | Publication | Canonical CSI tag | Helm chart version | Immutable discovery reference | Record status |
 | --- | --- | --- | --- | --- |
 | RC4 on the 7.4.0 target | `v0.6.0-rc.4` | `0.6.0-rc.4` | `7.4.0-csi.0.6.0-rc.4` | `target-only` |
+| Candidate built for the 7.4.2 target | `v0.6.0-rc.1.one.7.4.2` | `0.6.0-rc.1.one.7.4.2` | `7.4.2-csi.0.6.0-rc.1` | `target-only` |
 | Stable after native qualification on 7.4.0 | `v0.6.0` | `0.6.0` | `7.4.0-csi.0.6.0` | `native-verified` |
 
 A candidate record identifies the intended OpenNebula patch for the published artifacts. GitOps pins the exact Helm chart version and the OCI image digests for the driver and sidecars. Before approving those pins, operators separately verify the served chart package and its index entry against the recorded SHA-256 during release readback.
@@ -12,6 +13,20 @@ A candidate record identifies the intended OpenNebula patch for the published ar
 The profile `opennebula-74-upgrade/v1` follows the [native qualification contract](opennebula-74-upgrade.md). Detached disk growth and disk-path snapshots are excluded from positive support and retain their rejection tests. On 7.4.0, affected persistent SYSTEM/SELF growth and growth on reattach are guarded. The candidate record lists this as a further exclusion. The current stable gate still requires positive attached growth and ordinary reattach on the affected path, with verified capacity and data. A successful guard rejection cannot satisfy that gate. Stable also requires all other native results and separate ordered 24-hour observations for hpldb, hplsvc, and Bravo. Review the approved provider-version readback for each qualifying environment. The receipt must report the exact observed patch.
 
 Use a provider-qualified discovery reference to locate its immutable record. `7.4.0-stable` is an optional mutable discovery channel for an exact 7.4.0 qualified release. Keep it out of GitOps pins, Helm versions, and the RC publication workflow. Before moving it, require protected approval of the existing destination, the new immutable record, the exact artifact digests, and the complete native contract. Read it back after an approved update and verify its destination against the record.
+
+## Candidate tags and the OpenNebula target
+
+A new candidate names its exact OpenNebula target in the tag: `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. A legacy tag carries no target, so its record takes the target from the approved readback alone.
+
+Stable tags, stable chart versions, and the `qualified` chart channel never carry the suffix. `v0.6.0` stays `v0.6.0` whichever candidate it promotes, and its chart `appVersion` keeps the full candidate tag. The discovery reference drops the suffix because it already leads with the provider patch.
+
+The [tag parser](../hack/release_version.py) is shared by the publication guard and the record helper:
+
+- The [candidate guard](../hack/guard_candidate_publication.py) accepts both candidate forms and rejects a stable tag. With `--stable` it accepts `vX.Y.Z` only.
+- The [record helper](../hack/release_compatibility.py) rejects a readback whose `openNebulaVersion` differs from the target in the tag. For stable, it also rejects a qualified candidate whose tag names a different patch than the readback and the native receipt.
+- The existing workflows need no change. The candidate trigger `v*.*.*-rc.*`, [chart alignment](../hack/validate-chart-version-alignment.sh), and [stable chart packaging](../hack/promote_chart.py) already handle the longer candidate version, and stable promotion still strips everything from `-rc.` onward.
+
+SemVer orders `0.6.0-rc.1.one.7.4.2` above `0.6.0-rc.1` and below `0.6.0-rc.2` through `0.6.0-rc.4`. A version range or "latest candidate" lookup can therefore select an older 7.4.0 candidate. Pin the exact chart version.
 
 ## Read back the published release
 

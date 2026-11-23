@@ -5,6 +5,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 ## Unreleased release compatibility records
 
 - Add [exact OpenNebula patch records](docs/release-compatibility.md) that bind candidate intent or native-verified stable scope to approved release readback and immutable artifacts.
+- Accept candidate tags that name their OpenNebula target, such as `v0.6.0-rc.1.one.7.4.2`, in the publication guard and the record helper. Legacy `-rc.N` candidates and the `v0.6.0` stable name are unchanged. A record is rejected when its tag and its approved provider patch differ.
 
 ## v0.6.0-rc.4, unreleased
 

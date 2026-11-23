@@ -9,6 +9,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from release_version import parse_release_tag
 from upgrade_evidence import require
 
 
@@ -62,17 +63,17 @@ def assert_manifest_absent(registry, repository, tag, credentials=None):
     )
 
 
+def require_release_tag(tag, stable):
+    """Stable takes vX.Y.Z only. Candidates take -rc.N, optionally with .one.<OpenNebula patch>."""
+    require(parse_release_tag(tag).stable == stable, "valid release tag required")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--stable", action="store_true")
     a = parser.parse_args()
-    require(
-        re.fullmatch(
-            r"v\d+\.\d+\.\d+" if a.stable else r"v\d+\.\d+\.\d+-rc\.\d+", a.tag
-        ),
-        "valid release tag required",
-    )
+    require_release_tag(a.tag, a.stable)
     token = os.environ["GH_TOKEN"]
     repo = os.environ["GITHUB_REPOSITORY"]
     headers = {

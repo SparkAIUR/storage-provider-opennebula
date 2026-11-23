@@ -83,8 +83,9 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             archive.addfile(member, io.BytesIO(metadata.encode()))
         self.readback["chartSHA256"] = raw_sha256(path.read_bytes())
 
-    def candidate_assets(self):
-        self.write_chart("0.6.0-rc.4", "v0.6.0-rc.4")
+    def candidate_assets(self, tag="v0.6.0-rc.4"):
+        self.readback["csiTag"] = tag
+        self.write_chart(tag[1:], tag)
         for name, value in {
             "source-commit.txt": self.readback["sourceCommit"],
             "source-tree.txt": self.readback["sourceTree"],
@@ -98,9 +99,10 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         (self.assets / "SHA256SUMS").write_text(sums)
         self.readback["evidence"] = {"sha256": raw_sha256(sums.encode())}
 
-    def stable_assets(self):
+    def stable_assets(self, candidate_version="0.6.0-rc.4", provider="7.4.0"):
         fixtures.EvidenceTest.setUp(self)
-        self.candidate["chartVersion"] = "0.6.0-rc.4"
+        self.candidate["chartVersion"] = candidate_version
+        self.readback["openNebulaVersion"] = provider
         self.readback["imageDigest"] = "sha256:" + "7" * 64
         driver_image = "nudevco/opennebula-csi@" + self.readback["imageDigest"]
         images = {
@@ -136,7 +138,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["exclusions"].pop()
         self.readback["publication"]["releaseId"] = 315
         self.readback["evidence"] = {"runId": 222, "runAttempt": 3}
-        self.write_chart("0.6.0", "v0.6.0-rc.4")
+        self.write_chart("0.6.0", "v" + candidate_version)
         (self.qualification / "candidate.json").write_text(json.dumps(self.candidate))
         candidate_sha = raw_sha256(json.dumps(
             self.candidate, sort_keys=True, separators=(",", ":")
@@ -147,7 +149,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             "sourceTree": self.candidate["sourceTree"],
             "candidateSHA256": candidate_sha,
             "images": self.candidate["images"],
-            "providerVersion": "7.4.0",
+            "providerVersion": provider,
             "approval": {"operator": "OFFLINE FIXTURE", "changeReference": "TEST ONLY"},
             "clusters": {},
         }
@@ -161,7 +163,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
                 candidateSHA256=candidate_sha,
                 kubernetesVersion=f"v{minor}.0",
             )
-            bundle["helmRelease"]["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+            bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate_version
             set_node_count(bundle, count)
             self.receipt["clusters"][cluster] = {
                 "result": "passed",
@@ -306,6 +308,102 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native receipt hash differs"):
             (self.qualification / "native.json").write_text(json.dumps(self.receipt))
             self.record(self.qualification)
+        self.write_receipt()
+        with self.assertRaisesRegex(ValueError, "complete stable contract"):
+            self.record(self.qualification)
+
+    def test_canonical_candidate_names_the_bound_provider_patch(self):
+        tag = "v0.6.0-rc.1.one.7.4.2"
+        self.readback["openNebulaVersion"] = "7.4.2"
+        self.readback["exclusions"].pop()
+        self.candidate_assets(tag)
+        self.run_cli("author", "author", "verify")
+        path = self.records / "release-compatibility-7.4.2-csi.0.6.0-rc.1.json"
+        record = json.loads(path.read_bytes())
+        self.assertEqual(record["status"], "target-only")
+        self.assertEqual(record["openNebulaVersion"], "7.4.2")
+        self.assertEqual(record["discoveryRef"], "7.4.2-csi.0.6.0-rc.1")
+        self.assertEqual(record["csiTag"], tag)
+        self.assertEqual(record["chart"]["version"], "0.6.0-rc.1.one.7.4.2")
+        self.assertEqual(record["chart"]["appVersion"], tag)
+        self.assertTrue(record["chart"]["url"].endswith(
+            "/charts/candidates/opennebula-csi-0.6.0-rc.1.one.7.4.2.tgz"
+        ))
+
+        # The readback cannot rebind a canonical candidate to another patch, even
+        # with the exclusions that patch would otherwise require.
+        self.readback["openNebulaVersion"] = "7.4.0"
+        self.readback["exclusions"].append("affected-persistent-system-self-growth-reattach")
+        with self.assertRaisesRegex(ValueError, "CSI tag targets a different OpenNebula patch"):
+            self.record()
+        self.assertEqual(json.loads(path.read_bytes()), record)
+
+    def test_legacy_candidate_takes_its_target_from_the_readback(self):
+        self.candidate_assets("v0.6.0-rc.4")
+        self.assertEqual(self.record()["discoveryRef"], "7.4.0-csi.0.6.0-rc.4")
+        self.readback["openNebulaVersion"] = "7.4.2"
+        self.readback["exclusions"].pop()
+        record = self.record()
+        self.assertEqual(record["discoveryRef"], "7.4.2-csi.0.6.0-rc.4")
+        self.assertEqual(record["chart"]["version"], "0.6.0-rc.4")
+
+    def test_malformed_or_suffixed_release_tags_are_rejected(self):
+        self.candidate_assets()
+        for tag in (
+            "v0.6.0.one.7.4.2",
+            "v0.6.0-one.7.4.2",
+            "v0.6.0+one.7.4.2",
+            "v0.6.0-rc.1.one.7.4",
+            "v0.6.0-rc.1.one.7.4.2.1",
+            "v0.6.0-rc.1.on.7.4.2",
+            "v0.6.0-rc.0.one.7.4.2",
+            "0.6.0-rc.1.one.7.4.2",
+        ):
+            with self.subTest(tag=tag):
+                self.readback["csiTag"] = tag
+                with self.assertRaisesRegex(ValueError, "expected a canonical CSI release tag"):
+                    self.record()
+
+    def test_stable_keeps_canonical_name_and_native_contract_for_canonical_candidate(self):
+        candidate_tag = "v0.6.0-rc.1.one.7.4.2"
+        self.stable_assets(candidate_tag[1:], provider="7.4.2")
+        with self.assertRaisesRegex(ValueError, "requires protected native evidence"):
+            self.record()
+        self.run_cli("author", "verify", qualification=self.qualification)
+        path = self.records / "release-compatibility-7.4.2-csi.0.6.0.json"
+        record = json.loads(path.read_bytes())
+        self.assertEqual(record["status"], "native-verified")
+        self.assertEqual(record["csiTag"], "v0.6.0")
+        self.assertEqual(record["discoveryRef"], "7.4.2-csi.0.6.0")
+        self.assertEqual(record["chart"]["version"], "0.6.0")
+        self.assertEqual(record["chart"]["appVersion"], candidate_tag)
+        self.assertTrue(record["chart"]["url"].endswith("/charts/qualified/opennebula-csi-0.6.0.tgz"))
+
+        # A stable tag never carries the target suffix.
+        for tag in ("v0.6.0.one.7.4.2", "v0.6.0-one.7.4.2"):
+            with self.subTest(tag=tag):
+                self.readback["csiTag"] = tag
+                with self.assertRaisesRegex(ValueError, "expected a canonical CSI release tag"):
+                    self.record(self.qualification)
+        self.readback["csiTag"] = "v0.6.0"
+
+        # Native evidence for another patch cannot promote this candidate, whether
+        # the receipt disagrees with the readback or both disagree with the candidate.
+        self.readback["openNebulaVersion"] = "7.4.0"
+        with self.assertRaisesRegex(ValueError, "native provider patch differs"):
+            self.record(self.qualification)
+        self.receipt["providerVersion"] = "7.4.0"
+        self.write_receipt()
+        with self.assertRaisesRegex(
+            ValueError, "qualified candidate targets a different OpenNebula patch"
+        ):
+            self.record(self.qualification)
+        self.readback["openNebulaVersion"] = self.receipt["providerVersion"] = "7.4.2"
+        self.write_receipt()
+        self.assertEqual(self.record(self.qualification), record)
+
+        # A guard rejection still cannot satisfy the positive stable gate.
+        self.receipt["clusters"]["hpldb"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
