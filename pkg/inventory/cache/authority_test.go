@@ -179,3 +179,23 @@ func TestLegacyStatusOnlyRecordHoldsButNeverGrants(t *testing.T) {
 	_, err = permissive.FilterIdentifiers([]string{"2"})
 	require.Error(t, err)
 }
+
+func TestRepointedCanonicalRecordKeepsHold(t *testing.T) {
+	// ds-100 was held, then its discovery spec was re-pointed to 101 and the
+	// controller reconciled status to 101. The canonical name still claims 100.
+	repointed := authorityRecord("ds-100", 101, true)
+	repointed.Status.ID = 101
+	for _, mode := range []string{AuthorityModeStrict, AuthorityModePermissive} {
+		t.Run(mode, func(t *testing.T) {
+			p := authorityProvider(t, mode, repointed)
+			for _, id := range []int{100, 101} {
+				err := p.AuthorizeDatastore(context.Background(), id)
+				require.ErrorIs(t, err, ErrAmbiguousDatastoreAuthority)
+				require.NotContains(t, err.Error(), "ds-100", "workload-facing errors omit inventory object names")
+			}
+			require.NoError(t, p.refresh(context.Background()))
+			_, err := p.FilterIdentifiers([]string{"100"})
+			require.Error(t, err)
+		})
+	}
+}

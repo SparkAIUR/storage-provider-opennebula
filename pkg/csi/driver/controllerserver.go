@@ -146,6 +146,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	candidates, err := s.volumeProvider.ResolveProvisioningDatastores(ctx, selection)
 	if err != nil {
+		if errors.Is(err, opennebula.ErrConflictingAttachmentEvidence) {
+			// Ambiguous datastore identity is refused without mutation and may
+			// clear once the provider pool is consistent again.
+			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		if opennebula.IsDatastoreTopologyError(err) {
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())

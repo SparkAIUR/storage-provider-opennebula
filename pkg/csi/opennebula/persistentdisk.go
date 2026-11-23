@@ -454,6 +454,13 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
+		// Source normalization can take provider round trips; recheck
+		// destination authority at the dispatch boundary.
+		if selection.Authorize != nil {
+			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				return nil, err
+			}
+		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
 		finishAttempt()
@@ -1435,12 +1442,12 @@ func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := ResolveDatastores(datastores.Datastores, selection)
+	resolved, err := ResolveDatastores(datastores, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -2984,13 +2991,20 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 }
 
 func findDatastoreByID(pool []datastoreSchema.Datastore, id int) (datastoreSchema.Datastore, error) {
-	for _, ds := range pool {
-		if ds.ID == id {
-			return ds, nil
+	var found *datastoreSchema.Datastore
+	for i := range pool {
+		if pool[i].ID != id {
+			continue
 		}
+		if found != nil {
+			return datastoreSchema.Datastore{}, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, id)
+		}
+		found = &pool[i]
 	}
-
-	return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", id)}
+	if found == nil {
+		return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", id)}
+	}
+	return *found, nil
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	gocaerrors "github.com/OpenNebula/one/src/oca/go/src/goca/errors"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 )
@@ -116,4 +117,42 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		return datastore, fmt.Errorf("%w: datastore %d contains invalid authority metadata", ErrConflictingAttachmentEvidence, datastoreID)
 	}
 	return datastore, nil
+}
+
+// readVerifiedDatastorePool reads the datastore pool once and refuses it when
+// any row carries a missing, malformed or repeated raw ID, or a repeated NAME.
+// GoCA decodes those fields as scalars, so a repeated element would otherwise
+// silently keep only one value before identity and alias checks run. The
+// decoded pool comes from the same response that was verified.
+func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller) ([]datastoreSchema.Datastore, error) {
+	response, err := ctrl.Client.DatastorePoolInfo(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	body := []byte(response.Body())
+	var raw struct {
+		Rows []struct {
+			IDs   []string `xml:"ID"`
+			Names []string `xml:"NAME"`
+		} `xml:"DATASTORE"`
+	}
+	if err := xml.Unmarshal(body, &raw); err != nil {
+		return nil, err
+	}
+	for _, row := range raw.Rows {
+		if len(row.IDs) != 1 || len(row.Names) > 1 {
+			return nil, fmt.Errorf("%w: datastore pool row has %d IDs and %d names", ErrConflictingAttachmentEvidence, len(row.IDs), len(row.Names))
+		}
+		if id, err := strconv.Atoi(strings.TrimSpace(row.IDs[0])); err != nil || id < 0 {
+			return nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, row.IDs[0])
+		}
+	}
+	var pool datastoreSchema.Pool
+	if err := xml.Unmarshal(body, &pool); err != nil {
+		return nil, err
+	}
+	return pool.Datastores, nil
 }

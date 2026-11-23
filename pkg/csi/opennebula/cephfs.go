@@ -230,30 +230,39 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 		}
 	}
 
-	// Destination admission runs before any backend mutation so a request that
-	// is already denied never leaves a temporary seed snapshot behind.
 	candidates, err := p.resolveProvisioningDatastores(ctx, req.Selection)
 	if err != nil {
 		return nil, err
 	}
 	overrideGroup := sharedFilesystemSubvolumeGroup(req.Parameters)
-	if err := admitCephFSCloneTarget(ctx, req, sourceDatastore, candidates, overrideGroup); err != nil {
-		return nil, err
-	}
 
 	if strings.TrimSpace(req.SourceVolumeID) != "" {
+		// Destination admission runs before the source is seeded so a request
+		// that is already denied never leaves a temporary seed behind. The
+		// clone loop still rechecks authority immediately before cloning.
+		if err := admitCephFSCloneTarget(ctx, req, sourceDatastore, candidates, overrideGroup); err != nil {
+			return nil, err
+		}
 		seed = &cephFSTemporarySeed{
 			datastore: sourceDatastore,
 			source:    sourceMetadata,
 			name:      sanitizeCephFSSnapshotName(req.Name + "-seed"),
 		}
-		created, err := p.createTemporarySeed(ctx, *seed, req.Secrets)
+		state, err := p.createTemporarySeed(ctx, *seed, req.Secrets)
 		if err != nil {
-			// A create interrupted mid-flight may still have landed. Ownership is
-			// not verified, so the seed is left for the ordinary retry.
+			switch state {
+			case cephFSSeedCreated:
+				// The create landed although the call was interrupted.
+				seed.created = true
+				if seedErr := p.finalizeTemporarySeed(ctx, *seed, cephFSSeedRelease{}, req.Secrets); seedErr != nil {
+					return nil, p.reportRetainedSeed(err, *seed, req.Name, seedErr)
+				}
+			case cephFSSeedUnknown:
+				return nil, p.reportRetainedSeed(err, *seed, req.Name, fmt.Errorf("temporary CephFS seed %s on subvolume %s may exist: its creation outcome is unknown", seed.name, seed.source.SubvolumeName))
+			}
 			return nil, err
 		}
-		seed.created = created
+		seed.created = state == cephFSSeedCreated
 
 		sourceSnapshot = SharedVolumeSnapshotMetadata{
 			DatastoreID:    sourceMetadata.DatastoreID,
@@ -266,12 +275,12 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 		}
 	}
 
-	result, release, err := p.cloneIntoCandidates(ctx, req, sourceDatastore, sourceSnapshot, candidates, overrideGroup)
+	result, release, err := p.cloneIntoCandidates(ctx, req, sourceDatastore, sourceSnapshot, candidates, overrideGroup, seed != nil)
 	if seed != nil {
 		if seedErr := p.finalizeTemporarySeed(ctx, *seed, release, req.Secrets); seedErr != nil {
-			klog.ErrorS(seedErr, "Temporary CephFS clone seed was not removed", "datastoreID", seed.datastore.ID, "subvolume", seed.source.SubvolumeName, "snapshotName", seed.name, "target", req.Name)
+			reported := p.reportRetainedSeed(err, *seed, req.Name, seedErr)
 			if err != nil {
-				err = &cephFSSeedRetainedError{cause: err, detail: seedErr.Error()}
+				err = reported
 			}
 		}
 	}
@@ -298,6 +307,30 @@ type cephFSSeedRelease struct {
 	// retain explains why a clone may still need the seed.
 	retain string
 }
+
+// reportRetainedSeed logs a seed left in place and attaches its identity to
+// cause without changing the cause's classification.
+func (p *CephFSVolumeProvider) reportRetainedSeed(cause error, seed cephFSTemporarySeed, target string, detail error) error {
+	klog.ErrorS(detail, "Temporary CephFS clone seed was not removed", "datastoreID", seed.datastore.ID, "subvolume", seed.source.SubvolumeName, "snapshotName", seed.name, "target", target)
+	if cause == nil {
+		return nil
+	}
+	return &cephFSSeedRetainedError{cause: cause, detail: detail.Error()}
+}
+
+type cephFSSeedState int
+
+const (
+	// cephFSSeedAbsent means no seed exists for this attempt.
+	cephFSSeedAbsent cephFSSeedState = iota
+	// cephFSSeedCreated means this attempt observed the seed absent and then
+	// present across its own create, so it owns the seed.
+	cephFSSeedCreated
+	// cephFSSeedAdopted means a seed with the exact name already existed.
+	cephFSSeedAdopted
+	// cephFSSeedUnknown means the seed may exist but ownership is unproven.
+	cephFSSeedUnknown
+)
 
 type cephFSSeedRetainedError struct {
 	cause  error
@@ -392,7 +425,7 @@ func noCephFSCloneTargetError(name string, insufficientCapacity []string) error 
 	return &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem clone provisioning"}
 }
 
-func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req SharedVolumeCloneRequest, sourceDatastore Datastore, sourceSnapshot SharedVolumeSnapshotMetadata, candidates []Datastore, overrideGroup string) (*SharedVolumeCreateResult, cephFSSeedRelease, error) {
+func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req SharedVolumeCloneRequest, sourceDatastore Datastore, sourceSnapshot SharedVolumeSnapshotMetadata, candidates []Datastore, overrideGroup string, seeded bool) (*SharedVolumeCreateResult, cephFSSeedRelease, error) {
 	var release cephFSSeedRelease
 	attemptedDatastores := make([]int, 0, len(candidates))
 	insufficientCapacity := make([]string, 0)
@@ -418,7 +451,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			}
 		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
-		outcome, err := p.cloneFromSnapshot(ctx, datastore, sourceSnapshot, metadata, req.Secrets)
+		outcome, err := p.cloneFromSnapshot(ctx, datastore, sourceSnapshot, metadata, req.Secrets, seeded)
 		finishAttempt()
 		switch outcome {
 		case cephFSCloneComplete, cephFSCloneTerminal:
@@ -712,12 +745,12 @@ func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeI
 		return SharedVolumeMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared volume %q: %w", volumeID, err)
 	}
 
-	sourceDatastore, err := findDatastoreByID(datastores.Datastores, metadata.DatastoreID)
+	sourceDatastore, err := findDatastoreByID(datastores, metadata.DatastoreID)
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, err
 	}
@@ -736,12 +769,12 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
 	if err != nil {
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared snapshot %q: %w", snapshotID, err)
 	}
 
-	sourceDatastore, err := findDatastoreByID(datastores.Datastores, metadata.DatastoreID)
+	sourceDatastore, err := findDatastoreByID(datastores, metadata.DatastoreID)
 	if err != nil {
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
 	}
@@ -755,12 +788,12 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := ResolveDatastores(datastores.Datastores, selection)
+	resolved, err := ResolveDatastores(datastores, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -832,7 +865,10 @@ func (p *CephFSVolumeProvider) createSubvolumeSnapshot(ctx context.Context, data
 	return nil
 }
 
-func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore Datastore, source SharedVolumeSnapshotMetadata, target SharedVolumeMetadata, secrets map[string]string) (cephFSCloneOutcome, error) {
+// cloneFromSnapshot starts or resumes the clone and reports whether it may
+// still read the source snapshot. When probe is set (a temporary seed is at
+// stake) an interrupted request or wait is read back with a bounded context.
+func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore Datastore, source SharedVolumeSnapshotMetadata, target SharedVolumeMetadata, secrets map[string]string, probe bool) (cephFSCloneOutcome, error) {
 	args := []string{"fs", "subvolume", "snapshot", "clone", source.FSName, source.SubvolumeName, source.SnapshotName, target.SubvolumeName}
 	if source.SubvolumeGroup != "" {
 		args = append(args, "--group_name", source.SubvolumeGroup)
@@ -848,20 +884,32 @@ func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore 
 			// Rejected locally before any Ceph command ran.
 			return cephFSCloneNotStarted, err
 		}
-		return p.probeCloneOutcome(ctx, datastore, target, secrets), err
+		if !probe {
+			return cephFSCloneAmbiguous, err
+		}
+		// An interrupted request may still be processed after an absent
+		// readback, so absence only proves nothing started when Ceph itself
+		// answered and rejected the request.
+		return p.probeCloneOutcome(ctx, datastore, target, secrets, ctx.Err() != nil), err
 	}
 
-	return p.waitForCloneCompletion(ctx, datastore, target, secrets)
+	outcome, err := p.waitForCloneCompletion(ctx, datastore, target, secrets)
+	if probe && outcome == cephFSCloneAmbiguous && ctx.Err() != nil {
+		// The caller stopped waiting; the clone may nonetheless have finished.
+		outcome = p.probeCloneOutcome(ctx, datastore, target, secrets, true)
+	}
+	return outcome, err
 }
 
-// probeCloneOutcome classifies a clone whose request failed or was
-// interrupted. Only a confirmed absent or terminal clone releases the seed.
-func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string) cephFSCloneOutcome {
+// probeCloneOutcome classifies a clone whose request or wait was cut short.
+// Only a confirmed terminal clone, or a confirmed absent clone after Ceph
+// rejected the request, releases the seed.
+func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string, interrupted bool) cephFSCloneOutcome {
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cephFSSeedCleanupTimeout)
 	defer cancel()
 	status, err := p.getCloneStatus(probeCtx, datastore, target, secrets)
 	if err != nil {
-		if isCephNotFoundError(err, nil) {
+		if isCephNotFoundError(err, nil) && !interrupted {
 			return cephFSCloneNotStarted
 		}
 		return cephFSCloneAmbiguous
@@ -1086,23 +1134,63 @@ func (p *CephFSVolumeProvider) runCephCommand(ctx context.Context, datastore Dat
 	return output, nil
 }
 
-// createTemporarySeed creates the exact seed snapshot and reports whether this
-// call created it. An existing snapshot with the seed name is adopted for the
-// ordinary retry but is not treated as owned by this attempt.
-func (p *CephFSVolumeProvider) createTemporarySeed(ctx context.Context, seed cephFSTemporarySeed, secrets map[string]string) (bool, error) {
+// createTemporarySeed creates the exact seed snapshot. Ceph treats creating
+// an existing snapshot as a successful no-op, so ownership is proven only by
+// observing the seed absent before this attempt's create: an existing seed is
+// adopted for the ordinary retry, never treated as created by this attempt.
+func (p *CephFSVolumeProvider) createTemporarySeed(ctx context.Context, seed cephFSTemporarySeed, secrets map[string]string) (cephFSSeedState, error) {
+	exists, err := p.seedExists(ctx, seed, secrets)
+	if err != nil {
+		return cephFSSeedAbsent, err
+	}
+	if exists {
+		return cephFSSeedAdopted, nil
+	}
+
 	args := []string{"fs", "subvolume", "snapshot", "create", seed.source.FSName, seed.source.SubvolumeName, seed.name}
 	if seed.source.SubvolumeGroup != "" {
 		args = append(args, "--group_name", seed.source.SubvolumeGroup)
 	}
-
 	output, err := p.runCephCommand(ctx, seed.datastore, secrets, args...)
-	if err != nil {
-		if isCephAlreadyExistsError(err, output) {
-			return false, nil
-		}
-		return false, err
+	if err == nil {
+		return cephFSSeedCreated, nil
 	}
-	return true, nil
+	if isCephAlreadyExistsError(err, output) {
+		return cephFSSeedAdopted, nil
+	}
+	if ctx.Err() == nil {
+		// Ceph answered and rejected the create.
+		return cephFSSeedAbsent, err
+	}
+	// The create was interrupted and may have landed; read back with a
+	// bounded context that outlives the caller.
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cephFSSeedCleanupTimeout)
+	defer cancel()
+	exists, probeErr := p.seedExists(probeCtx, seed, secrets)
+	switch {
+	case probeErr != nil:
+		return cephFSSeedUnknown, err
+	case exists:
+		return cephFSSeedCreated, err
+	default:
+		return cephFSSeedAbsent, err
+	}
+}
+
+func (p *CephFSVolumeProvider) seedExists(ctx context.Context, seed cephFSTemporarySeed, secrets map[string]string) (bool, error) {
+	_, err := p.getSnapshotInfo(ctx, seed.datastore, SharedVolumeSnapshotMetadata{
+		FSName:         seed.source.FSName,
+		SubvolumeGroup: seed.source.SubvolumeGroup,
+		SubvolumeName:  seed.source.SubvolumeName,
+		SnapshotName:   seed.name,
+	}, secrets)
+	if err == nil {
+		return true, nil
+	}
+	if isCephNotFoundError(err, nil) {
+		return false, nil
+	}
+	return false, err
 }
 
 // finalizeTemporarySeed removes the exact seed when its ownership is verified

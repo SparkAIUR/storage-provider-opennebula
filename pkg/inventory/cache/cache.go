@@ -14,6 +14,7 @@ import (
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -40,29 +41,52 @@ type DatastoreEligibility struct {
 // OpenNebula datastore ID. Callers must refuse rather than pick a record.
 var ErrAmbiguousDatastoreAuthority = errors.New("ambiguous inventory datastore authority")
 
-// datastoreRecordIDs returns the OpenNebula IDs a record is associated with.
-// A spec discovery ID is authoritative. A record without one (zero) and a
-// non-zero observed status ID is a legacy status-only association.
+// datastoreRecordIDs returns every OpenNebula ID a record is associated with:
+// its spec discovery ID, its observed status ID, and the ID encoded in a
+// controller-generated canonical name (ds-<id>). A record without a spec ID
+// (zero) but with an observed status ID is a legacy status-only association.
+// More than one ID means the record's identity is contradictory.
 func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
 	specID, observedID := item.Spec.Discovery.OpenNebulaDatastoreID, item.Status.ID
-	switch {
-	case observedID == 0 || observedID == specID:
-		return []int{specID}
-	case specID == 0:
-		return []int{observedID}
-	default:
-		return []int{specID, observedID}
+	ids := make([]int, 0, 3)
+	add := func(id int) {
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
+	if specID != 0 || observedID == 0 {
+		add(specID)
+	}
+	if observedID != 0 {
+		add(observedID)
+	}
+	if canonicalID, ok := canonicalDatastoreObjectID(item.Name); ok {
+		add(canonicalID)
+	}
+	return ids
+}
+
+// canonicalDatastoreObjectID parses the inventory controller's ds-<id> name.
+func canonicalDatastoreObjectID(name string) (int, bool) {
+	raw, ok := strings.CutPrefix(name, "ds-")
+	if !ok || raw == "" {
+		return 0, false
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil || id < 0 || strconv.Itoa(id) != raw {
+		return 0, false
+	}
+	return id, true
 }
 
 // ResolveDatastoreRecord is the single authoritative lookup of the inventory
 // record for an OpenNebula datastore ID, shared by mutation admission, the
 // eligibility cache and inventory topology reads. Exactly one associated
-// record is accepted. Duplicate records, and a record whose observed status
-// names a different datastore than its spec (a stale association), are
+// record is accepted. Duplicate records, and a record whose spec, observed
+// status or canonical name disagree (a stale or re-pointed association), are
 // refused so neither the first nor the last record can override another
 // record's maintenance or disable hold. found is false only when no record
-// claims id.
+// claims id. Returned errors omit inventory object names; details are logged.
 func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id int) (record *inventoryv1alpha1.OpenNebulaDatastore, found bool, err error) {
 	var names []string
 	for i := range items {
@@ -72,14 +96,16 @@ func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id in
 			continue
 		}
 		if len(ids) > 1 {
-			return nil, true, fmt.Errorf("%w: datastore %d record %q observes datastore %d but is assigned datastore %d", ErrAmbiguousDatastoreAuthority, id, item.Name, item.Status.ID, item.Spec.Discovery.OpenNebulaDatastoreID)
+			klog.ErrorS(ErrAmbiguousDatastoreAuthority, "Inventory datastore record has contradictory identity", "datastoreID", id, "record", item.Name, "specID", item.Spec.Discovery.OpenNebulaDatastoreID, "statusID", item.Status.ID)
+			return nil, true, fmt.Errorf("%w: datastore %d has an inventory record with contradictory identity", ErrAmbiguousDatastoreAuthority, id)
 		}
 		names = append(names, item.Name)
 		record = item
 	}
 	if len(names) > 1 {
 		sort.Strings(names)
-		return nil, true, fmt.Errorf("%w: datastore %d is claimed by records %s", ErrAmbiguousDatastoreAuthority, id, strings.Join(names, ", "))
+		klog.ErrorS(ErrAmbiguousDatastoreAuthority, "Inventory datastore is claimed by more than one record", "datastoreID", id, "records", names)
+		return nil, true, fmt.Errorf("%w: datastore %d is claimed by %d inventory records", ErrAmbiguousDatastoreAuthority, id, len(names))
 	}
 	return record, record != nil, nil
 }
