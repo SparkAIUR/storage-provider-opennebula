@@ -9,6 +9,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from release_version import parse_release_tag
+
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
@@ -225,6 +227,19 @@ def check_pod(pod, images, resolved):
         )
 
 
+def require_candidate_target(candidate, provider):
+    """A candidate that names its OpenNebula patch accepts native evidence from that patch only."""
+    try:
+        target = parse_release_tag("v" + candidate["chartVersion"]).target
+    except (TypeError, ValueError):
+        raise ValueError("candidate chart version is not a release version") from None
+    # Legacy -rc.N candidates name no target and keep the 7.4.x rule alone.
+    require(
+        target in (None, provider),
+        "native provider patch differs from the candidate target",
+    )
+
+
 def validate_receipt(receipt, candidate, stable=False):
     require(
         receipt["kind"] == "OpenNebulaNativeQualification/v1",
@@ -251,6 +266,7 @@ def validate_receipt(receipt, candidate, stable=False):
         "candidate digest differs",
     )
     require(receipt["providerVersion"].startswith("7.4."), "unsupported provider")
+    require_candidate_target(candidate, receipt["providerVersion"])
     clusters = ["hpldb", "hplsvc", "bravo"] if stable else ["hpldb"]
     previous_end = None
     for cluster in clusters:

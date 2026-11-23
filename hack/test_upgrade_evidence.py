@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from release_version import parse_release_tag
 from upgrade_evidence import collect
 from upgrade_evidence import evaluate, validate_receipt
 from supervise_rollout import validate_drain
@@ -462,7 +463,12 @@ class PromoteCLITest(unittest.TestCase):
                 "sourceTree": candidate["sourceTree"],
                 "images": candidate["images"],
                 "candidateSHA256": binding,
-                "providerVersion": "7.4.0",
+                # Follows the chart under test, so a target-qualified Chart.yaml
+                # version keeps this fixture on the patch it names.
+                "providerVersion": parse_release_tag(
+                    "v" + candidate["chartVersion"]
+                ).target
+                or "7.4.0",
                 "approval": {
                     "operator": "OFFLINE FIXTURE",
                     "changeReference": "TEST ONLY",

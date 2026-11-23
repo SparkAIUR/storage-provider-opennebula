@@ -408,6 +408,87 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
 
+    def run_tool(self, script, *arguments):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).with_name(script)), *arguments],
+            capture_output=True,
+            text=True,
+        )
+
+    def qualify(self, *flags):
+        """Run the receipt check exactly as the qualification and promotion workflows do."""
+        return self.run_tool(
+            "upgrade_evidence.py", "qualify", *flags,
+            "--candidate", str(self.qualification / "candidate.json"),
+            "--evidence", str(self.qualification / "native.json"),
+        )
+
+    def set_receipt_provider(self, provider):
+        self.receipt["providerVersion"] = provider
+        self.write_receipt()
+
+    def test_qualify_binds_native_receipt_to_the_candidate_target(self):
+        mismatch = "native provider patch differs from the candidate target"
+        self.stable_assets("0.6.0-rc.1.one.7.4.2", provider="7.4.2")
+        for flags in ((), ("--stable",)):
+            with self.subTest(flags=flags, provider="7.4.2"):
+                result = self.qualify(*flags)
+                self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+        # Every other receipt field still matches the candidate. 7.4.20 guards
+        # against comparing by prefix.
+        for provider in ("7.4.0", "7.4.20"):
+            self.set_receipt_provider(provider)
+            for flags in ((), ("--stable",)):
+                with self.subTest(flags=flags, provider=provider):
+                    result = self.qualify(*flags)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(mismatch, result.stderr)
+            with self.subTest(tool="promote_chart.py", provider=provider):
+                result = self.run_tool(
+                    "promote_chart.py",
+                    "--candidate", str(self.qualification / "candidate.json"),
+                    "--receipt", str(self.qualification / "native.json"),
+                    "--version", "0.6.0", "--output", str(self.root / "stable"),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(mismatch, result.stderr)
+                self.assertFalse((self.root / "stable").exists())
+
+        # The exact patch does not relax the rest of the stable contract.
+        self.set_receipt_provider("7.4.2")
+        set_node_count(self.receipt["clusters"]["hplsvc"]["readback"], 9)
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("node rollout incomplete", result.stderr)
+
+    def test_qualify_preserves_legacy_candidate_receipts(self):
+        self.stable_assets("0.6.0-rc.4", provider="7.4.0")
+        for provider in ("7.4.0", "7.4.2"):
+            self.set_receipt_provider(provider)
+            for flags in ((), ("--stable",)):
+                with self.subTest(flags=flags, provider=provider):
+                    result = self.qualify(*flags)
+                    self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        self.set_receipt_provider("7.5.0")
+        result = self.qualify("--stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported provider", result.stderr)
+        self.set_receipt_provider("7.4.0")
+        hplsvc = self.receipt["clusters"]["hplsvc"]
+        hplsvc["observationStartedAt"] = self.receipt["clusters"]["hpldb"]["observationStartedAt"]
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification order differs", result.stderr)
+
+    def test_qualify_rejects_a_candidate_version_it_cannot_parse(self):
+        self.stable_assets("0.6.0-rc.1.one.7.4", provider="7.4.0")
+        result = self.qualify("--stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("candidate chart version is not a release version", result.stderr)
+
     def test_release_id_must_be_a_positive_integer(self):
         self.candidate_assets()
         for release_id in (0, -1, True, 314.0, "314"):

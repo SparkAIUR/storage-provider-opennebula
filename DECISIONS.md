@@ -6,6 +6,7 @@
 - AI: Bind the compatibility record to approved publication readback and reuse the full native contract for stable. See the [release compatibility policy](docs/release-compatibility.md).
 - AI: Following the release coordinator's brief, new candidates name their exact OpenNebula target in the CSI tag, as in `v0.6.0-rc.1.one.7.4.2`. Legacy `-rc.N` candidates stay valid and stable keeps its plain `vX.Y.Z` name.
 - AI: Share one strict tag parser between the candidate guard and the record helper, so a candidate the guard publishes can always be recorded. This also stops the guard accepting `-rc.0` and leading zeros, which no published candidate uses.
+- AI: Enforce the candidate target in native receipt validation itself, because qualification and promotion do not run the record helper. Reject a candidate `chartVersion` that cannot be parsed, since its target cannot be checked.
 - AI: Keep discovery references in the form `<OpenNebula patch>-csi.<CSI version>` without the tag suffix, so `v0.6.0-rc.1.one.7.4.2` is `7.4.2-csi.0.6.0-rc.1`.
 
 ## 2026-09-09, CephFS recovery

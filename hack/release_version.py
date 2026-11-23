@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Parse CSI release tags. Standard library only, so publication guards can import it."""
+"""Parse CSI release tags. No local imports, so guards and receipt validation can both use it."""
 
 import re
 from typing import NamedTuple, Optional
-
-from upgrade_evidence import require
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
 PATCH = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
@@ -34,6 +32,7 @@ class ReleaseTag(NamedTuple):
 
 def parse_release_tag(tag):
     match = TAG.fullmatch(tag) if isinstance(tag, str) else None
-    require(match, "expected a canonical CSI release tag")
+    if not match:
+        raise ValueError("expected a canonical CSI release tag")
     rc = match["rc"]
     return ReleaseTag(tag, match["stable"], int(rc) if rc else None, match["target"])
