@@ -1,12 +1,19 @@
 package config
 
 import (
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/rest"
 )
+
+func useEmptyConfigFile(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("opennebula-csi-config.yaml", []byte("{}\n"), 0600))
+}
 
 func TestGetStringSliceParsesCSVValues(t *testing.T) {
 	cfg := LoadConfiguration()
@@ -18,6 +25,10 @@ func TestGetStringSliceParsesCSVValues(t *testing.T) {
 }
 
 func TestNodeExpandDefaults(t *testing.T) {
+	useEmptyConfigFile(t)
+	t.Setenv(NodeExpandVerifyTimeoutSecondsVar, "")
+	t.Setenv(NodeExpandRetryIntervalSecondsVar, "")
+	t.Setenv(NodeExpandSizeToleranceBytesVar, "")
 	cfg := LoadConfiguration()
 
 	verifyTimeout, ok := cfg.GetInt(NodeExpandVerifyTimeoutSecondsVar)
@@ -65,6 +76,8 @@ func TestApplyKubeAPIClientRateLimit(t *testing.T) {
 }
 
 func TestCephBridgeIdentityConfigurationIsEmptyByDefault(t *testing.T) {
+	useEmptyConfigFile(t)
+	t.Setenv(CephBridgeIdentitiesVar, "")
 	cfg := LoadConfiguration()
 	raw, ok := cfg.GetString(CephBridgeIdentitiesVar)
 	require.True(t, ok)

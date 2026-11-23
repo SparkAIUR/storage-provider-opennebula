@@ -58,6 +58,8 @@ func TestLoadHotplugTimeoutPolicyUsesLegacyFallbackAndBounds(t *testing.T) {
 // gate in the default string, which a substring check over the raw value
 // would accept.
 func TestNewDriverResolvesDocumentedFeatureGateDefaults(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("opennebula-csi-config.yaml", []byte("{}\n"), 0600))
 	if previous, ok := os.LookupEnv(config.FeatureGatesVar); ok {
 		require.NoError(t, os.Unsetenv(config.FeatureGatesVar))
 		t.Cleanup(func() { _ = os.Setenv(config.FeatureGatesVar, previous) })

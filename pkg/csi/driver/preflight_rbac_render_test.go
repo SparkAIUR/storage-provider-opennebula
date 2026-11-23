@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -190,7 +191,7 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 		},
 		"provisionerSecretRefs": []interface{}{
 			map[string]interface{}{"namespace": "csi-system", "name": "cephfs-prov"},
-			map[string]interface{}{"namespace": "tenant-a", "name": "cephfs-shared"},
+			map[string]interface{}{"namespace": "on", "name": "cephfs-shared"},
 			map[string]interface{}{"namespace": "ceph-csi", "name": "cephfs-shared"},
 		},
 	}
@@ -208,8 +209,8 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 		{
 			name:       "different namespaces with a shared secret name",
 			refs:       multiNamespace,
-			namespaces: []string{"ceph-csi", "csi-system", "tenant-a"},
-			denied:     [][2]string{{"default", "cephfs-shared"}, {"tenant-a", "cephfs-node"}, {"ceph-csi", "cephfs-prov"}, {"csi-system", "cephfs-shared"}, {"kube-system", "cephfs-node"}, {"csi-system", "fixture"}},
+			namespaces: []string{"ceph-csi", "csi-system", "on"},
+			denied:     [][2]string{{"default", "cephfs-shared"}, {"on", "cephfs-node"}, {"ceph-csi", "cephfs-prov"}, {"csi-system", "cephfs-shared"}, {"kube-system", "cephfs-node"}, {"csi-system", "fixture"}},
 		},
 		{
 			name:       "node-stage and provisioner share one secret in the release namespace",
@@ -278,52 +279,82 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 				require.Len(t, rendered.roleBindings, len(tc.namespaces))
 				for _, binding := range rendered.roleBindings {
 					require.Equal(t, account, binding.Name)
+					require.Contains(t, rendered.roles, binding.Namespace+"/"+account)
 					require.Equal(t, rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: account}, binding.RoleRef)
 					require.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: "csi-system"}}, binding.Subjects)
 				}
 
-				// Lifecycle annotations mirror the existing cluster-scoped objects.
-				clusterRole := rendered.clusterRoles[account]
-				var clusterBinding rbacv1.ClusterRoleBinding
-				for _, binding := range rendered.clusterRoleBindings {
-					if binding.Name == account {
-						clusterBinding = binding
-					}
-				}
-				for _, role := range rendered.roles {
-					require.Equal(t, clusterRole.Annotations, role.Annotations)
-				}
-				for _, binding := range rendered.roleBindings {
-					require.Equal(t, clusterBinding.Annotations, binding.Annotations)
-				}
 				if !mandatory {
 					require.Empty(t, rendered.hooks)
-					require.Equal(t, "keep", clusterRole.Annotations["helm.sh/resource-policy"])
+					require.Equal(t, "keep", rendered.clusterRoles[account].Annotations["helm.sh/resource-policy"])
+					for _, role := range rendered.roles {
+						require.Empty(t, role.Annotations)
+					}
+					for _, binding := range rendered.roleBindings {
+						require.Empty(t, binding.Annotations)
+					}
 					return
 				}
 
-				// Helm executes pre-upgrade hooks in weight order: every RBAC
-				// object, including the namespaced grants, exists before the Job.
-				weight := map[string]int{}
-				for _, hook := range rendered.hooks {
-					upgrade := false
-					for _, event := range hook.Events {
-						upgrade = upgrade || event == release.HookPreUpgrade
-					}
-					require.True(t, upgrade, hook.Name)
-					weight[hook.Kind] = hook.Weight
-				}
-				require.Len(t, rendered.hooks, 4+2*len(tc.namespaces))
-				require.Less(t, weight["ServiceAccount"], weight["Job"])
-				require.Less(t, weight["ClusterRole"], weight["ClusterRoleBinding"])
-				require.Less(t, weight["ClusterRoleBinding"], weight["Job"])
-				if len(tc.namespaces) > 0 {
-					require.Equal(t, weight["ClusterRole"], weight["Role"])
-					require.Equal(t, weight["ClusterRoleBinding"], weight["RoleBinding"])
-				}
-				require.Equal(t, 0, weight["Job"], "preflight Job keeps Helm's default hook weight")
+				assertMandatoryPreflightHookLifecycle(t, rendered.hooks, account, tc.namespaces)
 			})
 		}
+	}
+}
+
+func assertMandatoryPreflightHookLifecycle(t *testing.T, hooks []*release.Hook, account string, namespaces []string) {
+	t.Helper()
+	require.Len(t, hooks, 4+2*len(namespaces))
+	weights := map[string]int{"ServiceAccount": -20, "ClusterRole": -20, "Role": -20, "ClusterRoleBinding": -10, "RoleBinding": -10, "Job": 0}
+	sort.SliceStable(hooks, func(i, j int) bool {
+		if hooks[i].Weight == hooks[j].Weight {
+			return hooks[i].Name < hooks[j].Name
+		}
+		return hooks[i].Weight < hooks[j].Weight
+	})
+
+	for _, jobFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("jobFails=%t", jobFails), func(t *testing.T) {
+			retained := []string{"ServiceAccount/csi-system/" + account, "ClusterRole//" + account, "ClusterRoleBinding//" + account}
+			active := map[string]*release.Hook{}
+			for _, hook := range hooks {
+				require.Contains(t, weights, hook.Kind)
+				require.Equal(t, weights[hook.Kind], hook.Weight, hook.Kind)
+				require.ElementsMatch(t, []release.HookEvent{release.HookPreInstall, release.HookPreUpgrade}, hook.Events)
+				var manifest struct {
+					Metadata struct{ Namespace string }
+				}
+				require.NoError(t, yaml.Unmarshal([]byte(hook.Manifest), &manifest))
+				namespace := manifest.Metadata.Namespace
+				key := hook.Kind + "/" + namespace + "/" + hook.Name
+				switch hook.Kind {
+				case "Role", "RoleBinding":
+					require.ElementsMatch(t, []release.HookDeletePolicy{release.HookBeforeHookCreation, release.HookSucceeded}, hook.DeletePolicies)
+				case "Job":
+					require.Equal(t, []release.HookDeletePolicy{release.HookSucceeded}, hook.DeletePolicies)
+					for _, key := range retained {
+						require.Contains(t, active, key)
+					}
+					for _, namespace := range namespaces {
+						require.Contains(t, active, "Role/"+namespace+"/"+account)
+						require.Contains(t, active, "RoleBinding/"+namespace+"/"+account)
+					}
+					if jobFails {
+						retained = append(retained, key)
+					}
+				default:
+					require.Equal(t, []release.HookDeletePolicy{release.HookBeforeHookCreation}, hook.DeletePolicies)
+				}
+				active[key] = hook
+			}
+			var remaining []string
+			for key, hook := range active {
+				if !slices.Contains(hook.DeletePolicies, release.HookSucceeded) || (jobFails && hook.Kind == "Job") {
+					remaining = append(remaining, key)
+				}
+			}
+			require.ElementsMatch(t, retained, remaining)
+		})
 	}
 }
 
@@ -349,6 +380,28 @@ func TestPreflightNamespacedSecretGrantMatchesBinaryParsing(t *testing.T) {
 	require.Contains(t, rendered.job.Spec.Template.Spec.Containers[0].Args, "--preflight-provisioner-secrets=/orphan")
 	_, err := ParseSecretRefsCSV("/orphan")
 	require.Error(t, err)
+}
+
+func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
+	for _, mandatory := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mandatory=%t", mandatory), func(t *testing.T) {
+			rendered := renderPreflightRBAC(t, "fixture", 3, map[string]interface{}{
+				"enabled":            true,
+				"failReleaseOnError": mandatory,
+				"nodeStageSecretRefs": []interface{}{
+					map[string]interface{}{"namespace": "ceph-csi", "name": 123},
+				},
+				"provisionerSecretRefs": []interface{}{
+					map[string]interface{}{"namespace": true, "name": "cephfs"},
+				},
+			})
+			require.Empty(t, rendered.roles)
+			require.Empty(t, rendered.roleBindings)
+			args := rendered.job.Spec.Template.Spec.Containers[0].Args
+			require.Contains(t, args, "--preflight-node-stage-secrets=ceph-csi/%!s(int=123)")
+			require.Contains(t, args, "--preflight-provisioner-secrets=%!s(bool=true)/cephfs")
+		})
+	}
 }
 
 func TestPreflightNamespacedGrantsKeepRevisionNames(t *testing.T) {

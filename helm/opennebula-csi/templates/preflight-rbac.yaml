@@ -50,10 +50,12 @@ name are left ungranted so the Job keeps failing on them as before.
 */}}
 {{- $secretNamesByNamespace := dict -}}
 {{- range concat (.Values.preflight.nodeStageSecretRefs | default list) (.Values.preflight.provisionerSecretRefs | default list) -}}
-{{- $secretNamespace := trim (toString (default "" .namespace)) -}}
-{{- $secretName := trim (toString (default "" .name)) -}}
+{{- if and (kindIs "string" .namespace) (kindIs "string" .name) -}}
+{{- $secretNamespace := trim .namespace -}}
+{{- $secretName := trim .name -}}
 {{- if and $secretNamespace $secretName -}}
 {{- $_ := set $secretNamesByNamespace $secretNamespace (append (get $secretNamesByNamespace $secretNamespace | default list) $secretName | uniq) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- range $secretNamespace := keys $secretNamesByNamespace | sortAlpha }}
@@ -62,11 +64,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}
-  namespace: {{ $secretNamespace }}
+  namespace: {{ $secretNamespace | quote }}
   {{- if $.Values.preflight.failReleaseOnError }}
-  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-20", "helm.sh/hook-delete-policy": "before-hook-creation"}
-  {{- else }}
-  annotations: {"helm.sh/resource-policy": "keep"}
+  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-20", "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded"}
   {{- end }}
 rules:
   - apiGroups: [""]
@@ -78,11 +78,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}
-  namespace: {{ $secretNamespace }}
+  namespace: {{ $secretNamespace | quote }}
   {{- if $.Values.preflight.failReleaseOnError }}
-  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-10", "helm.sh/hook-delete-policy": "before-hook-creation"}
-  {{- else }}
-  annotations: {"helm.sh/resource-policy": "keep"}
+  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-10", "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded"}
   {{- end }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:

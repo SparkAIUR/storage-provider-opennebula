@@ -311,6 +311,25 @@ func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testi
 	require.Equal(t, storageClassDesiredSpecHash(newDesired), updated.Annotations[storageClassAnnotationAppliedSpecHash])
 }
 
+func TestStorageClassReconcileStopsOnUnconfirmedDelete(t *testing.T) {
+	live := ownedOutdatedStorageClass("opennebula-local")
+	client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass(live.Name, true)}, live)
+	deleteErr := apierrors.NewInternalError(fmt.Errorf("storage backend unavailable"))
+	deleteCalls := 0
+	client.PrependReactor("delete", "storageclasses", func(k8stesting.Action) (bool, runtime.Object, error) {
+		deleteCalls++
+		return true, nil, deleteErr
+	})
+
+	var out bytes.Buffer
+	err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}, &out)
+	require.ErrorContains(t, err, "delete was not confirmed")
+	require.ErrorIs(t, err, deleteErr)
+	require.Equal(t, "storageclass opennebula-local: blocked (delete failed)\n", out.String())
+	require.Equal(t, 1, deleteCalls)
+	require.Empty(t, storageClassCreates(client))
+}
+
 func TestStorageClassReconcileRefusesDeleteWithoutLiveIdentity(t *testing.T) {
 	live := ownedOutdatedStorageClass("opennebula-local")
 	live.UID, live.ResourceVersion = "", ""
