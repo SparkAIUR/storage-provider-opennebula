@@ -253,7 +253,7 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
 
     def test_replacement_requires_unambiguous_status_and_no_deletion(self):
         driver = self.candidate["images"]["driver"]
-        for case in ("duplicate status", "duplicate declaration", "terminating"):
+        for case in ("duplicate status", "duplicate declaration", "terminating", "Ready=False"):
             with self.subTest(case=case):
                 pod = self.replacement(driver)[0]
                 statuses = pod["status"]["containerStatuses"]
@@ -261,8 +261,10 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
                     statuses.insert(0, dict(statuses[0], imageID="registry/driver@" + H + "f" * 64))
                 elif case == "duplicate declaration":
                     pod["spec"]["containers"].append(pod["spec"]["containers"][0].copy())
-                else:
+                elif case == "terminating":
                     pod["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
+                else:
+                    pod["status"]["conditions"][0]["status"] = "False"
                 self.assertFalse(pod_ready(pod))
                 with self.assertRaisesRegex(ValueError, "replacement not ready"):
                     replacement_ready([pod], "old", "ds", "0", "ds-new", self.candidate)

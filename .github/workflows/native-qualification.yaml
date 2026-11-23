@@ -12,6 +12,9 @@ on:
       restricted_evidence_sha256:
         description: Reviewed raw-byte SHA-256 of the restricted native receipt held in operator custody
         required: true
+      projection_sha256:
+        description: Independently reviewed raw-byte SHA-256 of native-projection.json
+        required: true
 permissions: {contents: read}
 jobs:
   record:
@@ -34,6 +37,7 @@ jobs:
           stage="$(mktemp -d)"
           trap 'rm -rf -- "$stage"' EXIT
           PYTHONPATH=hack python3 - "$stage" <<'PYCODE'
+          import json
           import os
           import sys
           from pathlib import Path
@@ -42,24 +46,27 @@ jobs:
 
           try:
               inputs = strict_json_loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
+              stage = Path(sys.argv[1])
               for key, name in (
                   ("candidate_json", "candidate.json"),
                   ("qualification_json", "native-projection.json"),
-                  ("restricted_evidence_sha256", "restricted-evidence.sha256"),
               ):
-                  (Path(sys.argv[1]) / name).write_text(inputs[key], encoding="utf-8")
-          except (ValueError, KeyError, TypeError, OSError, RecursionError):
+                  (stage / name).write_bytes(inputs[key].encode("utf-8"))
+              approval = {key: inputs[key] for key in ("restricted_evidence_sha256", "projection_sha256")}
+              (stage / "qualification-approval.json").write_text(json.dumps(approval), encoding="utf-8")
+          except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
               sys.exit("malformed qualification dispatch inputs")
           PYCODE
-          python3 hack/upgrade_evidence.py qualify --public --restricted-evidence-sha256-file "$stage/restricted-evidence.sha256" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
+          python3 hack/upgrade_evidence.py qualify --public --approval-file "$stage/qualification-approval.json" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
           test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceCommit"])' "$stage/candidate.json")" = "$GITHUB_SHA"
           test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceTree"])' "$stage/candidate.json")" = "$(git rev-parse HEAD^{tree})"
           mkdir qualification
-          mv "$stage/candidate.json" "$stage/native-projection.json" qualification/
+          mv "$stage/candidate.json" "$stage/native-projection.json" "$stage/qualification-approval.json" qualification/
       - uses: actions/upload-artifact@v4
         with:
           name: native-qualification
           path: |
             qualification/candidate.json
             qualification/native-projection.json
+            qualification/qualification-approval.json
           retention-days: 90

@@ -32,18 +32,6 @@ PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
 RESTRICTED_KIND = "OpenNebulaNativeQualification/v1"
 CLUSTER_ORDER = tuple(ue.TARGETS)
-GATES = (
-    "createDelete",
-    "attachDetach",
-    "attachedExpandReattach",
-    "cloneResponseLoss",
-    "cephfsRecovery",
-    "lookupFaults",
-    "quarantinePreserved",
-    "fuseDrain",
-    "detachedGrowthRejected",
-    "diskSnapshotsRejected",
-)
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 KUBE_VERSION = re.compile(
@@ -108,7 +96,14 @@ def _pod(alias, pod, images, *, node):
     spec = {"containers": _containers(containers)}
     if node:
         spec["nodeName"] = alias("node", pod["spec"]["nodeName"])
-    status = {"phase": pod["status"]["phase"], "containerStatuses": []}
+    status = {
+        "phase": pod["status"]["phase"],
+        "conditions": [
+            _pick(condition, ("type", "status"))
+            for condition in ue.pod_ready_conditions(pod)
+        ],
+        "containerStatuses": [],
+    }
     for name, observed in statuses.items():
         repository = images[name].rsplit("@", 1)[0]
         status["containerStatuses"].append({
@@ -159,7 +154,16 @@ DS_STATUS = (
 )
 
 
-def _readback(alias, bundle, images, binding):
+def _control_owner_uids(bundle):
+    return {
+        owner["uid"]
+        for pod in bundle["controlPods"]["items"]
+        for owner in pod["metadata"].get("ownerReferences", [])
+        if owner.get("controller") is True
+    }
+
+
+def _readback(alias, bundle, images, binding, expected_revision):
     ds = bundle["daemonset"]
     ds_name = ds["metadata"]["name"]
     ds_uid = ds["metadata"]["uid"]
@@ -173,24 +177,25 @@ def _readback(alias, bundle, images, binding):
         "status": _pick(ds["status"], DS_STATUS),
     }
     revisions = []
-    prefix = ds_name + "-"
     for revision in bundle["revisions"]["items"]:
         meta = revision["metadata"]
-        owned = any(o.get("uid") == ds_uid for o in meta.get("ownerReferences", []))
-        # Unrelated kube-system ControllerRevisions and all revision data stay restricted.
-        if not owned or not meta["name"].startswith(prefix):
+        if meta["name"] != f"{ds_name}-{expected_revision}":
             continue
         revisions.append(
             {
                 "metadata": {
-                    "name": alias("name", ds_name) + "-" + alias("revision", meta["name"][len(prefix):]),
+                    "name": alias("name", ds_name) + "-" + alias("revision", expected_revision),
                     "ownerReferences": _owners(alias, meta["ownerReferences"]),
                 }
             }
         )
     replica_sets = []
+    control_owners = _control_owner_uids(bundle)
     for rs in bundle["replicaSets"]["items"]:
-        meta = {"uid": alias("uid", rs["metadata"]["uid"])}
+        uid = rs["metadata"]["uid"]
+        if uid not in control_owners:
+            continue
+        meta = {"uid": alias("uid", uid)}
         if "ownerReferences" in rs["metadata"]:
             meta["ownerReferences"] = _owners(alias, rs["metadata"]["ownerReferences"])
         replica_sets.append({"metadata": meta})
@@ -267,7 +272,10 @@ def project_unchecked(receipt_bytes, receipt, candidate):
             "observationStartedAt": result["observationStartedAt"],
             "observationEndedAt": result["observationEndedAt"],
             "disposableVolumesOnly": result["disposableVolumesOnly"],
-            "readback": _readback(alias, result["readback"], candidate["images"], binding),
+            "readback": _readback(
+                alias, result["readback"], candidate["images"], binding,
+                candidate["nodeRevisions"][cluster],
+            ),
             "tests": {
                 gate: {
                     "result": result["tests"][gate]["result"],
@@ -277,7 +285,7 @@ def project_unchecked(receipt_bytes, receipt, candidate):
                         result["tests"][gate]["artifactURI"].encode()
                     ).hexdigest(),
                 }
-                for gate in GATES
+                for gate in ue.NATIVE_GATES
             },
         }
     return projected_candidate, projected
@@ -389,6 +397,7 @@ POD = {
     "spec": {"containers": CONTAINERS},
     "status": {
         "phase": PHASE,
+        "conditions": [{"type": READY, "status": CONDITION}],
         "containerStatuses": [{"name": NAME, "ready": BOOL, "imageID": PIN}],
     },
 }
@@ -437,7 +446,8 @@ READBACK = {
     "readWriteVerified": BOOL,
     "quarantineExceptions": _alias("quarantine"),
 }
-GATE = Leaf("native gate", lambda v: v in GATES)
+GATE = Leaf("native gate", lambda v: v in ue.NATIVE_GATES)
+APPROVAL = {"restricted_evidence_sha256": HASH, "projection_sha256": HASH}
 CANDIDATE = {
     "sourceCommit": SHA1,
     "sourceTree": SHA1,
@@ -508,14 +518,46 @@ def validate_public(receipt, candidate, *, restricted_sha256=None):
             receipt["restrictedEvidenceSHA256"] == restricted_sha256,
             "projection is bound to different restricted evidence",
         )
-    return ue.validate_receipt(receipt, candidate, public=True)
+    ue.validate_receipt(receipt, candidate, public=True)
+    for result in receipt["clusters"].values():
+        bundle = result["readback"]
+        ue.require(
+            len(bundle["revisions"]["items"]) == 1,
+            "projection must contain only the candidate node revision",
+        )
+        replica_sets = [item["metadata"]["uid"] for item in bundle["replicaSets"]["items"]]
+        ue.require(
+            len(replica_sets) == len(set(replica_sets))
+            and set(replica_sets) <= _control_owner_uids(bundle),
+            "projection must contain only referenced ReplicaSets",
+        )
+    return True
 
 
-def summary(receipt_bytes, candidate_bytes, qualification_run):
-    """Release asset: identity, outcomes and provenance hashes; no readback."""
+def load_public(receipt_bytes, candidate_bytes, *, restricted_sha256=None, projection_sha256=None):
+    if projection_sha256 is not None:
+        check(projection_sha256, HASH, "projection SHA-256")
+        ue.require(
+            hashlib.sha256(receipt_bytes).hexdigest() == projection_sha256,
+            "projection bytes differ from approved SHA-256",
+        )
+    if restricted_sha256 is not None:
+        check(restricted_sha256, HASH, "restricted evidence SHA-256")
     receipt = ue.strict_json_loads(receipt_bytes)
     candidate = ue.strict_json_loads(candidate_bytes)
-    validate_public(receipt, candidate)
+    validate_public(receipt, candidate, restricted_sha256=restricted_sha256)
+    return receipt, candidate
+
+
+def summary(
+    receipt_bytes, candidate_bytes, qualification_run, *,
+    restricted_sha256=None, projection_sha256=None,
+):
+    """Release asset: identity, outcomes and provenance hashes; no readback."""
+    receipt, candidate = load_public(
+        receipt_bytes, candidate_bytes,
+        restricted_sha256=restricted_sha256, projection_sha256=projection_sha256,
+    )
     ue.require(
         isinstance(qualification_run, str) and re.fullmatch(r"[1-9][0-9]*", qualification_run),
         "qualification run ID required",
@@ -533,7 +575,7 @@ def summary(receipt_bytes, candidate_bytes, qualification_run):
                 "result": result["result"],
                 "observationStartedAt": result["observationStartedAt"],
                 "observationEndedAt": result["observationEndedAt"],
-                "gates": {gate: result["tests"][gate]["result"] for gate in GATES},
+                "gates": {gate: result["tests"][gate]["result"] for gate in ue.NATIVE_GATES},
             }
             for cluster, result in receipt["clusters"].items()
         },

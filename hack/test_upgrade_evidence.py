@@ -41,6 +41,7 @@ class EvidenceTest(unittest.TestCase):
                 },
                 "status": {
                     "phase": "Running",
+                    "conditions": [{"type": "Ready", "status": "True"}],
                     "containerStatuses": [
                         {"name": "driver", "ready": True, "imageID": digest}
                     ],

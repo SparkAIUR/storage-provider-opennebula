@@ -44,11 +44,12 @@ jobs:
           assert run['event']=='workflow_dispatch'
           PY
           gh run download "$RUN_ID" --name native-qualification --dir qualification
-          # Exactly the two allowlisted projection files; a raw receipt or any extra file stops promotion.
-          test "$(cd qualification && ls -A | LC_ALL=C sort | tr '\n' ' ')" = "candidate.json native-projection.json "
-          for name in candidate.json native-projection.json; do test -f "qualification/$name" && test ! -L "qualification/$name"; done
-          python3 hack/upgrade_evidence.py qualify --stable --public --candidate qualification/candidate.json --evidence qualification/native-projection.json
-          python3 hack/upgrade_evidence.py summary --candidate qualification/candidate.json --evidence qualification/native-projection.json --qualification-run "$RUN_ID" > qualification-summary.json
+          test "$(cd qualification && ls -A | LC_ALL=C sort | tr '\n' ' ')" = "candidate.json native-projection.json qualification-approval.json "
+          for name in candidate.json native-projection.json qualification-approval.json; do
+            test -f "qualification/$name"
+            test ! -L "qualification/$name"
+          done
+          python3 hack/upgrade_evidence.py summary --approval-file qualification/qualification-approval.json --candidate qualification/candidate.json --evidence qualification/native-projection.json --qualification-run "$RUN_ID" > qualification-summary.json
       - uses: azure/setup-helm@v4
         with:
           version: v3.21.4

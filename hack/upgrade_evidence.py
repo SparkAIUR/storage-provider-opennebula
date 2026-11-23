@@ -16,6 +16,18 @@ from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
+NATIVE_GATES = (
+    "createDelete",
+    "attachDetach",
+    "attachedExpandReattach",
+    "cloneResponseLoss",
+    "cephfsRecovery",
+    "lookupFaults",
+    "quarantinePreserved",
+    "fuseDrain",
+    "detachedGrowthRejected",
+    "diskSnapshotsRejected",
+)
 SHA = re.compile(r"[0-9a-f]{40}")
 OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # CRI imageID forms that name a registry manifest: containerd/CRI-O report
@@ -284,9 +296,22 @@ def pod_containers(pod):
     return declared, observed
 
 
+def pod_ready_conditions(pod):
+    return [
+        condition
+        for condition in pod.get("status", {}).get("conditions", [])
+        if condition.get("type") == "Ready"
+    ]
+
+
+def pod_condition_ready(pod):
+    return [condition.get("status") for condition in pod_ready_conditions(pod)] == ["True"]
+
+
 def check_pod(pod, images, resolved):
     require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
     require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
+    require(pod_condition_ready(pod), "pod Ready condition is not True")
     containers, statuses = pod_containers(pod)
     accepted = resolved_aliases(images, resolved)
     pod_images = {name: container["image"] for name, container in containers.items()}
@@ -397,18 +422,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
         evaluate(result["readback"], candidate, max_age=None)
-        for gate in (
-            "createDelete",
-            "attachDetach",
-            "attachedExpandReattach",
-            "cloneResponseLoss",
-            "cephfsRecovery",
-            "lookupFaults",
-            "quarantinePreserved",
-            "fuseDrain",
-            "detachedGrowthRejected",
-            "diskSnapshotsRejected",
-        ):
+        for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
             fields = (
                 ("commandsSHA256", "backendReceiptsSHA256", "artifactURISHA256")
@@ -516,15 +530,12 @@ def collect(context, candidate=None):
 def write_projection_pair(outputs):
     with ExitStack() as stack:
         staged = []
-        for destination, value in outputs:
+        for destination, data in outputs:
             directory = stack.enter_context(
                 tempfile.TemporaryDirectory(dir=destination.parent)
             )
             temporary = Path(directory) / "projection.json"
-            temporary.write_text(
-                json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n",
-                encoding="utf-8",
-            )
+            temporary.write_bytes(data)
             staged.append((temporary, destination))
         if any(os.path.lexists(destination) for _, destination in staged):
             raise FileExistsError
@@ -556,9 +567,10 @@ def main():
                 action="store_true",
                 help="require an allowlisted projection (the only publishable form)",
             )
-            binding = c.add_mutually_exclusive_group()
-            binding.add_argument("--restricted-evidence-sha256")
-            binding.add_argument("--restricted-evidence-sha256-file", type=Path)
+            c.add_argument("--restricted-evidence-sha256")
+            c.add_argument("--projection-sha256")
+        if command in ("qualify", "summary"):
+            c.add_argument("--approval-file", type=Path)
         if command == "project":
             c.add_argument("--candidate-output", type=Path, required=True)
             c.add_argument("--evidence-output", type=Path, required=True)
@@ -576,8 +588,9 @@ def main():
     if not public:
         require(
             getattr(args, "restricted_evidence_sha256", None) is None
-            and getattr(args, "restricted_evidence_sha256_file", None) is None,
-            "restricted evidence SHA-256 applies to --public projections",
+            and getattr(args, "projection_sha256", None) is None
+            and getattr(args, "approval_file", None) is None,
+            "qualification approval hashes apply to --public projections",
         )
         candidate = strict_json_loads(args.candidate.read_bytes())
         evidence = strict_json_loads(args.evidence.read_bytes())
@@ -596,39 +609,46 @@ def main():
             projected_candidate, projected = qp.project(
                 args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes())
             )
+            candidate_bytes = json.dumps(
+                projected_candidate, sort_keys=True, separators=(",", ":")
+            ).encode()
+            projection_bytes = json.dumps(
+                projected, sort_keys=True, separators=(",", ":")
+            ).encode()
             write_projection_pair(
                 (
-                    (args.candidate_output, projected_candidate),
-                    (args.evidence_output, projected),
+                    (args.candidate_output, candidate_bytes),
+                    (args.evidence_output, projection_bytes),
                 )
             )
-            print(projected["restrictedEvidenceSHA256"])
-        elif args.command == "summary":
-            print(
-                json.dumps(
-                    qp.summary(
-                        args.evidence.read_bytes(),
-                        args.candidate.read_bytes(),
-                        args.qualification_run,
-                    ),
-                    indent=2,
-                    sort_keys=True,
-                )
-            )
+            print(json.dumps({
+                "restricted_evidence_sha256": projected["restrictedEvidenceSHA256"],
+                "projection_sha256": hashlib.sha256(projection_bytes).hexdigest(),
+            }))
         else:
-            restricted = args.restricted_evidence_sha256
-            if args.restricted_evidence_sha256_file is not None:
-                restricted = args.restricted_evidence_sha256_file.read_text(encoding="utf-8")
-            require(
-                restricted is None or re.fullmatch(r"[0-9a-f]{64}", restricted),
-                "restricted evidence SHA-256 must be 64 lowercase hex digits",
-            )
-            result = qp.validate_public(
-                strict_json_loads(args.evidence.read_bytes()),
-                strict_json_loads(args.candidate.read_bytes()),
-                restricted_sha256=restricted,
-            )
-            print(json.dumps(result))
+            restricted_sha256 = getattr(args, "restricted_evidence_sha256", None)
+            projection_sha256 = getattr(args, "projection_sha256", None)
+            if args.approval_file is not None:
+                require(
+                    restricted_sha256 is None and projection_sha256 is None,
+                    "use the approval file or individual hashes",
+                )
+                approval = strict_json_loads(args.approval_file.read_bytes())
+                qp.check(approval, qp.APPROVAL, "approval")
+                restricted_sha256 = approval["restricted_evidence_sha256"]
+                projection_sha256 = approval["projection_sha256"]
+            evidence = args.evidence.read_bytes()
+            candidate = args.candidate.read_bytes()
+            bindings = {
+                "restricted_sha256": restricted_sha256,
+                "projection_sha256": projection_sha256,
+            }
+            if args.command == "summary":
+                result = qp.summary(evidence, candidate, args.qualification_run, **bindings)
+                print(json.dumps(result, indent=2, sort_keys=True))
+            else:
+                qp.load_public(evidence, candidate, **bindings)
+                print("true")
     except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
     except FileExistsError:

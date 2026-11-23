@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 from evidence_input import EvidenceError, require, strict_json_loads
 from upgrade_evidence import (
-    IMAGE_REFERENCE, TARGETS, check_pod, containers_by_name, pod_containers, resolved_aliases,
+    IMAGE_REFERENCE, TARGETS, check_pod, containers_by_name, pod_condition_ready,
+    pod_containers, resolved_aliases,
 )
 
 
@@ -76,10 +77,7 @@ def pod_ready(pod):
     except EvidenceError:
         return False
     return (
-        any(
-            c.get("type") == "Ready" and c.get("status") == "True"
-            for c in status.get("conditions", [])
-        )
+        pod_condition_ready(pod)
         and all(c.get("ready") is True for c in statuses.values())
     )
 
