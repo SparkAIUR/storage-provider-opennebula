@@ -9183,8 +9183,12 @@ func TestRecreatedNodeConvergesOldVolumeAttachment(t *testing.T) {
 				wire.mu.Unlock()
 				server := NewControllerServer(driver, provider, nil)
 				client := reviewControllerClient(t, server)
-				_, err := client.ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
+				placementWatch, err := kube.CoreV1().PersistentVolumes().Watch(ctx, metav1.ListOptions{})
 				require.NoError(t, err)
+				defer placementWatch.Stop()
+				_, err = client.ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
+				require.NoError(t, err)
+				waitForSeedPublishPlacement(t, placementWatch, pv.UID, node.Name)
 				_, err = driver.volumeHistory.Upsert(ctx, volume, func(history *VolumeHistoryRecord) {
 					history.LastSuccessfulPublishTime = time.Now().Add(-30 * time.Minute)
 				})

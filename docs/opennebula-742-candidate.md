@@ -146,14 +146,16 @@ Reducing the node diagnosis or observation writes changes what operators see in 
 
 ## Validation
 
-Local validation ran on 2026-11-23 on the candidate source with Go 1.27.4 and Helm 3.21.4. RC4 was exported unchanged and run first as the baseline; it passed the same Go suites.
+### Recorded local results
+
+The candidate results below are from commit `8a2166fccbe388e0f77681fc5084a47f35102697`, tested on 2026-11-23 with Go 1.27.4 and Helm 3.21.4. The unchanged RC4 export at `600b8621818fec0c0f812a7e006ac70c86db7858` ran first and passed the same Go suites.
 
 | Check | Command | Result |
 |---|---|---|
 | Format and build | `gofmt -l cmd pkg`, `go build ./...` | No files listed; build passed |
 | Vet | `go vet ./...` | Passed |
 | Full Go suite | `go test -count=1 ./...` | All seven test packages passed |
-| Race suite | `go test -race -count=1 ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...` | All five packages passed with an explicit `-timeout 45m`; see the note on timing below |
+| Race suite | `go test -race -count=1 -timeout 45m ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...` | All five packages passed |
 | CSI sanity | `RUN_CSI_SANITY_TESTS=1 go test ./pkg/csi/driver -run '^TestFixtureCSISanity$' -count=1 -v` | Exit 0. The test skips itself when this variable is set, as on RC4; the same fixture subset passes inside the full suite |
 | Evidence tooling | `uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'` | 17 tests passed |
 | Chart alignment | `bash hack/validate-chart-version-alignment.sh v0.6.0-rc.1.one.7.4.2` | Passed; the RC4 tag is rejected |
@@ -161,20 +163,22 @@ Local validation ran on 2026-11-23 on the candidate source with Go 1.27.4 and He
 | StorageClass reconcile render | `bash hack/validate-storageclass-reconcile-render.sh` | Passed |
 | Lint | `make lint` (golangci-lint 2.15.0) | 61 findings, identical to RC4; this candidate adds none |
 
-Timing on the validation machine was not clean. From 14:21 local time, unrelated processes held 18 of its 20 cores. The final full run took 500 seconds for the driver package, against 253 seconds for an earlier candidate run and 196 seconds for RC4 before that load began. The final race run took 1,292 seconds for the driver package, against 443 seconds for RC4 before the load. Go's default per-package timeout is 10 minutes and the CI workflows do not override it, so a race run at the default timeout on an unloaded machine is still owed. The 7.4.2 rerun adds about 12 seconds to the driver package without the race detector.
+From 14:21 local time, unrelated processes held 18 of the validation machine's 20 cores. On the recorded candidate commit, the driver package took 500 seconds in the full run and 1,292 seconds in the race run. Before that load began, an earlier candidate full run took 253 seconds, and the RC4 full and race runs took 196 and 443 seconds. The 7.4.2 rerun at the recorded candidate commit added about 12 seconds without the race detector. A race run at Go's default 10-minute package timeout on an unloaded machine is still due.
 
-Under that load, `TestControllerPublishCapacityRestorationRetries` and `TestControllerManualUnpublishPreservesUnobservedProvenance` each failed once in the first final run. Both are timing-sensitive tests this candidate does not change. Repeated 30 times under the same load, the first failed 3 times and the second twice on the unmodified RC4 export, and 4 times and never on the candidate. Both passed in the final full and race runs recorded above.
+Under that load, `TestControllerPublishCapacityRestorationRetries` and `TestControllerManualUnpublishPreservesUnobservedProvenance` each failed once in the first full-suite attempt. In 30 repeats under the same load, the tests failed 3 and 2 times on RC4 and 4 and 0 times on the recorded candidate commit, respectively. Both passed in the full and race runs in the table.
 
-These regressions were run against the RC4 behavior first and failed there:
+The following comparisons were recorded for that candidate source and the RC4 behavior.
 
-- `TestReplacementAttachAdmittedVersions` and `TestReplacementAttachVersionGate` exercise the allowlist through real XML-RPC parsing at each of the three gated entry points. An unlisted or unreadable version is denied after the single version read, with no other call. With only 7.4.0 admitted, the four 7.4.2 cases fail.
-- `TestCephReplacementPathsOnOpenNebula742` repeats five version-sensitive Ceph replacement scenarios on 7.4.2. With only 7.4.0 admitted, all five scenarios have failures. The 7.4.2 rerun uses representative cases from the retry matrix. The whole matrix still runs on 7.4.0.
+- `TestReplacementAttachAdmittedVersions` calls the pure allowlist helper with literal replies. `TestReplacementAttachVersionGate` drives three provider entry points through XML-RPC: settled attachment absence, destination disk absence and retired source verification. Each denies an unlisted reply or failed lookup after one version read. Restoring the RC4 gate makes the 7.4.2 allowlist case and the three 7.4.2 entry-point cases fail.
+- The five scenarios exercised by the original `TestCephReplacementPathsOnOpenNebula742` each had failures with the RC4 gate restored.
 - `TestDatastoreSyncWritesStatusOnlyWhenObservationChanges` and `TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus` count status writes through the real sync. On RC4, three unchanged resyncs of two datastores send six status writes.
+- `TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` also passed on RC4. They cover the existing growth rule and its evidence checks on 7.4.2.
 
-`TestReplacementAttachAdmittedVersionStillRequiresProof` checks that a settled Ceph disk proves the pending attempt only when its marker matches the attempt ID. On RC4, the 7.4.0 cases reach the marker check and the 7.4.2 matching-marker case fails at the version gate. The test also checks missing and mismatched markers on both admitted patches through the XML-RPC fixture, which rejects any provider mutation.
+### Test expectations for the final candidate
 
-`TestControllerPublishReplacementAttachRetry` adds denial cases for `7.4.3`, `7.4.2-ee` and a padded `7.4.2`. RC4 denies those replies too.
+The fixtures revised after the recorded candidate commit still need validation on the final head.
 
-`TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` also pass on RC4. They cover the existing growth rule and its evidence checks on 7.4.2.
+- `TestReplacementAttachAdmittedVersionStillRequiresProof` expects a settled Ceph disk to prove the pending attempt when its marker matches the attempt ID. Missing and mismatched markers must be denied on both admitted patches. The XML-RPC fixture rejects any provider mutation. Restoring the RC4 gate would still let the 7.4.0 cases reach the marker check and would deny the matching-marker case on 7.4.2 at the version gate.
+- `TestCephReplacementPathsOnOpenNebula742` runs the five version-sensitive driver scenarios. Seed placement must settle before Node replacement, and rebound placement must settle before follow-up operations. The 7.4.2 retry subset exercises cases that use the admitted reply. The full `TestControllerPublishReplacementAttachRetry` matrix keeps the four denial cases in both queue modes. The standalone fixtures outside the wrapper use fixed 7.4.0 replies.
 
 Local fixtures are not native receipts and must not be submitted as such.

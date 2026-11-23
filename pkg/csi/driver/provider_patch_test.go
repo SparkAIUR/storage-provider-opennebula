@@ -25,9 +25,8 @@ var replacementRetryRerunModes map[string]bool
 // The second admitted patch repeats one mode from each family of the retry
 // matrix: marker readback after a lost reply, prepared and armed restarts,
 // abandoned attempts with their detach receipts, retired sources, distinct
-// replacement VMs, orphan cleanup, the refusals that must not attach, and every
-// denied version. The whole matrix stays on 7.4.0, where it also guards the
-// shared logic behind the version gate.
+// replacement VMs, orphan cleanup, and refusals that must not attach.
+// The whole matrix stays on 7.4.0.
 var replacementRetryModesOn742 = []string{
 	"lost-reply", "foreign-marker", "duplicate-marker", "external-disk", "unknown", "final-refusal",
 	"prepared-outage", "armed-outage", "armed-lost-ack", "competing-arm",
@@ -39,7 +38,6 @@ var replacementRetryModesOn742 = []string{
 	"distinct-vm-abandoned", "distinct-vm-abandoned-replay", "distinct-vm-abandoned-replay-wire-retired",
 	"distinct-vm-abandoned-replay-detach-lag-retry", "distinct-vm-abandoned-detach-reply",
 	"distinct-vm-orphan", "distinct-vm-orphan-wire-retired", "distinct-vm-orphan-republish",
-	"other-version", "other-version-next-patch", "other-version-vendor-suffix", "other-version-padded",
 }
 
 // These are the scenarios whose outcome depends on the version-pinned Ceph
