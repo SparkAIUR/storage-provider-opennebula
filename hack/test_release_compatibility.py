@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import test_upgrade_evidence as fixtures
+from qualification_projection import project_unchecked
 from release_compatibility import build_record, store_record
 
 
@@ -55,8 +56,11 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.assets = self.root / "assets"
         self.assets.mkdir()
+        # The protected workflow artifact (projection) and restricted operator custody.
         self.qualification = self.root / "qualification"
         self.qualification.mkdir()
+        self.restricted = self.root / "restricted"
+        self.restricted.mkdir()
         self.records = self.root / "records"
         self.records.mkdir()
         self.readback = {
@@ -139,7 +143,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["publication"]["releaseId"] = 315
         self.readback["evidence"] = {"runId": 222, "runAttempt": 3}
         self.write_chart("0.6.0", "v" + candidate_version)
-        (self.qualification / "candidate.json").write_text(json.dumps(self.candidate))
+        (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
         candidate_sha = raw_sha256(json.dumps(
             self.candidate, sort_keys=True, separators=(",", ":")
         ).encode())
@@ -184,8 +188,21 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
 
     def write_receipt(self):
+        """Write restricted custody, then its projection as the qualification artifact.
+
+        Projection mechanics run unchecked so invalid restricted evidence reaches the
+        stable record validator as the corresponding invalid projection.
+        """
         data = (json.dumps(self.receipt) + "\n").encode()
-        (self.qualification / "native.json").write_bytes(data)
+        (self.restricted / "native.json").write_bytes(data)
+        (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
+        candidate, projection = project_unchecked(data, self.candidate)
+        (self.qualification / "candidate.json").write_text(json.dumps(candidate))
+        self.write_projection(projection)
+
+    def write_projection(self, projection):
+        data = (json.dumps(projection) + "\n").encode()
+        (self.qualification / "native-projection.json").write_bytes(data)
         self.readback["evidence"]["sha256"] = raw_sha256(data)
 
     def readback_bytes(self):
@@ -284,7 +301,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             f"docker.io/nudevco/opennebula-csi@{observed_digest}",
         ])
         self.assert_hash_bindings(
-            record, self.assets / "opennebula-csi-0.6.0.tgz", data, self.qualification / "native.json",
+            record, self.assets / "opennebula-csi-0.6.0.tgz", data,
+            self.qualification / "native-projection.json",
         )
         self.assertNotIn("OFFLINE FIXTURE", json.dumps(record))
         self.assertNotIn("fixture:NOT-NATIVE", json.dumps(record))
@@ -306,7 +324,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["openNebulaVersion"] = "7.4.0"
         self.receipt["clusters"]["bravo"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         with self.assertRaisesRegex(ValueError, "native receipt hash differs"):
-            (self.qualification / "native.json").write_text(json.dumps(self.receipt))
+            _, changed = project_unchecked(json.dumps(self.receipt).encode(), self.candidate)
+            (self.qualification / "native-projection.json").write_text(json.dumps(changed))
             self.record(self.qualification)
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
@@ -419,8 +438,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         """Run the receipt check exactly as the qualification and promotion workflows do."""
         return self.run_tool(
             "upgrade_evidence.py", "qualify", *flags,
-            "--candidate", str(self.qualification / "candidate.json"),
-            "--evidence", str(self.qualification / "native.json"),
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
         )
 
     def set_receipt_provider(self, provider):
@@ -447,8 +466,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             with self.subTest(tool="promote_chart.py", provider=provider):
                 result = self.run_tool(
                     "promote_chart.py",
-                    "--candidate", str(self.qualification / "candidate.json"),
-                    "--receipt", str(self.qualification / "native.json"),
+                    "--candidate", str(self.restricted / "candidate.json"),
+                    "--receipt", str(self.restricted / "native.json"),
                     "--version", "0.6.0", "--output", str(self.root / "stable"),
                 )
                 self.assertNotEqual(result.returncode, 0)

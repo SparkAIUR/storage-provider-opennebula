@@ -22,6 +22,9 @@ OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # Repository names follow the distribution reference grammar.
 _PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _DOMAIN = r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?"
+IMAGE_REFERENCE = re.compile(
+    rf"(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*@sha256:[0-9a-f]{{64}}"
+)
 RUNTIME_IMAGE_ID = re.compile(
     rf"(?:docker-pullable://)?(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*@(sha256:[0-9a-f]{{64}})"
 )
@@ -308,10 +311,21 @@ def require_candidate_target(candidate, provider):
     )
 
 
-def validate_receipt(receipt, candidate, stable=False):
+def validate_receipt(receipt, candidate, stable=False, public=False):
+    """Validate a restricted receipt, or (public=True) an allowlisted projection.
+
+    Callers of the public form must first run qualification_projection.check.
+    """
     require(
-        receipt["kind"] == "OpenNebulaNativeQualification/v1",
-        "not native qualification evidence",
+        receipt["kind"]
+        == (
+            "OpenNebulaNativeQualificationProjection/v1"
+            if public
+            else "OpenNebulaNativeQualification/v1"
+        ),
+        "not native qualification evidence"
+        if not public
+        else "not a public native qualification projection",
     )
     require(
         receipt["sourceCommit"] == candidate["sourceCommit"], "source custody differs"
@@ -322,10 +336,20 @@ def validate_receipt(receipt, candidate, stable=False):
         and receipt["sourceTree"] == candidate["sourceTree"],
         "tree custody differs",
     )
-    require(
-        receipt["approval"]["operator"] and receipt["approval"]["changeReference"],
-        "trusted operator approval missing",
-    )
+    if public:
+        # Approval and every restricted detail are bound through these hashes.
+        require(
+            all(
+                re.fullmatch(r"[0-9a-f]{64}", str(receipt.get(key, "")))
+                for key in ("restrictedEvidenceSHA256", "restrictedCandidateSHA256")
+            ),
+            "restricted evidence binding missing",
+        )
+    else:
+        require(
+            receipt["approval"]["operator"] and receipt["approval"]["changeReference"],
+            "trusted operator approval missing",
+        )
     require(
         receipt["candidateSHA256"]
         == hashlib.sha256(
@@ -372,11 +396,14 @@ def validate_receipt(receipt, candidate, stable=False):
             "diskSnapshotsRejected",
         ):
             evidence = result["tests"].get(gate, {})
+            fields = (
+                ("commandsSHA256", "backendReceiptsSHA256", "artifactURISHA256")
+                if public
+                else ("commands", "backendReceiptsSHA256", "artifactURI")
+            )
             require(
                 evidence.get("result") == "passed"
-                and evidence.get("commands")
-                and evidence.get("backendReceiptsSHA256")
-                and evidence.get("artifactURI"),
+                and all(evidence.get(field) for field in fields),
                 "missing captured native test evidence: " + gate,
             )
     return True
@@ -472,18 +499,35 @@ def collect(context, candidate=None):
     }
 
 
+def write_new(path, data):
+    """Create-only write, so a projection never replaces existing evidence."""
+    with open(path, "xb") as out:
+        out.write(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
     c.add_argument("--context", choices=TARGETS, required=True)
     c.add_argument("--candidate", type=Path, required=True)
-    for command in ("check", "qualify"):
+    for command in ("check", "qualify", "project", "summary"):
         c = sub.add_parser(command)
         c.add_argument("--candidate", type=Path, required=True)
         c.add_argument("--evidence", type=Path, required=True)
         if command == "qualify":
             c.add_argument("--stable", action="store_true")
+            c.add_argument(
+                "--public",
+                action="store_true",
+                help="require an allowlisted projection (the only publishable form)",
+            )
+            c.add_argument("--restricted-evidence-sha256")
+        if command == "project":
+            c.add_argument("--candidate-output", type=Path, required=True)
+            c.add_argument("--evidence-output", type=Path, required=True)
+        if command == "summary":
+            c.add_argument("--qualification-run", required=True)
     args = parser.parse_args()
     if args.command == "collect":
         print(
@@ -492,14 +536,66 @@ def main():
             )
         )
         return
-    candidate = json.loads(args.candidate.read_text())
-    evidence = json.loads(args.evidence.read_text())
-    result = (
-        evaluate(evidence, candidate)
-        if args.command == "check"
-        else validate_receipt(evidence, candidate, args.stable)
-    )
-    print(json.dumps(result))
+    public = args.command in ("project", "summary") or getattr(args, "public", False)
+    if not public:
+        require(
+            getattr(args, "restricted_evidence_sha256", None) is None,
+            "--restricted-evidence-sha256 applies to --public projections",
+        )
+        candidate = json.loads(args.candidate.read_text())
+        evidence = json.loads(args.evidence.read_text())
+        result = (
+            evaluate(evidence, candidate)
+            if args.command == "check"
+            else validate_receipt(evidence, candidate, args.stable)
+        )
+        print(json.dumps(result))
+        return
+    import qualification_projection as qp
+
+    # Publishable path: report only validator messages, never input values.
+    try:
+        if args.command == "project":
+            projected_candidate, projected = qp.project(
+                args.evidence.read_bytes(), json.loads(args.candidate.read_text())
+            )
+            for path, value in (
+                (args.candidate_output, projected_candidate),
+                (args.evidence_output, projected),
+            ):
+                write_new(path, (json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
+            print(projected["restrictedEvidenceSHA256"])
+        elif args.command == "summary":
+            print(
+                json.dumps(
+                    qp.summary(
+                        args.evidence.read_bytes(),
+                        args.candidate.read_bytes(),
+                        args.qualification_run,
+                    ),
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            restricted = args.restricted_evidence_sha256
+            require(
+                restricted is None or re.fullmatch(r"[0-9a-f]{64}", restricted),
+                "restricted evidence SHA-256 must be 64 lowercase hex digits",
+            )
+            result = qp.validate_public(
+                json.loads(args.evidence.read_text()),
+                json.loads(args.candidate.read_text()),
+                args.stable,
+                restricted,
+            )
+            print(json.dumps(result))
+    except ValueError as exc:
+        parser.exit(1, f"{exc}\n" if type(exc) is ValueError else "malformed JSON input\n")
+    except (KeyError, TypeError, AttributeError, IndexError):
+        parser.exit(1, "missing or malformed qualification evidence\n")
+    except FileExistsError:
+        parser.exit(1, "refusing to replace existing projection output\n")
 
 
 if __name__ == "__main__":

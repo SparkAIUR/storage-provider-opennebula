@@ -2,6 +2,12 @@
 
 Current source target is OpenNebula 7.4.0, with no direct OpenNebula host actions. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach and the 24-hour observation remain open.
 
+## Unreleased release tooling review corrections
+
+- Read back promoted stable image tags through the structured Buildx manifest descriptor (`{{json .Manifest}}`) and compare its exact digest for both registries. `{{.Manifest.Digest}}` prints a multi-line text block, so the previous check could never pass after the tags were created. The no-overwrite guard is unchanged.
+- Compare complete runtime image digests in native qualification and rollout supervision. Unknown runtime ID forms, substring matches, and blank, partial or cross-image `resolvedImageDigests` are refused.
+- Keep detailed native receipts in restricted operator custody. Native qualification accepts only an allowlisted, hash-bound [projection](docs/release-compatibility.md#native-qualification-evidence-custody), and its new required input `restricted_evidence_sha256` binds it to the restricted receipt. The stable release attaches only a public summary and the chart. Stable promotion remains on hold until operators adopt the custody step.
+
 ## Unreleased release compatibility records
 
 - Add [exact OpenNebula patch records](docs/release-compatibility.md) that bind candidate intent or native-verified stable scope to approved release readback and immutable artifacts.

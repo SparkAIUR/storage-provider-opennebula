@@ -1,0 +1,478 @@
+"""Public-safe qualification evidence: projection, allowlist, and workflow outputs.
+
+Oracle: the restricted fixture carries DUMMY-SECRET markers in every field class
+that must stay in operator custody (HelmRelease values, condition messages,
+unrelated ControllerRevisions, workload env, pod/node names, UIDs, revision
+hashes, quarantine volumes, commands, URIs, operator identity, mirror hosts).
+No marker may reach a workflow input, artifact or release asset, and every
+relationship check the stable validator performs must still reject tampering.
+"""
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+import qualification_projection as qp
+import test_release_compatibility as compat
+
+HACK = Path(__file__).resolve().parent
+ROOT = HACK.parent
+MARKER = "dummy-secret"
+
+
+def canonical_sha256(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def leaks(data):
+    return MARKER in (data if isinstance(data, str) else data.decode()).lower()
+
+
+class RestrictedFixture:
+    """Valid restricted receipt/candidate with secrets in every restricted field class."""
+
+    setUp = compat.ReleaseCompatibilityTest.setUp
+    write_chart = compat.ReleaseCompatibilityTest.write_chart
+    stable_assets = compat.ReleaseCompatibilityTest.stable_assets
+    write_projection = compat.ReleaseCompatibilityTest.write_projection
+
+    def write_receipt(self):
+        pass  # stable_assets calls this; restricted bytes are written by restricted()
+
+    def build_restricted(self, source_commit=None, source_tree=None):
+        self.stable_assets("0.6.0-rc.1.one.7.4.2", provider="7.4.2")
+        candidate, receipt = self.candidate, self.receipt
+        if source_commit:
+            candidate["sourceCommit"] = receipt["sourceCommit"] = source_commit
+            candidate["sourceTree"] = receipt["sourceTree"] = source_tree
+        driver = candidate["images"]["opennebula-csi"]
+        candidate["resolvedImageDigests"] = {driver: ["sha256:" + "e" * 64]}
+        receipt["approval"] = {
+            "operator": "DUMMY-SECRET-operator@example.invalid",
+            "changeReference": "DUMMY-SECRET-CHG-0001",
+        }
+        for cluster, result in receipt["clusters"].items():
+            uid = f"dummy-secret-uid-{cluster}"
+            candidate["clusterUIDs"][cluster] = uid
+            candidate["quarantineExceptions"][cluster] = [f"dummy-secret-volume-{cluster}"]
+            bundle = result["readback"]
+            bundle["clusterUID"] = uid
+            bundle["quarantineExceptions"] = [f"dummy-secret-volume-{cluster}"]
+            bundle["daemonset"]["metadata"]["uid"] = f"dummy-secret-ds-{cluster}"
+            bundle["daemonset"]["spec"]["template"] = {
+                "spec": {"containers": [{"name": "opennebula-csi", "env": [{"name": "ONE_PASSWORD", "value": "DUMMY-SECRET-env"}]}]}
+            }
+            bundle["revisions"]["items"].append(
+                {
+                    "metadata": {"name": "coredns-dummy-secret-7f9", "ownerReferences": [{"uid": "dummy-secret-coredns", "controller": True}]},
+                    "data": {"spec": {"template": {"spec": {"containers": [{"env": [{"value": "DUMMY-SECRET-unrelated"}]}]}}}},
+                }
+            )
+            for revision in bundle["revisions"]["items"][:-1]:
+                revision["metadata"]["ownerReferences"][0]["uid"] = f"dummy-secret-ds-{cluster}"
+                revision["data"] = {"spec": {"template": {"metadata": {"annotations": {"x": "DUMMY-SECRET-revision-data"}}}}}
+            bundle["helmRelease"]["spec"] = {"values": {"credentials": {"password": "DUMMY-SECRET-helm-values"}}}
+            bundle["helmRelease"]["status"]["conditions"][0]["message"] = "DUMMY-SECRET-condition"
+            bundle["kustomization"] = copy.deepcopy(bundle["kustomization"])
+            bundle["kustomization"]["status"]["lastAttemptedRevision"] = "main@sha1:dummy-secret"
+            for workload in ("controller", "inventory"):
+                bundle[workload]["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": "TOKEN", "value": "DUMMY-SECRET-workload-env"}]
+                bundle[workload]["metadata"]["annotations"] = {"note": "DUMMY-SECRET-annotation"}
+            pods = bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
+            for index, pod in enumerate(pods):
+                pod["metadata"]["name"] = f"dummy-secret-pod-{index}"
+                pod["metadata"]["labels"]["controller-revision-hash"] = "dummy-secret-rev"
+                pod["spec"]["volumes"] = [{"secret": {"secretName": "dummy-secret-volume"}}]
+                pod["status"]["podIP"] = "dummy-secret-10.0.0.1"
+                for status in pod["status"]["containerStatuses"]:
+                    status["imageID"] = "docker-pullable://dummy-secret-mirror.internal:5000/" + status["imageID"]
+            for index, pod in enumerate(bundle["nodePods"]["items"]):
+                pod["spec"]["nodeName"] = f"dummy-secret-node-{index}"
+                pod["metadata"]["ownerReferences"][0]["uid"] = f"dummy-secret-ds-{cluster}"
+            for index, pod in enumerate(bundle["controlPods"]["items"]):
+                pod["spec"]["nodeName"] = f"dummy-secret-node-{index}"
+            bundle["controller"]["status"]["updateRevision"] = "dummy-secret-rev"
+            bundle["revisions"]["items"][0]["metadata"]["name"] = "opennebula-csi-node-dummy-secret-rev"
+            for gate in result["tests"].values():
+                gate["commands"] = ["ssh root@dummy-secret-host.internal onevm show 42"]
+                gate["artifactURI"] = "s3://dummy-secret-bucket/receipts/42"
+            result["operatorNotes"] = "DUMMY-SECRET-notes"
+        for cluster in candidate["nodeRevisions"]:
+            candidate["nodeRevisions"][cluster] = "dummy-secret-rev"
+        candidate["operatorNotes"] = "DUMMY-SECRET-candidate-notes"
+        binding = canonical_sha256(candidate)
+        receipt["candidateSHA256"] = binding
+        for result in receipt["clusters"].values():
+            result["readback"]["candidateSHA256"] = binding
+        self.receipt_bytes = (json.dumps(receipt, indent=1) + "\n").encode()
+        (self.restricted / "native.json").write_bytes(self.receipt_bytes)
+        (self.restricted / "candidate.json").write_text(json.dumps(candidate))
+        return candidate, receipt
+
+    def cli(self, *arguments):
+        return subprocess.run(
+            [sys.executable, str(HACK / "upgrade_evidence.py"), *arguments],
+            capture_output=True,
+            text=True,
+        )
+
+    def project_files(self, out):
+        out.mkdir(exist_ok=True)
+        result = self.cli(
+            "project",
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
+            "--candidate-output", str(out / "candidate.json"),
+            "--evidence-output", str(out / "native-projection.json"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+
+class ProjectionTest(RestrictedFixture, unittest.TestCase):
+    def setUp(self):
+        compat.ReleaseCompatibilityTest.setUp(self)
+        self.restricted_candidate, self.restricted_receipt = self.build_restricted()
+        self.restricted_hash = self.project_files(self.root / "public")
+        self.public = self.root / "public"
+        self.candidate_p = json.loads((self.public / "candidate.json").read_text())
+        self.receipt_p = json.loads((self.public / "native-projection.json").read_text())
+
+    def qualify_public(self, candidate=None, receipt=None, *extra):
+        c, r = self.root / "c.json", self.root / "r.json"
+        c.write_text(json.dumps(self.candidate_p if candidate is None else candidate))
+        r.write_text(json.dumps(self.receipt_p if receipt is None else receipt))
+        return self.cli("qualify", "--stable", "--public", *extra, "--candidate", str(c), "--evidence", str(r))
+
+    def test_restricted_fixture_is_valid_and_contains_markers(self):
+        result = self.cli(
+            "qualify", "--stable",
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(leaks(self.receipt_bytes))
+
+    def test_projection_is_deterministic_bound_and_free_of_restricted_values(self):
+        self.assertEqual(self.restricted_hash, hashlib.sha256(self.receipt_bytes).hexdigest())
+        self.assertEqual(self.receipt_p["restrictedEvidenceSHA256"], self.restricted_hash)
+        self.assertEqual(
+            self.receipt_p["restrictedCandidateSHA256"],
+            self.restricted_receipt["candidateSHA256"],
+        )
+        for name in ("candidate.json", "native-projection.json"):
+            self.assertFalse(leaks((self.public / name).read_bytes()), name)
+        again = self.root / "again"
+        self.project_files(again)
+        for name in ("candidate.json", "native-projection.json"):
+            self.assertEqual((again / name).read_bytes(), (self.public / name).read_bytes())
+        # Exact OCI pins and the provider patch survive unchanged.
+        self.assertEqual(self.candidate_p["images"], self.restricted_candidate["images"])
+        self.assertEqual(self.receipt_p["providerVersion"], "7.4.2")
+        hpldb = self.receipt_p["clusters"]["hpldb"]["readback"]
+        self.assertEqual(len(hpldb["revisions"]["items"]), 1)
+        self.assertNotIn("spec", hpldb["helmRelease"])
+
+    def test_projection_output_is_create_only(self):
+        result = self.cli(
+            "project",
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
+            "--candidate-output", str(self.public / "candidate.json"),
+            "--evidence-output", str(self.root / "unused.json"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to replace", result.stderr)
+
+    def test_public_qualify_accepts_projection_and_binds_restricted_hash(self):
+        result = self.qualify_public(None, None, "--restricted-evidence-sha256", self.restricted_hash)
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        result = self.qualify_public(None, None, "--restricted-evidence-sha256", "0" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("different restricted evidence", result.stderr)
+
+    def test_raw_receipt_never_passes_the_public_path(self):
+        result = self.qualify_public(self.restricted_candidate, self.restricted_receipt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(leaks(result.stderr + result.stdout))
+        result = self.qualify_public(self.candidate_p, self.restricted_receipt)
+        self.assertNotEqual(result.returncode, 0)
+        # And a projection is not a restricted receipt either.
+        c, r = self.public / "candidate.json", self.public / "native-projection.json"
+        result = self.cli("qualify", "--stable", "--candidate", str(c), "--evidence", str(r))
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_unapproved_fields_are_refused_everywhere(self):
+        paths = [
+            ("receipt", ["approval"]),
+            ("receipt", ["clusters", "hpldb", "operatorNotes"]),
+            ("receipt", ["clusters", "hpldb", "readback", "helmRelease", "spec"]),
+            ("receipt", ["clusters", "hpldb", "readback", "helmRelease", "status", "conditions", 0, "message"]),
+            ("receipt", ["clusters", "hpldb", "readback", "daemonset", "spec", "template"]),
+            ("receipt", ["clusters", "hpldb", "readback", "revisions", "items", 0, "data"]),
+            ("receipt", ["clusters", "hpldb", "readback", "controller", "spec", "template", "spec", "containers", 0, "env"]),
+            ("receipt", ["clusters", "hpldb", "readback", "nodePods", "items", 0, "metadata", "name"]),
+            ("receipt", ["clusters", "hpldb", "readback", "nodePods", "items", 0, "status", "podIP"]),
+            ("receipt", ["clusters", "hpldb", "readback", "kustomization", "status", "lastAttemptedRevision"]),
+            ("receipt", ["clusters", "bravo", "tests", "fuseDrain", "commands"]),
+            ("receipt", ["clusters", "bravo", "tests", "fuseDrain", "artifactURI"]),
+            ("candidate", ["operatorNotes"]),
+        ]
+        for target, path in paths:
+            with self.subTest(target=target, path=path):
+                candidate, receipt = copy.deepcopy(self.candidate_p), copy.deepcopy(self.receipt_p)
+                node = receipt if target == "receipt" else candidate
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = "DUMMY-SECRET-injected"
+                result = self.qualify_public(candidate, receipt)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unapproved", result.stderr)
+                self.assertFalse(leaks(result.stderr + result.stdout))
+
+    def test_raw_values_in_allowlisted_fields_are_refused(self):
+        cases = [
+            (["clusters", "hpldb", "readback", "clusterUID"], "dummy-secret-uid"),
+            (["clusters", "hpldb", "readback", "nodePods", "items", 0, "spec", "nodeName"], "dummy-secret-node"),
+            (["clusters", "hpldb", "readback", "nodePods", "items", 0, "status", "containerStatuses", 0, "imageID"], "docker-pullable://x/y@sha256:" + "7" * 64),
+            (["clusters", "hpldb", "readback", "quarantineExceptions"], ["dummy-secret-volume"]),
+            (["clusters", "hpldb", "tests", "fuseDrain", "commandsSHA256"], "ssh dummy-secret-host"),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path):
+                receipt = copy.deepcopy(self.receipt_p)
+                node = receipt
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = value
+                result = self.qualify_public(None, receipt)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(leaks(result.stderr + result.stdout))
+
+    def test_aliases_keep_every_relationship_check(self):
+        def tampered(mutate, rebind_candidate=False):
+            candidate, receipt = copy.deepcopy(self.candidate_p), copy.deepcopy(self.receipt_p)
+            mutate(candidate, receipt)
+            if rebind_candidate:
+                receipt["candidateSHA256"] = canonical_sha256(candidate)
+                for result in receipt["clusters"].values():
+                    result["readback"]["candidateSHA256"] = receipt["candidateSHA256"]
+            return self.qualify_public(candidate, receipt)
+
+        def hpldb(receipt):
+            return receipt["clusters"]["hpldb"]["readback"]
+
+        cases = {
+            "cluster UID differs": lambda c, r: hpldb(r).update(clusterUID="uid-999"),
+            "unowned node pod": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"]["ownerReferences"][0].update(uid="uid-999"),
+            "duplicate node pod": lambda c, r: hpldb(r)["nodePods"]["items"][1]["spec"].update(nodeName=hpldb(r)["nodePods"]["items"][0]["spec"]["nodeName"]),
+            "old node revision": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"]["labels"].update({"controller-revision-hash": "revision-999"}),
+            "old controller revision": lambda c, r: hpldb(r)["controller"]["status"].update(updateRevision="revision-999"),
+            "quarantine exception inventory changed": lambda c, r: hpldb(r).update(quarantineExceptions="quarantine-999"),
+            "unowned control pod": lambda c, r: hpldb(r)["controlPods"]["items"][0]["metadata"]["ownerReferences"][0].update(uid="uid-999"),
+            "revision not owned by daemonset": lambda c, r: hpldb(r)["revisions"]["items"][0]["metadata"]["ownerReferences"][0].update(uid="uid-999"),
+            "container not ready at candidate digest": lambda c, r: hpldb(r)["nodePods"]["items"][0]["status"]["containerStatuses"][0].update(imageID="nudevco/opennebula-csi@sha256:" + "9" * 64),
+            "candidate digest differs": lambda c, r: c["nodeRevisions"].update(hpldb="revision-999"),
+            "native provider patch differs": lambda c, r: r.update(providerVersion="7.4.0"),
+            "different restricted candidate": lambda c, r: r.update(restrictedCandidateSHA256="0" * 64),
+            "node rollout incomplete": lambda c, r: hpldb(r)["daemonset"]["status"].update(numberReady=2),
+        }
+        for message, mutate in cases.items():
+            with self.subTest(message=message):
+                result = tampered(mutate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        # A rebound candidate cannot move the expected revision either.
+        result = tampered(lambda c, r: c["nodeRevisions"].update(hpldb="revision-999"), True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_summary_carries_outcomes_and_hashes_only(self):
+        result = self.cli(
+            "summary",
+            "--candidate", str(self.public / "candidate.json"),
+            "--evidence", str(self.public / "native-projection.json"),
+            "--qualification-run", "4242",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["kind"], qp.SUMMARY_KIND)
+        self.assertEqual(summary["provenance"]["restrictedEvidenceSHA256"], self.restricted_hash)
+        self.assertEqual(
+            summary["provenance"]["projectedEvidenceSHA256"],
+            hashlib.sha256((self.public / "native-projection.json").read_bytes()).hexdigest(),
+        )
+        self.assertNotIn("readback", result.stdout)
+        self.assertNotIn("uid-", result.stdout)
+        self.assertFalse(leaks(result.stdout))
+
+
+def git(directory, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(directory), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+
+
+def workflow_step(workflow, job, name):
+    data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    steps = data["jobs"][job]["steps"]
+    return data, next(s for s in steps if s.get("name") == name)
+
+
+class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
+    """Run the real workflow steps against a local checkout; no GitHub access."""
+
+    def setUp(self):
+        compat.ReleaseCompatibilityTest.setUp(self)
+        self.checkout = self.root / "checkout"
+        shutil.copytree(HACK, self.checkout / "hack", ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        git(self.checkout, "init", "-q")
+        git(self.checkout, "add", "hack")
+        git(self.checkout, "commit", "-qm", "fixture")
+        self.sha = git(self.checkout, "rev-parse", "HEAD")
+        tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
+        self.restricted_candidate, _ = self.build_restricted(self.sha, tree)
+        self.restricted_hash = self.project_files(self.root / "public")
+        self.public = self.root / "public"
+
+    def run_step(self, script, env):
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+            cwd=self.checkout,
+            env=dict(os.environ, GITHUB_SHA=self.sha, **env),
+            text=True,
+            capture_output=True,
+        )
+
+    def qualification_step(self, candidate, receipt, restricted):
+        data, step = workflow_step("native-qualification.yaml", "record", "Validate reviewed public projection")
+        inputs = data[True]["workflow_dispatch"]["inputs"]  # PyYAML reads the `on` key as True
+        self.assertEqual(
+            {k: v["required"] for k, v in inputs.items()},
+            {"candidate_json": True, "qualification_json": True, "restricted_evidence_sha256": True},
+        )
+        env_map = {"CANDIDATE": candidate, "RECEIPT": receipt, "RESTRICTED": restricted}
+        self.assertEqual(
+            step["env"],
+            {
+                "CANDIDATE": "${{ inputs.candidate_json }}",
+                "RECEIPT": "${{ inputs.qualification_json }}",
+                "RESTRICTED": "${{ inputs.restricted_evidence_sha256 }}",
+            },
+        )
+        shutil.rmtree(self.checkout / "qualification", ignore_errors=True)
+        return self.run_step(step["run"], env_map)
+
+    def uploaded(self):
+        data, _ = workflow_step("native-qualification.yaml", "record", "Validate reviewed public projection")
+        upload = next(s for s in data["jobs"]["record"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+        return [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
+
+    def test_qualification_workflow_accepts_only_the_bound_projection(self):
+        candidate = (self.public / "candidate.json").read_text()
+        receipt = (self.public / "native-projection.json").read_text()
+        result = self.qualification_step(candidate, receipt, self.restricted_hash)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = self.uploaded()
+        self.assertEqual(artifact, ["qualification/candidate.json", "qualification/native-projection.json"])
+        for path in artifact:
+            self.assertFalse(leaks((self.checkout / path).read_bytes()), path)
+
+        cases = [
+            ("raw receipt and candidate", (self.restricted / "candidate.json").read_text(), (self.restricted / "native.json").read_text(), self.restricted_hash),
+            ("raw receipt", candidate, (self.restricted / "native.json").read_text(), self.restricted_hash),
+            ("unbound restricted hash", candidate, receipt, "0" * 64),
+            ("blank restricted hash", candidate, receipt, ""),
+            ("extra field", candidate, json.dumps(dict(json.loads(receipt), notes="DUMMY-SECRET-x")), self.restricted_hash),
+        ]
+        for label, c, r, h in cases:
+            with self.subTest(case=label):
+                result = self.qualification_step(c, r, h)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(leaks(result.stdout + result.stderr))
+
+    def promotion_download(self, files):
+        _, step = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
+        artifact = self.root / "artifact"
+        shutil.rmtree(artifact, ignore_errors=True)
+        artifact.mkdir()
+        for name, data in files.items():
+            (artifact / name).write_bytes(data)
+        binaries = self.root / "bin"
+        binaries.mkdir(exist_ok=True)
+        fake_gh = binaries / "gh"
+        fake_gh.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] == 'api':\n"
+            "    print(json.dumps({'path': '.github/workflows/native-qualification.yaml', 'head_sha': os.environ['GITHUB_SHA'], 'conclusion': 'success', 'event': 'workflow_dispatch'}))\n"
+            "elif args[:2] == ['run', 'download']:\n"
+            "    target = args[args.index('--dir') + 1]\n"
+            "    shutil.copytree(os.environ['ARTIFACT'], target)\n"
+            "else:\n"
+            "    sys.exit(3)\n"
+        )
+        fake_gh.chmod(0o755)
+        for leftover in ("qualification", "qualification-summary.json"):
+            path = self.checkout / leftover
+            shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
+        python = shutil.which("python3")
+        if not (binaries / "python3").exists():
+            (binaries / "python3").symlink_to(python)
+        return self.run_step(step["run"], {
+            "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+            "ARTIFACT": str(artifact), "RUN_ID": "4242", "GH_TOKEN": "fixture", "GITHUB_REPOSITORY": "fixture/fixture",
+        })
+
+    def test_promotion_requires_exact_artifact_and_publishes_only_the_summary(self):
+        good = {
+            "candidate.json": (self.public / "candidate.json").read_bytes(),
+            "native-projection.json": (self.public / "native-projection.json").read_bytes(),
+        }
+        result = self.promotion_download(good)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = (self.checkout / "qualification-summary.json").read_bytes()
+        self.assertFalse(leaks(summary))
+        self.assertEqual(json.loads(summary)["provenance"]["restrictedEvidenceSHA256"], self.restricted_hash)
+
+        # The release step attaches the summary and the stable chart, never qualification JSON.
+        _, publish = workflow_step("promote-csi.yaml", "promote", "Verify exact source and promote image without rebuilding")
+        from test_review_promotion import run_promote_step, released
+
+        outcome, commands, _ = run_promote_step(summary=summary)
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        (release,) = released(commands)
+        notes = release.index("--notes") + 1
+        self.assertEqual(release[notes + 1:], ["qualification-summary.json", "_stable/*.tgz"])
+        self.assertIn("promote_chart.py", publish["run"])
+
+        bad = {
+            "raw receipt added": dict(good, **{"native.json": (self.restricted / "native.json").read_bytes()}),
+            "raw receipt instead": {"candidate.json": good["candidate.json"], "native.json": (self.restricted / "native.json").read_bytes()},
+            "extra file": dict(good, **{"notes.txt": b"DUMMY-SECRET"}),
+            "missing projection": {"candidate.json": good["candidate.json"]},
+            "unapproved field": dict(good, **{"native-projection.json": json.dumps(dict(json.loads(good["native-projection.json"]), notes="x")).encode()}),
+            "raw candidate": dict(good, **{"candidate.json": (self.restricted / "candidate.json").read_bytes()}),
+        }
+        for label, files in bad.items():
+            with self.subTest(case=label):
+                result = self.promotion_download(files)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.checkout / "qualification-summary.json").exists() and (self.checkout / "qualification-summary.json").stat().st_size)
+
+
+if __name__ == "__main__":
+    unittest.main()

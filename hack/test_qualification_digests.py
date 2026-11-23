@@ -32,7 +32,11 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
     setUp = compat.ReleaseCompatibilityTest.setUp
     write_chart = compat.ReleaseCompatibilityTest.write_chart
     stable_assets = compat.ReleaseCompatibilityTest.stable_assets
-    write_receipt = compat.ReleaseCompatibilityTest.write_receipt
+
+    def write_receipt(self):
+        """Restricted custody only; `qualify` validates the restricted originals."""
+        (self.restricted / "native.json").write_text(json.dumps(self.receipt))
+        (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
     run_tool = compat.ReleaseCompatibilityTest.run_tool
     qualify = compat.ReleaseCompatibilityTest.qualify
 
@@ -47,7 +51,6 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         self.rebind()
 
     def rebind(self):
-        (self.qualification / "candidate.json").write_text(json.dumps(self.candidate))
         binding = canonical_sha256(self.candidate)
         self.receipt["candidateSHA256"] = binding
         for result in self.receipt["clusters"].values():

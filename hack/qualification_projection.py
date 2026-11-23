@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Public-safe projection of restricted native qualification evidence.
+
+The restricted `OpenNebulaNativeQualification/v1` receipt and its candidate stay
+in operator custody. `project` validates them in full, then emits:
+
+* a projected candidate and an `OpenNebulaNativeQualificationProjection/v1`
+  receipt that keep only the fields the stable validator consumes. Cluster,
+  workload and pod UIDs, node names, revision hashes, workload names and
+  quarantine inventories become opaque per-receipt aliases such as `uid-3`, so
+  equality, difference, ownership and cardinality checks still hold. Commands,
+  artifact URIs and operator approval are reduced to approved hashes.
+  Runtime image IDs become `<candidate repository>@<runtime digest>`.
+* bindings to the restricted originals: the raw-byte SHA-256 of the receipt
+  file and the canonical candidate SHA-256 that receipt already approved.
+
+`validate_public` enforces an exact-key allowlist with typed leaves before it
+runs the same stable validation, so raw or unexpected fields never pass. The
+`summary` output carries no readback at all and is the only qualification asset
+attached to a public stable release. Reads local files only.
+"""
+
+import datetime as dt
+import hashlib
+import json
+import re
+
+import upgrade_evidence as ue
+from release_version import parse_release_tag
+
+PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
+SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
+RESTRICTED_KIND = "OpenNebulaNativeQualification/v1"
+CLUSTER_ORDER = ("hpldb", "hplsvc", "bravo")
+GATES = (
+    "createDelete",
+    "attachDetach",
+    "attachedExpandReattach",
+    "cloneResponseLoss",
+    "cephfsRecovery",
+    "lookupFaults",
+    "quarantinePreserved",
+    "fuseDrain",
+    "detachedGrowthRejected",
+    "diskSnapshotsRejected",
+)
+HEX64 = re.compile(r"[0-9a-f]{64}")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+KUBE_VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+PROVIDER = re.compile(r"7\.4\.(?:0|[1-9][0-9]*)")
+SEMVER = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
+
+
+def canonical_sha256(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+class Aliases:
+    """Deterministic first-seen aliases per namespace; reveals only cardinality."""
+
+    def __init__(self):
+        self.tables = {}
+
+    def __call__(self, namespace, value):
+        ue.require(
+            isinstance(value, str) and value != "",
+            f"restricted {namespace} identity missing",
+        )
+        table = self.tables.setdefault(namespace, {})
+        return table.setdefault(value, f"{namespace}-{len(table) + 1}")
+
+
+# ---------------------------------------------------------------------------
+# Projection
+
+
+def _owners(alias, refs):
+    return [
+        {"uid": alias("uid", r["uid"]), "controller": r["controller"]}
+        if "controller" in r
+        else {"uid": alias("uid", r["uid"])}
+        for r in refs
+    ]
+
+
+def _pick(source, keys):
+    return {k: source[k] for k in keys if k in source}
+
+
+def _containers(containers):
+    return [{"name": c["name"], "image": c["image"]} for c in containers]
+
+
+def _pod(alias, pod, images):
+    meta = pod["metadata"]
+    out_meta = {}
+    revision = meta.get("labels", {}).get("controller-revision-hash")
+    if revision is not None:
+        out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
+    if "ownerReferences" in meta:
+        out_meta["ownerReferences"] = _owners(alias, meta["ownerReferences"])
+    spec = {"containers": _containers(pod["spec"]["containers"])}
+    if "nodeName" in pod["spec"]:
+        spec["nodeName"] = alias("node", pod["spec"]["nodeName"])
+    status = {"phase": pod["status"]["phase"]}
+    if "containerStatuses" in pod["status"]:
+        statuses = []
+        for s in pod["status"]["containerStatuses"]:
+            entry = {"name": s["name"]}
+            if "ready" in s:
+                entry["ready"] = s["ready"]
+            if "imageID" in s:
+                repository = images[s["name"]].rsplit("@", 1)[0]
+                entry["imageID"] = repository + "@" + ue.runtime_digest(s["imageID"])
+            statuses.append(entry)
+        status["containerStatuses"] = statuses
+    return {"metadata": out_meta, "spec": spec, "status": status}
+
+
+def _workload(alias, workload):
+    meta = workload["metadata"]
+    spec = {
+        "template": {
+            "spec": {"containers": _containers(workload["spec"]["template"]["spec"]["containers"])}
+        }
+    }
+    if "replicas" in workload["spec"]:
+        spec["replicas"] = workload["spec"]["replicas"]
+    status = _pick(workload["status"], ("observedGeneration", "readyReplicas"))
+    if "updateRevision" in workload["status"]:
+        status["updateRevision"] = alias("revision", workload["status"]["updateRevision"])
+    return {
+        "metadata": {"uid": alias("uid", meta["uid"]), "generation": meta["generation"]},
+        "spec": spec,
+        "status": status,
+    }
+
+
+def _flux(obj, keep_revision):
+    status = _pick(obj["status"], ("observedGeneration",))
+    if "conditions" in obj["status"]:
+        status["conditions"] = [
+            {"type": c["type"], "status": c["status"]}
+            for c in obj["status"]["conditions"]
+            if c.get("type") == "Ready"
+        ]
+    if keep_revision and "lastAttemptedRevision" in obj["status"]:
+        status["lastAttemptedRevision"] = obj["status"]["lastAttemptedRevision"]
+    return {"metadata": {"generation": obj["metadata"]["generation"]}, "status": status}
+
+
+DS_STATUS = (
+    "observedGeneration",
+    "desiredNumberScheduled",
+    "updatedNumberScheduled",
+    "numberReady",
+    "numberAvailable",
+    "numberUnavailable",
+    "numberMisscheduled",
+)
+
+
+def _readback(alias, bundle, images, binding):
+    ds = bundle["daemonset"]
+    ds_name = ds["metadata"]["name"]
+    ds_uid = ds["metadata"]["uid"]
+    projected_ds = {
+        "metadata": {
+            "uid": alias("uid", ds_uid),
+            "name": alias("name", ds_name),
+            "generation": ds["metadata"]["generation"],
+        },
+        "spec": {"updateStrategy": {"type": ds["spec"]["updateStrategy"]["type"]}},
+        "status": _pick(ds["status"], DS_STATUS),
+    }
+    revisions = []
+    prefix = ds_name + "-"
+    for revision in bundle["revisions"]["items"]:
+        meta = revision["metadata"]
+        owned = any(o.get("uid") == ds_uid for o in meta.get("ownerReferences", []))
+        # Unrelated kube-system ControllerRevisions and all revision data stay restricted.
+        if not owned or not meta["name"].startswith(prefix):
+            continue
+        revisions.append(
+            {
+                "metadata": {
+                    "name": alias("name", ds_name) + "-" + alias("revision", meta["name"][len(prefix):]),
+                    "ownerReferences": _owners(alias, meta["ownerReferences"]),
+                }
+            }
+        )
+    replica_sets = []
+    for rs in bundle["replicaSets"]["items"]:
+        meta = {"uid": alias("uid", rs["metadata"]["uid"])}
+        if "ownerReferences" in rs["metadata"]:
+            meta["ownerReferences"] = _owners(alias, rs["metadata"]["ownerReferences"])
+        replica_sets.append({"metadata": meta})
+    return {
+        "capturedAt": bundle["capturedAt"],
+        "candidateSHA256": binding,
+        "cluster": bundle["cluster"],
+        "clusterUID": alias("uid", bundle["clusterUID"]),
+        "kubernetesVersion": bundle["kubernetesVersion"],
+        "daemonset": projected_ds,
+        "revisions": {"items": revisions},
+        "replicaSets": {"items": replica_sets},
+        "nodePods": {"items": [_pod(alias, p, images) for p in bundle["nodePods"]["items"]]},
+        "controlPods": {"items": [_pod(alias, p, images) for p in bundle["controlPods"]["items"]]},
+        "controller": _workload(alias, bundle["controller"]),
+        "inventory": _workload(alias, bundle["inventory"]),
+        "helmRelease": _flux(bundle["helmRelease"], True),
+        "kustomization": _flux(bundle["kustomization"], False),
+        "registrationVerified": bundle["registrationVerified"],
+        "readWriteVerified": bundle["readWriteVerified"],
+        "quarantineExceptions": alias(
+            "quarantine", json.dumps(bundle["quarantineExceptions"], sort_keys=True)
+        ),
+    }
+
+
+def project(receipt_bytes, candidate, stable=True):
+    """Validate the restricted originals in full, then return (candidate, receipt) projections."""
+    receipt = json.loads(receipt_bytes)
+    ue.require(receipt.get("kind") == RESTRICTED_KIND, "restricted native receipt required")
+    ue.validate_receipt(receipt, candidate, stable)
+    projected_candidate, projected = project_unchecked(receipt_bytes, candidate, stable)
+    validate_public(projected, projected_candidate, stable)
+    return projected_candidate, projected
+
+
+def project_unchecked(receipt_bytes, candidate, stable=True):
+    """Projection mechanics only. Never publish its output without validate_public."""
+    receipt = json.loads(receipt_bytes)
+    alias = Aliases()
+    clusters = list(CLUSTER_ORDER) if stable else ["hpldb"]
+    targets = [c for c in CLUSTER_ORDER if c in candidate["clusterUIDs"]]
+    restricted_candidate = canonical_sha256(candidate)
+    projected_candidate = {
+        "sourceCommit": candidate["sourceCommit"],
+        "sourceTree": candidate["sourceTree"],
+        "images": dict(candidate["images"]),
+        "chartVersion": candidate["chartVersion"],
+        "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in targets},
+        "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in targets},
+        "quarantineExceptions": {
+            c: alias("quarantine", json.dumps(candidate["quarantineExceptions"][c], sort_keys=True))
+            for c in targets
+        },
+        "restrictedCandidateSHA256": restricted_candidate,
+    }
+    if "resolvedImageDigests" in candidate:
+        projected_candidate["resolvedImageDigests"] = {
+            k: list(v) for k, v in candidate["resolvedImageDigests"].items()
+        }
+    binding = canonical_sha256(projected_candidate)
+    projected = {
+        "kind": PROJECTION_KIND,
+        "sourceCommit": receipt["sourceCommit"],
+        "sourceTree": receipt["sourceTree"],
+        "images": dict(receipt["images"]),
+        "candidateSHA256": binding,
+        "providerVersion": receipt["providerVersion"],
+        "restrictedEvidenceSHA256": hashlib.sha256(receipt_bytes).hexdigest(),
+        "restrictedCandidateSHA256": restricted_candidate,
+        "clusters": {},
+    }
+    for cluster in clusters:
+        result = receipt["clusters"][cluster]
+        projected["clusters"][cluster] = {
+            "result": result["result"],
+            "observationStartedAt": result["observationStartedAt"],
+            "observationEndedAt": result["observationEndedAt"],
+            "disposableVolumesOnly": result["disposableVolumesOnly"],
+            "readback": _readback(alias, result["readback"], candidate["images"], binding),
+            "tests": {
+                gate: {
+                    "result": result["tests"][gate]["result"],
+                    "commandsSHA256": canonical_sha256(result["tests"][gate]["commands"]),
+                    "backendReceiptsSHA256": result["tests"][gate]["backendReceiptsSHA256"],
+                    "artifactURISHA256": hashlib.sha256(
+                        result["tests"][gate]["artifactURI"].encode()
+                    ).hexdigest(),
+                }
+                for gate in GATES
+            },
+        }
+    return projected_candidate, projected
+
+
+# ---------------------------------------------------------------------------
+# Exact-key allowlist
+
+
+class Leaf:
+    def __init__(self, label, check):
+        self.label, self.check = label, check
+
+
+def _str(pattern):
+    return lambda v: isinstance(v, str) and pattern.fullmatch(v) is not None
+
+
+def _alias(namespace):
+    pattern = re.compile(rf"{namespace}-[1-9][0-9]*")
+    return Leaf(namespace + " alias", _str(pattern))
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return dt.datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _release_version(value):
+    try:
+        return isinstance(value, str) and parse_release_tag("v" + value) is not None
+    except ValueError:
+        return False
+
+
+INT = Leaf("non-negative integer", lambda v: type(v) is int and v >= 0)
+BOOL = Leaf("boolean", lambda v: type(v) is bool)
+HASH = Leaf("sha256 hex", _str(HEX64))
+SHA1 = Leaf("git object id", _str(ue.SHA))
+PIN = Leaf("digest-pinned image", _str(ue.IMAGE_REFERENCE))
+OCI = Leaf("sha256 digest", _str(ue.OCI_DIGEST))
+NAME = Leaf("container name", _str(DNS_LABEL))
+TIME = Leaf("timezone-aware timestamp", _timestamp)
+CLUSTER = Leaf("target cluster", lambda v: v in CLUSTER_ORDER)
+RESULT = Leaf("result", lambda v: v in ("passed", "failed"))
+PHASE = Leaf("pod phase", lambda v: v in ("Pending", "Running", "Succeeded", "Failed", "Unknown"))
+STRATEGY = Leaf("update strategy", lambda v: v in ("OnDelete", "RollingUpdate"))
+READY = Leaf("Ready condition", lambda v: v == "Ready")
+CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown"))
+KUBE = Leaf("Kubernetes version", _str(KUBE_VERSION))
+PROVIDER_VERSION = Leaf("OpenNebula patch", _str(PROVIDER))
+CHART_VERSION = Leaf("release version", _release_version)
+CHART_REVISION = Leaf("chart revision", _str(SEMVER))
+REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
+
+
+class Optional:
+    def __init__(self, spec):
+        self.spec = spec
+
+
+class Map:
+    """Variable keys: every key matches `key`, every value matches `value`."""
+
+    def __init__(self, key, value, nonempty=True):
+        self.key, self.value, self.nonempty = key, value, nonempty
+
+
+def check(value, spec, path="$"):
+    if isinstance(spec, Leaf):
+        ue.require(spec.check(value), f"{path}: expected {spec.label}")
+    elif isinstance(spec, Map):
+        ue.require(isinstance(value, dict), f"{path}: expected object")
+        ue.require(value or not spec.nonempty, f"{path}: expected entries")
+        for key, item in value.items():
+            ue.require(spec.key.check(key), f"{path}: unapproved key")
+            check(item, spec.value, f"{path}.{key}")
+    elif isinstance(spec, list):
+        ue.require(isinstance(value, list), f"{path}: expected list")
+        for index, item in enumerate(value):
+            check(item, spec[0], f"{path}[{index}]")
+    elif isinstance(spec, dict):
+        ue.require(isinstance(value, dict), f"{path}: expected object")
+        allowed = set(spec)
+        # Field names are not echoed: an unapproved name may itself be private.
+        ue.require(set(value) <= allowed, f"{path}: unapproved field")
+        for key, child in spec.items():
+            if isinstance(child, Optional):
+                if key in value:
+                    check(value[key], child.spec, f"{path}.{key}")
+            else:
+                ue.require(key in value, f"{path}: missing field {key!r}")
+                check(value[key], child, f"{path}.{key}")
+    else:  # pragma: no cover - schema construction error
+        raise TypeError(spec)
+
+
+OWNER = {"uid": _alias("uid"), "controller": Optional(BOOL)}
+CONTAINERS = [{"name": NAME, "image": PIN}]
+POD = {
+    "metadata": {
+        "labels": Optional({"controller-revision-hash": Optional(_alias("revision"))}),
+        "ownerReferences": Optional([OWNER]),
+    },
+    "spec": {"nodeName": Optional(_alias("node")), "containers": CONTAINERS},
+    "status": {
+        "phase": PHASE,
+        "containerStatuses": Optional(
+            [{"name": NAME, "ready": Optional(BOOL), "imageID": Optional(PIN)}]
+        ),
+    },
+}
+WORKLOAD = {
+    "metadata": {"uid": _alias("uid"), "generation": INT},
+    "spec": {"replicas": Optional(INT), "template": {"spec": {"containers": CONTAINERS}}},
+    "status": {
+        "observedGeneration": Optional(INT),
+        "readyReplicas": Optional(INT),
+        "updateRevision": Optional(_alias("revision")),
+    },
+}
+
+
+def _flux_spec(with_revision):
+    status = {
+        "observedGeneration": Optional(INT),
+        "conditions": Optional([{"type": READY, "status": CONDITION}]),
+    }
+    if with_revision:
+        status["lastAttemptedRevision"] = Optional(CHART_REVISION)
+    return {"metadata": {"generation": INT}, "status": status}
+
+
+READBACK = {
+    "capturedAt": TIME,
+    "candidateSHA256": HASH,
+    "cluster": CLUSTER,
+    "clusterUID": _alias("uid"),
+    "kubernetesVersion": KUBE,
+    "daemonset": {
+        "metadata": {"uid": _alias("uid"), "name": _alias("name"), "generation": INT},
+        "spec": {"updateStrategy": {"type": STRATEGY}},
+        "status": {k: Optional(INT) for k in DS_STATUS},
+    },
+    "revisions": {"items": [{"metadata": {"name": REVISION_NAME, "ownerReferences": [OWNER]}}]},
+    "replicaSets": {"items": [{"metadata": {"uid": _alias("uid"), "ownerReferences": Optional([OWNER])}}]},
+    "nodePods": {"items": [POD]},
+    "controlPods": {"items": [POD]},
+    "controller": WORKLOAD,
+    "inventory": WORKLOAD,
+    "helmRelease": _flux_spec(True),
+    "kustomization": _flux_spec(False),
+    "registrationVerified": BOOL,
+    "readWriteVerified": BOOL,
+    "quarantineExceptions": _alias("quarantine"),
+}
+GATE = Leaf("native gate", lambda v: v in GATES)
+CANDIDATE = {
+    "sourceCommit": SHA1,
+    "sourceTree": SHA1,
+    "images": Map(NAME, PIN),
+    "chartVersion": CHART_VERSION,
+    "clusterUIDs": Map(CLUSTER, _alias("uid")),
+    "nodeRevisions": Map(CLUSTER, _alias("revision")),
+    "quarantineExceptions": Map(CLUSTER, _alias("quarantine")),
+    "resolvedImageDigests": Optional(Map(PIN, [OCI])),
+    "restrictedCandidateSHA256": HASH,
+}
+RECEIPT = {
+    "kind": Leaf(PROJECTION_KIND, lambda v: v == PROJECTION_KIND),
+    "sourceCommit": SHA1,
+    "sourceTree": SHA1,
+    "images": Map(NAME, PIN),
+    "candidateSHA256": HASH,
+    "providerVersion": PROVIDER_VERSION,
+    "restrictedEvidenceSHA256": HASH,
+    "restrictedCandidateSHA256": HASH,
+    "clusters": Map(
+        CLUSTER,
+        {
+            "result": RESULT,
+            "observationStartedAt": TIME,
+            "observationEndedAt": TIME,
+            "disposableVolumesOnly": BOOL,
+            "readback": READBACK,
+            "tests": Map(
+                GATE,
+                {
+                    "result": RESULT,
+                    "commandsSHA256": HASH,
+                    "backendReceiptsSHA256": HASH,
+                    "artifactURISHA256": HASH,
+                },
+            ),
+        },
+    ),
+}
+
+
+def validate_public(receipt, candidate, stable=True, restricted_sha256=None):
+    """Exact-key projection check, restricted bindings, then the full stable contract."""
+    check(candidate, CANDIDATE, "candidate")
+    check(receipt, RECEIPT, "evidence")
+    ue.require(
+        receipt["restrictedCandidateSHA256"] == candidate["restrictedCandidateSHA256"],
+        "projected candidate is bound to a different restricted candidate",
+    )
+    for result in receipt["clusters"].values():
+        bundle = result["readback"]
+        for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
+            for status in pod["status"].get("containerStatuses", []):
+                if "imageID" in status:
+                    # Projected runtime IDs are normalized to the candidate repository.
+                    ue.require(
+                        status["name"] in candidate["images"]
+                        and status["imageID"].rsplit("@", 1)[0]
+                        == candidate["images"][status["name"]].rsplit("@", 1)[0],
+                        "projected runtime image ID is not normalized",
+                    )
+    if restricted_sha256 is not None:
+        ue.require(
+            receipt["restrictedEvidenceSHA256"] == restricted_sha256,
+            "projection is bound to different restricted evidence",
+        )
+    return ue.validate_receipt(receipt, candidate, stable, public=True)
+
+
+def summary(receipt_bytes, candidate_bytes, qualification_run):
+    """Release asset: identity, outcomes and provenance hashes; no readback."""
+    receipt = json.loads(receipt_bytes)
+    candidate = json.loads(candidate_bytes)
+    validate_public(receipt, candidate, True)
+    ue.require(
+        isinstance(qualification_run, str) and re.fullmatch(r"[1-9][0-9]*", qualification_run),
+        "qualification run ID required",
+    )
+    return {
+        "kind": SUMMARY_KIND,
+        "sourceCommit": receipt["sourceCommit"],
+        "sourceTree": receipt["sourceTree"],
+        "chartVersion": candidate["chartVersion"],
+        "providerVersion": receipt["providerVersion"],
+        "images": receipt["images"],
+        "qualificationRun": int(qualification_run),
+        "clusters": {
+            cluster: {
+                "result": result["result"],
+                "observationStartedAt": result["observationStartedAt"],
+                "observationEndedAt": result["observationEndedAt"],
+                "gates": {gate: result["tests"][gate]["result"] for gate in GATES},
+            }
+            for cluster, result in receipt["clusters"].items()
+        },
+        "provenance": {
+            "projectedCandidateSHA256": hashlib.sha256(candidate_bytes).hexdigest(),
+            "projectedEvidenceSHA256": hashlib.sha256(receipt_bytes).hexdigest(),
+            "restrictedCandidateSHA256": receipt["restrictedCandidateSHA256"],
+            "restrictedEvidenceSHA256": receipt["restrictedEvidenceSHA256"],
+        },
+    }

@@ -31,7 +31,7 @@ SemVer orders `0.6.0-rc.1.one.7.4.2` above `0.6.0-rc.1` and below `0.6.0-rc.2` t
 
 ## Read back the published release
 
-Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact `candidate.json` and `native.json` used by that promotion. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
+Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact projected `candidate.json` and `native-projection.json` from the qualification artifact used by that promotion. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
 
 Define these functions in the Bash session used for readback and publication. They use authenticated `gh` and `jq`.
 
@@ -124,11 +124,11 @@ Save `release-readback.json` in controlled storage with these fields. Replace th
 }
 ```
 
-For a candidate, the helper derives the evidence URL from `publication`. Set `evidence.sha256` to the SHA-256 of the downloaded `SHA256SUMS` bytes. Include the affected SYSTEM/SELF exclusion only for a 7.4.0 candidate. For stable, change `csiTag` to `v0.6.0`, use only the first two exclusions, add the protected qualification `runId` and `runAttempt` to `evidence`, and set `evidence.sha256` to the raw-byte SHA-256 of `native.json`. An authenticated reviewer approves the exact readback file hash in the protected release record after verifying the scope, authenticity, and publication checks. Retrieve `approved_readback_sha256` from that approval.
+For a candidate, the helper derives the evidence URL from `publication`. Set `evidence.sha256` to the SHA-256 of the downloaded `SHA256SUMS` bytes. Include the affected SYSTEM/SELF exclusion only for a 7.4.0 candidate. For stable, change `csiTag` to `v0.6.0`, use only the first two exclusions, add the protected qualification `runId` and `runAttempt` to `evidence`, and set `evidence.sha256` to the raw-byte SHA-256 of `native-projection.json`. An authenticated reviewer approves the exact readback file hash in the protected release record after verifying the scope, authenticity, and publication checks. Retrieve `approved_readback_sha256` from that approval.
 
 The authoritative discovery location is the asset named `release-compatibility-<discovery-reference>.json` on the canonical GitHub Release identified by the approved `publication.releaseId`. For every retry, recover the original approval and exact readback bytes from controlled storage. Use the original release ID and discovery reference for lookup even when retrying from a fresh directory. Stop if the release identity, scope, or evidence has changed.
 
-After protected approval, run the following Bash block from a checkout containing the helper. It uses the functions above, authenticated `gh`, `jq`, and `uv` with Python 3.9 or newer. Set `readback` to the path of the approved `release-readback.json` in controlled storage. Set `records` and `published_records` to separate existing local directories and use an empty `published_records` for each readback. For stable, set `qualification` to the controlled directory holding the two qualification inputs.
+After protected approval, run the following Bash block from a checkout containing the helper. It uses the functions above, authenticated `gh`, `jq`, and `uv` with Python 3.9 or newer. Set `readback` to the path of the approved `release-readback.json` in controlled storage. Set `records` and `published_records` to separate existing local directories and use an empty `published_records` for each readback. For stable, set `qualification` to the controlled directory holding the two qualification artifact files, `candidate.json` and `native-projection.json`.
 
 ```bash
 (
@@ -176,4 +176,32 @@ After protected approval, run the following Bash block from a checkout containin
 
 A failed or ambiguous lookup stops publication. If the exact asset already exists, the block verifies its bytes against the approved readback and skips the upload. A confirmed absence permits a create-only upload to the approved release ID after confirming its published state and tag. GitHub CLI takes the request body and its length from the generated file. Readback after the upload attempt also covers a concurrent publisher winning the race for the same asset name. Retries succeed only when the downloaded bytes match. Keep earlier assets in place and send changed release identity, scope, source, digests, run attempt or evidence back for review. A changed artifact needs fresh custody and native qualification before any stable claim. See the [GitHub release asset API](https://docs.github.com/en/rest/releases/assets) and [`gh api` file input](https://cli.github.com/manual/gh_api).
 
-The helper checks local bytes, exact identity and version, and the complete native receipt contract for stable. Protected operators and workflows authenticate approvals, workflow runs, artifact origin, runtime version, and the actual native test results. Local fixtures cannot provide those facts. Keep credentials, operational receipts, and controlled qualification inputs in their approved storage. The existing promotion workflow attaches its qualification inputs to the GitHub release. Before promotion, verify whether those inputs are cleared for that release's audience and contain only approved material. If the workflow would expose controlled material, hold promotion until its publication step is addressed under separate review.
+The helper checks local bytes, exact identity and version, and the complete native contract for stable through the allowlisted projection. Protected operators and workflows authenticate approvals, workflow runs, artifact origin, runtime version, and the actual native test results. Local fixtures cannot provide those facts. Keep credentials, restricted native receipts and restricted candidates in their approved storage. Only the projection described below enters GitHub.
+
+## Native qualification evidence custody
+
+The detailed `OpenNebulaNativeQualification/v1` receipt and its candidate are restricted. They hold raw cluster readback, HelmRelease values, ControllerRevisions, workload configuration, node names, UIDs, commands, private artifact URIs and operator identity. They stay in operator custody and are never workflow inputs, workflow artifacts or release assets.
+
+The operator entry point is local projection, run in the controlled workspace before any dispatch:
+
+```bash
+python3 hack/upgrade_evidence.py project \
+  --candidate restricted/candidate.json --evidence restricted/native.json \
+  --candidate-output public/candidate.json --evidence-output public/native-projection.json
+```
+
+`project` first validates the restricted receipt against the complete stable contract, including the exact provider patch. It then writes new files only, never replacing existing ones. It prints the raw-byte SHA-256 of the restricted receipt. The [projection](../hack/qualification_projection.py) keeps only what stable validation consumes:
+
+- Exact source commit and tree, exact OCI image pins, the release version, the provider patch, fixed cluster labels, typed status counters, readiness and timestamps.
+- Opaque per-receipt aliases such as `uid-3`, `node-2` and `revision-1` in place of cluster, workload and pod UIDs, node names, revision hashes and the quarantine inventory. Aliases are assigned in a fixed order, so projecting the same receipt twice gives identical bytes. Ownership, equality, uniqueness and coverage checks keep their meaning.
+- Runtime image IDs normalized to `<candidate repository>@<runtime digest>`, after the complete-digest check.
+- Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. `backendReceiptsSHA256` is kept as is.
+- `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
+
+Before dispatch, check the projection locally with `python3 hack/upgrade_evidence.py qualify --stable --public --restricted-evidence-sha256 <hash> --candidate public/candidate.json --evidence public/native-projection.json`. The runner cannot stop an operator from pasting private data at dispatch time. Submit only these two projected files and the reviewed restricted-evidence hash.
+
+[Native qualification](../.github/workflows/native-qualification.yaml) takes the projected candidate, the projection and `restricted_evidence_sha256`. `qualify --public` enforces an exact-key allowlist with typed values at every level. A raw receipt, a raw candidate, an extra field or a hash that differs from the projection's binding is refused, and the error never echoes the rejected value. The same stable checks then run as for a restricted receipt. The workflow artifact contains only `candidate.json` and `native-projection.json`. Required reviewers compare the restricted-evidence hash input with the custody record they approved. This change has not verified whether the approval screen shows that input.
+
+[Stable promotion](../.github/workflows/promote-csi.yaml) requires the artifact to hold exactly those two regular files. It revalidates them with `qualify --public` and writes `qualification-summary.json` (`OpenNebulaNativeQualificationSummary/v1`). The summary holds source identity, the provider patch, image pins, per-cluster observation windows and gate results, the qualification run ID and four provenance hashes. It contains no readback. The stable GitHub release attaches only that summary and the stable chart. A stable compatibility record cites the projection with evidence kind `OpenNebulaNativeQualificationProjection/v1`. Candidate records are unchanged.
+
+Stable promotion stays on hold until operators can produce the restricted receipt in custody and dispatch native qualification with its projection. Earlier dispatch inputs and artifacts are outside what source changes can clean up.

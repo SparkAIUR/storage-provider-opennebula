@@ -62,7 +62,7 @@ if name == "docker" and sys.argv[1:4] == ["buildx", "imagetools", "inspect"]:
 """
 
 
-def run_promote_step(tag_state="absent", readback=None, script=None):
+def run_promote_step(tag_state="absent", readback=None, script=None, summary=b"{}"):
     """Run the workflow step in a local fixture checkout; returns (result, commands)."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -94,6 +94,7 @@ def run_promote_step(tag_state="absent", readback=None, script=None):
             git(checkout, "remote", "set-url", "origin", str(root / "missing"))
         (checkout / "qualification").mkdir()
         (checkout / "qualification/candidate.json").write_text(json.dumps({"sourceCommit": qualified, "sourceTree": tree, "images": {"opennebula-csi": "registry/driver@" + QUALIFIED_DIGEST}}))
+        (checkout / "qualification-summary.json").write_bytes(summary)
         (checkout / "hack").mkdir()
         (checkout / "hack/guard_candidate_publication.py").write_text("pass\n")
         shutil.copy(HACK / "verify_registry_digest.py", checkout / "hack/verify_registry_digest.py")

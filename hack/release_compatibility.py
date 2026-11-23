@@ -14,7 +14,8 @@ from pathlib import Path
 import yaml
 
 from release_version import NUMBER, parse_release_tag
-from upgrade_evidence import SHA, require, validate_receipt
+from upgrade_evidence import SHA, require
+from qualification_projection import PROJECTION_KIND, validate_public
 
 
 REPO = "https://github.com/SparkAIUR/storage-provider-opennebula"
@@ -91,7 +92,8 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     if stable:
         require(qualification is not None, "stable requires protected native evidence")
         candidate = json.loads((qualification / "candidate.json").read_bytes())
-        evidence_bytes = (qualification / "native.json").read_bytes()
+        # The protected qualification artifact holds only the allowlisted projection.
+        evidence_bytes = (qualification / "native-projection.json").read_bytes()
         require(sha256(evidence_bytes) == evidence["sha256"], "native receipt hash differs")
         receipt = json.loads(evidence_bytes)
         require(receipt["providerVersion"] == provider, "native provider patch differs")
@@ -120,10 +122,10 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         )
         require(metadata["appVersion"] == qualified.tag, "promoted appVersion differs")
         try:
-            validate_receipt(receipt, candidate, stable=True)
+            validate_public(receipt, candidate, stable=True)
         except (ValueError, TypeError, KeyError) as exc:
             raise ValueError("native receipt failed the complete stable contract") from exc
-        evidence_kind = "OpenNebulaNativeQualification/v1"
+        evidence_kind = PROJECTION_KIND
     else:
         require(qualification is None, "candidate records describe an intended target")
         require(metadata["appVersion"] == tag, "candidate appVersion differs")

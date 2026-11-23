@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 import yaml
 from upgrade_evidence import require, validate_receipt
+import qualification_projection
 
 
 def normalized(documents):
@@ -47,7 +48,12 @@ def main():
         a.version == candidate["chartVersion"].split("-rc.")[0],
         "stable version does not match qualified candidate",
     )
-    validate_receipt(json.loads(a.receipt.read_text()), candidate, True)
+    receipt = json.loads(a.receipt.read_text())
+    if receipt.get("kind") == qualification_projection.PROJECTION_KIND:
+        # The protected workflow artifact: allowlisted projection + projected candidate.
+        qualification_projection.validate_public(receipt, candidate, True)
+    else:
+        validate_receipt(receipt, candidate, True)
     require(
         subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         == candidate["sourceCommit"],
