@@ -20,7 +20,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
@@ -242,13 +244,32 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 			inputWeight, err := strconv.Atoi(input.Annotations["helm.sh/hook-weight"])
 			require.NoError(t, err)
 			require.Less(t, inputWeight, jobWeight)
-			client := fake.NewSimpleClientset(&input)
+			// The hook entry point leaves missing classes to Helm and reconciles
+			// only classes that already exist.
+			require.False(t, opts.CreateMissing)
+			desired, err := decodeStorageClassReconcileDesired(input.Data["storageclasses.json"])
+			require.NoError(t, err)
+			require.Len(t, desired, 2)
+			previous := desired[0]
+			require.Equal(t, "opennebula-local", previous.Name)
+			previous.Parameters = map[string]string{"datastoreIDs": "99"}
+			live := desiredStorageClassObject(previous, storageClassDesiredSpecHash(previous))
+			live.UID, live.ResourceVersion = "uid-rendered", "11"
+			client := fake.NewSimpleClientset(&input, live)
+			seen := enforceStorageClassDeletePreconditions(t, client, nil)
 			var result bytes.Buffer
 			require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &result))
+			require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\n", result.String())
+			require.Len(t, *seen, 1)
+			wantUID, wantRV := types.UID("uid-rendered"), "11"
+			require.Equal(t, &metav1.Preconditions{UID: &wantUID, ResourceVersion: &wantRV}, (*seen)[0].Preconditions)
+			require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
 			class, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, DefaultDriverName, class.Provisioner)
 			require.Equal(t, "100", class.Parameters["datastoreIDs"])
+			_, err = client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})
+			require.True(t, apierrors.IsNotFound(err))
 		})
 	}
 }
@@ -259,7 +280,7 @@ func renderStorageClassReconcileContract(t *testing.T, helm, chartDir, mode stri
 		"--set", "credentials.existingSecret.name=dummy,credentials.existingSecret.userKey=user,credentials.existingSecret.passwordKey=pass",
 		"--set-string", "image.repository=" + reconcileTestDriverRepository + ",image.tag=" + reconcileTestDriverTag + ",image.digest="}
 	if mode != "no-classes" {
-		args = append(args, "--set", "storageClasses[0].name=opennebula-local,storageClasses[0].parameters.datastoreIDs=100")
+		args = append(args, "--set", "storageClasses[0].name=opennebula-local,storageClasses[0].parameters.datastoreIDs=100,storageClasses[1].name=opennebula-added,storageClasses[1].parameters.datastoreIDs=101")
 	} else {
 		args = append(args, "--set-json", "storageClasses=[]")
 	}

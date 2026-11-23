@@ -4,19 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestStorageClassReconcileRecreatesUnmodifiedChartManagedClass(t *testing.T) {
 	oldDesired := testDesiredStorageClass("opennebula-local", false)
 	oldHash := storageClassDesiredSpecHash(oldDesired)
 	live := desiredStorageClassObject(oldDesired, oldHash)
+	live.UID, live.ResourceVersion = "uid-live", "7"
 
 	newDesired := testDesiredStorageClass("opennebula-local", true)
 	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{newDesired})
@@ -55,6 +62,7 @@ func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T
 		Parameters:        map[string]string{"datastoreIDs": "101"},
 	})
 	live := desiredStorageClassObject(oldDesired, helmAppliedHash)
+	live.UID, live.ResourceVersion = "uid-live", "7"
 	require.Empty(t, live.AllowedTopologies)
 	require.Equal(t, helmAppliedHash, storageClassLiveSpecHash(live))
 
@@ -160,4 +168,189 @@ func storageClassReconcilePayload(t *testing.T, desired []StorageClassReconcileD
 	payload, err := json.Marshal(desired)
 	require.NoError(t, err)
 	return string(payload)
+}
+
+var storageClassGVR = storagev1.SchemeGroupVersion.WithResource("storageclasses")
+
+// enforceStorageClassDeletePreconditions makes the fake clientset honor
+// metav1.Preconditions the way the API server does (409 Conflict on UID or
+// resourceVersion mismatch, 404 when absent); the stock object tracker ignores
+// them. beforeDelete runs first so a test can inject a concurrent change that
+// lands between the reconciler's Get and its Delete. Every DeleteOptions the
+// reconciler sends is recorded.
+func enforceStorageClassDeletePreconditions(t *testing.T, client *fake.Clientset, beforeDelete func()) *[]metav1.DeleteOptions {
+	t.Helper()
+	var seen []metav1.DeleteOptions
+	client.PrependReactor("delete", "storageclasses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		del := action.(k8stesting.DeleteActionImpl)
+		seen = append(seen, del.DeleteOptions)
+		if beforeDelete != nil {
+			beforeDelete()
+		}
+		current, err := client.Tracker().Get(storageClassGVR, "", del.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		meta := current.(*storagev1.StorageClass)
+		if pre := del.DeleteOptions.Preconditions; pre != nil {
+			if pre.UID != nil && *pre.UID != meta.UID {
+				return true, nil, apierrors.NewConflict(storageClassGVR.GroupResource(), del.Name, fmt.Errorf("Precondition failed: UID in precondition: %v, UID in object meta: %v", *pre.UID, meta.UID))
+			}
+			if pre.ResourceVersion != nil && *pre.ResourceVersion != meta.ResourceVersion {
+				return true, nil, apierrors.NewConflict(storageClassGVR.GroupResource(), del.Name, fmt.Errorf("Precondition failed: ResourceVersion in precondition: %v, ResourceVersion in object meta: %v", *pre.ResourceVersion, meta.ResourceVersion))
+			}
+		}
+		return false, nil, nil
+	})
+	return &seen
+}
+
+func storageClassCreates(client *fake.Clientset) []string {
+	var names []string
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "create" && action.GetResource() == storageClassGVR {
+			names = append(names, action.(k8stesting.CreateAction).GetObject().(*storagev1.StorageClass).Name)
+		}
+	}
+	return names
+}
+
+func reconcileFixture(t *testing.T, desired []StorageClassReconcileDesired, objects ...runtime.Object) *fake.Clientset {
+	t.Helper()
+	objects = append(objects, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "sc-reconcile", Namespace: "default"},
+		Data:       map[string]string{storageClassReconcileDataKey: storageClassReconcilePayload(t, desired)},
+	})
+	return fake.NewSimpleClientset(objects...)
+}
+
+func ownedOutdatedStorageClass(name string) *storagev1.StorageClass {
+	old := testDesiredStorageClass(name, false)
+	live := desiredStorageClassObject(old, storageClassDesiredSpecHash(old))
+	live.UID, live.ResourceVersion = "uid-verified", "7"
+	return live
+}
+
+func TestStorageClassReconcileDeletePreconditionsStopRecreationOnRace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		race   func(t *testing.T, client *fake.Clientset)
+		reason string
+	}{
+		{
+			name: "resourceVersion changed by concurrent update",
+			race: func(t *testing.T, client *fake.Clientset) {
+				obj, err := client.Tracker().Get(storageClassGVR, "", "opennebula-local")
+				require.NoError(t, err)
+				mutated := obj.(*storagev1.StorageClass).DeepCopy()
+				mutated.ResourceVersion = "8"
+				mutated.Annotations["operator.example/touched"] = "true"
+				require.NoError(t, client.Tracker().Update(storageClassGVR, mutated, ""))
+			},
+			reason: "changed after ownership verification",
+		},
+		{
+			name: "uid changed by concurrent delete and recreate",
+			race: func(t *testing.T, client *fake.Clientset) {
+				require.NoError(t, client.Tracker().Delete(storageClassGVR, "", "opennebula-local"))
+				replacement := ownedOutdatedStorageClass("opennebula-local")
+				replacement.UID, replacement.ResourceVersion = "uid-replacement", "9"
+				replacement.Annotations = map[string]string{"operator.example/owner": "someone-else"}
+				require.NoError(t, client.Tracker().Add(replacement))
+			},
+			reason: "changed after ownership verification",
+		},
+		{
+			name: "deleted concurrently",
+			race: func(t *testing.T, client *fake.Clientset) {
+				require.NoError(t, client.Tracker().Delete(storageClassGVR, "", "opennebula-local"))
+			},
+			reason: "disappeared after ownership verification",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true)}, ownedOutdatedStorageClass("opennebula-local"))
+			seen := enforceStorageClassDeletePreconditions(t, client, func() { tc.race(t, client) })
+			var out bytes.Buffer
+			err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", CreateMissing: true}, &out)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.reason)
+			require.Contains(t, out.String(), "storageclass opennebula-local: blocked")
+
+			require.Len(t, *seen, 1)
+			wantUID, wantRV := types.UID("uid-verified"), "7"
+			require.Equal(t, &metav1.Preconditions{UID: &wantUID, ResourceVersion: &wantRV}, (*seen)[0].Preconditions)
+			require.Empty(t, storageClassCreates(client), "reconcile must not recreate after an unconfirmed delete")
+
+			after, getErr := client.Tracker().Get(storageClassGVR, "", "opennebula-local")
+			if tc.name == "deleted concurrently" {
+				require.True(t, apierrors.IsNotFound(getErr))
+				return
+			}
+			require.NoError(t, getErr)
+			require.NotEqual(t, "uid-verified/7", string(after.(*storagev1.StorageClass).UID)+"/"+after.(*storagev1.StorageClass).ResourceVersion)
+		})
+	}
+}
+
+func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testing.T) {
+	newDesired := testDesiredStorageClass("opennebula-local", true)
+	client := reconcileFixture(t, []StorageClassReconcileDesired{newDesired}, ownedOutdatedStorageClass("opennebula-local"))
+	seen := enforceStorageClassDeletePreconditions(t, client, nil)
+
+	var out bytes.Buffer
+	require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}, &out))
+	require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\n", out.String())
+	require.Len(t, *seen, 1)
+	wantUID, wantRV := types.UID("uid-verified"), "7"
+	require.Equal(t, &metav1.Preconditions{UID: &wantUID, ResourceVersion: &wantRV}, (*seen)[0].Preconditions)
+	require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
+	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, *updated.AllowVolumeExpansion)
+	require.Equal(t, storageClassDesiredSpecHash(newDesired), updated.Annotations[storageClassAnnotationAppliedSpecHash])
+}
+
+func TestStorageClassReconcileRefusesDeleteWithoutLiveIdentity(t *testing.T) {
+	live := ownedOutdatedStorageClass("opennebula-local")
+	live.UID, live.ResourceVersion = "", ""
+	client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true)}, live)
+	err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}, nil)
+	require.ErrorContains(t, err, "refusing unconditional delete")
+	for _, action := range client.Actions() {
+		require.NotContains(t, []string{"delete", "create"}, action.GetVerb())
+	}
+}
+
+func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing.T) {
+	added := testDesiredStorageClass("opennebula-added", true)
+	unchanged := testDesiredStorageClass("opennebula-unchanged", false)
+	unchangedLive := desiredStorageClassObject(unchanged, storageClassDesiredSpecHash(unchanged))
+	unchangedLive.UID, unchangedLive.ResourceVersion = "uid-unchanged", "3"
+
+	t.Run("manual CLI default creates missing classes", func(t *testing.T) {
+		flags := flag.NewFlagSet("manual", flag.ContinueOnError)
+		_, opts := BindStorageClassReconcileCLI(flags)
+		require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
+		require.True(t, opts.CreateMissing)
+
+		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
+		var out bytes.Buffer
+		require.NoError(t, RunStorageClassReconcile(context.Background(), client, *opts, &out))
+		require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: created\nstorageclass opennebula-unchanged: unchanged\n", out.String())
+		require.ElementsMatch(t, []string{"opennebula-local", "opennebula-added"}, storageClassCreates(client))
+	})
+
+	t.Run("pre-upgrade hook leaves missing classes to Helm", func(t *testing.T) {
+		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
+		var out bytes.Buffer
+		require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", CreateMissing: false}, &out))
+		require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\nstorageclass opennebula-unchanged: unchanged\n", out.String())
+		require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
+		_, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err))
+		kept, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-unchanged", metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, unchangedLive, kept)
+	})
 }

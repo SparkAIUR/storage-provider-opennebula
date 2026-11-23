@@ -37,6 +37,12 @@ type StorageClassReconcileOptions struct {
 	ConfigMapName        string
 	ManualMutationPolicy string
 	AdoptUnannotated     bool
+	// CreateMissing creates desired StorageClasses that do not exist yet. The
+	// manual CLI keeps the historical default (true). The chart's pre-upgrade
+	// hook passes false because Helm itself creates missing chart-managed
+	// StorageClasses after the hook; creating them first makes Helm's own
+	// create fail with an ownership/already-exists conflict.
+	CreateMissing bool
 }
 
 func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassReconcileOptions) {
@@ -46,6 +52,7 @@ func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassRe
 	flags.StringVar(&opts.ConfigMapName, "storageclass-reconcile-configmap", "", "ConfigMap containing desired chart-managed StorageClass fingerprints")
 	flags.StringVar(&opts.ManualMutationPolicy, "storageclass-reconcile-manual-policy", storageClassManualMutationPolicyFail, "Manual StorageClass mutation policy for storageclass-reconcile mode: fail or skip")
 	flags.BoolVar(&opts.AdoptUnannotated, "storageclass-reconcile-adopt-unannotated", true, "Adopt unannotated StorageClasses only when their live spec already matches the desired chart spec")
+	flags.BoolVar(&opts.CreateMissing, "storageclass-reconcile-create-missing", true, "Create desired StorageClasses that do not exist; the Helm pre-upgrade hook sets false so Helm creates them")
 	return mode, opts
 }
 
@@ -117,7 +124,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	}
 	results := make([]storageClassReconcileResult, 0, len(desired))
 	for _, item := range desired {
-		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated)
+		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated, opts.CreateMissing)
 		if result.Name != "" {
 			results = append(results, result)
 		}
@@ -130,7 +137,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	return nil
 }
 
-func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated bool) (storageClassReconcileResult, error) {
+func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated, createMissing bool) (storageClassReconcileResult, error) {
 	desired.Name = strings.TrimSpace(desired.Name)
 	if desired.Name == "" {
 		return storageClassReconcileResult{}, fmt.Errorf("desired storageclass name is required")
@@ -144,6 +151,11 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return result, err
+		}
+		if !createMissing {
+			result.Action = "deferred"
+			result.Reason = "missing; Helm creates it after the hook"
+			return result, nil
 		}
 		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); createErr != nil {
 			return result, createErr
@@ -193,8 +205,32 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		result.Action = "unchanged"
 		return result, nil
 	}
-	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return result, err
+	// Delete only the exact object whose ownership and applied hash were just
+	// verified. Any concurrent replacement (new UID) or mutation (new
+	// resourceVersion) makes the API reject the delete, and every delete error,
+	// including NotFound, stops before recreation: the class we verified is no
+	// longer the class we would replace.
+	uid := live.UID
+	resourceVersion := live.ResourceVersion
+	if uid == "" || resourceVersion == "" {
+		result.Action = "blocked"
+		result.Reason = "live identity unavailable"
+		return result, fmt.Errorf("storageclass %s has no uid/resourceVersion; refusing unconditional delete", desired.Name)
+	}
+	deleteOptions := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}}
+	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, deleteOptions); err != nil {
+		result.Action = "blocked"
+		switch {
+		case apierrors.IsConflict(err):
+			result.Reason = "changed after verification"
+			return result, fmt.Errorf("storageclass %s changed after ownership verification (uid %s, resourceVersion %s); not recreating: %w", desired.Name, uid, resourceVersion, err)
+		case apierrors.IsNotFound(err):
+			result.Reason = "deleted concurrently"
+			return result, fmt.Errorf("storageclass %s disappeared after ownership verification (uid %s); not recreating: %w", desired.Name, uid, err)
+		default:
+			result.Reason = "delete failed"
+			return result, fmt.Errorf("storageclass %s delete was not confirmed (uid %s, resourceVersion %s); not recreating: %w", desired.Name, uid, resourceVersion, err)
+		}
 	}
 	if _, err := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); err != nil {
 		return result, err

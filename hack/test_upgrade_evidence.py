@@ -555,15 +555,26 @@ class PromoteCLITest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(root / "out/opennebula-csi-0.6.0.tgz") as archive:
-                template = (
-                    archive.extractfile(
-                        "opennebula-csi/templates/last-node-preference-webhook.yaml"
-                    )
-                    .read()
-                    .decode()
-                )
-                self.assertIn('lookup "v1" "Secret"', template)
-                self.assertNotIn("$existing := fromJson", template)
+                # Package contract: promotion seals its lookup fixture only for
+                # the render comparison and must ship every template exactly as
+                # committed, so the packaged webhook keeps the source chart's
+                # existing-Secret lookup rather than the injected fixture.
+                source_templates = root / "helm/opennebula-csi/templates"
+                expected = {
+                    path.relative_to(source_templates).as_posix(): path.read_bytes()
+                    for path in source_templates.rglob("*")
+                    if path.is_file()
+                }
+                prefix = "opennebula-csi/templates/"
+                packaged = {
+                    member.name[len(prefix):]: archive.extractfile(member).read()
+                    for member in archive.getmembers()
+                    if member.isfile() and member.name.startswith(prefix)
+                }
+                self.assertIn("last-node-preference-webhook.yaml", packaged)
+                self.assertEqual(sorted(packaged), sorted(expected))
+                for name, content in expected.items():
+                    self.assertEqual(packaged[name], content, name)
                 values = yaml.safe_load(
                     archive.extractfile("opennebula-csi/values.yaml")
                 )

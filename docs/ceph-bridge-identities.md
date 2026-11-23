@@ -48,7 +48,7 @@ Provider extraction preserves the raw BRIDGE_LIST before token validation, inclu
 
 ## Failed hook retention
 
-Preflight Job, ServiceAccount, ClusterRole and ClusterRoleBinding use a release-revision suffix. Reconcile Job and its paired input ConfigMap use the same revision suffix. Truncation preserves the suffix within 63 characters. The Job's SA/role references and reconcile input argument point to that exact revision. Chart version does not affect these names.
+Preflight Job, ServiceAccount, ClusterRole and ClusterRoleBinding use a release-revision suffix. When CephFS Secret refs are configured, the preflight also renders one Role and RoleBinding with that same name in each referenced Secret namespace; they grant `get` on exactly the referenced names there and carry the ClusterRole/ClusterRoleBinding hook weights and retention annotations. Reconcile Job and its paired input ConfigMap use the same revision suffix. Truncation preserves the suffix within 63 characters. The Job's SA/role references and reconcile input argument point to that exact revision. Chart version does not affect these names.
 
 Hook Jobs use only hook-succeeded deletion policy and no finished-job TTL. Bootstrap/input hooks retain their unique revision through before-hook-creation, without hook-succeeded. This matters because Helm 3.21.4 deletes earlier successful hooks carrying hook-succeeded when a later Job fails. The nonmandatory preflight's normal resources use resource-policy keep and no TTL, so later revisions do not prune their failure evidence. See [Helm hook execution](https://raw.githubusercontent.com/helm/helm/v3.21.4/pkg/action/hooks.go).
 

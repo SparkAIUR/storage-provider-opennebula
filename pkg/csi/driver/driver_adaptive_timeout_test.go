@@ -1,10 +1,12 @@
 package driver
 
 import (
+	"os"
 	"testing"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAdaptiveTimeoutSourceIDUsesValidConfigMapDataKeys(t *testing.T) {
@@ -47,4 +49,39 @@ func TestLoadHotplugTimeoutPolicyUsesLegacyFallbackAndBounds(t *testing.T) {
 	assert.Equal(t, 60, int(policy.Per100GiB.Seconds()))
 	assert.Equal(t, 150, int(policy.MaxTimeout.Seconds()))
 	assert.Equal(t, 1, int(policy.PollInterval.Seconds()))
+}
+
+// The expected values are the documented defaults of ONE_CSI_FEATURE_GATES
+// (README "Feature gates"; localRWOAutoProtection is documented as false),
+// resolved through the same configuration entry point the driver uses. The
+// full-struct comparison rejects a misspelled, missing, or later-overridden
+// gate in the default string, which a substring check over the raw value
+// would accept.
+func TestNewDriverResolvesDocumentedFeatureGateDefaults(t *testing.T) {
+	if previous, ok := os.LookupEnv(config.FeatureGatesVar); ok {
+		require.NoError(t, os.Unsetenv(config.FeatureGatesVar))
+		t.Cleanup(func() { _ = os.Setenv(config.FeatureGatesVar, previous) })
+	}
+	cfg := config.LoadConfiguration()
+
+	d := NewDriver(&DriverOptions{
+		NodeID:             "node-a",
+		DriverName:         DefaultDriverName,
+		GRPCServerEndpoint: DefaultGRPCServerEndpoint,
+		PluginConfig:       cfg,
+	})
+
+	require.Equal(t, FeatureGates{
+		CompatibilityAwareSelection: true,
+		DetachedDiskExpansion:       true,
+		CephFSExpansion:             true,
+		CephFSSnapshots:             false,
+		CephFSClones:                false,
+		CephFSSelfHealing:           false,
+		CephFSPersistentRecovery:    true,
+		CephFSKernelMounts:          false,
+		LocalRWOStaleMountRecovery:  false,
+		LocalRWOAutoProtection:      false,
+		TopologyAccessibility:       true,
+	}, d.featureGates)
 }

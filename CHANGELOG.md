@@ -2,6 +2,13 @@
 
 Current source target is OpenNebula 7.4.0, with no direct OpenNebula host actions. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach and the 24-hour observation remain open.
 
+## Unreleased chart and StorageClass lifecycle review fixes
+
+- Scope preflight CephFS Secret reads to their referenced namespaces with revision-named Roles and RoleBindings. Cluster discovery permissions, the preflight Job and hook ordering are unchanged; the ClusterRole no longer grants Secret reads in every namespace.
+- Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook, which now reconciles only existing classes. The manual reconcile CLI still creates missing classes by default.
+- Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. Conflicts, concurrent removal and unconfirmed deletes stop reconciliation before recreation.
+- Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
+
 ## v0.6.0-rc.4, unreleased
 
 - Require observed Ceph publish or stage history for same-node logical retention, reject unknown backend and repair evidence, and preserve explicit manual recovery behavior.
