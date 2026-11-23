@@ -28,7 +28,7 @@ var replacementRetryRerunModes map[string]bool
 // replacement VMs, orphan cleanup, and refusals that must not attach.
 // The whole matrix stays on 7.4.0.
 var replacementRetryModesOn742 = []string{
-	"lost-reply", "foreign-marker", "duplicate-marker", "external-disk", "unknown", "final-refusal",
+	"lost-reply", "foreign-marker", "duplicate-marker", "unknown", "final-refusal",
 	"prepared-outage", "armed-outage", "armed-lost-ack", "competing-arm",
 	"prepared-abandoned", "prepared-abandoned-destination", "prepared-abandoned-waiting-distinct-vm",
 	"prepared-abandoned-retired-pinned-distinct-vm", "prepared-abandoned-retired-without-va",

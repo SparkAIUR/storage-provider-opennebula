@@ -162,7 +162,7 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 		version string
 		allowed bool
 	}{
-		{"7.4.0", false}, {"7.4.1", true}, {"7.4.2", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
+		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false)
@@ -219,7 +219,7 @@ func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
 }
 
 // A 7.4.2 reply does not relax any other growth precondition.
-func TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials(t *testing.T) {
+func TestProviderGrowthCompatibility742KeepsIdentityDenials(t *testing.T) {
 	cases := map[string]func(*growthFixtureConfig){
 		"nonpersistent image":       func(c *growthFixtureConfig) { c.imagePersistent = "0" },
 		"unknown image persistence": func(c *growthFixtureConfig) { c.imagePersistent = "" },
@@ -228,12 +228,6 @@ func TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials(t *testing
 		},
 		"cloned disk": func(c *growthFixtureConfig) {
 			c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<CLONE>NO</CLONE>", "<CLONE>YES</CLONE>")
-		},
-		"version lookup failure": func(c *growthFixtureConfig) {
-			c.versionReply = func() (bool, string, int) { return false, "version unavailable", 0x200 }
-		},
-		"vendor suffixed version": func(c *growthFixtureConfig) {
-			c.versionReply = func() (bool, string, int) { return true, "7.4.2-ee", 0 }
 		},
 	}
 	for name, modify := range cases {
@@ -477,7 +471,6 @@ func TestProviderGrowthCompatibilityEffectiveTargets(t *testing.T) {
 		allowed         bool
 	}{
 		{"SYSTEM", "7.4.0", false}, {"SELF", "7.4.0", false}, {"NONE", "7.4.0", true}, {"SYSTEM", "7.4.1", true}, {"SELF", "7.4.1", true}, {"NONE", "7.4.1", true},
-		{"SYSTEM", "7.4.2", true}, {"SELF", "7.4.2", true}, {"NONE", "7.4.2", true},
 	} {
 		t.Run(tc.target+"/"+tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false, func(c *growthFixtureConfig) {

@@ -97,14 +97,10 @@ func conditionsByType(conditions []metav1.Condition) map[string]metav1.Condition
 	return result
 }
 
-// backdateConditions models an observation recorded an hour ago, so a rewritten
-// lastTransitionTime is distinguishable from a preserved one.
-func backdateConditions(conditions []metav1.Condition) metav1.Time {
-	past := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+func backdateConditions(conditions []metav1.Condition, past metav1.Time) {
 	for i := range conditions {
 		conditions[i].LastTransitionTime = past
 	}
-	return past
 }
 
 func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
@@ -126,11 +122,11 @@ func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
 
 	require.NoError(t, syncer.syncDatastores(ctx))
 	require.Equal(t, 2, *statusWrites, "the first observation of each datastore is recorded")
-	var past metav1.Time
+	past := metav1.NewTime(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	for _, name := range []string{item.Name, missing.Name} {
 		current := read(name)
 		require.NotEmpty(t, current.Status.Conditions)
-		past = backdateConditions(current.Status.Conditions)
+		backdateConditions(current.Status.Conditions, past)
 		require.NoError(t, client.Status().Update(ctx, current))
 	}
 	recorded, recordedMissing := read(item.Name), read(missing.Name)
@@ -192,11 +188,11 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 
 	require.NoError(t, syncer.syncNodes(ctx))
 	require.Equal(t, 2, *statusWrites, "the first observation of each node is recorded")
-	var past metav1.Time
+	past := metav1.NewTime(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	for _, name := range []string{"node-test", gone.Name} {
 		current := read(name)
 		require.NotEmpty(t, current.Status.Conditions)
-		past = backdateConditions(current.Status.Conditions)
+		backdateConditions(current.Status.Conditions, past)
 		require.NoError(t, client.Status().Update(ctx, current))
 	}
 	recordedGone := read(gone.Name)
