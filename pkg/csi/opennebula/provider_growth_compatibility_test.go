@@ -162,7 +162,7 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 		version string
 		allowed bool
 	}{
-		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
+		{"7.4.0", false}, {"7.4.1", true}, {"7.4.2", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false)
@@ -181,6 +181,72 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 				require.Zero(t, st.metadataWrites.Load())
 			}
 			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+// OpenNebula 7.4.2 keeps the 7.4.1 detach-time persistent image size update, so
+// affected SYSTEM/SELF growth and restoration are admitted there exactly as on
+// 7.4.1. Each attempt still reads a fresh version, waits for completed provider
+// metadata and persists the verified capacity only after readback.
+func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
+	for _, target := range []string{"SYSTEM", "SELF", "NONE"} {
+		for _, restoring := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restoration=%t", target, restoring), func(t *testing.T) {
+				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(c *growthFixtureConfig) {
+					c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>"+target+"</LN_TARGET>")
+					if target == "NONE" {
+						c.diskFacts = persistentNoneDiskFacts
+					}
+				})
+				ctx := context.Background()
+				if restoring {
+					require.NoError(t, p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7))
+				} else {
+					size, err := p.ExpandVolume(ctx, "volume-test", 256*sizeConversion, false)
+					require.NoError(t, err)
+					require.EqualValues(t, 256*sizeConversion, size)
+					require.EqualValues(t, 1, st.metadataWrites.Load())
+				}
+				require.EqualValues(t, 1, st.versionCalls.Load(), "one fresh version read per growth attempt")
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.EqualValues(t, 256, st.sizeMB.Load())
+				require.EqualValues(t, 256*sizeConversion, st.marker.Load())
+				require.Zero(t, st.otherMutations.Load())
+			})
+		}
+	}
+}
+
+// A 7.4.2 reply does not relax any other growth precondition.
+func TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials(t *testing.T) {
+	cases := map[string]func(*growthFixtureConfig){
+		"nonpersistent image":       func(c *growthFixtureConfig) { c.imagePersistent = "0" },
+		"unknown image persistence": func(c *growthFixtureConfig) { c.imagePersistent = "" },
+		"unknown transfer target": func(c *growthFixtureConfig) {
+			c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>OTHER</LN_TARGET>")
+		},
+		"cloned disk": func(c *growthFixtureConfig) {
+			c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<CLONE>NO</CLONE>", "<CLONE>YES</CLONE>")
+		},
+		"version lookup failure": func(c *growthFixtureConfig) {
+			c.versionReply = func() (bool, string, int) { return false, "version unavailable", 0x200 }
+		},
+		"vendor suffixed version": func(c *growthFixtureConfig) {
+			c.versionReply = func() (bool, string, int) { return true, "7.4.2-ee", 0 }
+		},
+	}
+	for name, modify := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, st := growthCompatibilityFixture(t, "7.4.2", false, modify)
+			_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.Error(t, err)
+			require.True(t, IsDatastoreConfigError(err), "denial stays an actionable prerequisite: %v", err)
+			require.Zero(t, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+			require.EqualValues(t, 128, st.sizeMB.Load())
+			require.EqualValues(t, 128*sizeConversion, st.marker.Load())
 		})
 	}
 }
@@ -411,6 +477,7 @@ func TestProviderGrowthCompatibilityEffectiveTargets(t *testing.T) {
 		allowed         bool
 	}{
 		{"SYSTEM", "7.4.0", false}, {"SELF", "7.4.0", false}, {"NONE", "7.4.0", true}, {"SYSTEM", "7.4.1", true}, {"SELF", "7.4.1", true}, {"NONE", "7.4.1", true},
+		{"SYSTEM", "7.4.2", true}, {"SELF", "7.4.2", true}, {"NONE", "7.4.2", true},
 	} {
 		t.Run(tc.target+"/"+tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false, func(c *growthFixtureConfig) {

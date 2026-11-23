@@ -49,7 +49,7 @@ func TestControllerMarkedReplacementWithRenewedDemand(t *testing.T) {
 					})
 					wire.mu.Lock()
 					wire.disks[41], wire.marker = 128, 128*1024*1024
-					wire.ceph, wire.version = true, "7.4.0"
+					wire.ceph, wire.version = true, admittedProviderPatch
 					wire.mu.Unlock()
 					wire.requirePersistedAttachNonce(t, driver, volume)
 					makeServer := func(d *Driver) *ControllerServer {

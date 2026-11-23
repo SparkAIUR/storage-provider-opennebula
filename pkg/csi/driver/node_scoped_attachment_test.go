@@ -3363,7 +3363,7 @@ func TestPublishAndStagePreserveRetainedNodeUIDUntilFreshAttach(t *testing.T) {
 			provider, wire := nodeAttachmentProvider(t)
 			wire.requirePersistedAttachNonce(t, driver, volume)
 			wire.mu.Lock()
-			wire.ceph, wire.disks[41], wire.marker, wire.version = true, 128, 128*1024*1024, "7.4.0"
+			wire.ceph, wire.disks[41], wire.marker, wire.version = true, 128, 128*1024*1024, admittedProviderPatch
 			wire.mu.Unlock()
 			server := NewControllerServer(driver, provider, nil)
 			if queued {
@@ -3561,7 +3561,7 @@ func TestControllerPublishRestorationRequiresConsistentOwnership(t *testing.T) {
 			})
 			wire = protocol
 			wire.mu.Lock()
-			wire.ceph, wire.version, wire.disks[41] = true, "7.4.0", 128
+			wire.ceph, wire.version, wire.disks[41] = true, admittedProviderPatch, 128
 			wire.mu.Unlock()
 			pv, pvc := newLocalPVAndPVC("volume-test", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
 			driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true))
@@ -3611,7 +3611,7 @@ func TestControllerPublishWaitsForAcceptedAttachmentOwnership(t *testing.T) {
 			})
 			wire = protocol
 			wire.mu.Lock()
-			wire.ceph, wire.version, wire.marker = true, "7.4.0", 128*1024*1024
+			wire.ceph, wire.version, wire.marker = true, admittedProviderPatch, 128*1024*1024
 			delete(wire.disks, 41)
 			wire.mu.Unlock()
 			pv, pvc := newLocalPVAndPVC("volume-test", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
@@ -3657,7 +3657,7 @@ func TestControllerExpandPreservesStandaloneAdmission(t *testing.T) {
 			})
 			protocol = wire
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.disks[41], wire.marker = 128, 128*1024*1024
 			switch mode {
 			case "duplicate-initial-marker":
@@ -4782,7 +4782,7 @@ func TestCephStaticPublishStageAndRebindRetainThenReconcile(t *testing.T) {
 			})
 			protocol = wire
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.disks[41], wire.marker = 128, 128*1024*1024
 			zeroSlot := strings.HasPrefix(tc.drift, "zero-slot") || tc.drift == "legacy-slot-omitted"
 			if zeroSlot {
@@ -5210,7 +5210,7 @@ func TestControllerUnpublishCephROXWithRemoteReaders(t *testing.T) {
 				driver := newStickyTestDriver(t, objects...)
 				provider, wire := nodeAttachmentProvider(t)
 				wire.mu.Lock()
-				wire.ceph, wire.version = true, "7.4.0"
+				wire.ceph, wire.version = true, admittedProviderPatch
 				wire.vmNames = map[int]string{43: third.Name}
 				wire.disks[42], wire.disks[43] = 256, 256
 				wire.mu.Unlock()
@@ -5261,7 +5261,7 @@ func TestCephSameVMFreshAttachReplacesUnobservedDiskSlot(t *testing.T) {
 			driver.PluginConfig.OverrideVal(config.StuckAttachmentReconcilerEnabledVar, true)
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.disks[41], wire.marker = 128, 128*1024*1024
 			wire.mu.Unlock()
 			probe := &moveHistoryProvider{PersistentDiskVolumeProvider: provider, wire: wire, destination: node.Name, vmID: 41}
@@ -5393,7 +5393,7 @@ func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 	driver.featureGates.TopologyAccessibility = true
 	provider, wire := nodeAttachmentProvider(t)
 	wire.mu.Lock()
-	wire.ceph, wire.version, wire.ready = true, "7.4.0", true
+	wire.ceph, wire.version, wire.ready = true, admittedProviderPatch, true
 	wire.disks = map[int]int{}
 	wire.marker = 128 * 1024 * 1024
 	switch mode {
@@ -5482,7 +5482,7 @@ func TestLegacyDiskCleanupVerifiesUndeclaredBackend(t *testing.T) {
 				}
 				provider, wire := nodeAttachmentProvider(t)
 				wire.mu.Lock()
-				wire.ceph, wire.version = true, "7.4.0"
+				wire.ceph, wire.version = true, admittedProviderPatch
 				if tc.action == "stale" {
 					delete(wire.disks, 41)
 				}
@@ -5602,7 +5602,7 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 			})
 			wire = state
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.disks[41] = 128
 			if mutation == "attach" || mutation == "retry-attach" || mutation == "post-attach-resize" {
 				delete(wire.disks, 41)
@@ -5742,7 +5742,10 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 			"distinct-vm-abandoned-replay-missing-va-pins", "distinct-vm-abandoned-replay-missing-va-name", "distinct-vm-abandoned-replay-missing-va-uid",
 			"distinct-vm-abandoned-replay-wrong-va-uid", "distinct-vm-abandoned-hidden-pinned-va",
 			"distinct-vm-abandoned-replay-post-detach-protection", "distinct-vm-abandoned-post-detach-protection", "distinct-vm-abandoned-replay-replaced-va", "distinct-vm-abandoned-replay-protection", "distinct-vm-abandoned-completion-lost-ack", "distinct-vm-abandoned", "distinct-vm-orphan", "distinct-vm-abandoned-released", "distinct-vm-abandoned-rebound", "distinct-vm-orphan-released", "distinct-vm-abandoned-wrong-marker", "distinct-vm-abandoned-consumer",
-			"distinct-vm-abandoned-late-uid", "distinct-vm-abandoned-late-quarantine", "distinct-vm-abandoned-terminating", "distinct-vm-abandoned-readback", "distinct-vm-abandoned-no-disk-orphan", "distinct-vm-abandoned-no-disk-stale-va", "distinct-vm-abandoned-no-disk-original-owner", "distinct-vm-abandoned-detach-reply", "distinct-vm-abandoned-retire-conflict", "phase-less", "distinct-vm-still-owned", "distinct-vm-unreadable-original", "distinct-vm-original-changed", "distinct-vm-marker-mismatch", "distinct-vm-node-changed", "distinct-vm-destination-changed", "other-version"} {
+			"distinct-vm-abandoned-late-uid", "distinct-vm-abandoned-late-quarantine", "distinct-vm-abandoned-terminating", "distinct-vm-abandoned-readback", "distinct-vm-abandoned-no-disk-orphan", "distinct-vm-abandoned-no-disk-stale-va", "distinct-vm-abandoned-no-disk-original-owner", "distinct-vm-abandoned-detach-reply", "distinct-vm-abandoned-retire-conflict", "phase-less", "distinct-vm-still-owned", "distinct-vm-unreadable-original", "distinct-vm-original-changed", "distinct-vm-marker-mismatch", "distinct-vm-node-changed", "distinct-vm-destination-changed", "other-version", "other-version-next-patch", "other-version-vendor-suffix", "other-version-padded"} {
+			if replacementRetryRerunModes != nil && !replacementRetryRerunModes[mode] {
+				continue
+			}
 			t.Run(fmt.Sprintf("queued=%t/%s", queued, mode), func(t *testing.T) {
 				ctx := context.Background()
 				const volume = "volume-test"
@@ -6032,7 +6035,7 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 				wire = protocol
 				wire.requirePersistedAttachNonce(t, driver, volume)
 				wire.mu.Lock()
-				wire.ceph, wire.version, wire.marker, wire.disks[41] = true, "7.4.0", 128*1024*1024, 128
+				wire.ceph, wire.version, wire.marker, wire.disks[41] = true, admittedProviderPatch, 128*1024*1024, 128
 				wire.mu.Unlock()
 				makeClient := func(d *Driver) csi.ControllerClient {
 					server := NewControllerServer(d, provider, nil)
@@ -6144,8 +6147,8 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 					wire.omitOriginalVM = mode == "distinct-vm-unreadable-original" || mode == "distinct-vm-original-gone-at-admission"
 					wire.missingOriginalVM = mode == "distinct-vm-original-gone-at-admission"
 				}
-				if mode == "other-version" {
-					wire.version = "7.4.1"
+				if version, denied := deniedProviderPatches[mode]; denied {
+					wire.version = version
 				}
 				wire.mu.Unlock()
 				failBeforeDispatch.Store(mode == "pre-dispatch")
@@ -7023,7 +7026,7 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 				if invalidPublishVA || strings.HasPrefix(mode, "current-") || mode == "unknown-consumer-lifetime" ||
 					mode == "unknown-container-status" || mode == "old-consumer-start-time" ||
 					mode == "write-conflict" || mode == "external-disk" ||
-					mode == "terminating-old-consumer" || mode == "ambiguous-old-consumer" || mode == "distinct-vm-still-owned" || mode == "distinct-vm-unreadable-original" || mode == "other-version" {
+					mode == "terminating-old-consumer" || mode == "ambiguous-old-consumer" || mode == "distinct-vm-still-owned" || mode == "distinct-vm-unreadable-original" || deniedProviderPatches[mode] != "" {
 					if mode == "removed-publish-va" || mode == "replaced-publish-va" {
 						require.True(t, latePublishVAChanged.Load())
 					}
@@ -8923,7 +8926,7 @@ func TestControllerPublishRequiresUnambiguousPlacement(t *testing.T) {
 			driver := newStickyTestDriver(t, pv, pvc, node)
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
-			wire.ceph, wire.version, wire.marker = true, "7.4.0", 128*1024*1024
+			wire.ceph, wire.version, wire.marker = true, admittedProviderPatch, 128*1024*1024
 			delete(wire.disks, 41)
 			wire.alterDirectVM = func(body string) string {
 				switch mode {
@@ -9168,7 +9171,7 @@ func TestRecreatedNodeConvergesOldVolumeAttachment(t *testing.T) {
 					}
 				})
 				wire.mu.Lock()
-				wire.ceph, wire.version = true, "7.4.0"
+				wire.ceph, wire.version = true, admittedProviderPatch
 				wire.mu.Unlock()
 				server := NewControllerServer(driver, provider, nil)
 				client := reviewControllerClient(t, server)
@@ -9294,7 +9297,7 @@ func TestProviderDetachWaitsForAcceptedOwnershipConvergence(t *testing.T) {
 			provider, wire := nodeAttachmentProvider(t)
 			readsAfterDetach := 0
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.rejectFirstDetach = tc.refuseFirst
 			wire.loseDetachReply = tc.postDetachRead == "lost-reply"
 			wire.alterDirectImage = func(body string) string {
@@ -9387,7 +9390,7 @@ func TestControllerPublishLegacyCephImageAssertions(t *testing.T) {
 			driver := newStickyTestDriver(t, pv, pvc, node)
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
-			wire.ceph, wire.version, wire.marker = mode != "local", "7.4.0", 128*1024*1024
+			wire.ceph, wire.version, wire.marker = mode != "local", admittedProviderPatch, 128*1024*1024
 			delete(wire.disks, 41)
 			wire.mu.Unlock()
 			server := NewControllerServer(driver, provider, nil)
@@ -9438,7 +9441,7 @@ func TestControllerPublishPinsAdmittedClaim(t *testing.T) {
 					require.NoError(t, err)
 				})
 				wire.mu.Lock()
-				wire.ceph, wire.version = true, "7.4.0"
+				wire.ceph, wire.version = true, admittedProviderPatch
 				if !retained {
 					delete(wire.disks, 41)
 				}
@@ -9537,7 +9540,7 @@ func TestControllerPublishFreshCephReplacementReader(t *testing.T) {
 				require.NoError(t, err)
 				provider, wire := nodeAttachmentProvider(t)
 				wire.mu.Lock()
-				wire.ceph, wire.version, wire.readOnlyAttach, wire.marker = true, "7.4.0", true, 256*1024*1024
+				wire.ceph, wire.version, wire.readOnlyAttach, wire.marker = true, admittedProviderPatch, true, 256*1024*1024
 				delete(wire.disks, 41)
 				wire.loseAttachReply = strings.HasPrefix(mode, "lost-reply")
 				if mode == "separate-reader" {
@@ -9617,7 +9620,7 @@ func TestControllerPublishRechecksAdmittedMetadata(t *testing.T) {
 					}
 				})
 				wire.mu.Lock()
-				wire.ceph, wire.version, wire.disks[41] = true, "7.4.0", 128
+				wire.ceph, wire.version, wire.disks[41] = true, admittedProviderPatch, 128
 				wire.mu.Unlock()
 				server := NewControllerServer(driver, provider, nil)
 				if queued {
@@ -9661,7 +9664,7 @@ func TestControllerPublishTimeoutUsesEffectiveSize(t *testing.T) {
 	driver := newStickyTestDriver(t, pv, pvc, node)
 	_, wire := nodeAttachmentProvider(t)
 	wire.mu.Lock()
-	wire.ceph, wire.version = true, "7.4.0"
+	wire.ceph, wire.version = true, admittedProviderPatch
 	wire.imageSizeMiB, wire.disks[41], wire.marker = 100*1024, 200*1024, 200*1024*1024*1024
 	wire.mu.Unlock()
 	provider, err := opennebula.NewPersistentDiskVolumeProvider(
@@ -9708,7 +9711,7 @@ func TestControllerPublishRefreshesProtectionAndTarget(t *testing.T) {
 				provider, wire := nodeAttachmentProvider(t)
 				probe := &publishRestoreProbe{PersistentDiskVolumeProvider: provider}
 				wire.mu.Lock()
-				wire.ceph, wire.version, wire.disks[41], wire.marker = !expiry, "7.4.0", 128, 128*1024*1024
+				wire.ceph, wire.version, wire.disks[41], wire.marker = !expiry, admittedProviderPatch, 128, 128*1024*1024
 				if strings.HasSuffix(mode, "at-restore") {
 					wire.marker = 256 * 1024 * 1024
 				}
@@ -9844,7 +9847,7 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			})
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
-			wire.ceph, wire.version, wire.disks[41] = true, "7.4.0", 128
+			wire.ceph, wire.version, wire.disks[41] = true, admittedProviderPatch, 128
 			wire.mu.Unlock()
 			reply, err := reviewControllerClient(t, NewControllerServer(driver, provider, nil)).ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
 			require.NoError(t, err)
@@ -9964,7 +9967,7 @@ func TestControllerPublishManualAdoptionSeparatesDeviceNames(t *testing.T) {
 				provider, wire := nodeAttachmentProvider(t)
 				if ceph {
 					wire.mu.Lock()
-					wire.ceph, wire.version = true, "7.4.0"
+					wire.ceph, wire.version = true, admittedProviderPatch
 					wire.disks[41], wire.marker = 128, 128*1024*1024
 					if mixedCase {
 						wire.attachedDisks[41] = map[string]string{"IMAGE_ID": "7", "SERIAL": "ONECSI-7"}
