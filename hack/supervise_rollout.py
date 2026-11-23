@@ -10,7 +10,8 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from upgrade_evidence import DIGEST, TARGETS, require, check_pod
+from evidence_input import require, strict_json_loads
+from upgrade_evidence import IMAGE_REFERENCE, TARGETS, check_pod, resolved_aliases
 
 
 def validate_drain(receipt, candidate, context, node, uid, now):
@@ -113,7 +114,7 @@ def validate_live(ds, pods, node, receipt, candidate, context):
     )
     for container in ds["spec"]["template"]["spec"]["containers"]:
         require(
-            DIGEST.fullmatch(container["image"])
+            IMAGE_REFERENCE.fullmatch(container["image"])
             and container["image"] == candidate["images"][container["name"]],
             "template candidate differs",
         )
@@ -172,8 +173,9 @@ def main():
     p.add_argument("--drain", type=Path, required=True)
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
-    candidate = json.loads(args.candidate.read_text())
-    receipt = json.loads(args.drain.read_text())
+    candidate = strict_json_loads(args.candidate.read_bytes())
+    resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
+    receipt = strict_json_loads(args.drain.read_bytes())
 
     def kc(*words):
         return subprocess.check_output(
@@ -183,7 +185,7 @@ def main():
         )
 
     def get(*words):
-        return json.loads(kc(*words, "-o", "json"))
+        return strict_json_loads(kc(*words, "-o", "json"))
 
     ns = get("get", "ns", "kube-system")
     require(

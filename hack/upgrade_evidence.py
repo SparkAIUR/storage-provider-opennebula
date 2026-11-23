@@ -5,15 +5,18 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import subprocess
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
+from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 SHA = re.compile(r"[0-9a-f]{40}")
-DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # CRI imageID forms that name a registry manifest: containerd/CRI-O report
 # `repo@sha256:...`, dockershim reports `docker-pullable://repo@sha256:...`.
@@ -21,18 +24,13 @@ OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # not a registry manifest digest, so it is treated as unknown.
 # Repository names follow the distribution reference grammar.
 _PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
-_DOMAIN = r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?"
-IMAGE_REFERENCE = re.compile(
-    rf"(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*@sha256:[0-9a-f]{{64}}"
-)
+_DOMAIN_COMPONENT = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+_DOMAIN = rf"(?:{_DOMAIN_COMPONENT}(?:\.{_DOMAIN_COMPONENT})*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?"
+_REPOSITORY = rf"(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*"
+IMAGE_REFERENCE = re.compile(rf"{_REPOSITORY}@{OCI_DIGEST.pattern}")
 RUNTIME_IMAGE_ID = re.compile(
-    rf"(?:docker-pullable://)?(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*@(sha256:[0-9a-f]{{64}})"
+    rf"(?:docker-pullable://)?{_REPOSITORY}@({OCI_DIGEST.pattern})"
 )
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
 
 
 def ready(obj):
@@ -76,10 +74,6 @@ def evaluate(bundle, candidate, max_age=300):
         SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit"
     )
     images = candidate["images"]
-    require(
-        images and all(DIGEST.fullmatch(v) for v in images.values()),
-        "all candidate containers require immutable digests",
-    )
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
@@ -120,8 +114,7 @@ def evaluate(bundle, candidate, max_age=300):
     )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
-        if pod["metadata"].get("deletionTimestamp"):
-            raise ValueError("node pod terminating")
+        require(not pod["metadata"].get("deletionTimestamp"), "node pod terminating")
         require(
             any(
                 o.get("uid") == ds["metadata"]["uid"] and o.get("controller") is True
@@ -224,7 +217,7 @@ def evaluate(bundle, candidate, max_age=300):
 def pinned_digest(reference):
     """The complete terminal OCI digest of a candidate `repo@sha256:...` reference."""
     require(
-        isinstance(reference, str) and DIGEST.fullmatch(reference) is not None,
+        isinstance(reference, str) and IMAGE_REFERENCE.fullmatch(reference) is not None,
         "candidate image is not pinned to a complete digest",
     )
     return reference.rsplit("@", 1)[1]
@@ -247,7 +240,10 @@ def resolved_aliases(images, resolved):
     partial, duplicate, foreign or cross-image aliases are rejected.
     """
     require(isinstance(images, dict) and images, "candidate images missing")
-    pinned = {ref: pinned_digest(ref) for ref in images.values()}
+    pinned = {}
+    for reference in images.values():
+        digest = pinned_digest(reference)
+        pinned[reference] = digest
     require(isinstance(resolved, dict), "resolvedImageDigests must map images to digests")
     owner = {}
     for reference, aliases in resolved.items():
@@ -256,21 +252,24 @@ def resolved_aliases(images, resolved):
             isinstance(aliases, list) and aliases,
             "resolvedImageDigests entries must be non-empty digest lists",
         )
-        require(len(set(map(str, aliases))) == len(aliases), "duplicate resolved digest")
+        require(
+            all(
+                isinstance(alias, str) and OCI_DIGEST.fullmatch(alias)
+                for alias in aliases
+            ),
+            "resolved digest is not a complete sha256 digest",
+        )
+        require(len(set(aliases)) == len(aliases), "duplicate resolved digest")
         for alias in aliases:
             require(
-                isinstance(alias, str) and OCI_DIGEST.fullmatch(alias) is not None,
-                "resolved digest is not a complete sha256 digest",
-            )
-            require(
                 all(
-                    digest != alias or pinned[reference] == alias
-                    for digest in pinned.values()
+                    digest != alias or other == reference
+                    for other, digest in pinned.items()
                 ),
                 "resolved digest is another candidate image's digest",
             )
             require(
-                owner.setdefault(alias, pinned[reference]) == pinned[reference],
+                owner.setdefault(alias, reference) == reference,
                 "resolved digest is claimed by more than one candidate image",
             )
     return {ref: {digest, *resolved.get(ref, [])} for ref, digest in pinned.items()}
@@ -284,17 +283,14 @@ def check_pod(pod, images, resolved):
         name = container["name"]
         require(
             name in images and container["image"] == images[name],
-            "pod image reference differs: " + name,
+            "pod image reference differs",
         )
         actual = statuses.get(name, {})
-        require(actual.get("ready") is True, "container not ready: " + name)
-        try:
-            digest = runtime_digest(actual.get("imageID"))
-        except ValueError:
-            raise ValueError("unknown or ambiguous runtime image ID: " + name) from None
+        require(actual.get("ready") is True, "container not ready")
+        digest = runtime_digest(actual.get("imageID"))
         require(
             digest in accepted[images[name]],
-            "container not ready at candidate digest: " + name,
+            "container not ready at candidate digest",
         )
 
 
@@ -303,7 +299,7 @@ def require_candidate_target(candidate, provider):
     try:
         target = parse_release_tag("v" + candidate["chartVersion"]).target
     except (TypeError, ValueError):
-        raise ValueError("candidate chart version is not a release version") from None
+        raise EvidenceError("candidate chart version is not a release version") from None
     # Legacy -rc.N candidates name no target and keep the 7.4.x rule alone.
     require(
         target in (None, provider),
@@ -359,7 +355,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     )
     require(receipt["providerVersion"].startswith("7.4."), "unsupported provider")
     require_candidate_target(candidate, receipt["providerVersion"])
-    clusters = ["hpldb", "hplsvc", "bravo"] if stable else ["hpldb"]
+    clusters = TARGETS if stable or public else ("hpldb",)
     previous_end = None
     for cluster in clusters:
         result = receipt["clusters"][cluster]
@@ -427,7 +423,7 @@ def collect(context, candidate=None):
             text=True,
             timeout=20,
         )
-        return json.loads(output)
+        return strict_json_loads(output)
 
     ns = get("get", "namespace", "kube-system")
     return {
@@ -439,7 +435,7 @@ def collect(context, candidate=None):
         else None,
         "cluster": context,
         "clusterUID": ns["metadata"]["uid"],
-        "kubernetesVersion": json.loads(
+        "kubernetesVersion": strict_json_loads(
             subprocess.check_output(
                 [
                     "rtk",
@@ -499,10 +495,30 @@ def collect(context, candidate=None):
     }
 
 
-def write_new(path, data):
-    """Create-only write, so a projection never replaces existing evidence."""
-    with open(path, "xb") as out:
-        out.write(data)
+def write_projection_pair(outputs):
+    with ExitStack() as stack:
+        staged = []
+        for destination, value in outputs:
+            directory = stack.enter_context(
+                tempfile.TemporaryDirectory(dir=destination.parent)
+            )
+            temporary = Path(directory) / "projection.json"
+            temporary.write_text(
+                json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            staged.append((temporary, destination))
+        if any(os.path.lexists(destination) for _, destination in staged):
+            raise FileExistsError
+        created = []
+        try:
+            for temporary, destination in staged:
+                os.link(temporary, destination)
+                created.append(destination)
+        except BaseException:
+            for destination in reversed(created):
+                destination.unlink()
+            raise
 
 
 def main():
@@ -522,7 +538,9 @@ def main():
                 action="store_true",
                 help="require an allowlisted projection (the only publishable form)",
             )
-            c.add_argument("--restricted-evidence-sha256")
+            binding = c.add_mutually_exclusive_group()
+            binding.add_argument("--restricted-evidence-sha256")
+            binding.add_argument("--restricted-evidence-sha256-file", type=Path)
         if command == "project":
             c.add_argument("--candidate-output", type=Path, required=True)
             c.add_argument("--evidence-output", type=Path, required=True)
@@ -532,18 +550,19 @@ def main():
     if args.command == "collect":
         print(
             json.dumps(
-                collect(args.context, json.loads(args.candidate.read_text())), indent=2
+                collect(args.context, strict_json_loads(args.candidate.read_bytes())), indent=2
             )
         )
         return
     public = args.command in ("project", "summary") or getattr(args, "public", False)
     if not public:
         require(
-            getattr(args, "restricted_evidence_sha256", None) is None,
-            "--restricted-evidence-sha256 applies to --public projections",
+            getattr(args, "restricted_evidence_sha256", None) is None
+            and getattr(args, "restricted_evidence_sha256_file", None) is None,
+            "restricted evidence SHA-256 applies to --public projections",
         )
-        candidate = json.loads(args.candidate.read_text())
-        evidence = json.loads(args.evidence.read_text())
+        candidate = strict_json_loads(args.candidate.read_bytes())
+        evidence = strict_json_loads(args.evidence.read_bytes())
         result = (
             evaluate(evidence, candidate)
             if args.command == "check"
@@ -557,13 +576,14 @@ def main():
     try:
         if args.command == "project":
             projected_candidate, projected = qp.project(
-                args.evidence.read_bytes(), json.loads(args.candidate.read_text())
+                args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes())
             )
-            for path, value in (
-                (args.candidate_output, projected_candidate),
-                (args.evidence_output, projected),
-            ):
-                write_new(path, (json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
+            write_projection_pair(
+                (
+                    (args.candidate_output, projected_candidate),
+                    (args.evidence_output, projected),
+                )
+            )
             print(projected["restrictedEvidenceSHA256"])
         elif args.command == "summary":
             print(
@@ -579,23 +599,27 @@ def main():
             )
         else:
             restricted = args.restricted_evidence_sha256
+            if args.restricted_evidence_sha256_file is not None:
+                restricted = args.restricted_evidence_sha256_file.read_text(encoding="utf-8")
             require(
                 restricted is None or re.fullmatch(r"[0-9a-f]{64}", restricted),
                 "restricted evidence SHA-256 must be 64 lowercase hex digits",
             )
             result = qp.validate_public(
-                json.loads(args.evidence.read_text()),
-                json.loads(args.candidate.read_text()),
-                args.stable,
-                restricted,
+                strict_json_loads(args.evidence.read_bytes()),
+                strict_json_loads(args.candidate.read_bytes()),
+                restricted_sha256=restricted,
             )
             print(json.dumps(result))
-    except ValueError as exc:
-        parser.exit(1, f"{exc}\n" if type(exc) is ValueError else "malformed JSON input\n")
-    except (KeyError, TypeError, AttributeError, IndexError):
-        parser.exit(1, "missing or malformed qualification evidence\n")
+    except EvidenceError as exc:
+        parser.exit(1, f"{exc}\n")
     except FileExistsError:
         parser.exit(1, "refusing to replace existing projection output\n")
+    except (
+        ValueError, KeyError, TypeError, AttributeError, IndexError,
+        OSError, RecursionError, OverflowError,
+    ):
+        parser.exit(1, "malformed qualification evidence\n")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,6 @@ from pathlib import Path
 
 import yaml
 
-import qualification_projection as qp
 import test_release_compatibility as compat
 
 HACK = Path(__file__).resolve().parent
@@ -37,6 +36,25 @@ def canonical_sha256(value):
 
 def leaks(data):
     return MARKER in (data if isinstance(data, str) else data.decode()).lower()
+
+
+def ambiguous_inputs(candidate, receipt):
+    yield (
+        '{"sourceCommit":"DUMMY-SECRET-shadowed",' + candidate.lstrip()[1:],
+        receipt,
+        "duplicate JSON member",
+    )
+    yield (
+        candidate,
+        receipt.replace('"capturedAt":', '"capturedAt":"DUMMY-SECRET-shadowed","capturedAt":', 1),
+        "duplicate JSON member",
+    )
+    for invalid in ("NaN", "Infinity", "-Infinity", "1e999"):
+        yield (
+            candidate,
+            receipt.replace('"disposableVolumesOnly":true', '"disposableVolumesOnly":' + invalid, 1),
+            "non-finite JSON number",
+        )
 
 
 class RestrictedFixture:
@@ -111,6 +129,10 @@ class RestrictedFixture:
         for cluster in candidate["nodeRevisions"]:
             candidate["nodeRevisions"][cluster] = "dummy-secret-rev"
         candidate["operatorNotes"] = "DUMMY-SECRET-candidate-notes"
+        self.write_restricted(candidate, receipt)
+        return candidate, receipt
+
+    def write_restricted(self, candidate, receipt):
         binding = canonical_sha256(candidate)
         receipt["candidateSHA256"] = binding
         for result in receipt["clusters"].values():
@@ -118,7 +140,6 @@ class RestrictedFixture:
         self.receipt_bytes = (json.dumps(receipt, indent=1) + "\n").encode()
         (self.restricted / "native.json").write_bytes(self.receipt_bytes)
         (self.restricted / "candidate.json").write_text(json.dumps(candidate))
-        return candidate, receipt
 
     def cli(self, *arguments):
         return subprocess.run(
@@ -129,15 +150,18 @@ class RestrictedFixture:
 
     def project_files(self, out):
         out.mkdir(exist_ok=True)
-        result = self.cli(
+        result = self.project_command(out / "candidate.json", out / "native-projection.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def project_command(self, candidate_output, evidence_output):
+        return self.cli(
             "project",
             "--candidate", str(self.restricted / "candidate.json"),
             "--evidence", str(self.restricted / "native.json"),
-            "--candidate-output", str(out / "candidate.json"),
-            "--evidence-output", str(out / "native-projection.json"),
+            "--candidate-output", str(candidate_output),
+            "--evidence-output", str(evidence_output),
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.strip()
 
 
 class ProjectionTest(RestrictedFixture, unittest.TestCase):
@@ -185,15 +209,136 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertNotIn("spec", hpldb["helmRelease"])
 
     def test_projection_output_is_create_only(self):
-        result = self.cli(
-            "project",
-            "--candidate", str(self.restricted / "candidate.json"),
-            "--evidence", str(self.restricted / "native.json"),
-            "--candidate-output", str(self.public / "candidate.json"),
-            "--evidence-output", str(self.root / "unused.json"),
-        )
+        existing = self.root / "existing.json"
+        existing.write_bytes(b"original evidence bytes")
+        unused = self.root / "unused.json"
+        for outputs in ((existing, unused), (unused, existing), (unused, unused)):
+            with self.subTest(outputs=outputs):
+                result = self.project_command(*outputs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refusing to replace", result.stderr)
+                self.assertEqual(existing.read_bytes(), b"original evidence bytes")
+                self.assertFalse(unused.exists())
+
+    def test_public_qualification_requires_stable_scope_without_stable_flag(self):
+        candidate, receipt = self.public / "candidate.json", self.root / "receipt.json"
+        flags = ("--candidate", str(candidate), "--evidence", str(receipt))
+        receipt.write_text(json.dumps(self.receipt_p))
+        result = self.cli("qualify", "--public", *flags)
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        partial = dict(self.receipt_p, clusters={"hpldb": self.receipt_p["clusters"]["hpldb"]})
+        receipt.write_text(json.dumps(partial))
+        result = self.cli("qualify", "--public", *flags)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("refusing to replace", result.stderr)
+        self.assertIn("requires all target clusters", result.stderr)
+
+    def test_public_cli_rejects_ambiguous_json(self):
+        candidate, receipt = self.root / "candidate.json", self.root / "receipt.json"
+        for c, r, message in ambiguous_inputs(
+            (self.public / "candidate.json").read_text(),
+            (self.public / "native-projection.json").read_text(),
+        ):
+            with self.subTest(message=message):
+                candidate.write_text(c)
+                receipt.write_text(r)
+                result = self.cli(
+                    "qualify", "--public", "--candidate", str(candidate), "--evidence", str(receipt),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(leaks(result.stdout + result.stderr))
+
+    def test_projection_rejects_duplicate_restricted_members_and_hides_bad_timestamps(self):
+        candidate, receipt = self.root / "candidate.json", self.root / "receipt.json"
+        restricted = self.restricted / "native.json"
+        duplicate = self.receipt_bytes.decode().replace(
+            '"capturedAt":', '"capturedAt":"DUMMY-SECRET-shadowed","capturedAt":', 1,
+        )
+        restricted.write_text(duplicate)
+        result = self.project_command(candidate, receipt)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate JSON member", result.stderr)
+        self.assertFalse(leaks(result.stdout + result.stderr))
+        for field in ("observationStartedAt", "observationEndedAt", "capturedAt"):
+            with self.subTest(field=field):
+                document = copy.deepcopy(self.restricted_receipt)
+                cluster = document["clusters"]["hpldb"]
+                target = cluster["readback"] if field == "capturedAt" else cluster
+                target[field] = "DUMMY-SECRET-timestamp"
+                restricted.write_text(json.dumps(document))
+                result = self.project_command(candidate, receipt)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, "malformed qualification evidence\n")
+                self.assertFalse(leaks(result.stdout))
+                self.assertFalse(candidate.exists())
+                self.assertFalse(receipt.exists())
+
+    def test_projection_preserves_supported_native_version_and_empty_alias_map(self):
+        candidate, receipt = self.restricted_candidate, self.restricted_receipt
+        candidate["resolvedImageDigests"] = {}
+        receipt["clusters"]["hplsvc"]["readback"]["kubernetesVersion"] = "v1.35.0+k3s1"
+        receipt["clusters"]["bravo"]["readback"]["kubernetesVersion"] = "v1.35.0-rc.1+build.2"
+        self.write_restricted(candidate, receipt)
+        out = self.root / "supported"
+        self.project_files(out)
+        projected = json.loads((out / "native-projection.json").read_text())
+        versions = [projected["clusters"][c]["readback"]["kubernetesVersion"] for c in ("hplsvc", "bravo")]
+        self.assertEqual(versions, ["v1.35.0+k3s1", "v1.35.0-rc.1+build.2"])
+        self.assertEqual(json.loads((out / "candidate.json").read_text())["resolvedImageDigests"], {})
+        result = self.cli(
+            "qualify", "--public", "--candidate", str(out / "candidate.json"),
+            "--evidence", str(out / "native-projection.json"),
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+    def test_realistic_stable_projection_fits_workflow_dispatch(self):
+        candidate, receipt = self.restricted_candidate, self.restricted_receipt
+        images = candidate["images"]
+        driver = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "7" * 64
+        images.update({"opennebula-csi": driver, "inventory-controller": driver})
+        candidate["resolvedImageDigests"] = {driver: ["sha256:" + "e" * 64]}
+        node_names = ("opennebula-csi", "csi-node-driver-registrar", "liveness-probe")
+        controller_names = (
+            "opennebula-csi", "csi-provisioner", "csi-attacher", "csi-resizer",
+            "csi-snapshotter", "liveness-probe",
+        )
+        for result in receipt["clusters"].values():
+            bundle = result["readback"]
+            for pod in bundle["nodePods"]["items"]:
+                compat.set_pod_images(pod, images, node_names)
+            for pod, workload, names in zip(
+                bundle["controlPods"]["items"], ("controller", "inventory"),
+                (controller_names, ("inventory-controller",)),
+            ):
+                compat.set_pod_images(pod, images, names)
+                bundle[workload]["spec"]["template"]["spec"]["containers"] = copy.deepcopy(pod["spec"]["containers"])
+            for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
+                for status in pod["status"]["containerStatuses"]:
+                    if images[status["name"]] == driver:
+                        status["imageID"] = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "e" * 64
+        self.write_restricted(candidate, receipt)
+        out = self.root / "dispatch"
+        restricted_hash = self.project_files(out)
+        payload = {
+            "ref": "v0.6.0-rc.1.one.7.4.2",
+            "inputs": {
+                "candidate_json": (out / "candidate.json").read_text(),
+                "qualification_json": (out / "native-projection.json").read_text(),
+                "restricted_evidence_sha256": restricted_hash,
+            },
+        }
+        clusters = json.loads(payload["inputs"]["qualification_json"])["clusters"]
+        for cluster, count in (("hpldb", 3), ("hplsvc", 10), ("bravo", 13)):
+            result = clusters[cluster]
+            self.assertEqual(len(result["tests"]), 10)
+            nodes = result["readback"]["nodePods"]["items"]
+            self.assertEqual(len(nodes), count)
+            for pod in nodes:
+                self.assertEqual(tuple(c["name"] for c in pod["spec"]["containers"]), node_names)
+            controller, inventory = result["readback"]["controlPods"]["items"]
+            self.assertEqual(tuple(c["name"] for c in controller["spec"]["containers"]), controller_names)
+            self.assertEqual(tuple(c["name"] for c in inventory["spec"]["containers"]), ("inventory-controller",))
+        self.assertLessEqual(len(json.dumps(payload)), 65535, "release-workflow blocker: dispatch payload exceeds 65535")
 
     def test_public_qualify_accepts_projection_and_binds_restricted_hash(self):
         result = self.qualify_public(None, None, "--restricted-evidence-sha256", self.restricted_hash)
@@ -260,6 +405,14 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(leaks(result.stderr + result.stdout))
 
+    def test_invalid_map_value_does_not_echo_submitted_key(self):
+        candidate = copy.deepcopy(self.candidate_p)
+        candidate["resolvedImageDigests"]["dummy-secret-registry.internal/driver@sha256:" + "9" * 64] = ["invalid"]
+        result = self.qualify_public(candidate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected sha256 digest", result.stderr)
+        self.assertFalse(leaks(result.stderr + result.stdout))
+
     def test_aliases_keep_every_relationship_check(self):
         def tampered(mutate, rebind_candidate=False):
             candidate, receipt = copy.deepcopy(self.candidate_p), copy.deepcopy(self.receipt_p)
@@ -287,6 +440,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             "native provider patch differs": lambda c, r: r.update(providerVersion="7.4.0"),
             "different restricted candidate": lambda c, r: r.update(restrictedCandidateSHA256="0" * 64),
             "node rollout incomplete": lambda c, r: hpldb(r)["daemonset"]["status"].update(numberReady=2),
+            "node pod terminating": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"].update(deletionTimestamp="2026-01-02T00:00:00Z"),
         }
         for message, mutate in cases.items():
             with self.subTest(message=message):
@@ -306,7 +460,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertEqual(summary["kind"], qp.SUMMARY_KIND)
+        self.assertEqual(summary["kind"], "OpenNebulaNativeQualificationSummary/v1")
         self.assertEqual(summary["provenance"]["restrictedEvidenceSHA256"], self.restricted_hash)
         self.assertEqual(
             summary["provenance"]["projectedEvidenceSHA256"],
@@ -363,17 +517,15 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             {k: v["required"] for k, v in inputs.items()},
             {"candidate_json": True, "qualification_json": True, "restricted_evidence_sha256": True},
         )
-        env_map = {"CANDIDATE": candidate, "RECEIPT": receipt, "RESTRICTED": restricted}
-        self.assertEqual(
-            step["env"],
-            {
-                "CANDIDATE": "${{ inputs.candidate_json }}",
-                "RECEIPT": "${{ inputs.qualification_json }}",
-                "RESTRICTED": "${{ inputs.restricted_evidence_sha256 }}",
-            },
-        )
+        self.assertEqual(step.get("env", {}), {})
+        event = self.root / "workflow-event.json"
+        event.write_text(json.dumps({"inputs": {
+            "candidate_json": candidate,
+            "qualification_json": receipt,
+            "restricted_evidence_sha256": restricted,
+        }}))
         shutil.rmtree(self.checkout / "qualification", ignore_errors=True)
-        return self.run_step(step["run"], env_map)
+        return self.run_step("set -x\n" + step["run"], {"GITHUB_EVENT_PATH": str(event)})
 
     def uploaded(self):
         data, _ = workflow_step("native-qualification.yaml", "record", "Validate reviewed public projection")
@@ -395,13 +547,16 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             ("raw receipt", candidate, (self.restricted / "native.json").read_text(), self.restricted_hash),
             ("unbound restricted hash", candidate, receipt, "0" * 64),
             ("blank restricted hash", candidate, receipt, ""),
+            ("private text in restricted hash", candidate, receipt, "DUMMY-SECRET-hash"),
             ("extra field", candidate, json.dumps(dict(json.loads(receipt), notes="DUMMY-SECRET-x")), self.restricted_hash),
+            *((message, c, r, self.restricted_hash) for c, r, message in ambiguous_inputs(candidate, receipt)),
         ]
         for label, c, r, h in cases:
             with self.subTest(case=label):
                 result = self.qualification_step(c, r, h)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(leaks(result.stdout + result.stderr))
+                self.assertFalse((self.checkout / "qualification").exists())
 
     def promotion_download(self, files):
         _, step = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
@@ -449,15 +604,13 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         self.assertEqual(json.loads(summary)["provenance"]["restrictedEvidenceSHA256"], self.restricted_hash)
 
         # The release step attaches the summary and the stable chart, never qualification JSON.
-        _, publish = workflow_step("promote-csi.yaml", "promote", "Verify exact source and promote image without rebuilding")
         from test_review_promotion import run_promote_step, released
 
         outcome, commands, _ = run_promote_step(summary=summary)
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         (release,) = released(commands)
         notes = release.index("--notes") + 1
-        self.assertEqual(release[notes + 1:], ["qualification-summary.json", "_stable/*.tgz"])
-        self.assertIn("promote_chart.py", publish["run"])
+        self.assertEqual(release[notes + 1:], ["qualification-summary.json", "_stable/opennebula-csi-0.6.0.tgz"])
 
         bad = {
             "raw receipt added": dict(good, **{"native.json": (self.restricted / "native.json").read_bytes()}),

@@ -7,6 +7,8 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Read back promoted stable image tags through the structured Buildx manifest descriptor (`{{json .Manifest}}`) and compare its exact digest for both registries. `{{.Manifest.Digest}}` prints a multi-line text block, so the previous check could never pass after the tags were created. The no-overwrite guard is unchanged.
 - Compare complete runtime image digests in native qualification and rollout supervision. Unknown runtime ID forms, substring matches, and blank, partial or cross-image `resolvedImageDigests` are refused.
 - Keep detailed native receipts in restricted operator custody. Native qualification accepts only an allowlisted, hash-bound [projection](docs/release-compatibility.md#native-qualification-evidence-custody), and its new required input `restricted_evidence_sha256` binds it to the restricted receipt. The stable release attaches only a public summary and the chart. Stable promotion remains on hold until operators adopt the custody step.
+- Keep dispatch inputs out of step logs and process arguments, reject ambiguous JSON, and require all three cluster observations for public qualification. Write the compact projection as a create-only pair.
+- Check digest aliases against each exact candidate reference before rollout supervision starts. Build the stable chart from the verified Git tree after checking the committed candidate version and appVersion.
 
 ## Unreleased release compatibility records
 

@@ -31,7 +31,7 @@ from release_version import parse_release_tag
 PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
 RESTRICTED_KIND = "OpenNebulaNativeQualification/v1"
-CLUSTER_ORDER = ("hpldb", "hplsvc", "bravo")
+CLUSTER_ORDER = tuple(ue.TARGETS)
 GATES = (
     "createDelete",
     "attachDetach",
@@ -46,7 +46,9 @@ GATES = (
 )
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
-KUBE_VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+KUBE_VERSION = re.compile(
+    r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+)
 PROVIDER = re.compile(r"7\.4\.(?:0|[1-9][0-9]*)")
 SEMVER = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
 
@@ -96,6 +98,8 @@ def _containers(containers):
 def _pod(alias, pod, images):
     meta = pod["metadata"]
     out_meta = {}
+    if meta.get("deletionTimestamp") is not None:
+        out_meta["deletionTimestamp"] = meta["deletionTimestamp"]
     revision = meta.get("labels", {}).get("controller-revision-hash")
     if revision is not None:
         out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
@@ -220,33 +224,30 @@ def _readback(alias, bundle, images, binding):
     }
 
 
-def project(receipt_bytes, candidate, stable=True):
+def project(receipt_bytes, candidate):
     """Validate the restricted originals in full, then return (candidate, receipt) projections."""
-    receipt = json.loads(receipt_bytes)
+    receipt = ue.strict_json_loads(receipt_bytes)
     ue.require(receipt.get("kind") == RESTRICTED_KIND, "restricted native receipt required")
-    ue.validate_receipt(receipt, candidate, stable)
-    projected_candidate, projected = project_unchecked(receipt_bytes, candidate, stable)
-    validate_public(projected, projected_candidate, stable)
+    ue.validate_receipt(receipt, candidate, stable=True)
+    projected_candidate, projected = project_unchecked(receipt_bytes, receipt, candidate)
+    validate_public(projected, projected_candidate)
     return projected_candidate, projected
 
 
-def project_unchecked(receipt_bytes, candidate, stable=True):
+def project_unchecked(receipt_bytes, receipt, candidate):
     """Projection mechanics only. Never publish its output without validate_public."""
-    receipt = json.loads(receipt_bytes)
     alias = Aliases()
-    clusters = list(CLUSTER_ORDER) if stable else ["hpldb"]
-    targets = [c for c in CLUSTER_ORDER if c in candidate["clusterUIDs"]]
     restricted_candidate = canonical_sha256(candidate)
     projected_candidate = {
         "sourceCommit": candidate["sourceCommit"],
         "sourceTree": candidate["sourceTree"],
         "images": dict(candidate["images"]),
         "chartVersion": candidate["chartVersion"],
-        "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in targets},
-        "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in targets},
+        "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in CLUSTER_ORDER},
+        "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in CLUSTER_ORDER},
         "quarantineExceptions": {
             c: alias("quarantine", json.dumps(candidate["quarantineExceptions"][c], sort_keys=True))
-            for c in targets
+            for c in CLUSTER_ORDER
         },
         "restrictedCandidateSHA256": restricted_candidate,
     }
@@ -266,7 +267,7 @@ def project_unchecked(receipt_bytes, candidate, stable=True):
         "restrictedCandidateSHA256": restricted_candidate,
         "clusters": {},
     }
-    for cluster in clusters:
+    for cluster in CLUSTER_ORDER:
         result = receipt["clusters"][cluster]
         projected["clusters"][cluster] = {
             "result": result["result"],
@@ -364,7 +365,7 @@ def check(value, spec, path="$"):
         ue.require(value or not spec.nonempty, f"{path}: expected entries")
         for key, item in value.items():
             ue.require(spec.key.check(key), f"{path}: unapproved key")
-            check(item, spec.value, f"{path}.{key}")
+            check(item, spec.value, f"{path}[]")
     elif isinstance(spec, list):
         ue.require(isinstance(value, list), f"{path}: expected list")
         for index, item in enumerate(value):
@@ -389,6 +390,7 @@ OWNER = {"uid": _alias("uid"), "controller": Optional(BOOL)}
 CONTAINERS = [{"name": NAME, "image": PIN}]
 POD = {
     "metadata": {
+        "deletionTimestamp": Optional(TIME),
         "labels": Optional({"controller-revision-hash": Optional(_alias("revision"))}),
         "ownerReferences": Optional([OWNER]),
     },
@@ -453,7 +455,7 @@ CANDIDATE = {
     "clusterUIDs": Map(CLUSTER, _alias("uid")),
     "nodeRevisions": Map(CLUSTER, _alias("revision")),
     "quarantineExceptions": Map(CLUSTER, _alias("quarantine")),
-    "resolvedImageDigests": Optional(Map(PIN, [OCI])),
+    "resolvedImageDigests": Optional(Map(PIN, [OCI], nonempty=False)),
     "restrictedCandidateSHA256": HASH,
 }
 RECEIPT = {
@@ -487,13 +489,17 @@ RECEIPT = {
 }
 
 
-def validate_public(receipt, candidate, stable=True, restricted_sha256=None):
+def validate_public(receipt, candidate, *, restricted_sha256=None):
     """Exact-key projection check, restricted bindings, then the full stable contract."""
     check(candidate, CANDIDATE, "candidate")
     check(receipt, RECEIPT, "evidence")
     ue.require(
         receipt["restrictedCandidateSHA256"] == candidate["restrictedCandidateSHA256"],
         "projected candidate is bound to a different restricted candidate",
+    )
+    ue.require(
+        set(receipt["clusters"]) == set(CLUSTER_ORDER),
+        "stable qualification requires all target clusters",
     )
     for result in receipt["clusters"].values():
         bundle = result["readback"]
@@ -512,14 +518,14 @@ def validate_public(receipt, candidate, stable=True, restricted_sha256=None):
             receipt["restrictedEvidenceSHA256"] == restricted_sha256,
             "projection is bound to different restricted evidence",
         )
-    return ue.validate_receipt(receipt, candidate, stable, public=True)
+    return ue.validate_receipt(receipt, candidate, public=True)
 
 
 def summary(receipt_bytes, candidate_bytes, qualification_run):
     """Release asset: identity, outcomes and provenance hashes; no readback."""
-    receipt = json.loads(receipt_bytes)
-    candidate = json.loads(candidate_bytes)
-    validate_public(receipt, candidate, True)
+    receipt = ue.strict_json_loads(receipt_bytes)
+    candidate = ue.strict_json_loads(candidate_bytes)
+    validate_public(receipt, candidate)
     ue.require(
         isinstance(qualification_run, str) and re.fullmatch(r"[1-9][0-9]*", qualification_run),
         "qualification run ID required",

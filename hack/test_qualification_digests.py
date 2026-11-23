@@ -9,13 +9,15 @@ a partial or blank alias, or a digest belonging to another image is wrong.
 import copy
 import hashlib
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import test_release_compatibility as compat
 import test_upgrade_evidence as fixtures
-from supervise_rollout import replacement_ready
+from supervise_rollout import main as supervise, replacement_ready
 
 H = "sha256:"
 
@@ -66,6 +68,22 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
                     status["imageID"] = image_id
         self.write_receipt()
 
+    def set_image_reference(self, name, reference):
+        self.candidate["images"][name] = reference
+        self.receipt["images"][name] = reference
+        for result in self.receipt["clusters"].values():
+            bundle = result["readback"]
+            pods = bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
+            for pod in pods:
+                names = [container["name"] for container in pod["spec"]["containers"]]
+                if name in names:
+                    compat.set_pod_images(pod, self.candidate["images"], names)
+            for workload in ("controller", "inventory"):
+                for container in bundle[workload]["spec"]["template"]["spec"]["containers"]:
+                    if container["name"] == name:
+                        container["image"] = reference
+        self.rebind()
+
     def assert_qualifies(self):
         result = self.qualify("--stable")
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
@@ -84,6 +102,8 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
             "docker-pullable://" + self.driver,
             "docker-pullable://docker.io/" + self.driver,
             "mirror.example:5000/" + repository + "@" + self.digest,
+            "[fd00::1]/" + repository + "@" + self.digest,
+            "docker-pullable://[fd00::1]:5000/" + repository + "@" + self.digest,
         ):
             with self.subTest(image_id=image_id):
                 self.set_driver_image_id(image_id)
@@ -92,11 +112,53 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
     def test_architecture_resolution_needs_a_validated_alias(self):
         self.prepare()
         self.set_driver_image_id("docker.io/nudevco/opennebula-csi@" + self.platform)
-        self.assert_refused("container not ready at candidate digest: opennebula-csi")
+        self.assert_refused("container not ready at candidate digest")
         self.candidate["resolvedImageDigests"] = {self.driver: [self.platform]}
         self.rebind()
         self.set_driver_image_id("docker.io/nudevco/opennebula-csi@" + self.platform)
         self.assert_qualifies()
+
+    def test_ipv6_candidate_pin_qualifies(self):
+        self.prepare()
+        candidate_pin = "[fd00::1]:5000/csi/driver@" + self.digest
+        self.set_image_reference("opennebula-csi", candidate_pin)
+        self.assert_qualifies()
+        projected_candidate = self.root / "projected-candidate.json"
+        projection = self.root / "projection.json"
+        result = self.run_tool(
+            "upgrade_evidence.py", "project",
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
+            "--candidate-output", str(projected_candidate),
+            "--evidence-output", str(projection),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(projected_candidate.read_text())["images"]["opennebula-csi"], candidate_pin)
+        result = self.run_tool(
+            "upgrade_evidence.py", "qualify", "--public",
+            "--candidate", str(projected_candidate), "--evidence", str(projection),
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+    def test_mirror_pins_with_same_digest_cannot_share_an_alias(self):
+        self.prepare()
+        mirror = "mirror.example/opennebula-csi@" + self.digest
+        self.set_image_reference("inventory-controller", mirror)
+        self.assert_qualifies()
+        self.candidate["resolvedImageDigests"] = {self.driver: [self.platform]}
+        self.rebind()
+        self.set_driver_image_id("mirror.example/opennebula-csi@" + self.platform)
+        self.assert_qualifies()
+        cases = (
+            ({self.driver: [self.platform], mirror: [self.platform]}, "claimed by more than one candidate image"),
+            ({self.driver: [self.digest]}, "another candidate image's digest"),
+            ({mirror: [self.digest]}, "another candidate image's digest"),
+        )
+        for aliases, message in cases:
+            with self.subTest(aliases=aliases):
+                self.candidate["resolvedImageDigests"] = aliases
+                self.rebind()
+                self.assert_refused(message)
 
     def test_digest_embedded_in_a_longer_runtime_id_is_refused(self):
         self.prepare()
@@ -112,7 +174,7 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         ):
             with self.subTest(image_id=image_id):
                 self.set_driver_image_id(image_id)
-                self.assert_refused("runtime image ID: opennebula-csi")
+                self.assert_refused("unknown or ambiguous runtime image ID")
 
     def test_blank_or_partial_aliases_are_refused(self):
         wrong = "nudevco/opennebula-csi@" + H + "b" * 64
@@ -176,6 +238,34 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
         self.assertEqual(self.ready("docker-pullable://" + driver), "new-0")
         candidate = dict(self.candidate, resolvedImageDigests={driver: [H + "d" * 64]})
         self.assertEqual(self.ready("registry/driver@" + H + "d" * 64, candidate), "new-0")
+
+    def test_bad_candidate_fails_before_any_live_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate_file, drain = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
+            drain.write_text("{}")
+            flags = (
+                "supervise_rollout.py", "--context", "hpldb", "--node", "0",
+                "--candidate", str(candidate_file), "--drain", str(drain),
+            )
+            invalid_candidates = (
+                (dict(self.candidate, resolvedImageDigests={
+                    self.candidate["images"]["driver"]: [H + "a" * 8],
+                }), "resolved digest is not a complete sha256 digest"),
+                (dict(self.candidate, images={"driver": "registry/driver:latest"}), "candidate image is not pinned"),
+            )
+            for candidate, message in invalid_candidates:
+                candidate_file.write_text(json.dumps(candidate))
+                for mode in ((), ("--execute",)):
+                    with (
+                        self.subTest(mode=mode, message=message),
+                        patch.object(sys, "argv", [*flags, *mode]),
+                        patch("supervise_rollout.subprocess.check_output") as read,
+                        patch("supervise_rollout.subprocess.run") as mutate,
+                    ):
+                        with self.assertRaisesRegex(ValueError, message):
+                            supervise()
+                        read.assert_not_called()
+                        mutate.assert_not_called()
 
     def test_substring_blank_and_unknown_runtime_ids_are_refused(self):
         driver = self.candidate["images"]["driver"]

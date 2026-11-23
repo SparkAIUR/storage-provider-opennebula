@@ -196,7 +196,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         data = (json.dumps(self.receipt) + "\n").encode()
         (self.restricted / "native.json").write_bytes(data)
         (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
-        candidate, projection = project_unchecked(data, self.candidate)
+        candidate, projection = project_unchecked(data, self.receipt, self.candidate)
         (self.qualification / "candidate.json").write_text(json.dumps(candidate))
         self.write_projection(projection)
 
@@ -324,7 +324,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["openNebulaVersion"] = "7.4.0"
         self.receipt["clusters"]["bravo"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         with self.assertRaisesRegex(ValueError, "native receipt hash differs"):
-            _, changed = project_unchecked(json.dumps(self.receipt).encode(), self.candidate)
+            _, changed = project_unchecked(json.dumps(self.receipt).encode(), self.receipt, self.candidate)
             (self.qualification / "native-projection.json").write_text(json.dumps(changed))
             self.record(self.qualification)
         self.write_receipt()

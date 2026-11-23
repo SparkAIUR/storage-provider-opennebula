@@ -1,3 +1,5 @@
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -45,7 +47,7 @@ def promote_script():
 # Fake docker: `imagetools inspect` answers with Buildx 0.31.1's recorded stdout for
 # the requested --format, so the step is exercised against the real formatter contract.
 # READBACK selects a per-registry descriptor override to model wrong or broken readbacks.
-FAKE = """import json, os, sys
+FAKE = """import io, json, os, sys, tarfile
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ["CALLS"], "a") as out:
@@ -59,6 +61,22 @@ if name == "docker" and sys.argv[1:4] == ["buildx", "imagetools", "inspect"]:
     else:
         formats = json.loads(Path(os.environ["BUILDX"]).read_text())["formats"]
         sys.stdout.write(formats[template].replace("{name}", ref).replace("{digest}", os.environ["DIGEST"]))
+elif name == "uv":
+    args = sys.argv[1:]
+    if "hack/promote_chart.py" not in args:
+        sys.exit(3)
+    version = args[args.index("--version") + 1]
+    output = Path(args[args.index("--output") + 1])
+    output.mkdir()
+    with tarfile.open(output / f"opennebula-csi-{version}.tgz", "w:gz") as archive:
+        data = f"name: opennebula-csi\\nversion: {version}\\n".encode()
+        member = tarfile.TarInfo("opennebula-csi/Chart.yaml")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+elif name == "gh" and sys.argv[1:3] == ["release", "create"]:
+    summary, chart = sys.argv[-2:]
+    if not Path(summary).is_file() or not Path(chart).is_file() or not tarfile.is_tarfile(chart):
+        sys.exit(4)
 """
 
 
@@ -200,12 +218,28 @@ class LoopbackBuildxReadbackTest(unittest.TestCase):
 
     def test_real_buildx_descriptor_is_accepted_and_text_block_is_not(self):
         ref = os.environ["CSI_LOOPBACK_REGISTRY"]
-        self.assertTrue(ref.startswith(("127.0.0.1:", "localhost:")))
+        host_port, _, image = ref.partition("/")
+        host, _, port = host_port.partition(":")
+        repo, _, tag = image.rpartition(":")
+        self.assertIn(host, ("127.0.0.1", "localhost"))
+        self.assertTrue(port.isdecimal() and repo and tag)
+        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", f"/v2/{repo}/manifests/{tag}", headers={
+            "Accept": ", ".join((
+                "application/vnd.oci.image.index.v1+json",
+                "application/vnd.oci.image.manifest.v1+json",
+                "application/vnd.docker.distribution.manifest.list.v2+json",
+                "application/vnd.docker.distribution.manifest.v2+json",
+            )),
+        })
+        manifest = connection.getresponse()
+        self.assertEqual(manifest.status, 200)
+        digest = "sha256:" + hashlib.sha256(manifest.read()).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
             descriptor = Path(tmp) / "descriptor.json"
             descriptor.write_bytes(subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{json .Manifest}}"]))
             text = subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}"], text=True)
-            digest = json.loads(descriptor.read_text())["digest"]
             self.assertIn("Digest:    " + digest, text)
             self.assertNotEqual(text.strip(), digest)
             command = [sys.executable, str(HACK / "verify_registry_digest.py"), "--expected"]

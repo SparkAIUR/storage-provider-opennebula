@@ -13,8 +13,9 @@ from pathlib import Path
 
 import yaml
 
+from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import NUMBER, parse_release_tag
-from upgrade_evidence import SHA, require
+from upgrade_evidence import SHA
 from qualification_projection import PROJECTION_KIND, validate_public
 
 
@@ -47,8 +48,11 @@ def chart_metadata(data):
 
 def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     require(sha256(readback_bytes) == readback_sha256, "approved readback hash differs")
-    readback = json.loads(readback_bytes)
-    release = parse_release_tag(readback["csiTag"])
+    readback = strict_json_loads(readback_bytes)
+    try:
+        release = parse_release_tag(readback["csiTag"])
+    except ValueError:
+        raise EvidenceError("expected a canonical CSI release tag") from None
     tag, stable = release.tag, release.stable
     version = tag[1:]
     provider = readback["openNebulaVersion"]
@@ -91,11 +95,11 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     evidence_url = run_url(evidence) if stable else publication_url
     if stable:
         require(qualification is not None, "stable requires protected native evidence")
-        candidate = json.loads((qualification / "candidate.json").read_bytes())
+        candidate = strict_json_loads((qualification / "candidate.json").read_bytes())
         # The protected qualification artifact holds only the allowlisted projection.
         evidence_bytes = (qualification / "native-projection.json").read_bytes()
         require(sha256(evidence_bytes) == evidence["sha256"], "native receipt hash differs")
-        receipt = json.loads(evidence_bytes)
+        receipt = strict_json_loads(evidence_bytes)
         require(receipt["providerVersion"] == provider, "native provider patch differs")
         require(
             candidate["sourceCommit"] == commit and candidate["sourceTree"] == tree,
@@ -122,9 +126,9 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         )
         require(metadata["appVersion"] == qualified.tag, "promoted appVersion differs")
         try:
-            validate_public(receipt, candidate, stable=True)
+            validate_public(receipt, candidate)
         except (ValueError, TypeError, KeyError) as exc:
-            raise ValueError("native receipt failed the complete stable contract") from exc
+            raise EvidenceError("native receipt failed the complete stable contract") from exc
         evidence_kind = PROJECTION_KIND
     else:
         require(qualification is None, "candidate records describe an intended target")
@@ -212,11 +216,10 @@ def main():
             args.qualification,
         )
         print(store_record(args.record_dir, record, verify=args.command == "verify"))
-    except ValueError as exc:
-        # Avoid printing parser errors that could include values from controlled inputs.
-        if type(exc) is not ValueError:
-            parser.exit(1, "invalid compatibility inputs\n")
+    except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
+    except (ValueError, RecursionError, OverflowError):
+        parser.exit(1, "invalid compatibility inputs\n")
     except (KeyError, TypeError, OSError, tarfile.TarError, yaml.YAMLError):
         parser.exit(1, "missing or malformed compatibility inputs or record\n")
 
