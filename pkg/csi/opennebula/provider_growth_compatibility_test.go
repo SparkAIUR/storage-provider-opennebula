@@ -21,9 +21,9 @@ const persistentSystemDiskFacts = `<PERSISTENT>YES</PERSISTENT><CLONE>NO</CLONE>
 const persistentNoneDiskFacts = `<PERSISTENT>YES</PERSISTENT><CLONE>NO</CLONE><LN_TARGET>NONE</LN_TARGET><TM_MAD>ceph</TM_MAD><TM_MAD_SYSTEM>ceph</TM_MAD_SYSTEM><DISK_TYPE>RBD</DISK_TYPE>`
 
 type growthProtocolState struct {
-	completedReads                                            atomic.Int32
+	completedReads, postWriteImageReads                       atomic.Int32
 	resizeCalls, metadataWrites, otherMutations, versionCalls atomic.Int32
-	sizeMB, marker, postWriteMarker                           atomic.Int64
+	sizeMB, marker                                            atomic.Int64
 }
 
 type growthFixtureConfig struct {
@@ -32,6 +32,7 @@ type growthFixtureConfig struct {
 	versionReply                          func() (bool, string, int)
 	pendingReads                          int32
 	beforeObservation                     func(string)
+	alterPostWriteImage                   func(string) string
 }
 
 func growthCompatibilityFixture(t *testing.T, version string, restoring bool, options ...func(*growthFixtureConfig)) (*PersistentDiskVolumeProvider, *growthProtocolState) {
@@ -46,12 +47,12 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 	if restoring {
 		st.marker.Store(256 * sizeConversion)
 	}
-	image := func(marker int64) string {
+	image := func() string {
 		persistenceXML := ""
 		if cfg.imagePersistent != "" {
 			persistenceXML = "<PERSISTENT>" + cfg.imagePersistent + "</PERSISTENT>"
 		}
-		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, persistenceXML, marker)
+		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, persistenceXML, st.marker.Load())
 	}
 	vmXML := func() string {
 		markers := ""
@@ -66,13 +67,16 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 		}
 		switch method {
 		case "one.imagepool.info":
-			return true, "<IMAGE_POOL>" + image(st.marker.Load()) + "</IMAGE_POOL>", 0
+			return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
 		case "one.image.info":
-			marker := st.marker.Load()
+			reply := image()
 			if st.metadataWrites.Load() > 0 {
-				st.postWriteMarker.Store(marker)
+				st.postWriteImageReads.Add(1)
+				if cfg.alterPostWriteImage != nil {
+					reply = cfg.alterPostWriteImage(reply)
+				}
 			}
-			return true, image(marker), 0
+			return true, reply, 0
 		case "one.vmpool.info", "one.vmpool.infoextended":
 			return true, "<VM_POOL>" + vmXML() + "</VM_POOL>", 0
 		case "one.vm.info":
@@ -219,7 +223,42 @@ func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
 				require.Greater(t, st.completedReads.Load(), pendingReads, "direct VM read after RESIZE and SIZE_PREV clear")
 				require.EqualValues(t, 256, st.sizeMB.Load())
 				require.EqualValues(t, 1, st.metadataWrites.Load())
-				require.EqualValues(t, 256*sizeConversion, st.postWriteMarker.Load(), "image readback after recording verified capacity")
+				require.EqualValues(t, 256*sizeConversion, st.marker.Load())
+				require.Positive(t, st.postWriteImageReads.Load(), "image readback after recording verified capacity")
+				require.Zero(t, st.otherMutations.Load())
+			})
+		}
+	}
+}
+
+func TestProviderGrowthCompatibility742RejectsUnverifiedImageReadback(t *testing.T) {
+	const verifiedMarker = "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES>"
+	for _, tc := range []struct {
+		name, field, replacement string
+	}{
+		{"wrong image ID", "<ID>7</ID>", "<ID>8</ID>"},
+		{"missing marker", verifiedMarker, ""},
+		{"duplicate marker", verifiedMarker, verifiedMarker + verifiedMarker},
+		{"stale marker", verifiedMarker, "<CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"},
+	} {
+		for _, restoring := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restoration=%t", tc.name, restoring), func(t *testing.T) {
+				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(c *growthFixtureConfig) {
+					c.alterPostWriteImage = func(reply string) string {
+						return strings.Replace(reply, tc.field, tc.replacement, 1)
+					}
+				})
+				ctx := context.Background()
+				var err error
+				if restoring {
+					err = p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7)
+				} else {
+					_, err = p.ExpandVolume(ctx, "volume-test", 268_435_456, false)
+				}
+				require.Error(t, err, "an unverified image readback must fail the operation")
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+				require.Positive(t, st.postWriteImageReads.Load())
 				require.Zero(t, st.otherMutations.Load())
 			})
 		}

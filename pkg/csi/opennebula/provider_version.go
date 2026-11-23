@@ -19,13 +19,9 @@ import (
 // 7.4.1 has no audited deployment and is intentionally absent.
 var replacementAttachAdmittedVersions = []string{"7.4.0", "7.4.2"}
 
-func replacementAttachAdmittedVersion(version string) bool {
-	return slices.Contains(replacementAttachAdmittedVersions, version)
-}
-
 // replacementAttachProviderAdmitted reads a fresh provider version for every
 // decision. A lookup failure or any other reply denies the path.
 func (p *PersistentDiskVolumeProvider) replacementAttachProviderAdmitted(ctx context.Context) bool {
 	version, err := p.ctrl.SystemVersionContext(ctx)
-	return err == nil && replacementAttachAdmittedVersion(version)
+	return err == nil && slices.Contains(replacementAttachAdmittedVersions, version)
 }
