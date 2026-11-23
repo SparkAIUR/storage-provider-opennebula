@@ -19,13 +19,19 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
+const (
+	chartStorageClassFixedHash      = "bd485083439dc95e036bae5c8e7d0f1a425bb912e0d276e89904925b4e40b4fe"
+	chartStorageClassExpandableHash = "0dbf49f5c04eb481020b5a89c97a825a1c51aa08b64ea44be3ce22dd36fc2171"
+	chartStorageClassTopologyHash   = "61219f3ecfc045807332bf715a7c3f8fc8bce25d984bd170329e0c3f71e1a857"
+)
+
 func TestStorageClassReconcileRecreatesUnmodifiedChartManagedClass(t *testing.T) {
 	oldDesired := testDesiredStorageClass("opennebula-local", false)
-	oldHash := storageClassDesiredSpecHash(oldDesired)
-	live := desiredStorageClassObject(oldDesired, oldHash)
+	live := desiredStorageClassObject(oldDesired, oldDesired.SpecHash)
 	live.UID, live.ResourceVersion = "uid-live", "7"
 
 	newDesired := testDesiredStorageClass("opennebula-local", true)
+	newDesired.SpecHash = ""
 	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{newDesired})
 	client := fake.NewSimpleClientset(
 		live,
@@ -47,26 +53,19 @@ func TestStorageClassReconcileRecreatesUnmodifiedChartManagedClass(t *testing.T)
 	require.NoError(t, err)
 	require.NotNil(t, updated.AllowVolumeExpansion)
 	require.True(t, *updated.AllowVolumeExpansion)
-	require.Equal(t, storageClassDesiredSpecHash(newDesired), updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassExpandableHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassExpandableHash, storageClassLiveSpecHash(updated))
 }
 
 func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T) {
 	oldDesired := testDesiredStorageClass("opennebula-local", false)
-	helmAppliedHash := storageClassSpecHash(storageClassSpecFingerprint{
-		Provisioner:       DefaultDriverName,
-		ReclaimPolicy:     string(corev1.PersistentVolumeReclaimDelete),
-		AllowExpansion:    oldDesired.AllowExpansion,
-		AllowedTopologies: []corev1.TopologySelectorTerm{},
-		MountOptions:      []string{},
-		VolumeBindingMode: string(storagev1.VolumeBindingWaitForFirstConsumer),
-		Parameters:        map[string]string{"datastoreIDs": "101"},
-	})
-	live := desiredStorageClassObject(oldDesired, helmAppliedHash)
+	live := desiredStorageClassObject(oldDesired, chartStorageClassFixedHash)
 	live.UID, live.ResourceVersion = "uid-live", "7"
 	require.Empty(t, live.AllowedTopologies)
-	require.Equal(t, helmAppliedHash, storageClassLiveSpecHash(live))
+	require.Equal(t, chartStorageClassFixedHash, storageClassLiveSpecHash(live))
 
 	newDesired := oldDesired
+	newDesired.SpecHash = chartStorageClassTopologyHash
 	newDesired.AllowedTopologies = []corev1.TopologySelectorTerm{
 		{
 			MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
@@ -96,13 +95,13 @@ func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T
 	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, newDesired.AllowedTopologies, updated.AllowedTopologies)
-	require.Equal(t, storageClassDesiredSpecHash(newDesired), updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassTopologyHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassTopologyHash, storageClassLiveSpecHash(updated))
 }
 
 func TestStorageClassReconcileRejectsManualMutationByDefault(t *testing.T) {
 	desired := testDesiredStorageClass("opennebula-local", false)
-	appliedHash := storageClassDesiredSpecHash(desired)
-	live := desiredStorageClassObject(desired, appliedHash)
+	live := desiredStorageClassObject(desired, desired.SpecHash)
 	live.Parameters["datastoreIDs"] = "999"
 
 	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true)})
@@ -124,7 +123,7 @@ func TestStorageClassReconcileRejectsManualMutationByDefault(t *testing.T) {
 
 func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 	desired := testDesiredStorageClass("opennebula-local", true)
-	live := desiredStorageClassObject(desired, storageClassDesiredSpecHash(desired))
+	live := desiredStorageClassObject(desired, desired.SpecHash)
 	live.Annotations = nil
 
 	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{desired})
@@ -148,10 +147,15 @@ func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 }
 
 func testDesiredStorageClass(name string, allowExpansion bool) StorageClassReconcileDesired {
+	specHash := chartStorageClassFixedHash
+	if allowExpansion {
+		specHash = chartStorageClassExpandableHash
+	}
 	return StorageClassReconcileDesired{
 		Name:              name,
 		ReleaseName:       "rel",
 		ReleaseNamespace:  "default",
+		SpecHash:          specHash,
 		Provisioner:       DefaultDriverName,
 		ReclaimPolicy:     string(corev1.PersistentVolumeReclaimDelete),
 		AllowExpansion:    allowExpansion,
@@ -162,9 +166,6 @@ func testDesiredStorageClass(name string, allowExpansion bool) StorageClassRecon
 
 func storageClassReconcilePayload(t *testing.T, desired []StorageClassReconcileDesired) string {
 	t.Helper()
-	for idx := range desired {
-		desired[idx].SpecHash = storageClassDesiredSpecHash(desired[idx])
-	}
 	payload, err := json.Marshal(desired)
 	require.NoError(t, err)
 	return string(payload)
@@ -226,7 +227,7 @@ func reconcileFixture(t *testing.T, desired []StorageClassReconcileDesired, obje
 
 func ownedOutdatedStorageClass(name string) *storagev1.StorageClass {
 	old := testDesiredStorageClass(name, false)
-	live := desiredStorageClassObject(old, storageClassDesiredSpecHash(old))
+	live := desiredStorageClassObject(old, old.SpecHash)
 	live.UID, live.ResourceVersion = "uid-verified", "7"
 	return live
 }
@@ -313,7 +314,8 @@ func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testi
 	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.True(t, *updated.AllowVolumeExpansion)
-	require.Equal(t, storageClassDesiredSpecHash(newDesired), updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassExpandableHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, chartStorageClassExpandableHash, storageClassLiveSpecHash(updated))
 }
 
 func TestStorageClassReconcileStopsOnUnconfirmedDelete(t *testing.T) {
@@ -424,7 +426,7 @@ func TestStorageClassReconcileRequiresConfirmedRemovalAfterDelete(t *testing.T) 
 
 func TestStorageClassReconcileBlocksTerminatingClasses(t *testing.T) {
 	desired := testDesiredStorageClass("opennebula-local", true)
-	adoptable := desiredStorageClassObject(desired, storageClassDesiredSpecHash(desired))
+	adoptable := desiredStorageClassObject(desired, desired.SpecHash)
 	adoptable.Annotations = nil
 	adoptable.UID, adoptable.ResourceVersion = "uid-adoptable", "8"
 	unowned := ownedOutdatedStorageClass(desired.Name)
@@ -502,7 +504,7 @@ func TestStorageClassReconcileRefusesDeleteWithoutLiveIdentity(t *testing.T) {
 func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing.T) {
 	added := testDesiredStorageClass("opennebula-added", true)
 	unchanged := testDesiredStorageClass("opennebula-unchanged", false)
-	unchangedLive := desiredStorageClassObject(unchanged, storageClassDesiredSpecHash(unchanged))
+	unchangedLive := desiredStorageClassObject(unchanged, unchanged.SpecHash)
 	unchangedLive.UID, unchangedLive.ResourceVersion = "uid-unchanged", "3"
 
 	t.Run("manual CLI default creates missing classes", func(t *testing.T) {
