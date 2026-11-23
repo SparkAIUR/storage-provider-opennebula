@@ -139,6 +139,7 @@ Recurring writes remain in these paths.
 
 - A node whose VM is found still gets one status write per resync, because its hotplug diagnosis carries the observation time and age.
 - The hotplug observation ConfigMap is still read and updated once per node per resync.
+- The last validation age display can change on resync for both discovered and missing datastores, even when provider data is unchanged. It uses the last completion time or, if none is recorded, the last run time.
 - A running manual validation still sends a status update when the validation Job and status are unchanged.
 - Benchmark reconciliation still sends status patches for a missing datastore, a steady running Job and an invalid auto benchmark, even when the resulting status is unchanged.
 
@@ -169,7 +170,7 @@ Under that load, `TestControllerPublishCapacityRestorationRetries` and `TestCont
 
 The following comparisons were recorded for that candidate source and the RC4 behavior.
 
-- `TestReplacementAttachAdmittedVersions` calls the pure allowlist helper with literal replies. `TestReplacementAttachVersionGate` drives three provider entry points through XML-RPC: settled attachment absence, destination disk absence and retired source verification. Each denies an unlisted reply or failed lookup after one version read. Restoring the RC4 gate makes the 7.4.2 allowlist case and the three 7.4.2 entry-point cases fail.
+- The recorded commit ran `TestReplacementAttachAdmittedVersions` against the pure allowlist helper and `TestReplacementAttachVersionGate` against three XML-RPC entry points. Restoring the RC4 gate made the 7.4.2 helper case and the three 7.4.2 entry-point cases fail.
 - The five scenarios exercised by the original `TestCephReplacementPathsOnOpenNebula742` each had failures with the RC4 gate restored.
 - `TestDatastoreSyncWritesStatusOnlyWhenObservationChanges` and `TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus` count status writes through the real sync. On RC4, three unchanged resyncs of two datastores send six status writes.
 - `TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` also passed on RC4. They cover the existing growth rule and its evidence checks on 7.4.2.
@@ -178,8 +179,9 @@ The following comparisons were recorded for that candidate source and the RC4 be
 
 The fixtures revised after the recorded candidate commit still need validation on the final head.
 
+- `TestReplacementAttachVersionGate` covers the shared version matrix through settled attachment absence, destination disk absence and retired source verification. An unlisted reply or failed lookup must stop each path after one version read.
 - `TestReplacementAttachAdmittedVersionStillRequiresProof` expects a settled Ceph disk to prove the pending attempt when its marker matches the attempt ID. Missing and mismatched markers must be denied on both admitted patches. The XML-RPC fixture rejects any provider mutation. Restoring the RC4 gate would still let the 7.4.0 cases reach the marker check and would deny the matching-marker case on 7.4.2 at the version gate.
 - `TestCephReplacementPathsOnOpenNebula742` runs the five driver scenarios with cases selected for version-gated replacement. The static PV scenario runs rebind followed by Node replacement in both queue modes. The recreated-Node scenario omits the fresh VolumeAttachment refusal and the provider version lookup fault. The retry subset exercises the admitted reply. The full standalone matrices keep their 7.4.0 coverage, including the four denied replies in both retry queue modes.
-- `TestProviderGrowthCompatibility742AdmitsAffectedTargets` covers one explicit expansion and one restoration per transfer target on 7.4.2. `TestProviderGrowthCompatibility742KeepsIdentityDenials` covers persistent-disk identity refusals. `TestProviderGrowthCompatibilityVersions` covers malformed replies, and `TestProviderGrowthCompatibilityFreshVersionAndFailures` covers lookup faults.
+- `TestProviderGrowthCompatibility742AdmitsAffectedTargets` covers explicit expansion and restoration on 7.4.2 for `SYSTEM`, `SELF`, and `NONE`. Both operations must see `RESIZE` and `SIZE_PREV` clear, record the verified capacity, and read it back from the image. `TestProviderGrowthCompatibility742KeepsIdentityDenials` covers persistent-disk identity refusals. `TestProviderGrowthCompatibilityVersions` covers malformed replies, and `TestProviderGrowthCompatibilityFreshVersionAndFailures` covers lookup faults.
 
 Local fixtures are not native receipts and must not be submitted as such.

@@ -23,7 +23,7 @@ const persistentNoneDiskFacts = `<PERSISTENT>YES</PERSISTENT><CLONE>NO</CLONE><L
 type growthProtocolState struct {
 	completedReads                                            atomic.Int32
 	resizeCalls, metadataWrites, otherMutations, versionCalls atomic.Int32
-	sizeMB, marker                                            atomic.Int64
+	sizeMB, marker, postWriteMarker                           atomic.Int64
 }
 
 type growthFixtureConfig struct {
@@ -46,19 +46,17 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 	if restoring {
 		st.marker.Store(256 * sizeConversion)
 	}
-	image := func() string {
+	image := func(marker int64) string {
 		persistenceXML := ""
 		if cfg.imagePersistent != "" {
 			persistenceXML = "<PERSISTENT>" + cfg.imagePersistent + "</PERSISTENT>"
 		}
-		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, persistenceXML, st.marker.Load())
+		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, persistenceXML, marker)
 	}
 	vmXML := func() string {
 		markers := ""
-		if st.resizeCalls.Load() > 0 {
-			if st.completedReads.Add(1) <= cfg.pendingReads {
-				markers = "<RESIZE>YES</RESIZE><SIZE_PREV>128</SIZE_PREV>"
-			}
+		if st.resizeCalls.Load() > 0 && st.completedReads.Load() <= cfg.pendingReads {
+			markers = "<RESIZE>YES</RESIZE><SIZE_PREV>128</SIZE_PREV>"
 		}
 		return fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>%d</SIZE><ORIGINAL_SIZE>128</ORIGINAL_SIZE>%s%s</DISK>%s</TEMPLATE></VM>`, st.sizeMB.Load(), cfg.diskFacts, markers, cfg.extraDisk)
 	}
@@ -68,12 +66,19 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 		}
 		switch method {
 		case "one.imagepool.info":
-			return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
+			return true, "<IMAGE_POOL>" + image(st.marker.Load()) + "</IMAGE_POOL>", 0
 		case "one.image.info":
-			return true, image(), 0
+			marker := st.marker.Load()
+			if st.metadataWrites.Load() > 0 {
+				st.postWriteMarker.Store(marker)
+			}
+			return true, image(marker), 0
 		case "one.vmpool.info", "one.vmpool.infoextended":
 			return true, "<VM_POOL>" + vmXML() + "</VM_POOL>", 0
 		case "one.vm.info":
+			if st.resizeCalls.Load() > 0 {
+				st.completedReads.Add(1)
+			}
 			return true, vmXML(), 0
 		case "one.system.version":
 			st.versionCalls.Add(1)
@@ -190,10 +195,12 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 // 7.4.1. Each attempt still reads a fresh version, waits for completed provider
 // metadata and persists the verified capacity only after readback.
 func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
+	const pendingReads int32 = 2
 	for _, target := range []string{"SYSTEM", "SELF", "NONE"} {
 		for _, restoring := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/restoration=%t", target, restoring), func(t *testing.T) {
 				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(c *growthFixtureConfig) {
+					c.pendingReads = pendingReads
 					c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>"+target+"</LN_TARGET>")
 					if target == "NONE" {
 						c.diskFacts = persistentNoneDiskFacts
@@ -206,12 +213,13 @@ func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
 					size, err := p.ExpandVolume(ctx, "volume-test", 256*sizeConversion, false)
 					require.NoError(t, err)
 					require.EqualValues(t, 256*sizeConversion, size)
-					require.EqualValues(t, 1, st.metadataWrites.Load())
 				}
 				require.EqualValues(t, 1, st.versionCalls.Load(), "one fresh version read per growth attempt")
 				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.Greater(t, st.completedReads.Load(), pendingReads, "direct VM read after RESIZE and SIZE_PREV clear")
 				require.EqualValues(t, 256, st.sizeMB.Load())
-				require.EqualValues(t, 256*sizeConversion, st.marker.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+				require.EqualValues(t, 256*sizeConversion, st.postWriteMarker.Load(), "image readback after recording verified capacity")
 				require.Zero(t, st.otherMutations.Load())
 			})
 		}

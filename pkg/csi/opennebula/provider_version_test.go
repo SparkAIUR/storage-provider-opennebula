@@ -24,14 +24,6 @@ var replacementAttachVersionCases = []struct {
 	{"7.4.O", false}, {"", false},
 }
 
-func TestReplacementAttachAdmittedVersions(t *testing.T) {
-	for _, tc := range replacementAttachVersionCases {
-		t.Run(fmt.Sprintf("%q", tc.version), func(t *testing.T) {
-			require.Equal(t, tc.admitted, replacementAttachAdmittedVersion(tc.version))
-		})
-	}
-}
-
 type replacementVersionWire struct {
 	mu           sync.Mutex
 	calls        []string
