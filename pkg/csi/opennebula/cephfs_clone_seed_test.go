@@ -431,3 +431,80 @@ func TestCephFSSnapshotRestoreNeverRemovesUserSnapshot(t *testing.T) {
 	require.Zero(t, model.count(userRemove))
 	require.Zero(t, model.count(seedRemove))
 }
+
+func TestCephFSCloneSeedCreateCommandDeadlineIsReadBack(t *testing.T) {
+	// The Ceph command's own deadline expires after the create landed while
+	// the caller's context is still live.
+	model := &cephModel{}
+	model.hook(seedCreate, func(context.Context) ([]byte, error, bool) {
+		model.mu.Lock()
+		model.seedPresent = true
+		model.mu.Unlock()
+		return nil, context.DeadlineExceeded, true
+	})
+	p := cephFSCloneFixture(t, model)
+	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, model.count(cloneStart))
+	require.Equal(t, 1, model.count(seedRemove))
+	require.False(t, model.seedPresent)
+}
+
+func TestCephFSCloneInterruptedSeedCreateWithAbsentReadbackIsReported(t *testing.T) {
+	// The create may still land after an absent readback; nothing is removed
+	// and the seed identity is reported as unresolved.
+	model := &cephModel{}
+	model.hook(seedCreate, func(context.Context) ([]byte, error, bool) {
+		return nil, context.DeadlineExceeded, true
+	})
+	p := cephFSCloneFixture(t, model)
+	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, err.Error(), "one-csi-snap-pvc-clone-seed")
+	require.Contains(t, err.Error(), "outcome is unknown")
+	require.Zero(t, model.count(cloneStart))
+	require.Zero(t, model.count(seedRemove))
+}
+
+func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
+	model := &cephModel{}
+	p := cephFSCloneFixture(t, model)
+	denied := errors.New("datastore 300 entered maintenance during the clone")
+	calls := 0
+	req := cephFSCloneRequest(t, func(context.Context, int) error {
+		calls++
+		if calls > 2 {
+			return denied
+		}
+		return nil
+	})
+	req.SizeBytes = 256 * 1024 * 1024
+	_, err := p.CloneSharedVolume(context.Background(), req)
+	require.ErrorIs(t, err, denied)
+	require.Equal(t, 3, calls)
+	require.Equal(t, 1, model.count(cloneStart))
+	for _, command := range model.commands {
+		require.NotContains(t, command, "fs subvolume resize", "a held datastore must not be resized")
+	}
+	require.Equal(t, 1, model.count(seedRemove), "the completed clone no longer needs the seed")
+}
+
+func TestCephFSStaticRegistrationHonoursHold(t *testing.T) {
+	// Static registration does not mutate Ceph, but it must not hand out a
+	// handle for a held datastore that the numeric filter would refuse.
+	model := &cephModel{}
+	p := cephFSCloneFixture(t, model)
+	denied := errors.New("inventory authority rejected datastore 300")
+	_, err := p.CreateSharedVolume(context.Background(), SharedVolumeRequest{
+		Name:       "pvc-static",
+		Parameters: map[string]string{sharedFilesystemPathParam: "/kubernetes/static"},
+		Secrets:    map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"},
+		Selection: DatastoreSelectionConfig{
+			Authorize:    func(context.Context, int) error { return denied },
+			Identifiers:  []string{"300"},
+			AllowedTypes: []string{"cephfs"},
+		},
+	})
+	require.ErrorIs(t, err, denied)
+	require.Empty(t, model.commands)
+}

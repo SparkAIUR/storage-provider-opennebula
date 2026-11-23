@@ -82,6 +82,14 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			if err != nil {
 				return nil, err
 			}
+			// Static registration does not mutate Ceph, but the resolved
+			// datastore must pass the same authority as a numeric identifier
+			// so an alias cannot bypass a maintenance hold.
+			if req.Selection.Authorize != nil {
+				if err := req.Selection.Authorize(ctx, datastore.ID); err != nil {
+					return nil, err
+				}
+			}
 
 			volumeID, err := EncodeSharedVolumeID(metadata)
 			if err != nil {
@@ -308,6 +316,13 @@ type cephFSSeedRelease struct {
 	retain string
 }
 
+// cephCommandInterrupted reports whether a Ceph command ended without a Ceph
+// answer: the caller's context ended, or the command's own deadline expired.
+// The mutation it carried may still have been applied.
+func cephCommandInterrupted(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // reportRetainedSeed logs a seed left in place and attaches its identity to
 // cause without changing the cause's classification.
 func (p *CephFSVolumeProvider) reportRetainedSeed(cause error, seed cephFSTemporarySeed, target string, detail error) error {
@@ -470,6 +485,12 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		recordDatastoreProvisioningResult(datastore.ID, true)
 
 		if req.SizeBytes > 0 {
+			// The clone wait can be long; recheck authority before resizing.
+			if req.Selection.Authorize != nil {
+				if err := req.Selection.Authorize(ctx, datastore.ID); err != nil {
+					return nil, release, err
+				}
+			}
 			if _, err := p.expandDynamicSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets); err != nil {
 				return nil, release, err
 			}
@@ -745,7 +766,7 @@ func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeI
 		return SharedVolumeMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, nil)
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared volume %q: %w", volumeID, err)
 	}
@@ -769,7 +790,7 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, nil)
 	if err != nil {
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared snapshot %q: %w", snapshotID, err)
 	}
@@ -788,7 +809,7 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
@@ -880,7 +901,8 @@ func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore 
 	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
 	if err != nil && !isCephAlreadyExistsError(err, output) {
 		var configErr *datastoreConfigError
-		if errors.As(err, &configErr) && ctx.Err() == nil {
+		interrupted := cephCommandInterrupted(ctx, err)
+		if errors.As(err, &configErr) && !interrupted {
 			// Rejected locally before any Ceph command ran.
 			return cephFSCloneNotStarted, err
 		}
@@ -890,11 +912,11 @@ func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore 
 		// An interrupted request may still be processed after an absent
 		// readback, so absence only proves nothing started when Ceph itself
 		// answered and rejected the request.
-		return p.probeCloneOutcome(ctx, datastore, target, secrets, ctx.Err() != nil), err
+		return p.probeCloneOutcome(ctx, datastore, target, secrets, interrupted), err
 	}
 
 	outcome, err := p.waitForCloneCompletion(ctx, datastore, target, secrets)
-	if probe && outcome == cephFSCloneAmbiguous && ctx.Err() != nil {
+	if probe && outcome == cephFSCloneAmbiguous && cephCommandInterrupted(ctx, err) {
 		// The caller stopped waiting; the clone may nonetheless have finished.
 		outcome = p.probeCloneOutcome(ctx, datastore, target, secrets, true)
 	}
@@ -1158,7 +1180,7 @@ func (p *CephFSVolumeProvider) createTemporarySeed(ctx context.Context, seed cep
 	if isCephAlreadyExistsError(err, output) {
 		return cephFSSeedAdopted, nil
 	}
-	if ctx.Err() == nil {
+	if !cephCommandInterrupted(ctx, err) {
 		// Ceph answered and rejected the create.
 		return cephFSSeedAbsent, err
 	}
@@ -1168,12 +1190,11 @@ func (p *CephFSVolumeProvider) createTemporarySeed(ctx context.Context, seed cep
 	defer cancel()
 	exists, probeErr := p.seedExists(probeCtx, seed, secrets)
 	switch {
-	case probeErr != nil:
-		return cephFSSeedUnknown, err
-	case exists:
+	case exists && probeErr == nil:
 		return cephFSSeedCreated, err
 	default:
-		return cephFSSeedAbsent, err
+		// Unreadable, or absent while the interrupted create may still land.
+		return cephFSSeedUnknown, err
 	}
 }
 

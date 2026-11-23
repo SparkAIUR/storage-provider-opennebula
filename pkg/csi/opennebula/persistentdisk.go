@@ -479,6 +479,13 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if target.ID == sourceVolumeID || target.Name != name {
 			return nil, fmt.Errorf("clone target identity differs from request")
 		}
+		// Normalizing the new target's provenance is a further write; recheck
+		// destination authority after the clone round trips.
+		if selection.Authorize != nil {
+			if e := selection.Authorize(ctx, datastore.ID); e != nil {
+				return nil, e
+			}
+		}
 		_, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID)
 		if e != nil {
 			return nil, e
@@ -1442,7 +1449,7 @@ func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}

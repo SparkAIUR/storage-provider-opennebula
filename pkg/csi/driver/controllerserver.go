@@ -245,6 +245,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 			if cloneErr != nil {
 				switch {
+				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, status.Error(codes.Unavailable, cloneErr.Error())
 				case opennebula.IsDatastoreTopologyError(cloneErr):
 					s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 					return nil, status.Error(codes.ResourceExhausted, cloneErr.Error())
@@ -294,6 +297,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		})
 		if sharedErr != nil {
 			switch {
+			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
+				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+				return nil, status.Error(codes.Unavailable, sharedErr.Error())
 			case opennebula.IsDatastoreTopologyError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 				s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, sharedErr.Error())
@@ -355,6 +361,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			result, err := s.volumeProvider.CloneVolume(ctx, name, source.Volume.GetVolumeId(), selection)
 			if err != nil {
 				switch {
+				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, status.Error(codes.Unavailable, err.Error())
 				case errors.Is(err, opennebula.ErrCloneCapacity):
 					s.driver.metrics.RecordOperation("create_volume", backend, "out_of_range", time.Since(started))
 					return nil, status.Error(codes.OutOfRange, err.Error())
@@ -456,6 +465,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	result, err := s.volumeProvider.CreateVolume(ctx, name, requiredBytes, DefaultDriverName, immutableVolume, fsType, params, selection)
 	if err != nil {
 		switch {
+		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
+			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+			return nil, status.Error(codes.Unavailable, err.Error())
 		case opennebula.IsDatastoreTopologyError(err):
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
