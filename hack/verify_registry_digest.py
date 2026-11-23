@@ -9,10 +9,11 @@ registry and never writes tags.
 """
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
+
+from evidence_input import strict_json_loads
 
 OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -21,7 +22,7 @@ def manifest_digest(data, expected):
     if not OCI_DIGEST.fullmatch(expected or ""):
         raise ValueError("expected digest is not a complete sha256 OCI digest")
     try:
-        descriptor = json.loads(data)
+        descriptor = strict_json_loads(data)
     except (TypeError, ValueError):
         raise ValueError("registry readback is not a JSON manifest descriptor") from None
     if not isinstance(descriptor, dict):

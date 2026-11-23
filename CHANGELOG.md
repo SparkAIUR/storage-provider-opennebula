@@ -12,6 +12,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Require stable evidence to pin inventory to the exact CSI driver image reference. Count only live, non-terminating pods with one status per declared container. Public projections keep node aliases only for node pods and use the canonical chart version for Flux evidence.
 - Bind qualification and promotion to a reviewer-approved `projection_sha256` of the exact projection bytes. Require Kubernetes `Ready=True` for each counted pod, and retain only the node revision and ReplicaSets used in qualification.
 - Keep the qualification artifact to two projected files. Require positive controller and inventory coverage and a complete OpenNebula 7.4 patch version. Retain only controller owner references in the projection.
+- Require inventory rollout completion and reject ambiguous registry descriptors. Supply reviewed qualification hashes through one approval file.
 
 ## Unreleased release compatibility records
 

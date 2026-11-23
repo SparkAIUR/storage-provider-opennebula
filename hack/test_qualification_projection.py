@@ -585,21 +585,70 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             self.assertEqual(tuple(c["name"] for c in inventory["spec"]["containers"]), ("inventory-controller",))
         self.assertLessEqual(len(json.dumps(payload)), 65535, "release-workflow blocker: dispatch payload exceeds 65535")
 
-    def test_public_qualify_accepts_projection_and_binds_restricted_hash(self):
-        result = self.qualify_public(None, None, "--restricted-evidence-sha256", self.restricted_hash)
+    def test_inventory_requires_updated_replicas_in_both_receipt_forms(self):
+        restricted = copy.deepcopy(self.restricted_receipt)
+        bundle = restricted["clusters"]["hpldb"]["readback"]
+        inventory = bundle["inventory"]
+        del inventory["spec"]["replicas"]
+        uid = "dummy-secret-inventory-replicaset"
+        bundle["replicaSets"]["items"].append({"metadata": {
+            "uid": uid,
+            "ownerReferences": [{"uid": inventory["metadata"]["uid"], "controller": True}],
+        }})
+        bundle["controlPods"]["items"][1]["metadata"]["ownerReferences"] = [
+            {"uid": uid, "controller": True}
+        ]
+        self.write_restricted(self.restricted_candidate, restricted)
+        out = self.root / "inventory-rollout"
+        self.project_files(out)
+        projected_candidate = json.loads((out / "candidate.json").read_bytes())
+        projected = json.loads((out / "native-projection.json").read_bytes())
+        projected_inventory = projected["clusters"]["hpldb"]["readback"]["inventory"]
+        self.assertEqual(projected_inventory["status"]["updatedReplicas"], 1)
+        result = self.qualify_public(projected_candidate, projected)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
-        result = self.qualify_public(None, None, "--restricted-evidence-sha256", "0" * 64)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("different restricted evidence", result.stderr)
 
-    def test_public_qualify_binds_raw_projection_bytes(self):
+        for updated in (0, None, 2):
+            with self.subTest(updated=updated):
+                for status in (inventory["status"], projected_inventory["status"]):
+                    if updated is None:
+                        status.pop("updatedReplicas")
+                    else:
+                        status["updatedReplicas"] = updated
+                self.write_restricted(self.restricted_candidate, restricted)
+                results = (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(projected_candidate, projected),
+                )
+                for result in results:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("inventory rollout incomplete", result.stderr)
+
+    def test_public_qualify_binds_both_hashes_from_approval_file(self):
         candidate, receipt = self.public / "candidate.json", self.public / "native-projection.json"
+        approval_file = self.root / "reviewed-hashes.json"
         flags = (
             "qualify", "--public", "--candidate", str(candidate), "--evidence", str(receipt),
-            "--projection-sha256", self.approval["projection_sha256"],
+            "--approval-file", str(approval_file),
         )
+        approval_file.write_text(json.dumps(self.approval))
         result = self.cli(*flags)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+        for field, error in (
+            ("restricted_evidence_sha256", "different restricted evidence"),
+            ("projection_sha256", "projection bytes differ from approved SHA-256"),
+        ):
+            with self.subTest(field=field):
+                approval_file.write_text(json.dumps(dict(self.approval, **{field: "0" * 64})))
+                result = self.cli(*flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+        approval_file.write_text(json.dumps(self.approval))
         receipt.write_bytes(receipt.read_bytes() + b"\n")
         result = self.cli(*flags)
         self.assertNotEqual(result.returncode, 0)

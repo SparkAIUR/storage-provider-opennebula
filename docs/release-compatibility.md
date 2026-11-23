@@ -63,7 +63,7 @@ download_release_asset() {
 }
 ```
 
-Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from that readback. Use `candidates` for an RC or `qualified` for stable. Use a fresh local `assets` directory. The readback also needs `git`, `curl`, `cmp`, Docker Buildx, `helm`, and `shasum`. Use the readback values only after the entire block succeeds. The tag fetch updates local `FETCH_HEAD` only.
+Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from that readback. Use `candidates` for an RC or `qualified` for stable. Set `expected_image_digest` to the full OCI digest recorded for the reviewed candidate. Use a fresh local `assets` directory and run from a checkout with the verifier. The readback also needs `git`, `curl`, `cmp`, Docker Buildx, `python3`, `helm`, and `shasum`. The verifier rejects duplicate JSON members in both registry descriptors. Use the readback values only after the entire block succeeds. The tag fetch updates local `FETCH_HEAD` only.
 
 ```bash
 (
@@ -91,11 +91,11 @@ Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from th
   cmp "$assets/$chart" "$assets/served-chart.tgz" || exit
   curl -fsSL "$pages/index.yaml" -o "$assets/index.yaml" || exit
   registry_digest() {
-    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' |
-      jq -er '.digest | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))'
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' > "$2" || return
+    python3 hack/verify_registry_digest.py --expected "$expected_image_digest" "$2"
   }
-  ghcr_digest=$(registry_digest "ghcr.io/sparkaiur/opennebula-csi:$csi_tag") || exit
-  dockerhub_digest=$(registry_digest "docker.io/nudevco/opennebula-csi:$csi_tag") || exit
+  ghcr_digest=$(registry_digest "ghcr.io/sparkaiur/opennebula-csi:$csi_tag" "$assets/ghcr-manifest.json") || exit
+  dockerhub_digest=$(registry_digest "docker.io/nudevco/opennebula-csi:$csi_tag" "$assets/dockerhub-manifest.json") || exit
   test "$ghcr_digest" = "$dockerhub_digest" || exit 1
   helm show chart "$assets/$chart" || exit
   shasum -a 256 "$assets/$chart" || exit
@@ -215,7 +215,7 @@ gh workflow run native-qualification.yaml --ref "$candidate_ref" \
 
 Before approving the protected run, rerun `project` independently from the restricted originals in custody, using the qualified source and new output paths. Compare both locally reproduced hashes with the exact inputs of that run. Hashes computed only from the submitted payload do not establish custody. If either input cannot be independently checked, withhold approval. The runner cannot stop an operator from pasting private data at dispatch time.
 
-Stable qualification requires the inventory controller, when pinned, to share the exact CSI driver image reference used by the chart. The controller and inventory workloads must each have a positive replica count that matches both the ready replicas and the observed pods. Each counted node, controller and inventory pod must be running, report Kubernetes `Ready=True`, and have no deletion timestamp. Each declared container must have exactly one ready runtime status. The Flux HelmRelease must report the candidate's canonical chart version.
+Stable qualification requires the inventory controller, when pinned, to share the exact CSI driver image reference used by the chart. The controller and inventory workloads must each have a positive replica count that matches both the ready replicas and the observed pods. The inventory Deployment must also report that many updated replicas at the observed generation. Each counted node, controller and inventory pod must be running, report Kubernetes `Ready=True`, and have no deletion timestamp. Each declared container must have exactly one ready runtime status. The Flux HelmRelease must report the candidate's canonical chart version.
 
 [Native qualification](../.github/workflows/native-qualification.yaml) reads all four values from the dispatch event without altering the projected bytes. `qualify --public` rechecks the reviewed projection hash, the restricted receipt binding, and the projected candidate binding. It rejects duplicate JSON members, enforces an exact-key allowlist with typed values at every level and requires all three ordered cluster observations. Rejection messages omit submitted values. After validation, the workflow uploads only `candidate.json` and `native-projection.json`. Reviewer access to the exact hosted run inputs remains unverified.
 

@@ -115,7 +115,8 @@ def run_promote_step(tag_state="absent", readback=None, script=None, summary=b"{
         (checkout / "qualification-summary.json").write_bytes(summary)
         (checkout / "hack").mkdir()
         (checkout / "hack/guard_candidate_publication.py").write_text("pass\n")
-        shutil.copy(HACK / "verify_registry_digest.py", checkout / "hack/verify_registry_digest.py")
+        for name in ("verify_registry_digest.py", "evidence_input.py"):
+            shutil.copy(HACK / name, checkout / "hack" / name)
         binaries = root / "bin"
         binaries.mkdir()
         for name in ("uv", "docker", "gh"):
@@ -167,6 +168,8 @@ class StableDigestReadbackTest(unittest.TestCase):
     def test_bad_registry_readback_blocks_release(self):
         good = json.loads(BUILDX["formats"]["{{json .Manifest}}"].replace("{digest}", QUALIFIED_DIGEST))
         cases = {
+            "duplicate digest": '{"digest":' + json.dumps("sha256:" + "b" * 64) + "," + json.dumps(good)[1:],
+            "duplicate mediaType": '{"mediaType":null,' + json.dumps(good)[1:],
             "wrong digest": json.dumps(dict(good, digest="sha256:" + "b" * 64)),
             "missing digest": json.dumps({k: v for k, v in good.items() if k != "digest"}),
             "partial digest": json.dumps(dict(good, digest="sha256:" + "a" * 12)),

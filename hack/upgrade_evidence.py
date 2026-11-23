@@ -143,7 +143,8 @@ def evaluate(bundle, candidate, max_age=300):
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     workloads = {}
-    for workload in (bundle["controller"], bundle["inventory"]):
+    for key in ("controller", "inventory"):
+        workload = bundle[key]
         replicas = workload["spec"].get("replicas", 1)
         require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
         require(
@@ -153,6 +154,12 @@ def evaluate(bundle, candidate, max_age=300):
         )
         ready_replicas = workload["status"].get("readyReplicas")
         require(type(ready_replicas) is int and ready_replicas == replicas, "workload unready")
+        if key == "inventory":
+            updated_replicas = workload["status"].get("updatedReplicas")
+            require(
+                type(updated_replicas) is int and updated_replicas == replicas,
+                "inventory rollout incomplete",
+            )
         uid = workload["metadata"]["uid"]
         require(uid not in workloads, "controller/inventory workload identity is ambiguous")
         containers = containers_by_name(workload["spec"]["template"]["spec"]["containers"])
@@ -571,8 +578,6 @@ def main():
                 action="store_true",
                 help="require an allowlisted projection (the only publishable form)",
             )
-            c.add_argument("--restricted-evidence-sha256")
-            c.add_argument("--projection-sha256")
             c.add_argument("--approval-file", type=Path)
         if command == "project":
             c.add_argument("--candidate-output", type=Path, required=True)
@@ -590,9 +595,7 @@ def main():
     public = args.command in ("project", "summary") or getattr(args, "public", False)
     if not public:
         require(
-            getattr(args, "restricted_evidence_sha256", None) is None
-            and getattr(args, "projection_sha256", None) is None
-            and getattr(args, "approval_file", None) is None,
+            getattr(args, "approval_file", None) is None,
             "qualification approval hashes apply to --public projections",
         )
         candidate = strict_json_loads(args.candidate.read_bytes())
@@ -634,22 +637,10 @@ def main():
             )
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            restricted_sha256 = args.restricted_evidence_sha256
-            projection_sha256 = args.projection_sha256
-            if args.approval_file is not None:
-                require(
-                    restricted_sha256 is None and projection_sha256 is None,
-                    "use the approval file or individual hashes",
-                )
-                approval = strict_json_loads(args.approval_file.read_bytes())
-                qp.check(approval, qp.APPROVAL, "approval")
-                restricted_sha256 = approval["restricted_evidence_sha256"]
-                projection_sha256 = approval["projection_sha256"]
             qp.load_public(
                 args.evidence.read_bytes(),
                 args.candidate.read_bytes(),
-                restricted_sha256=restricted_sha256,
-                projection_sha256=projection_sha256,
+                approval_bytes=args.approval_file.read_bytes() if args.approval_file is not None else None,
             )
             print("true")
     except EvidenceError as exc:

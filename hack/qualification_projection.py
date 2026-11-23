@@ -112,13 +112,14 @@ def _pod(alias, pod, images, *, node):
     return {"metadata": out_meta, "spec": spec, "status": status}
 
 
-def _workload(alias, workload):
+def _workload(alias, workload, *, inventory=False):
     meta = workload["metadata"]
     containers = ue.containers_by_name(workload["spec"]["template"]["spec"]["containers"])
     spec = {"template": {"spec": {"containers": _containers(containers)}}}
     if "replicas" in workload["spec"]:
         spec["replicas"] = workload["spec"]["replicas"]
-    status = _pick(workload["status"], ("observedGeneration", "readyReplicas"))
+    fields = ("observedGeneration", "readyReplicas")
+    status = _pick(workload["status"], (*fields, "updatedReplicas") if inventory else fields)
     if "updateRevision" in workload["status"]:
         status["updateRevision"] = alias("revision", workload["status"]["updateRevision"])
     return {
@@ -209,7 +210,7 @@ def _readback(alias, bundle, images, binding, expected_revision):
         "nodePods": {"items": [_pod(alias, p, images, node=True) for p in bundle["nodePods"]["items"]]},
         "controlPods": {"items": [_pod(alias, p, images, node=False) for p in bundle["controlPods"]["items"]]},
         "controller": _workload(alias, bundle["controller"]),
-        "inventory": _workload(alias, bundle["inventory"]),
+        "inventory": _workload(alias, bundle["inventory"], inventory=True),
         "helmRelease": _flux(bundle["helmRelease"], True),
         "kustomization": _flux(bundle["kustomization"], False),
         "registrationVerified": bundle["registrationVerified"],
@@ -409,6 +410,7 @@ WORKLOAD = {
         "updateRevision": Optional(_alias("revision")),
     },
 }
+INVENTORY = {**WORKLOAD, "status": {**WORKLOAD["status"], "updatedReplicas": Optional(INT)}}
 
 
 def _flux_spec(with_revision):
@@ -437,7 +439,7 @@ READBACK = {
     "nodePods": {"items": [NODE_POD]},
     "controlPods": {"items": [POD]},
     "controller": WORKLOAD,
-    "inventory": WORKLOAD,
+    "inventory": INVENTORY,
     "helmRelease": _flux_spec(True),
     "kustomization": _flux_spec(False),
     "registrationVerified": BOOL,
@@ -532,15 +534,16 @@ def validate_public(receipt, candidate, *, restricted_sha256=None):
     return True
 
 
-def load_public(receipt_bytes, candidate_bytes, *, restricted_sha256=None, projection_sha256=None):
-    if projection_sha256 is not None:
-        check(projection_sha256, HASH, "projection SHA-256")
+def load_public(receipt_bytes, candidate_bytes, *, approval_bytes=None):
+    restricted_sha256 = None
+    if approval_bytes is not None:
+        approval = ue.strict_json_loads(approval_bytes)
+        check(approval, APPROVAL, "approval")
+        restricted_sha256 = approval["restricted_evidence_sha256"]
         ue.require(
-            hashlib.sha256(receipt_bytes).hexdigest() == projection_sha256,
+            hashlib.sha256(receipt_bytes).hexdigest() == approval["projection_sha256"],
             "projection bytes differ from approved SHA-256",
         )
-    if restricted_sha256 is not None:
-        check(restricted_sha256, HASH, "restricted evidence SHA-256")
     receipt = ue.strict_json_loads(receipt_bytes)
     candidate = ue.strict_json_loads(candidate_bytes)
     validate_public(receipt, candidate, restricted_sha256=restricted_sha256)

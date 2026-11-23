@@ -69,6 +69,7 @@ class EvidenceTest(unittest.TestCase):
         controller["status"]["updateRevision"] = "ds-new"
         inventory = copy.deepcopy(controller)
         inventory["metadata"]["uid"] = "inventory"
+        inventory["status"]["updatedReplicas"] = 1
         controls = [pod("controller"), pod("inventory")]
         for idx, uid in enumerate(("controller", "inventory")):
             controls[idx]["metadata"]["ownerReferences"] = [
