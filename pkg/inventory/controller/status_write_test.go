@@ -193,6 +193,9 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 		current := read(name)
 		require.NotEmpty(t, current.Status.Conditions)
 		backdateConditions(current.Status.Conditions, past)
+		if name == "node-test" {
+			current.Status.Hotplug.Diagnosis.LastObservedAt = &past
+		}
 		require.NoError(t, client.Status().Update(ctx, current))
 	}
 	recordedGone := read(gone.Name)
@@ -202,10 +205,12 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 	require.NoError(t, syncer.syncNodes(ctx))
 	// A found node still carries the hotplug diagnosis observation time, so its
 	// status legitimately changes every sync; the missing node has no such field.
-	require.LessOrEqual(t, *statusWrites, 1, "only the observed node may be rewritten")
+	require.Equal(t, 1, *statusWrites, "only the observed node is refreshed")
 	require.Equal(t, recordedGone.ResourceVersion, read(gone.Name).ResourceVersion, "an unchanged missing node is not rewritten")
 	ready := read("node-test")
 	require.Equal(t, inventoryv1alpha1.NodePhaseReady, ready.Status.Phase)
+	require.NotNil(t, ready.Status.Hotplug.Diagnosis.LastObservedAt)
+	require.True(t, ready.Status.Hotplug.Diagnosis.LastObservedAt.After(past.Time), "hotplug observation time advances")
 	for _, condition := range ready.Status.Conditions {
 		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", condition.Type)
 	}
