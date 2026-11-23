@@ -29,7 +29,7 @@ OpenNebula 7.4.2 is an Enterprise Edition maintenance release. Its source is not
 
 | Evidence | Reference |
 |---|---|
-| Provider readback | `one.system.version` on the `spark-prod` context returned exactly `7.4.2`. This readback was supplied to this work and was not collected by it. |
+| Provider readback | The supplied `one.system.version` readback returned exactly `7.4.2`. |
 | 7.4.0 source | [`fe684f0c`](https://github.com/OpenNebula/one/tree/fe684f0c433aacf574504fc297c9fced09cdd955), tag `release-7.4.0` |
 | 7.4.1 source | [`108d8922`](https://github.com/OpenNebula/one/tree/108d8922c2073b0950281bc3f8ed86782e527fff), tag `release-7.4.1` |
 | Public 7.4 branch head | [`a6bd64d6`](https://github.com/OpenNebula/one/commit/a6bd64d67792c353cc5f51ec808226f507775863), branch `one-7.4`. Its only parent is the 7.4.1 tag. It changes nine version files and nothing else, and [reports `7.4.2`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/include/NebulaService.h#L151-L154). |
@@ -37,6 +37,8 @@ OpenNebula 7.4.2 is an Enterprise Edition maintenance release. Its source is not
 | 7.4.1 release notes | [Resolved issues in 7.4.1](https://docs.opennebula.io/7.4/software/release_information/release_notes/resolved_issues_741/), including #7427 |
 
 The public branch head is 7.4.1 code with a 7.4.2 version string. It is the closest immutable public source for 7.4.2, not the Enterprise release itself.
+
+Detailed provider context, lab topology, identifiers and readback are retained only in controlled evidence.
 
 ### Release-note fixes
 
@@ -79,16 +81,18 @@ The GoCA dependency stays at `v0.0.0-20260911155801-108d8922c207`, the 7.4.1 tag
 
 ## Driver behavior by provider version
 
-The driver reads `one.system.version` fresh for each decision and never caches it.
+Each version check reads `one.system.version` directly.
 
-| Version reply | Probe and readiness | `NONE`-target growth | `SYSTEM`/`SELF` growth and restoration growth | Ceph replacement attach, readback and release |
+| Version reply | Provider preflight version check | `NONE`-target growth | `SYSTEM`/`SELF` growth and restoration growth | Ceph replacement attach, readback and release |
 |---|---|---|---|---|
-| `7.4.0` | Ready | Allowed | Denied with `FailedPrecondition` | Allowed |
-| `7.4.1` | Ready | Allowed | Allowed | Denied |
-| `7.4.2` | Ready | Allowed | Allowed | Allowed |
-| `7.4.N`, N of 3 or more | Ready | Allowed | Allowed by the existing 7.4.1+ rule | Denied |
-| A 7.4 reply with a suffix or padding, such as `7.4.2-ee` | Ready | Denied | Denied | Denied |
-| Any other reply, including a display prefix, or a failed lookup | Not ready | Denied | Denied | Denied |
+| `7.4.0` | Passes | Allowed | Denied with `FailedPrecondition` | Allowed |
+| `7.4.1` | Passes | Allowed | Allowed | Denied |
+| `7.4.2` | Passes | Allowed | Allowed | Allowed |
+| Canonical `7.4.N`, N of 3 or more within the unsigned 64-bit range | Passes | Allowed | Allowed by the existing 7.4.1+ rule | Denied |
+| Other replies with a trimmed `7.4.` prefix, such as `7.4.foo`, `7.4.2-ee` or a padded `7.4.2` | Passes | Denied | Denied | Denied |
+| Replies without a trimmed `7.4.` prefix, or a failed lookup | Fails | Denied | Denied | Denied |
+
+The startup preflight command accepts any reply beginning with `7.4.` after trimming whitespace. A failed version check fails preflight. The controller's log-only `testConnectivity` helper has no startup caller. CSI `Probe` always returns `Ready`, including when the provider check fails.
 
 Two rules apply, and they differ on purpose:
 
@@ -113,7 +117,7 @@ These paths are admitted at runtime on 7.4.2, supported by the source audit and 
 ## Unresolved paths
 
 1. **Enterprise source.** The 7.4.2 Enterprise source and the fourteen fixes listed above cannot be reviewed publicly. Native verification is needed to confirm attach, detach, resize and reattach behavior.
-2. **What hplzdev can verify.** A provider and Kubernetes readback captured on 2026-11-23 against the 7.4.2 provider shows that all three hplzdev nodes use Ceph system datastore 123. The only eligible image datastore is Ceph datastore 124, and the persistent fixture disk on it reports `LN_TARGET=NONE`. The LVM image datastores report `LN_TARGET=SYSTEM`, and the CSI topology guard keeps local LVM volumes off these nodes. hplzdev can therefore exercise Ceph single-writer recovery after Node replacement and `NONE`-target growth and reattach. It cannot exercise `SYSTEM`/`SELF` growth. The readback is root evidence kept outside this source tree at `plans/evidence/csi742-hplzdev-preflight-20261123/provider-datastore-readback.json`.
+2. **What hplzdev can verify.** The available lab is Ceph-only with persistent `NONE`-target disks. It can exercise Ceph single-writer recovery after Node replacement and `NONE`-target growth and reattach.
 3. **`SYSTEM`/`SELF` growth and reattach.** There is no positive native receipt on any patch, and the earlier 7.4.0 failure stays on record. A positive persistent LVM grow and reattach needs an LVM-backed lab and stays open. The path becomes reachable for the first time on a 7.4.2 provider, including with the RC4 driver.
 4. **Volumes already grown with a stale image size.** A `SYSTEM`/`SELF` volume expanded before the growth guard existed can have a physical volume larger than its image size. On 7.4.2 the driver will now attempt restoration growth for it at reattach. The LVM resize driver would compute a zero-size extension. Whether that command succeeds is not established from source. The driver does not repair these volumes.
 5. **VM termination with a grown disk attached.** Source shows the image size is carried over on both patches. This is not natively proven.
@@ -129,14 +133,16 @@ The hplsvc RC4 observation recorded restarts of the attacher, provisioner, resiz
 
 Reviewing the inventory controller for unnecessary writes found one reproducible defect. Every resync rebuilt each status condition with the current time as `lastTransitionTime`. The status therefore always differed, and the controller wrote every datastore and every node on each resync whether or not anything had changed. The default resync intervals are 60 seconds for datastores and 30 seconds for nodes.
 
-The correction keeps the recorded `lastTransitionTime` when a condition's status is unchanged, and skips the status write when the whole status is unchanged. A changed observation is still written, and a real transition still gets a new time.
+The datastore and node observation syncs keep the recorded `lastTransitionTime` when a condition's status is unchanged and skip the observation status write when the resulting status is unchanged. A changed observation is still written, and a real transition still gets a new time.
 
-Two write sources remain and are not changed here:
+Recurring writes remain in these paths.
 
 - A node whose VM is found still gets one status write per resync, because its hotplug diagnosis carries the observation time and age.
 - The hotplug observation ConfigMap is still read and updated once per node per resync.
+- A running manual validation still sends a status update when the validation Job and status are unchanged.
+- Benchmark reconciliation still sends status patches for a missing datastore, a steady running Job and an invalid auto benchmark, even when the resulting status is unchanged.
 
-Reducing either one changes what operators see in those fields, so it needs its own reviewed change with write-count tests.
+Reducing the node diagnosis or observation writes changes what operators see in those fields and needs its own reviewed change with write-count tests.
 
 ## Validation
 
@@ -162,10 +168,13 @@ Under that load, `TestControllerPublishCapacityRestorationRetries` and `TestCont
 These regressions were run against the RC4 behavior first and failed there:
 
 - `TestReplacementAttachAdmittedVersions` and `TestReplacementAttachVersionGate` exercise the allowlist through real XML-RPC parsing at each of the three gated entry points. An unlisted or unreadable version is denied after the single version read, with no other call. With only 7.4.0 admitted, the four 7.4.2 cases fail.
-- `TestCephReplacementPathsOnOpenNebula742` repeats the five version-sensitive Ceph replacement scenarios on 7.4.2. With only 7.4.0 admitted, all five fail, including 58 of the 70 retry cases; the other 12 are denials that hold either way. The rerun uses one mode from each family of the retry matrix. The whole matrix still runs on 7.4.0.
-- `TestControllerPublishReplacementAttachRetry` gains three more denied versions: `7.4.3`, `7.4.2-ee` and a padded `7.4.2`.
+- `TestCephReplacementPathsOnOpenNebula742` repeats five version-sensitive Ceph replacement scenarios on 7.4.2. With only 7.4.0 admitted, all five scenarios have failures. The 7.4.2 rerun uses representative cases from the retry matrix. The whole matrix still runs on 7.4.0.
 - `TestDatastoreSyncWritesStatusOnlyWhenObservationChanges` and `TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus` count status writes through the real sync. On RC4, three unchanged resyncs of two datastores send six status writes.
 
-`TestReplacementAttachAdmittedVersionStillRequiresProof`, `TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` pass on RC4 as well. They pin behavior this candidate must keep: an admitted version never replaces evidence, and growth on 7.4.2 follows the existing rule.
+`TestReplacementAttachAdmittedVersionStillRequiresProof` checks that a settled Ceph disk proves the pending attempt only when its marker matches the attempt ID. On RC4, the 7.4.0 cases reach the marker check and the 7.4.2 matching-marker case fails at the version gate. The test also checks missing and mismatched markers on both admitted patches through the XML-RPC fixture, which rejects any provider mutation.
+
+`TestControllerPublishReplacementAttachRetry` adds denial cases for `7.4.3`, `7.4.2-ee` and a padded `7.4.2`. RC4 denies those replies too.
+
+`TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` also pass on RC4. They cover the existing growth rule and its evidence checks on 7.4.2.
 
 Local fixtures are not native receipts and must not be submitted as such.

@@ -37,6 +37,8 @@ type replacementVersionWire struct {
 	calls        []string
 	version      string
 	versionFault bool
+	attached     bool
+	marker       string
 	// vmAbsent models a retired destination VM: no pool row and a typed
 	// NO_EXISTS reply from one.vm.info.
 	vmAbsent bool
@@ -48,13 +50,19 @@ func (w *replacementVersionWire) methods() []string {
 	return slices.Clone(w.calls)
 }
 
-// replacementVersionFixture serves a settled Ceph image with no owner and a
-// running VM without that disk. Every method other than the listed reads is a
-// test failure, so a passing case proves the inspectors stay read-only.
 func replacementVersionFixture(t *testing.T, wire *replacementVersionWire) *PersistentDiskVolumeProvider {
 	t.Helper()
-	const image = `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>1</STATE><SIZE>1024</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>124</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/><TEMPLATE/></IMAGE>`
-	const vm = `<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><DISK_ID>0</DISK_ID><IMAGE_ID>3</IMAGE_ID><TARGET>vda</TARGET><SIZE>1024</SIZE></DISK></TEMPLATE></VM>`
+	image := `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>1</STATE><SIZE>1024</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>124</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/><TEMPLATE/></IMAGE>`
+	disks := `<DISK><DISK_ID>0</DISK_ID><IMAGE_ID>3</IMAGE_ID><TARGET>vda</TARGET><SIZE>1024</SIZE></DISK>`
+	if wire.attached {
+		image = `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>1024</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>124</DATASTORE_ID><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS><TEMPLATE/></IMAGE>`
+		disks += `<DISK><DISK_ID>1</DISK_ID><IMAGE_ID>7</IMAGE_ID><TARGET>vdb</TARGET><SIZE>1024</SIZE><SERIAL>onecsi-7</SERIAL><TM_MAD>ceph</TM_MAD>`
+		if wire.marker != "" {
+			disks += "<CSI_ATTACH_ATTEMPT>" + wire.marker + "</CSI_ATTACH_ATTEMPT>"
+		}
+		disks += "</DISK>"
+	}
+	vm := "<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE>" + disks + "</TEMPLATE></VM>"
 	const datastore = `<DATASTORE><ID>124</ID><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><DISK_TYPE></DISK_TYPE><TEMPLATE><TYPE></TYPE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE>`
 	return lifecycleFixture(t, func(method string) (bool, string, int) {
 		wire.mu.Lock()
@@ -143,15 +151,38 @@ func TestReplacementAttachVersionGate(t *testing.T) {
 // A marked-attempt readback is version-pinned too: an admitted patch still
 // needs the ordinary proof, so the gate cannot substitute for evidence.
 func TestReplacementAttachAdmittedVersionStillRequiresProof(t *testing.T) {
+	const pendingAttempt = "pending-attempt"
 	for _, version := range []string{"7.4.0", "7.4.2"} {
 		t.Run(version, func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				marker string
+			}{
+				{name: "matching marker", marker: pendingAttempt},
+				{name: "missing marker"},
+				{name: "mismatched marker", marker: "different-attempt"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					p := replacementVersionFixture(t, &replacementVersionWire{
+						version: version, attached: true, marker: tc.marker,
+					})
+					disk, err := p.InspectReplacementAttach(context.Background(), "volume-test", "node-test", 7, 11, pendingAttempt)
+					if tc.marker == pendingAttempt {
+						require.NoError(t, err)
+						require.Equal(t, &VolumeDiskRecord{
+							NodeName: "node-test", NodeID: 11, DiskID: 1, Target: "vdb",
+							Serial: "onecsi-7", ReplacementMarked: true,
+						}, disk)
+						return
+					}
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+					require.Nil(t, disk)
+				})
+			}
+
 			wire := &replacementVersionWire{version: version}
 			p := replacementVersionFixture(t, wire)
-			// The image is unowned, so an attempt readback has no marked disk to prove.
-			_, err := p.InspectReplacementAttach(context.Background(), "volume-test", "node-test", 7, 11, "")
-			require.NoError(t, err)
-			// A mismatched image identity is denied on every admitted patch.
-			_, err = p.InspectReplacementAttach(context.Background(), "volume-test", "node-test", 8, 11, "attempt")
+			_, err := p.InspectReplacementAttach(context.Background(), "volume-test", "node-test", 8, 11, pendingAttempt)
 			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 			require.Error(t, p.VerifyAcceptedReplacementDetach(context.Background(), "volume-test", "node-test", 7, 12, "node-test"))
 			require.Error(t, p.VerifyReplacementDestinationAbsent(context.Background(), "volume-test", "node-test", 7, 11, 11),
