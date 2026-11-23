@@ -32,72 +32,184 @@ class SnapshotterRenderTest(unittest.TestCase):
                 self.assertEqual(node["spec"]["updateStrategy"], {"type": "OnDelete"})
 
 
-class StableSourceCustodyTest(unittest.TestCase):
-    def test_workflow_executes_against_qualified_commit_and_existing_tags(self):
-        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/promote-csi.yaml").read_text())
-        script = next(s["run"] for s in workflow["jobs"]["promote"]["steps"] if s.get("name") == "Verify exact source and promote image without rebuilding")
-        for tag_state in ("absent", "matching", "annotated", "different", "remote_failure"):
-            with self.subTest(tag_state=tag_state), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                origin = root / "origin"
-                origin.mkdir()
+HACK = Path(__file__).resolve().parent
+BUILDX = json.loads((HACK / "testdata/buildx-0.31.1-imagetools-inspect.json").read_text())
+QUALIFIED_DIGEST = "sha256:" + "a" * 64
 
-                def git(directory, *args):
-                    return subprocess.check_output(["git", "-C", str(directory), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args], text=True, stderr=subprocess.PIPE).strip()
 
-                git(origin, "init", "-q")
-                (origin / "source").write_text("qualified candidate")
-                git(origin, "add", "source")
-                git(origin, "commit", "-qm", "qualified candidate")
-                qualified = git(origin, "rev-parse", "HEAD")
-                tree = git(origin, "rev-parse", "HEAD^{tree}")
-                (origin / "source").write_text("later default branch")
-                git(origin, "commit", "-qam", "later default branch")
-                if tag_state in ("matching", "different"):
-                    git(origin, "tag", "v0.6.0", qualified if tag_state == "matching" else "HEAD")
-                if tag_state == "annotated":
-                    git(origin, "tag", "-a", "v0.6.0", qualified, "-m", "qualified")
-                checkout = root / "checkout"
-                checkout.mkdir()
-                git(checkout, "init", "-q")
-                git(checkout, "remote", "add", "origin", str(origin))
-                git(checkout, "fetch", "origin", qualified)
-                git(checkout, "checkout", "--detach", "FETCH_HEAD")
-                if tag_state == "remote_failure":
-                    git(checkout, "remote", "set-url", "origin", str(root / "missing"))
-                (checkout / "qualification").mkdir()
-                (checkout / "qualification/candidate.json").write_text(json.dumps({"sourceCommit": qualified, "sourceTree": tree, "images": {"opennebula-csi": "registry/driver@sha256:" + "a" * 64}}))
-                (checkout / "hack").mkdir()
-                (checkout / "hack/guard_candidate_publication.py").write_text("pass\n")
-                binaries = root / "bin"
-                binaries.mkdir()
-                wrapper = "#!" + sys.executable + "\n" + '''import json, os, sys
+def promote_script():
+    workflow = yaml.safe_load((HACK.parent / ".github/workflows/promote-csi.yaml").read_text())
+    return next(s["run"] for s in workflow["jobs"]["promote"]["steps"] if s.get("name") == "Verify exact source and promote image without rebuilding")
+
+
+# Fake docker: `imagetools inspect` answers with Buildx 0.31.1's recorded stdout for
+# the requested --format, so the step is exercised against the real formatter contract.
+# READBACK selects a per-registry descriptor override to model wrong or broken readbacks.
+FAKE = """import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ["CALLS"], "a") as out:
     out.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
 if name == "docker" and sys.argv[1:4] == ["buildx", "imagetools", "inspect"]:
-    print("sha256:" + "a" * 64)
-'''
-                for name in ("uv", "docker", "gh"):
-                    executable = binaries / name
-                    executable.write_text(wrapper)
-                    executable.chmod(0o755)
-                python = shutil.which("python3")
-                self.assertIsNotNone(python)
-                (binaries / "python3").symlink_to(python)
-                calls = root / "calls.jsonl"
-                env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"], CALLS=str(calls), GITHUB_SHA=qualified, GITHUB_ACTOR="fixture", GH_TOKEN="fixture", STABLE_TAG="v0.6.0")
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=checkout, env=env, text=True, capture_output=True)
-                commands = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+    ref = sys.argv[4]
+    template = sys.argv[sys.argv.index("--format") + 1]
+    override = json.loads(os.environ.get("READBACK", "{}")).get(ref.split("/")[0])
+    if override is not None:
+        sys.stdout.write(override)
+    else:
+        formats = json.loads(Path(os.environ["BUILDX"]).read_text())["formats"]
+        sys.stdout.write(formats[template].replace("{name}", ref).replace("{digest}", os.environ["DIGEST"]))
+"""
+
+
+def run_promote_step(tag_state="absent", readback=None, script=None):
+    """Run the workflow step in a local fixture checkout; returns (result, commands)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        origin = root / "origin"
+        origin.mkdir()
+
+        def git(directory, *args):
+            return subprocess.check_output(["git", "-C", str(directory), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args], text=True, stderr=subprocess.PIPE).strip()
+
+        git(origin, "init", "-q")
+        (origin / "source").write_text("qualified candidate")
+        git(origin, "add", "source")
+        git(origin, "commit", "-qm", "qualified candidate")
+        qualified = git(origin, "rev-parse", "HEAD")
+        tree = git(origin, "rev-parse", "HEAD^{tree}")
+        (origin / "source").write_text("later default branch")
+        git(origin, "commit", "-qam", "later default branch")
+        if tag_state in ("matching", "different"):
+            git(origin, "tag", "v0.6.0", qualified if tag_state == "matching" else "HEAD")
+        if tag_state == "annotated":
+            git(origin, "tag", "-a", "v0.6.0", qualified, "-m", "qualified")
+        checkout = root / "checkout"
+        checkout.mkdir()
+        git(checkout, "init", "-q")
+        git(checkout, "remote", "add", "origin", str(origin))
+        git(checkout, "fetch", "origin", qualified)
+        git(checkout, "checkout", "--detach", "FETCH_HEAD")
+        if tag_state == "remote_failure":
+            git(checkout, "remote", "set-url", "origin", str(root / "missing"))
+        (checkout / "qualification").mkdir()
+        (checkout / "qualification/candidate.json").write_text(json.dumps({"sourceCommit": qualified, "sourceTree": tree, "images": {"opennebula-csi": "registry/driver@" + QUALIFIED_DIGEST}}))
+        (checkout / "hack").mkdir()
+        (checkout / "hack/guard_candidate_publication.py").write_text("pass\n")
+        shutil.copy(HACK / "verify_registry_digest.py", checkout / "hack/verify_registry_digest.py")
+        binaries = root / "bin"
+        binaries.mkdir()
+        for name in ("uv", "docker", "gh"):
+            executable = binaries / name
+            executable.write_text("#!" + sys.executable + "\n" + FAKE)
+            executable.chmod(0o755)
+        python = shutil.which("python3")
+        assert python
+        (binaries / "python3").symlink_to(python)
+        calls = root / "calls.jsonl"
+        env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"], CALLS=str(calls), GITHUB_SHA=qualified, GITHUB_ACTOR="fixture", GH_TOKEN="fixture", STABLE_TAG="v0.6.0", DIGEST=QUALIFIED_DIGEST, BUILDX=str(HACK / "testdata/buildx-0.31.1-imagetools-inspect.json"), READBACK=json.dumps(readback or {}))
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script or promote_script()], cwd=checkout, env=env, text=True, capture_output=True)
+        commands = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        return result, commands, qualified
+
+
+def released(commands):
+    return [c for c in commands if c[:3] == ["gh", "release", "create"]]
+
+
+class StableSourceCustodyTest(unittest.TestCase):
+    def test_workflow_executes_against_qualified_commit_and_existing_tags(self):
+        for tag_state in ("absent", "matching", "annotated", "different", "remote_failure"):
+            with self.subTest(tag_state=tag_state):
+                result, commands, qualified = run_promote_step(tag_state)
                 if tag_state in ("different", "remote_failure"):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(commands, [])
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    release = next(c for c in commands if c[:3] == ["gh", "release", "create"])
+                    release = released(commands)[0]
                     self.assertEqual(release[3], "v0.6.0")
                     self.assertEqual(release[release.index("--target") + 1], qualified)
+
+
+class StableDigestReadbackTest(unittest.TestCase):
+    """Oracle: Buildx 0.31.1 recorded stdout (hack/testdata) and the qualified candidate digest."""
+
+    def test_both_registries_read_back_structured_digest(self):
+        result, commands, _ = run_promote_step()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        inspected = [c for c in commands if c[:4] == ["docker", "buildx", "imagetools", "inspect"]]
+        self.assertEqual(
+            sorted(c[4] for c in inspected),
+            ["ghcr.io/sparkaiur/opennebula-csi:v0.6.0", "nudevco/opennebula-csi:v0.6.0"],
+        )
+        self.assertEqual(len(released(commands)), 1)
+
+    def test_bad_registry_readback_blocks_release(self):
+        good = json.loads(BUILDX["formats"]["{{json .Manifest}}"].replace("{digest}", QUALIFIED_DIGEST))
+        cases = {
+            "wrong digest": json.dumps(dict(good, digest="sha256:" + "b" * 64)),
+            "missing digest": json.dumps({k: v for k, v in good.items() if k != "digest"}),
+            "partial digest": json.dumps(dict(good, digest="sha256:" + "a" * 12)),
+            "uppercase digest": json.dumps(dict(good, digest="sha256:" + "A" * 64)),
+            "blank digest": json.dumps(dict(good, digest="")),
+            "digest with suffix": json.dumps(dict(good, digest=QUALIFIED_DIGEST + "\n")),
+            "text formatter block": BUILDX["formats"]["{{.Manifest.Digest}}"].replace("{digest}", QUALIFIED_DIGEST),
+            "not json": "sha256:" + "a" * 64,
+            "empty output": "",
+            "list instead of object": json.dumps([good]),
+        }
+        for registry in ("ghcr.io", "nudevco"):
+            for label, output in cases.items():
+                with self.subTest(registry=registry, case=label):
+                    result, commands, _ = run_promote_step(readback={registry: output})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(released(commands), [])
+
+    def test_previous_text_template_never_matched_real_buildx_output(self):
+        """Red evidence for the inherited finding: the old comparison against the recorded output."""
+        script = promote_script()
+        old = []
+        for registry in ("ghcr.io/sparkaiur/opennebula-csi", "nudevco/opennebula-csi"):
+            old.append(
+                'test "$(docker buildx imagetools inspect "%s:$STABLE_TAG" --format \'{{.Manifest.Digest}}\')" = "${IMAGE##*@}"' % registry
+            )
+        lines = [l for l in script.splitlines() if "verify_registry_digest" not in l and "--format '{{json .Manifest}}'" not in l]
+        index = next(i for i, l in enumerate(lines) if "gh release create" in l)
+        legacy = "\n".join(lines[:index] + old + lines[index:])
+        result, commands, _ = run_promote_step(script=legacy)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(released(commands), [])
+
+    def test_verifier_cli_rejects_unqualified_expected_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            readback = Path(tmp) / "readback.json"
+            readback.write_text(BUILDX["formats"]["{{json .Manifest}}"].replace("{digest}", QUALIFIED_DIGEST))
+            command = [sys.executable, str(HACK / "verify_registry_digest.py"), "--expected"]
+            ok = subprocess.run(command + [QUALIFIED_DIGEST, str(readback)], capture_output=True, text=True)
+            self.assertEqual((ok.returncode, ok.stdout.strip()), (0, QUALIFIED_DIGEST))
+            for expected in ("", "a" * 64, "sha256:" + "a" * 63, "registry/driver@" + QUALIFIED_DIGEST):
+                with self.subTest(expected=expected):
+                    self.assertNotEqual(subprocess.run(command + [expected, str(readback)], capture_output=True).returncode, 0)
+
+
+@unittest.skipUnless(os.environ.get("CSI_LOOPBACK_REGISTRY"), "set CSI_LOOPBACK_REGISTRY=127.0.0.1:<port>/<repo>:<tag> of a loopback registry")
+class LoopbackBuildxReadbackTest(unittest.TestCase):
+    """Optional: real docker buildx against a loopback registry:2; no remote registry access."""
+
+    def test_real_buildx_descriptor_is_accepted_and_text_block_is_not(self):
+        ref = os.environ["CSI_LOOPBACK_REGISTRY"]
+        self.assertTrue(ref.startswith(("127.0.0.1:", "localhost:")))
+        with tempfile.TemporaryDirectory() as tmp:
+            descriptor = Path(tmp) / "descriptor.json"
+            descriptor.write_bytes(subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{json .Manifest}}"]))
+            text = subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}"], text=True)
+            digest = json.loads(descriptor.read_text())["digest"]
+            self.assertIn("Digest:    " + digest, text)
+            self.assertNotEqual(text.strip(), digest)
+            command = [sys.executable, str(HACK / "verify_registry_digest.py"), "--expected"]
+            self.assertEqual(subprocess.run(command + [digest, str(descriptor)]).returncode, 0)
+            self.assertNotEqual(subprocess.run(command + ["sha256:" + "0" * 64, str(descriptor)], capture_output=True).returncode, 0)
 
 
 if __name__ == "__main__":
