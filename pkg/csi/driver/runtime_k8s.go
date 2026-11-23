@@ -14,6 +14,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -723,11 +724,12 @@ func (r *KubeRuntime) OpenNebulaDatastoreByID(ctx context.Context, datastoreID i
 	if err := r.inventoryClient.List(ctx, &list); err != nil {
 		return nil, err
 	}
-	for i := range list.Items {
-		item := &list.Items[i]
-		if item.Status.ID == datastoreID || item.Spec.Discovery.OpenNebulaDatastoreID == datastoreID {
-			return item.DeepCopy(), nil
-		}
+	item, found, err := inventorycache.ResolveDatastoreRecord(list.Items, datastoreID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return item.DeepCopy(), nil
 	}
 	return nil, fmt.Errorf("opennebula datastore %d was not found in inventory", datastoreID)
 }

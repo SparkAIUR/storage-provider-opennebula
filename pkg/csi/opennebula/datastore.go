@@ -139,12 +139,18 @@ func ResolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 
 	allowedTypes := normalizeAllowedDatastoreTypes(selection.AllowedTypes)
 	poolByID := make(map[int]datastoreSchema.Datastore, len(pool))
+	duplicateIDs := make(map[int]struct{})
 	var defaultDatastore *datastoreSchema.Datastore
+	defaultCount := 0
 	for _, candidate := range pool {
+		if _, ok := poolByID[candidate.ID]; ok {
+			duplicateIDs[candidate.ID] = struct{}{}
+		}
 		poolByID[candidate.ID] = candidate
 		if candidate.Name == "default" {
 			candidateCopy := candidate
 			defaultDatastore = &candidateCopy
+			defaultCount++
 		}
 	}
 
@@ -152,9 +158,17 @@ func ResolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	seen := make(map[int]struct{}, len(selection.Identifiers))
 	topologyFiltered := make([]int, 0)
 	for _, identifier := range selection.Identifiers {
+		if defaultCount > 1 && strings.EqualFold(strings.TrimSpace(identifier), "default") {
+			return nil, fmt.Errorf("%w: default datastore alias matches %d datastores", ErrConflictingAttachmentEvidence, defaultCount)
+		}
 		candidate, err := resolveDatastoreIdentifier(identifier, poolByID, defaultDatastore)
 		if err != nil {
 			return nil, err
+		}
+		// Refuse ambiguous provider identity instead of letting the first or
+		// last pool row decide which datastore record is authoritative.
+		if _, duplicated := duplicateIDs[candidate.ID]; duplicated {
+			return nil, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, candidate.ID)
 		}
 
 		normalized := datastoreFromSchema(candidate)

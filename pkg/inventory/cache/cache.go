@@ -2,7 +2,10 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +27,90 @@ type DatastoreEligibility struct {
 	Enabled bool
 	Allowed bool
 	Phase   string
+	// Conflict records why the inventory authority for this ID is ambiguous.
+	Conflict string
+	// StatusOnly marks a legacy record that names this ID only through its
+	// observed status. Such a record can hold the datastore but never grants
+	// authority on its own.
+	StatusOnly bool
+}
+
+// ErrAmbiguousDatastoreAuthority reports that more than one inventory record,
+// or a record whose observed identity contradicts its spec, claims an
+// OpenNebula datastore ID. Callers must refuse rather than pick a record.
+var ErrAmbiguousDatastoreAuthority = errors.New("ambiguous inventory datastore authority")
+
+// datastoreRecordIDs returns the OpenNebula IDs a record is associated with.
+// A spec discovery ID is authoritative. A record without one (zero) and a
+// non-zero observed status ID is a legacy status-only association.
+func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
+	specID, observedID := item.Spec.Discovery.OpenNebulaDatastoreID, item.Status.ID
+	switch {
+	case observedID == 0 || observedID == specID:
+		return []int{specID}
+	case specID == 0:
+		return []int{observedID}
+	default:
+		return []int{specID, observedID}
+	}
+}
+
+// ResolveDatastoreRecord is the single authoritative lookup of the inventory
+// record for an OpenNebula datastore ID, shared by mutation admission, the
+// eligibility cache and inventory topology reads. Exactly one associated
+// record is accepted. Duplicate records, and a record whose observed status
+// names a different datastore than its spec (a stale association), are
+// refused so neither the first nor the last record can override another
+// record's maintenance or disable hold. found is false only when no record
+// claims id.
+func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id int) (record *inventoryv1alpha1.OpenNebulaDatastore, found bool, err error) {
+	var names []string
+	for i := range items {
+		item := &items[i]
+		ids := datastoreRecordIDs(item)
+		if !slices.Contains(ids, id) {
+			continue
+		}
+		if len(ids) > 1 {
+			return nil, true, fmt.Errorf("%w: datastore %d record %q observes datastore %d but is assigned datastore %d", ErrAmbiguousDatastoreAuthority, id, item.Name, item.Status.ID, item.Spec.Discovery.OpenNebulaDatastoreID)
+		}
+		names = append(names, item.Name)
+		record = item
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+		return nil, true, fmt.Errorf("%w: datastore %d is claimed by records %s", ErrAmbiguousDatastoreAuthority, id, strings.Join(names, ", "))
+	}
+	return record, record != nil, nil
+}
+
+// statusOnlyRecord reports whether record names id only through legacy status.
+func statusOnlyRecord(record *inventoryv1alpha1.OpenNebulaDatastore, id int) bool {
+	return record.Spec.Discovery.OpenNebulaDatastoreID != id
+}
+
+func datastoreHold(enabled, allowed bool, phase string, id int) error {
+	if !enabled || !allowed {
+		return fmt.Errorf("inventory authority rejected datastore %d", id)
+	}
+	if phase != "" && phase != inventoryv1alpha1.DatastorePhaseEnabled && phase != inventoryv1alpha1.DatastorePhaseAvailable {
+		return fmt.Errorf("datastore %d is unavailable", id)
+	}
+	return nil
+}
+
+func datastoreAuthorityIDs(items []inventoryv1alpha1.OpenNebulaDatastore) []int {
+	seen := make(map[int]struct{}, len(items))
+	ids := make([]int, 0, len(items))
+	for i := range items {
+		for _, id := range datastoreRecordIDs(&items[i]) {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
 }
 
 type DatastoreEligibilityProvider interface {
@@ -70,6 +157,15 @@ func NewProvider(restConfig *rest.Config, resync time.Duration, authorityMode st
 	}, nil
 }
 
+// NewProviderForClient builds a provider over an existing inventory client.
+func NewProviderForClient(client ctrlclient.Client, authorityMode string) *Provider {
+	mode := strings.ToLower(strings.TrimSpace(authorityMode))
+	if mode == "" {
+		mode = AuthorityModeStrict
+	}
+	return &Provider{client: client, resync: time.Minute, authorityMode: mode, enabled: true, entries: make(map[int]DatastoreEligibility)}
+}
+
 func (p *Provider) Start(ctx context.Context) error {
 	if p == nil || !p.enabled {
 		return nil
@@ -102,15 +198,14 @@ func (p *Provider) FilterIdentifiers(identifiers []string) ([]string, error) {
 			continue
 		}
 		entry, ok := p.lookup(id)
-		if !ok {
-			if p.authorityMode == AuthorityModeStrict {
-				return nil, fmt.Errorf("inventory authority rejected datastore %d because no OpenNebulaDatastore object exists", id)
-			}
-			filtered = append(filtered, trimmed)
-			continue
+		if ok && entry.Conflict != "" {
+			return nil, fmt.Errorf("inventory authority rejected datastore %d: %s", id, entry.Conflict)
 		}
-		if !entry.Enabled || !entry.Allowed || (entry.Phase != "" && entry.Phase != inventoryv1alpha1.DatastorePhaseEnabled && entry.Phase != inventoryv1alpha1.DatastorePhaseAvailable) {
+		if ok && (!entry.Enabled || !entry.Allowed || (entry.Phase != "" && entry.Phase != inventoryv1alpha1.DatastorePhaseEnabled && entry.Phase != inventoryv1alpha1.DatastorePhaseAvailable)) {
 			return nil, fmt.Errorf("inventory authority rejected datastore %d because provisioning is disabled", id)
+		}
+		if (!ok || entry.StatusOnly) && p.authorityMode == AuthorityModeStrict {
+			return nil, fmt.Errorf("inventory authority rejected datastore %d because no OpenNebulaDatastore object exists", id)
 		}
 		filtered = append(filtered, trimmed)
 	}
@@ -143,12 +238,18 @@ func (p *Provider) refresh(ctx context.Context) error {
 		return err
 	}
 	entries := make(map[int]DatastoreEligibility, len(list.Items))
-	for _, item := range list.Items {
-		entries[item.Spec.Discovery.OpenNebulaDatastoreID] = DatastoreEligibility{
-			ID:      item.Spec.Discovery.OpenNebulaDatastoreID,
-			Enabled: item.Spec.Enabled && !item.Spec.MaintenanceMode,
-			Allowed: item.Spec.Discovery.Allowed,
-			Phase:   item.Status.Phase,
+	for _, id := range datastoreAuthorityIDs(list.Items) {
+		item, _, err := ResolveDatastoreRecord(list.Items, id)
+		if err != nil {
+			entries[id] = DatastoreEligibility{ID: id, Conflict: err.Error()}
+			continue
+		}
+		entries[id] = DatastoreEligibility{
+			ID:         id,
+			Enabled:    item.Spec.Enabled && !item.Spec.MaintenanceMode,
+			Allowed:    item.Spec.Discovery.Allowed,
+			Phase:      item.Status.Phase,
+			StatusOnly: statusOnlyRecord(item, id),
 		}
 	}
 	p.mu.Lock()
@@ -163,17 +264,19 @@ func (p *Provider) AuthorizeDatastore(ctx context.Context, id int) error {
 	if err := p.client.List(ctx, &list); err != nil {
 		return fmt.Errorf("inventory authority unavailable: %w", err)
 	}
-	for _, item := range list.Items {
-		if item.Spec.Discovery.OpenNebulaDatastoreID != id {
-			continue
+	item, found, err := ResolveDatastoreRecord(list.Items, id)
+	if err != nil {
+		return fmt.Errorf("inventory authority rejected datastore %d: %w", id, err)
+	}
+	if found {
+		if err := datastoreHold(item.Spec.Enabled && !item.Spec.MaintenanceMode, item.Spec.Discovery.Allowed, item.Status.Phase, id); err != nil {
+			return err
 		}
-		if !item.Spec.Enabled || !item.Spec.Discovery.Allowed || item.Spec.MaintenanceMode {
-			return fmt.Errorf("inventory authority rejected datastore %d", id)
+		if !statusOnlyRecord(item, id) {
+			return nil
 		}
-		if item.Status.Phase != "" && item.Status.Phase != inventoryv1alpha1.DatastorePhaseEnabled && item.Status.Phase != inventoryv1alpha1.DatastorePhaseAvailable {
-			return fmt.Errorf("datastore %d is unavailable", id)
-		}
-		return nil
+		// A legacy status-only record may hold a datastore but cannot grant
+		// authority; fall through to the no-record policy.
 	}
 	if p.authorityMode == AuthorityModeStrict {
 		return fmt.Errorf("inventory authority has no datastore %d", id)
