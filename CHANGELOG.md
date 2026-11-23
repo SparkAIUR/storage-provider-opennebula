@@ -6,8 +6,10 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 
 - Scope preflight CephFS Secret reads to the explicitly referenced names and namespaces. Helm attempts to clean up mandatory Secret grants after hook success or Job failure and manages advisory grants with the release.
 - Advisory preflight requires each referenced Secret namespace to exist when Helm applies the grants. The Job's check outcome remains nonblocking by default. Helm may log and skip upgrade prune errors. If a grant remains, remove the old `<release>-...-preflight-r<N>` Role and RoleBinding in that Secret namespace.
+- On clusters that ran pre-fix preflight with Secret refs, complete the permission migration with one-time, release-scoped cleanup of legacy ClusterRoles and their bindings. The coordinator verifies the objects and obtains explicit authorization for UID-bound deletion. Publication and unaffected clusters are independent. [Legacy preflight grant cleanup](docs/ceph-bridge-identities.md#one-time-legacy-preflight-grant-cleanup)
 - Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook. The hook image, including any `storageClassReconcile.image` override, must support `--storageclass-reconcile-create-missing=false`. Older builds exit during flag parsing. The manual reconcile CLI still creates missing classes by default.
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. Conflicts, concurrent removal and unconfirmed deletes stop reconciliation before recreation.
+- Block reconciliation of an already terminating StorageClass before adoption, deletion, or recreation in both the manual CLI and Helm hook.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4, unreleased

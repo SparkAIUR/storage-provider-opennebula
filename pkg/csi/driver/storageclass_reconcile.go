@@ -163,6 +163,11 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		result.Action = "created"
 		return result, nil
 	}
+	if live.DeletionTimestamp != nil {
+		result.Action = "blocked"
+		result.Reason = "already terminating"
+		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
+	}
 
 	liveHash := storageClassLiveSpecHash(live)
 	appliedHash := strings.TrimSpace(live.Annotations[storageClassAnnotationAppliedSpecHash])

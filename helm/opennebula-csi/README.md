@@ -674,6 +674,8 @@ With `preflight.failReleaseOnError=true`, the hook requires `credentials.existin
 
 With `preflight.failReleaseOnError=false`, every referenced Secret namespace must already exist when Helm applies the Role and RoleBinding during install or upgrade. Helm can fail to apply the release if a namespace is missing. The advisory Job's check outcome remains nonblocking by default. Helm manages these grants as ordinary release resources and can log and skip prune errors during an upgrade. If a removed grant remains after an upgrade or uninstall, remove the old `<release>-...-preflight-r<N>` Role and RoleBinding from the Secret's namespace. Use the prior release manifest for the exact revision name. See the [bridge identity and failed-hook retention contract](../../docs/ceph-bridge-identities.md).
 
+If this release ran a pre-fix chart with preflight Secret refs, retained ClusterRoles and ClusterRoleBindings can still grant cluster-wide Secret reads after upgrade. Completing the permission migration on that cluster requires a one-time cleanup. The chart renders grants for the current revision only. The coordinator verifies the legacy objects, confirms their ServiceAccounts have no active preflight consumers, and obtains explicit authorization before an operator removes the individual grants with UID preconditions. Failed Jobs, Pods and ServiceAccounts are retained as evidence. Publication and unaffected clusters are independent of this cleanup. [Legacy preflight grant cleanup](../../docs/ceph-bridge-identities.md#one-time-legacy-preflight-grant-cleanup)
+
 ### Snapshotter
 
 | Parameter | Description | Default | Required |
@@ -705,6 +707,8 @@ Rendered StorageClasses are fingerprinted with `storage-provider.opennebula.spar
 Legacy classes without an applied hash can be adopted when their live spec exactly matches the desired spec and `adoptUnannotated` is enabled. Otherwise, unowned classes, missing applied hashes, and manual spec changes fail the hook under `manualMutationPolicy: fail`; `skip` leaves them alone in the hook. Skipping does not make an incompatible immutable change safe for Helm's later upgrade step. The hook changes StorageClass objects only; it does not rewrite PVCs or PVs.
 
 The Job passes `--storageclass-reconcile-create-missing=false`. Its image must come from a build that supports the flag, whether the Job uses the main image configuration or a `storageClassReconcile.image` override. Older builds exit during flag parsing, before reconciliation starts.
+
+A StorageClass that is already terminating blocks reconciliation before adoption, deletion, or recreation. This applies to the pre-upgrade hook and manual CLI, including with `manualMutationPolicy: skip`.
 
 For reconcile Job and input ConfigMap naming and retention, see the [failed-hook retention contract](../../docs/ceph-bridge-identities.md#failed-hook-retention).
 

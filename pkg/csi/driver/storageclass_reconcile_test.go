@@ -330,6 +330,72 @@ func TestStorageClassReconcileStopsOnUnconfirmedDelete(t *testing.T) {
 	require.Empty(t, storageClassCreates(client))
 }
 
+func TestStorageClassReconcileBlocksTerminatingClasses(t *testing.T) {
+	desired := testDesiredStorageClass("opennebula-local", true)
+	adoptable := desiredStorageClassObject(desired, storageClassDesiredSpecHash(desired))
+	adoptable.Annotations = nil
+	adoptable.UID, adoptable.ResourceVersion = "uid-adoptable", "8"
+	unowned := ownedOutdatedStorageClass(desired.Name)
+	unowned.Annotations = nil
+
+	for _, entry := range []struct {
+		name          string
+		flags         []string
+		createMissing bool
+		policy        string
+	}{
+		{
+			name:          "manual CLI defaults",
+			createMissing: true,
+			policy:        "fail",
+		},
+		{
+			name:   "pre-upgrade hook with skip policy",
+			flags:  []string{"--storageclass-reconcile-create-missing=false", "--storageclass-reconcile-manual-policy=skip"},
+			policy: "skip",
+		},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			flags := flag.NewFlagSet(entry.name, flag.ContinueOnError)
+			_, opts := BindStorageClassReconcileCLI(flags)
+			args := []string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}
+			require.NoError(t, flags.Parse(append(args, entry.flags...)))
+			require.Equal(t, entry.createMissing, opts.CreateMissing)
+			require.Equal(t, entry.policy, opts.ManualMutationPolicy)
+			require.True(t, opts.AdoptUnannotated)
+
+			for _, tc := range []struct {
+				name string
+				live *storagev1.StorageClass
+			}{
+				{name: "owned outdated", live: ownedOutdatedStorageClass(desired.Name)},
+				{name: "unannotated exact match", live: adoptable},
+				{name: "unowned different spec", live: unowned},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					live := tc.live.DeepCopy()
+					now := metav1.Now()
+					live.DeletionTimestamp = &now
+					live.Finalizers = []string{metav1.FinalizerDeleteDependents}
+					client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, live)
+
+					var out bytes.Buffer
+					err := RunStorageClassReconcile(context.Background(), client, *opts, &out)
+					require.EqualError(t, err, "storageclass opennebula-local is already terminating. Reconcile will not adopt, delete or recreate it")
+					require.Equal(t, "storageclass opennebula-local: blocked (already terminating)\n", out.String())
+					var actions []string
+					for _, action := range client.Actions() {
+						if action.GetResource() == storageClassGVR {
+							actions = append(actions, action.GetVerb())
+						}
+					}
+					require.Equal(t, []string{"get"}, actions)
+				})
+			}
+		})
+	}
+}
+
 func TestStorageClassReconcileRefusesDeleteWithoutLiveIdentity(t *testing.T) {
 	live := ownedOutdatedStorageClass("opennebula-local")
 	live.UID, live.ResourceVersion = "", ""
