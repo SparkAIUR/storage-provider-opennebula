@@ -1,0 +1,98 @@
+# CephFS clone seeds and datastore authority
+
+This note covers two provider safety fixes carried from the 7.4.2 RC1 review:
+`cephfs-clone-seed-retained-on-denial` and
+`ambiguous-inventory-datastore-authority`.
+
+## Clone seeds
+
+A CephFS volume clone (`CreateVolume` with a volume content source) reads from
+a temporary snapshot of the source subvolume, called a seed. A snapshot
+restore reads the user's snapshot directly and takes no seed.
+
+### On-disk naming change for new attempts
+
+New clone attempts name their seed in a reserved namespace:
+
+```text
+one-csi-seed-<40 hex characters>
+```
+
+The hex digest is SHA-256 over the exact clone identity: filesystem, source
+subvolume group, source subvolume and target subvolume. CSI `CreateSnapshot`
+names are always sanitized into `one-csi-snap-*`, so a user snapshot can never
+occupy a seed name. A reserved seed belongs to exactly one clone request.
+
+Nothing else changes on disk. Existing volume handles, snapshot handles, user
+snapshot names and target subvolume names are unchanged. No existing object is
+renamed, migrated or stamped with new metadata.
+
+### Legacy seeds are retained
+
+Earlier releases named seeds `one-csi-snap-<target>-seed`. That name shares the
+user snapshot namespace, and Ceph's snapshot create succeeds when the name
+already exists. A legacy name therefore cannot prove that a snapshot is a seed.
+The driver never creates, adopts, removes or starts a clone from a legacy seed
+name. Legacy seeds left by earlier releases remain in place. Operators may
+remove one manually only after confirming no clone references it and that it is
+not a user snapshot.
+
+### Clone protocol
+
+For each admitted destination the provider:
+
+1. Checks inventory authority before any backend write.
+2. Reads the target's clone status. If the target already exists, no seed is
+   taken and no clone is dispatched. While Ceph reports the clone's source
+   (pending or in progress), the source must be this request's source
+   subvolume with the reserved seed, the legacy seed (a clone dispatched
+   before upgrade), or, for a restore, the user snapshot. Any other source
+   stops the request with `ErrCloneConflict` and a logged diagnostic.
+3. Otherwise creates the reserved seed, rechecks authority, then dispatches
+   the clone.
+4. Rechecks authority before resizing the completed clone.
+
+### Seed cleanup
+
+The reserved seed is removed with a bounded, cancellation-independent context
+(`cephFSSeedCleanupTimeout`) when no clone of the request can still read it:
+
+- The clone was observed complete or failed, including by a readback after an
+  interrupted wait.
+- No clone outcome was observed, and a readback shows the target absent after
+  Ceph answered. This covers denial, cancellation or rejection after seeding.
+
+The seed is kept, and the error names it, when the clone may still be pending
+or running, or when a seed create was interrupted and its outcome is unknown.
+A command counts as interrupted when the caller's context ended or the Ceph
+command's own deadline expired. Removal uses `--force`, which only tolerates
+an absent snapshot. Ceph still refuses to remove a snapshot with pending clones.
+
+### Known gap
+
+Ceph does not report a completed clone's source. A retry that finds the target
+already complete accepts it by its deterministic target name, as earlier
+releases did. Proving the source of a completed target would need persisted
+provenance, such as subvolume metadata written at dispatch. That would be a new
+on-disk protocol and is not part of this change.
+
+## Datastore authority
+
+Mutation admission, the cached eligibility filter and inventory topology reads
+share `inventory/cache.ResolveDatastoreRecord`. A record is associated with an
+OpenNebula datastore ID through its spec discovery ID, its observed status ID
+and its controller-generated `ds-<id>` name. Exactly one associated record with
+consistent identity is authoritative. Duplicate records and contradictory
+identities are refused with `ErrAmbiguousDatastoreAuthority`, so a duplicate or
+stale record cannot override a maintenance hold. Errors omit inventory object
+names; controller logs carry them.
+
+A legacy record with no spec ID but an observed status ID still resolves for
+topology. It can hold a datastore but never grants authority on its own, so
+strict mode keeps treating that ID as having no record.
+
+Provider pool reads refuse a row whose raw ID is missing, malformed or
+repeated. When the `default` alias is requested, they also refuse a row whose
+repeated names include `default`. A requested ID or alias matching more than
+one pool row is refused. These identity conflicts surface as `Unavailable`
+from `CreateVolume`, with no provider mutation.
