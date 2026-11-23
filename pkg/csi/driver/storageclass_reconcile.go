@@ -237,6 +237,21 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 			return result, fmt.Errorf("storageclass %s delete was not confirmed (uid %s, resourceVersion %s); not recreating: %w", desired.Name, uid, resourceVersion, err)
 		}
 	}
+	remaining, err := client.StorageV1().StorageClasses().Get(ctx, desired.Name, metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		result.Action = "blocked"
+		switch {
+		case err != nil:
+			result.Reason = "deletion unverified"
+			return result, fmt.Errorf("storageclass %s removal could not be verified after delete: %w", desired.Name, err)
+		case remaining.UID != uid:
+			result.Reason = "replaced after delete"
+			return result, fmt.Errorf("storageclass %s was replaced after delete (previous UID %s, current UID %s)", desired.Name, uid, remaining.UID)
+		default:
+			result.Reason = "deletion pending"
+			return result, fmt.Errorf("storageclass %s still exists after delete (UID %s)", desired.Name, uid)
+		}
+	}
 	if _, err := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); err != nil {
 		return result, err
 	}

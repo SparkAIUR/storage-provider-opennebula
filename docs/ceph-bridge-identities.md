@@ -62,9 +62,15 @@ A clearly named Helm lifecycle fixture parses real rendered hooks through Helm's
 
 ## One-time legacy preflight grant cleanup
 
-An affected cluster ran a pre-fix chart for this release with preflight Secret refs. Mandatory hooks and advisory release resources from those revisions can leave old grants in place after upgrade. Complete the permission migration by revoking those legacy grants. The chart only renders grants for the current revision. Discovery and revocation are operator actions. Publication and upgrades on unaffected clusters are independent of this cleanup.
+An affected cluster ran a pre-fix chart for this release with preflight Secret refs. Mandatory hooks and advisory release resources from those revisions can leave old grants in place after upgrade. Complete the initial permission migration by revoking those legacy grants. The chart only renders grants for the current revision. Discovery and revocation are operator actions. Publication and upgrades on unaffected clusters are independent of this cleanup.
 
 1. Use the release's historical hook and release manifests to identify its old `<fullname>-preflight-r<N>` ClusterRoles and the fixed-name RC1 `<fullname>-preflight` ClusterRole. Use the recorded names, including any truncation, and confirm that each live role selected for cleanup belongs to this release and still has a rule for the core `secrets` resource.
 2. Resolve the exact ClusterRoleBindings whose `roleRef` points to each selected ClusterRole. Verify their release ownership and record the name and namespace of each ServiceAccount subject. Escalate shared or ambiguous ownership to the coordinator before selecting any object for deletion.
 3. Preserve the failed preflight Job, its Pods, and associated ServiceAccount under the failed-hook retention contract. Confirm that no active preflight Job or Pod still depends on each affected ServiceAccount.
 4. The coordinator verifies the target cluster, release, and exact names and UIDs of the objects, obtains explicit authorization, and hands that list to the operator before any delete. The operator deletes the approved ClusterRoleBindings first, then their ClusterRoles, individually by name with `DeleteOptions.preconditions.uid` set to the verified UID. Restrict deletion to the approved list.
+
+### Rollback and re-upgrade
+
+Helm rollback replays the target revision's stored manifest. An affected pre-fix advisory revision stores its `resource-policy: keep` ClusterRole and ClusterRoleBinding as ordinary resources. Rollback can recreate those objects and restore cluster-wide reads of the configured Secret names. The affected pre-fix mandatory grants use `pre-install` and `pre-upgrade` hooks. Those events are outside Helm rollback, but a GitOps re-upgrade to a pre-fix chart runs the old `pre-upgrade` hooks and can recreate their grants.
+
+Before rollback or re-upgrade, inspect the exact target's manifest and hooks. The current mandatory configuration and any approval for an exact rollback target are bound to their own manifests and hook events. A target that restores broader Secret grants requires separate authorization and fresh grant readback afterward. If the grants return, repeat the release-scoped, UID-bound cleanup above using the new readback.

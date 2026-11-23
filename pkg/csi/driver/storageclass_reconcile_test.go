@@ -305,6 +305,11 @@ func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testi
 	wantUID, wantRV := types.UID("uid-verified"), "7"
 	require.Equal(t, &metav1.Preconditions{UID: &wantUID, ResourceVersion: &wantRV}, (*seen)[0].Preconditions)
 	require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
+	actions := client.Actions()
+	require.Len(t, actions, 5)
+	require.True(t, actions[2].Matches("delete", "storageclasses"))
+	require.True(t, actions[3].Matches("get", "storageclasses"))
+	require.True(t, actions[4].Matches("create", "storageclasses"))
 	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.True(t, *updated.AllowVolumeExpansion)
@@ -328,6 +333,93 @@ func TestStorageClassReconcileStopsOnUnconfirmedDelete(t *testing.T) {
 	require.Equal(t, "storageclass opennebula-local: blocked (delete failed)\n", out.String())
 	require.Equal(t, 1, deleteCalls)
 	require.Empty(t, storageClassCreates(client))
+}
+
+func TestStorageClassReconcileRequiresConfirmedRemovalAfterDelete(t *testing.T) {
+	flags := flag.NewFlagSet("manual", flag.ContinueOnError)
+	_, manual := BindStorageClassReconcileCLI(flags)
+	require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
+	require.True(t, manual.CreateMissing)
+	hook := *manual
+	hook.CreateMissing = false
+
+	name := "opennebula-local"
+	desired := testDesiredStorageClass(name, true)
+	readErr := apierrors.NewInternalError(fmt.Errorf("storage backend unavailable during readback"))
+	for _, entry := range []struct {
+		name string
+		opts StorageClassReconcileOptions
+	}{{"manual CLI", *manual}, {"pre-upgrade hook", hook}} {
+		for _, tc := range []struct {
+			reason     string
+			diagnostic string
+			readErr    error
+			after      func(*testing.T, *fake.Clientset, *storagev1.StorageClass)
+		}{
+			{
+				reason:     "deletion pending",
+				diagnostic: "still exists after delete (UID uid-verified)",
+				after: func(t *testing.T, client *fake.Clientset, live *storagev1.StorageClass) {
+					current := live.DeepCopy()
+					now := metav1.Now()
+					current.DeletionTimestamp = &now
+					current.Finalizers = []string{metav1.FinalizerDeleteDependents}
+					current.ResourceVersion = "8"
+					require.NoError(t, client.Tracker().Update(storageClassGVR, current, ""))
+				},
+			},
+			{
+				reason:     "replaced after delete",
+				diagnostic: "was replaced after delete (previous UID uid-verified, current UID uid-replacement)",
+				after: func(t *testing.T, client *fake.Clientset, live *storagev1.StorageClass) {
+					require.NoError(t, client.Tracker().Delete(storageClassGVR, "", live.Name))
+					replacement := live.DeepCopy()
+					replacement.UID, replacement.ResourceVersion = "uid-replacement", "9"
+					require.NoError(t, client.Tracker().Add(replacement))
+				},
+			},
+			{
+				reason:     "deletion unverified",
+				diagnostic: "removal could not be verified after delete",
+				readErr:    readErr,
+				after: func(t *testing.T, client *fake.Clientset, live *storagev1.StorageClass) {
+					require.NoError(t, client.Tracker().Delete(storageClassGVR, "", live.Name))
+				},
+			},
+		} {
+			t.Run(entry.name+"/"+tc.reason, func(t *testing.T) {
+				live := ownedOutdatedStorageClass(name)
+				client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, live)
+				deleted := false
+				client.PrependReactor("delete", "storageclasses", func(k8stesting.Action) (bool, runtime.Object, error) {
+					tc.after(t, client, live)
+					deleted = true
+					return true, nil, nil
+				})
+				if tc.readErr != nil {
+					client.PrependReactor("get", "storageclasses", func(k8stesting.Action) (bool, runtime.Object, error) {
+						if !deleted {
+							return false, nil, nil
+						}
+						return true, nil, tc.readErr
+					})
+				}
+
+				var out bytes.Buffer
+				err := RunStorageClassReconcile(context.Background(), client, entry.opts, &out)
+				require.ErrorContains(t, err, tc.diagnostic)
+				if tc.readErr != nil {
+					require.ErrorIs(t, err, tc.readErr)
+				}
+				require.Equal(t, "storageclass opennebula-local: blocked ("+tc.reason+")\n", out.String())
+				require.Empty(t, storageClassCreates(client))
+				actions := client.Actions()
+				require.Len(t, actions, 4)
+				require.True(t, actions[2].Matches("delete", "storageclasses"))
+				require.True(t, actions[3].Matches("get", "storageclasses"))
+			})
+		}
+	}
 }
 
 func TestStorageClassReconcileBlocksTerminatingClasses(t *testing.T) {

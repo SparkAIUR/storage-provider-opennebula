@@ -92,14 +92,39 @@ func renderPreflightRBAC(t *testing.T, releaseName string, revision int, preflig
 	return out
 }
 
-func (r preflightRBAC) allowsNamedSecret(account, verb string, ref SecretRef) bool {
+func (r preflightRBAC) allowsNamedSecret(verb string, ref SecretRef) bool {
+	account := rbacv1.Subject{
+		Kind:      "ServiceAccount",
+		Name:      r.job.Spec.Template.Spec.ServiceAccountName,
+		Namespace: r.job.Namespace,
+	}
 	matches := func(values []string, value string) bool {
 		return slices.Contains(values, value) || slices.Contains(values, "*")
 	}
-	for _, rules := range [][]rbacv1.PolicyRule{r.clusterRoles[account].Rules, r.roles[ref.Namespace+"/"+account].Rules} {
-		for _, rule := range rules {
-			if matches(rule.Verbs, verb) && matches(rule.APIGroups, "") && matches(rule.Resources, "secrets") &&
-				(len(rule.ResourceNames) == 0 || slices.Contains(rule.ResourceNames, ref.Name)) {
+	allows := func(rules []rbacv1.PolicyRule) bool {
+		return slices.ContainsFunc(rules, func(rule rbacv1.PolicyRule) bool {
+			return matches(rule.Verbs, verb) && matches(rule.APIGroups, "") && matches(rule.Resources, "secrets") &&
+				(len(rule.ResourceNames) == 0 || slices.Contains(rule.ResourceNames, ref.Name))
+		})
+	}
+	for _, binding := range r.clusterRoleBindings {
+		if binding.RoleRef.APIGroup == rbacv1.GroupName && binding.RoleRef.Kind == "ClusterRole" &&
+			slices.Contains(binding.Subjects, account) && allows(r.clusterRoles[binding.RoleRef.Name].Rules) {
+			return true
+		}
+	}
+	for _, binding := range r.roleBindings {
+		if binding.Namespace != ref.Namespace || binding.RoleRef.APIGroup != rbacv1.GroupName ||
+			!slices.Contains(binding.Subjects, account) {
+			continue
+		}
+		switch binding.RoleRef.Kind {
+		case "Role":
+			if allows(r.roles[binding.Namespace+"/"+binding.RoleRef.Name].Rules) {
+				return true
+			}
+		case "ClusterRole":
+			if allows(r.clusterRoles[binding.RoleRef.Name].Rules) {
 				return true
 			}
 		}
@@ -227,22 +252,25 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 				require.Equal(t, tc.secretNames, jobSecretRefs(t, rendered.job))
 				namespaces := slices.Sorted(maps.Keys(tc.secretNames))
 				otherNamespaces := append([]string{"default"}, namespaces...)
+				unbound := rendered
+				unbound.job.Namespace = "default"
 				for namespace, names := range tc.secretNames {
 					for _, name := range names {
 						ref := SecretRef{Namespace: namespace, Name: name}
-						require.True(t, rendered.allowsNamedSecret(account, "get", ref), "get Secret %s/%s", namespace, name)
+						require.True(t, rendered.allowsNamedSecret("get", ref), "get Secret %s/%s", namespace, name)
+						require.False(t, unbound.allowsNamedSecret("get", ref), "same-named ServiceAccount in default cannot get Secret %s/%s", namespace, name)
 						for _, verb := range []string{"update", "patch", "delete", "list", "watch"} {
-							require.False(t, rendered.allowsNamedSecret(account, verb, ref), "%s Secret %s/%s", verb, namespace, name)
+							require.False(t, rendered.allowsNamedSecret(verb, ref), "%s Secret %s/%s", verb, namespace, name)
 						}
 						for _, other := range otherNamespaces {
 							if !slices.Contains(tc.secretNames[other], name) {
-								require.False(t, rendered.allowsNamedSecret(account, "get", SecretRef{Namespace: other, Name: name}), "get Secret %s/%s", other, name)
+								require.False(t, rendered.allowsNamedSecret("get", SecretRef{Namespace: other, Name: name}), "get Secret %s/%s", other, name)
 							}
 						}
 					}
 				}
 				for _, ref := range tc.denied {
-					require.False(t, rendered.allowsNamedSecret(account, "get", ref), "get Secret %s/%s", ref.Namespace, ref.Name)
+					require.False(t, rendered.allowsNamedSecret("get", ref), "get Secret %s/%s", ref.Namespace, ref.Name)
 				}
 
 				if !mandatory {
@@ -323,19 +351,26 @@ func TestPreflightNamespacedSecretGrantMatchesBinaryParsing(t *testing.T) {
 	rendered := renderPreflightRBAC(t, "fixture", 3, map[string]interface{}{
 		"enabled": true,
 		"nodeStageSecretRefs": []interface{}{
-			map[string]interface{}{"namespace": " ceph-csi ", "name": " cephfs-node "},
-			map[string]interface{}{"namespace": "ceph-csi", "name": "cephfs-node"},
+			map[string]interface{}{"namespace": " ceph-trim ", "name": " trimmed-secret "},
 		},
 		"provisionerSecretRefs": []interface{}{
 			map[string]interface{}{"namespace": "", "name": "orphan"},
 		},
 	})
 	account := rendered.job.Spec.Template.Spec.ServiceAccountName
-	// The binary trims refs, so the trimmed name is granted exactly once.
-	assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-csi": {"cephfs-node"}})
+	assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-trim": {"trimmed-secret"}})
+	var nodeRefs []SecretRef
+	for _, arg := range rendered.job.Spec.Template.Spec.Containers[0].Args {
+		if raw, ok := strings.CutPrefix(arg, "--preflight-node-stage-secrets="); ok {
+			parsed, err := ParseSecretRefsCSV(raw)
+			require.NoError(t, err)
+			nodeRefs = append(nodeRefs, parsed...)
+		}
+	}
+	require.Equal(t, []SecretRef{{Namespace: "ceph-trim", Name: "trimmed-secret"}}, nodeRefs)
 	// A ref without a namespace is not granted anywhere; the Job still fails
 	// on it exactly as before because its argument is unchanged.
-	require.False(t, rendered.allowsNamedSecret(account, "get", SecretRef{Namespace: "csi-system", Name: "orphan"}))
+	require.False(t, rendered.allowsNamedSecret("get", SecretRef{Namespace: "csi-system", Name: "orphan"}))
 	require.Contains(t, rendered.job.Spec.Template.Spec.Containers[0].Args, "--preflight-provisioner-secrets=/orphan")
 	_, err := ParseSecretRefsCSV("/orphan")
 	require.Error(t, err)
