@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -189,12 +190,29 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 	require.NoError(t, syncer.syncNodes(ctx))
 	require.Equal(t, 2, *statusWrites, "the first observation of each node is recorded")
 	past := metav1.NewTime(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
+	configMaps := syncer.kube.CoreV1().ConfigMaps(syncer.namespace)
+	configMap, err := configMaps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var observation opennebula.HotplugObservation
+	require.NoError(t, json.Unmarshal([]byte(configMap.Data["node-test"]), &observation))
+	observation.FirstObservedAt = past.Time
+	observation.LastObservedAt = past.Time
+	observation.LastChangedAt = past.Time
+	payload, err := json.Marshal(observation)
+	require.NoError(t, err)
+	configMap.Data["node-test"] = string(payload)
+	_, err = configMaps.Update(ctx, configMap, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
 	for _, name := range []string{"node-test", gone.Name} {
 		current := read(name)
 		require.NotEmpty(t, current.Status.Conditions)
 		backdateConditions(current.Status.Conditions, past)
 		if name == "node-test" {
-			current.Status.Hotplug.Diagnosis.LastObservedAt = &past
+			diagnosis := &current.Status.Hotplug.Diagnosis
+			diagnosis.FirstObservedAt = &past
+			diagnosis.LastObservedAt = &past
+			diagnosis.LastChangedAt = &past
 		}
 		require.NoError(t, client.Status().Update(ctx, current))
 	}
