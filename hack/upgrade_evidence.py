@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from evidence_input import EvidenceError, require, strict_json_loads
-from release_version import parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 NATIVE_GATES = (
@@ -145,16 +145,16 @@ def evaluate(bundle, candidate, max_age=300):
     workloads = {}
     for workload in (bundle["controller"], bundle["inventory"]):
         replicas = workload["spec"].get("replicas", 1)
+        require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
         require(
             workload["status"].get("observedGeneration")
             == workload["metadata"]["generation"],
             "stale workload",
         )
-        require(
-            workload["status"].get("readyReplicas", 0) == replicas,
-            "workload unready",
-        )
+        ready_replicas = workload["status"].get("readyReplicas")
+        require(type(ready_replicas) is int and ready_replicas == replicas, "workload unready")
         uid = workload["metadata"]["uid"]
+        require(uid not in workloads, "controller/inventory workload identity is ambiguous")
         containers = containers_by_name(workload["spec"]["template"]["spec"]["containers"])
         expected_images = {name: container["image"] for name, container in containers.items()}
         workloads[uid] = (replicas, expected_images)
@@ -396,8 +396,12 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
         ).hexdigest(),
         "candidate digest differs",
     )
-    require(receipt["providerVersion"].startswith("7.4."), "unsupported provider")
-    require_candidate_target(candidate, receipt["providerVersion"])
+    provider = receipt["providerVersion"]
+    require(
+        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        "unsupported provider: expected exact OpenNebula 7.4 patch",
+    )
+    require_candidate_target(candidate, provider)
     clusters = TARGETS if stable else ("hpldb",)
     previous_end = None
     for cluster in clusters:
@@ -569,7 +573,6 @@ def main():
             )
             c.add_argument("--restricted-evidence-sha256")
             c.add_argument("--projection-sha256")
-        if command in ("qualify", "summary"):
             c.add_argument("--approval-file", type=Path)
         if command == "project":
             c.add_argument("--candidate-output", type=Path, required=True)
@@ -625,9 +628,14 @@ def main():
                 "restricted_evidence_sha256": projected["restrictedEvidenceSHA256"],
                 "projection_sha256": hashlib.sha256(projection_bytes).hexdigest(),
             }))
+        elif args.command == "summary":
+            result = qp.summary(
+                args.evidence.read_bytes(), args.candidate.read_bytes(), args.qualification_run
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            restricted_sha256 = getattr(args, "restricted_evidence_sha256", None)
-            projection_sha256 = getattr(args, "projection_sha256", None)
+            restricted_sha256 = args.restricted_evidence_sha256
+            projection_sha256 = args.projection_sha256
             if args.approval_file is not None:
                 require(
                     restricted_sha256 is None and projection_sha256 is None,
@@ -637,18 +645,13 @@ def main():
                 qp.check(approval, qp.APPROVAL, "approval")
                 restricted_sha256 = approval["restricted_evidence_sha256"]
                 projection_sha256 = approval["projection_sha256"]
-            evidence = args.evidence.read_bytes()
-            candidate = args.candidate.read_bytes()
-            bindings = {
-                "restricted_sha256": restricted_sha256,
-                "projection_sha256": projection_sha256,
-            }
-            if args.command == "summary":
-                result = qp.summary(evidence, candidate, args.qualification_run, **bindings)
-                print(json.dumps(result, indent=2, sort_keys=True))
-            else:
-                qp.load_public(evidence, candidate, **bindings)
-                print("true")
+            qp.load_public(
+                args.evidence.read_bytes(),
+                args.candidate.read_bytes(),
+                restricted_sha256=restricted_sha256,
+                projection_sha256=projection_sha256,
+            )
+            print("true")
     except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
     except FileExistsError:

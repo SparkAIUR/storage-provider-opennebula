@@ -53,20 +53,19 @@ jobs:
               ):
                   (stage / name).write_bytes(inputs[key].encode("utf-8"))
               approval = {key: inputs[key] for key in ("restricted_evidence_sha256", "projection_sha256")}
-              (stage / "qualification-approval.json").write_text(json.dumps(approval), encoding="utf-8")
+              (stage / "reviewed-hashes.json").write_text(json.dumps(approval), encoding="utf-8")
           except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
               sys.exit("malformed qualification dispatch inputs")
           PYCODE
-          python3 hack/upgrade_evidence.py qualify --public --approval-file "$stage/qualification-approval.json" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
+          python3 hack/upgrade_evidence.py qualify --public --approval-file "$stage/reviewed-hashes.json" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
           test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceCommit"])' "$stage/candidate.json")" = "$GITHUB_SHA"
           test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceTree"])' "$stage/candidate.json")" = "$(git rev-parse HEAD^{tree})"
           mkdir qualification
-          mv "$stage/candidate.json" "$stage/native-projection.json" "$stage/qualification-approval.json" qualification/
+          mv "$stage/candidate.json" "$stage/native-projection.json" qualification/
       - uses: actions/upload-artifact@v4
         with:
           name: native-qualification
           path: |
             qualification/candidate.json
             qualification/native-projection.json
-            qualification/qualification-approval.json
           retention-days: 90

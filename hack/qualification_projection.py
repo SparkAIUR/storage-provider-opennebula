@@ -26,7 +26,7 @@ import json
 import re
 
 import upgrade_evidence as ue
-from release_version import parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
@@ -37,7 +37,6 @@ DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 KUBE_VERSION = re.compile(
     r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
-PROVIDER = re.compile(r"7\.4\.(?:0|[1-9][0-9]*)")
 
 
 def canonical_sha256(value):
@@ -67,10 +66,9 @@ class Aliases:
 
 def _owners(alias, refs):
     return [
-        {"uid": alias("uid", r["uid"]), "controller": r["controller"]}
-        if "controller" in r
-        else {"uid": alias("uid", r["uid"])}
+        {"uid": alias("uid", r["uid"]), "controller": True}
         for r in refs
+        if r.get("controller") is True
     ]
 
 
@@ -340,7 +338,7 @@ STRATEGY = Leaf("update strategy", lambda v: v in ("OnDelete", "RollingUpdate"))
 READY = Leaf("Ready condition", lambda v: v == "Ready")
 CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown"))
 KUBE = Leaf("Kubernetes version", _str(KUBE_VERSION))
-PROVIDER_VERSION = Leaf("OpenNebula patch", _str(PROVIDER))
+PROVIDER_VERSION = Leaf("OpenNebula patch", _str(OPENNEBULA_74_PATCH))
 CHART_VERSION = Leaf("release version", _release_version)
 REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
 
@@ -386,7 +384,7 @@ def check(value, spec, path="$"):
         raise TypeError(spec)
 
 
-OWNER = {"uid": _alias("uid"), "controller": Optional(BOOL)}
+OWNER = {"uid": _alias("uid"), "controller": Leaf("controller true", lambda v: v is True)}
 CONTAINERS = [{"name": NAME, "image": PIN}]
 POD = {
     "metadata": {
@@ -549,15 +547,9 @@ def load_public(receipt_bytes, candidate_bytes, *, restricted_sha256=None, proje
     return receipt, candidate
 
 
-def summary(
-    receipt_bytes, candidate_bytes, qualification_run, *,
-    restricted_sha256=None, projection_sha256=None,
-):
+def summary(receipt_bytes, candidate_bytes, qualification_run):
     """Release asset: identity, outcomes and provenance hashes; no readback."""
-    receipt, candidate = load_public(
-        receipt_bytes, candidate_bytes,
-        restricted_sha256=restricted_sha256, projection_sha256=projection_sha256,
-    )
+    receipt, candidate = load_public(receipt_bytes, candidate_bytes)
     ue.require(
         isinstance(qualification_run, str) and re.fullmatch(r"[1-9][0-9]*", qualification_run),
         "qualification run ID required",

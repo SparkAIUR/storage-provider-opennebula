@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 from evidence_input import EvidenceError, require, strict_json_loads
-from release_version import NUMBER, parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 from upgrade_evidence import SHA
 from qualification_projection import PROJECTION_KIND, validate_public
 
@@ -56,7 +56,10 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     tag, stable = release.tag, release.stable
     version = tag[1:]
     provider = readback["openNebulaVersion"]
-    require(re.fullmatch(rf"7\.4\.{NUMBER}", provider), "expected exact OpenNebula patch")
+    require(
+        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        "expected exact OpenNebula patch",
+    )
     # A canonical candidate names its own target. Legacy -rc.N tags carry none and
     # take the target from the approved readback alone.
     require(

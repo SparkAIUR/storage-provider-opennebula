@@ -247,6 +247,17 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         ]
         pod = bundle["controlPods"]["items"][1]
         pod["metadata"]["ownerReferences"] = [{"uid": "dummy-secret-active", "controller": True}]
+        owners = [
+            bundle["revisions"]["items"][0]["metadata"]["ownerReferences"],
+            bundle["nodePods"]["items"][0]["metadata"]["ownerReferences"],
+            pod["metadata"]["ownerReferences"],
+            bundle["replicaSets"]["items"][0]["metadata"]["ownerReferences"],
+        ]
+        for refs in owners:
+            refs.extend((
+                {"uid": "dummy-secret-noncontroller", "controller": False},
+                {"uid": "dummy-secret-ordinary-owner"},
+            ))
         self.write_restricted(self.restricted_candidate, receipt)
         out = self.root / "current"
         self.project_files(out)
@@ -267,8 +278,36 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             replica_set["metadata"]["ownerReferences"],
             [{"uid": readback["inventory"]["metadata"]["uid"], "controller": True}],
         )
+        for metadata in (
+            revision["metadata"], readback["nodePods"]["items"][0]["metadata"],
+        ):
+            self.assertEqual(
+                metadata["ownerReferences"],
+                [{"uid": readback["daemonset"]["metadata"]["uid"], "controller": True}],
+            )
         result = self.qualify_public(candidate, projected)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        for refs in (
+            revision["metadata"]["ownerReferences"],
+            readback["nodePods"]["items"][0]["metadata"]["ownerReferences"],
+            readback["controlPods"]["items"][1]["metadata"]["ownerReferences"],
+            replica_set["metadata"]["ownerReferences"],
+        ):
+            for invalid_owner in ({"uid": "uid-999", "controller": False}, {"uid": "uid-999"}):
+                with self.subTest(invalid_owner=invalid_owner):
+                    refs.append(invalid_owner)
+                    self.assertNotEqual(self.qualify_public(candidate, projected).returncode, 0)
+                    refs.pop()
+        for metadata, expected_error in (
+            (readback["controlPods"]["items"][1]["metadata"], "control pod owner ambiguous"),
+            (replica_set["metadata"], "replicaset owner ambiguous"),
+        ):
+            refs = metadata["ownerReferences"]
+            refs.append({"uid": "uid-999", "controller": True})
+            result = self.qualify_public(candidate, projected)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected_error, result.stderr)
+            refs.pop()
         for items, extra in (
             (revisions, {"metadata": {"name": "name-999-revision-999", "ownerReferences": []}}),
             (replica_sets, {"metadata": {"uid": "uid-999"}}),
@@ -340,6 +379,34 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 for result in results:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("pod terminating", result.stderr)
+
+    def test_stable_requires_each_control_workload_to_have_observed_pods(self):
+        for index, workload in enumerate(("controller", "inventory")):
+            for replicas, message in (
+                (0, "workload must have positive replicas"),
+                (1, "controller/inventory pod coverage differs"),
+            ):
+                with self.subTest(workload=workload, replicas=replicas):
+                    restricted = copy.deepcopy(self.restricted_receipt)
+                    projected = copy.deepcopy(self.receipt_p)
+                    for receipt in (restricted, projected):
+                        readback = receipt["clusters"]["hpldb"]["readback"]
+                        readback[workload]["spec"]["replicas"] = replicas
+                        if replicas == 0:
+                            readback[workload]["status"].pop("readyReplicas")
+                        del readback["controlPods"]["items"][index]
+                    self.write_restricted(self.restricted_candidate, restricted)
+                    results = (
+                        self.cli(
+                            "qualify", "--stable",
+                            "--candidate", str(self.restricted / "candidate.json"),
+                            "--evidence", str(self.restricted / "native.json"),
+                        ),
+                        self.qualify_public(receipt=projected),
+                    )
+                    for result in results:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(message, result.stderr)
 
     def test_container_identity_is_unambiguous_in_both_receipt_forms(self):
         def with_conflicting_status(bundle):
@@ -737,11 +804,13 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         artifact = self.uploaded()
         self.assertEqual(artifact, [
             "qualification/candidate.json", "qualification/native-projection.json",
-            "qualification/qualification-approval.json",
         ])
+        self.assertCountEqual(
+            [path.name for path in (self.checkout / "qualification").iterdir()],
+            ["candidate.json", "native-projection.json"],
+        )
         self.assertEqual((self.checkout / artifact[0]).read_bytes(), candidate.encode())
         self.assertEqual((self.checkout / artifact[1]).read_bytes(), receipt.encode())
-        self.assertEqual(json.loads((self.checkout / artifact[2]).read_bytes()), self.approval)
         for path in artifact:
             self.assertFalse(leaks((self.checkout / path).read_bytes()), path)
 
@@ -827,6 +896,9 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         provenance = json.loads(summary)["provenance"]
         self.assertEqual(provenance["restrictedEvidenceSHA256"], self.restricted_hash)
         self.assertEqual(provenance["projectedEvidenceSHA256"], self.approval["projection_sha256"])
+        self.assertEqual(
+            provenance["projectedEvidenceSHA256"], hashlib.sha256(good["native-projection.json"]).hexdigest(),
+        )
 
         # The release step attaches the summary and the stable chart, never qualification JSON.
         from test_review_promotion import run_promote_step, released
@@ -839,20 +911,14 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
 
         rebound = json.loads(good["candidate.json"])
         rebound["nodeRevisions"]["hpldb"] = "revision-999"
-        edited = json.loads(good["native-projection.json"])
-        edited["clusters"]["bravo"]["tests"]["createDelete"]["backendReceiptsSHA256"] = "f" * 64
         bad = {
             "raw receipt added": dict(good, **{"native.json": (self.restricted / "native.json").read_bytes()}),
             "raw receipt instead": {"candidate.json": good["candidate.json"], "native.json": (self.restricted / "native.json").read_bytes()},
             "extra file": dict(good, **{"notes.txt": b"DUMMY-SECRET"}),
             "missing projection": {"candidate.json": good["candidate.json"]},
-            "missing approval": {name: data for name, data in good.items() if name != "qualification-approval.json"},
             "unapproved field": dict(good, **{"native-projection.json": json.dumps(dict(json.loads(good["native-projection.json"]), notes="x")).encode()}),
             "raw candidate": dict(good, **{"candidate.json": (self.restricted / "candidate.json").read_bytes()}),
             "rebound candidate": dict(good, **{"candidate.json": json.dumps(rebound).encode()}),
-            "edited projection": dict(good, **{"native-projection.json": json.dumps(edited).encode()}),
-            "wrong restricted approval": dict(good, **{"qualification-approval.json": json.dumps(dict(self.approval, restricted_evidence_sha256="0" * 64)).encode()}),
-            "unapproved approval field": dict(good, **{"qualification-approval.json": json.dumps(dict(self.approval, notes="DUMMY-SECRET")).encode()}),
         }
         for label, files in bad.items():
             with self.subTest(case=label):

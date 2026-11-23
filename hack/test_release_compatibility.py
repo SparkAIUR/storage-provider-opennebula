@@ -490,10 +490,12 @@ class ReleaseCompatibilityTest(unittest.TestCase):
                 with self.subTest(flags=flags, provider=provider):
                     result = self.qualify(*flags)
                     self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
-        self.set_receipt_provider("7.5.0")
-        result = self.qualify("--stable")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsupported provider", result.stderr)
+        for provider in ("7.5.0", "7.4.", "7.4.01"):
+            with self.subTest(provider=provider):
+                self.set_receipt_provider(provider)
+                result = self.qualify("--stable")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported provider", result.stderr)
         self.set_receipt_provider("7.4.0")
         hplsvc = self.receipt["clusters"]["hplsvc"]
         hplsvc["observationStartedAt"] = self.receipt["clusters"]["hpldb"]["observationStartedAt"]

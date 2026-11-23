@@ -31,7 +31,7 @@ SemVer orders `0.6.0-rc.1.one.7.4.2` above `0.6.0-rc.1` and below `0.6.0-rc.2` t
 
 ## Read back the published release
 
-Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact projected `candidate.json`, `native-projection.json` and `qualification-approval.json` used by the promotion. Confirm the projection hash matches the approved inputs and the release summary. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
+Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact projected `candidate.json` and `native-projection.json` used by the promotion. Confirm the raw projection hash and the summary's `projectedEvidenceSHA256` both match the approved `projection_sha256` for that run. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
 
 Define these functions in the Bash session used for readback and publication. They use authenticated `gh` and `jq`.
 
@@ -188,14 +188,14 @@ Run the local projection in the controlled workspace before dispatch. Use a fres
 python3 hack/upgrade_evidence.py project \
   --candidate restricted/candidate.json --evidence restricted/native.json \
   --candidate-output public/candidate.json --evidence-output public/native-projection.json \
-  > public/qualification-approval.json
+  > public/reviewed-hashes.json
 ```
 
 `project` first validates the restricted receipt against the complete stable contract, including the exact provider patch. It writes two compact JSON files without trailing newlines. If either output cannot be created, the command leaves existing files intact and removes any output it created. On success it prints a JSON object with the raw-byte `restricted_evidence_sha256` and `projection_sha256`. The [projection](../hack/qualification_projection.py) keeps only what stable validation consumes:
 
 - Exact source commit and tree, exact OCI image pins, the release version, the provider patch, fixed cluster labels, typed status counters, readiness and timestamps, including pod deletion timestamps when present.
 - Opaque per-receipt aliases such as `uid-3`, `node-2` and `revision-1` in place of cluster, workload and pod UIDs, daemonset pod node names, revision hashes and the quarantine inventory. The projection omits controller and inventory pod placement. Aliases are assigned in a fixed order, so projecting the same receipt twice gives identical bytes. Ownership, equality, uniqueness and coverage checks keep their meaning.
-- The candidate node revision and only the ReplicaSets needed to verify captured control-pod ownership.
+- The candidate node revision, the ReplicaSets needed to verify captured control-pod ownership, and controller owner references.
 - Runtime image IDs normalized to `<candidate repository>@<runtime digest>`, after the complete-digest check.
 - Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. `backendReceiptsSHA256` is kept as is.
 - `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
@@ -204,21 +204,21 @@ Before dispatch, run the local check and submit the four values to the workflow 
 
 ```bash
 python3 hack/upgrade_evidence.py qualify --public \
-  --approval-file public/qualification-approval.json \
+  --approval-file public/reviewed-hashes.json \
   --candidate public/candidate.json --evidence public/native-projection.json
 gh workflow run native-qualification.yaml --ref "$candidate_ref" \
   -f candidate_json="$(cat public/candidate.json)" \
   -f qualification_json="$(cat public/native-projection.json)" \
-  -f restricted_evidence_sha256="$(jq -er .restricted_evidence_sha256 public/qualification-approval.json)" \
-  -f projection_sha256="$(jq -er .projection_sha256 public/qualification-approval.json)"
+  -f restricted_evidence_sha256="$(jq -er .restricted_evidence_sha256 public/reviewed-hashes.json)" \
+  -f projection_sha256="$(jq -er .projection_sha256 public/reviewed-hashes.json)"
 ```
 
 Before approving the protected run, rerun `project` independently from the restricted originals in custody, using the qualified source and new output paths. Compare both locally reproduced hashes with the exact inputs of that run. Hashes computed only from the submitted payload do not establish custody. If either input cannot be independently checked, withhold approval. The runner cannot stop an operator from pasting private data at dispatch time.
 
-Stable qualification requires the inventory controller, when pinned, to share the exact CSI driver image reference used by the chart. Each counted node, controller and inventory pod must be running, report Kubernetes `Ready=True`, and have no deletion timestamp. Each declared container must have exactly one ready runtime status. The Flux HelmRelease must report the candidate's canonical chart version.
+Stable qualification requires the inventory controller, when pinned, to share the exact CSI driver image reference used by the chart. The controller and inventory workloads must each have a positive replica count that matches both the ready replicas and the observed pods. Each counted node, controller and inventory pod must be running, report Kubernetes `Ready=True`, and have no deletion timestamp. Each declared container must have exactly one ready runtime status. The Flux HelmRelease must report the candidate's canonical chart version.
 
-[Native qualification](../.github/workflows/native-qualification.yaml) reads all four values from the dispatch event without altering the projected bytes. `qualify --public` rechecks the reviewed projection hash, the restricted receipt binding, and the projected candidate binding. It rejects duplicate JSON members, enforces an exact-key allowlist with typed values at every level and requires all three ordered cluster observations. Rejection messages omit submitted values. The protected artifact contains `candidate.json`, `native-projection.json` and `qualification-approval.json`, which holds the two reviewed hashes. Reviewer access to the exact hosted run inputs remains unverified.
+[Native qualification](../.github/workflows/native-qualification.yaml) reads all four values from the dispatch event without altering the projected bytes. `qualify --public` rechecks the reviewed projection hash, the restricted receipt binding, and the projected candidate binding. It rejects duplicate JSON members, enforces an exact-key allowlist with typed values at every level and requires all three ordered cluster observations. Rejection messages omit submitted values. After validation, the workflow uploads only `candidate.json` and `native-projection.json`. Reviewer access to the exact hosted run inputs remains unverified.
 
-[Stable promotion](../.github/workflows/promote-csi.yaml) requires exactly those three regular files from the trusted qualification run. It verifies both approval hashes and revalidates the projection and candidate binding before writing `qualification-summary.json` (`OpenNebulaNativeQualificationSummary/v1`). The summary holds source identity, the provider patch, image pins, per-cluster observation windows and gate results, the qualification run ID and four provenance hashes. Its `projectedEvidenceSHA256` is the verified hash of the downloaded projection. The stable GitHub release attaches only that summary and the stable chart. Packaging takes the chart files from the qualified Git tree and checks the committed chart version and appVersion before rendering. A stable compatibility record cites the projection with evidence kind `OpenNebulaNativeQualificationProjection/v1`.
+[Stable promotion](../.github/workflows/promote-csi.yaml) requires exactly those two regular files from the trusted qualification run. It revalidates the projection and candidate binding before writing `qualification-summary.json` (`OpenNebulaNativeQualificationSummary/v1`). The summary holds source identity, the provider patch, image pins, per-cluster observation windows and gate results, the qualification run ID and four provenance hashes. Promotion computes `projectedEvidenceSHA256` from the downloaded bytes. The reviewer compares that value with the `projection_sha256` they approved. The stable GitHub release attaches only that summary and the stable chart. Packaging takes the chart files from the qualified Git tree and checks the committed chart version and appVersion before rendering. A stable compatibility record cites the projection with evidence kind `OpenNebulaNativeQualificationProjection/v1`.
 
 Stable promotion stays on hold until operators can produce the restricted receipt in custody and dispatch native qualification with its projection. Earlier dispatch inputs and artifacts are outside what source changes can clean up.
