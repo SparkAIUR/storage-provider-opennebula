@@ -14,6 +14,17 @@ from release_version import parse_release_tag
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
+OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# CRI imageID forms that name a registry manifest: containerd/CRI-O report
+# `repo@sha256:...`, dockershim reports `docker-pullable://repo@sha256:...`.
+# A bare `sha256:...` or `docker://sha256:...` is a local image (config) ID,
+# not a registry manifest digest, so it is treated as unknown.
+# Repository names follow the distribution reference grammar.
+_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_DOMAIN = r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?"
+RUNTIME_IMAGE_ID = re.compile(
+    rf"(?:docker-pullable://)?(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*@(sha256:[0-9a-f]{{64}})"
+)
 
 
 def require(ok, message):
@@ -66,6 +77,7 @@ def evaluate(bundle, candidate, max_age=300):
         images and all(DIGEST.fullmatch(v) for v in images.values()),
         "all candidate containers require immutable digests",
     )
+    resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
         ds["spec"]["updateStrategy"]["type"] == "OnDelete",
@@ -206,7 +218,63 @@ def evaluate(bundle, candidate, max_age=300):
     }
 
 
+def pinned_digest(reference):
+    """The complete terminal OCI digest of a candidate `repo@sha256:...` reference."""
+    require(
+        isinstance(reference, str) and DIGEST.fullmatch(reference) is not None,
+        "candidate image is not pinned to a complete digest",
+    )
+    return reference.rsplit("@", 1)[1]
+
+
+def runtime_digest(image_id):
+    """The complete terminal digest of a runtime imageID; unknown forms fail closed."""
+    match = (
+        RUNTIME_IMAGE_ID.fullmatch(image_id) if isinstance(image_id, str) else None
+    )
+    require(match is not None, "unknown or ambiguous runtime image ID")
+    return match.group(1)
+
+
+def resolved_aliases(images, resolved):
+    """Validate `resolvedImageDigests`: candidate image -> platform manifest digests.
+
+    An alias is a complete sha256 digest that one candidate image legitimately
+    resolves to (for example the platform manifest of a pinned index). Blank,
+    partial, duplicate, foreign or cross-image aliases are rejected.
+    """
+    require(isinstance(images, dict) and images, "candidate images missing")
+    pinned = {ref: pinned_digest(ref) for ref in images.values()}
+    require(isinstance(resolved, dict), "resolvedImageDigests must map images to digests")
+    owner = {}
+    for reference, aliases in resolved.items():
+        require(reference in pinned, "resolvedImageDigests names a non-candidate image")
+        require(
+            isinstance(aliases, list) and aliases,
+            "resolvedImageDigests entries must be non-empty digest lists",
+        )
+        require(len(set(map(str, aliases))) == len(aliases), "duplicate resolved digest")
+        for alias in aliases:
+            require(
+                isinstance(alias, str) and OCI_DIGEST.fullmatch(alias) is not None,
+                "resolved digest is not a complete sha256 digest",
+            )
+            require(
+                all(
+                    digest != alias or pinned[reference] == alias
+                    for digest in pinned.values()
+                ),
+                "resolved digest is another candidate image's digest",
+            )
+            require(
+                owner.setdefault(alias, pinned[reference]) == pinned[reference],
+                "resolved digest is claimed by more than one candidate image",
+            )
+    return {ref: {digest, *resolved.get(ref, [])} for ref, digest in pinned.items()}
+
+
 def check_pod(pod, images, resolved):
+    accepted = resolved_aliases(images, resolved)
     require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
     statuses = {c["name"]: c for c in pod["status"].get("containerStatuses", [])}
     for container in pod["spec"]["containers"]:
@@ -216,13 +284,13 @@ def check_pod(pod, images, resolved):
             "pod image reference differs: " + name,
         )
         actual = statuses.get(name, {})
+        require(actual.get("ready") is True, "container not ready: " + name)
+        try:
+            digest = runtime_digest(actual.get("imageID"))
+        except ValueError:
+            raise ValueError("unknown or ambiguous runtime image ID: " + name) from None
         require(
-            actual.get("ready") is True
-            and any(
-                d in actual.get("imageID", "")
-                for d in [images[name].split("@", 1)[1]]
-                + resolved.get(images[name], [])
-            ),
+            digest in accepted[images[name]],
             "container not ready at candidate digest: " + name,
         )
 
