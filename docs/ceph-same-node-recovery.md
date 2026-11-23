@@ -44,7 +44,9 @@ that pin cannot establish same-VM continuity.
 ## Publish after Node replacement
 
 A Publish to a replacement Kubernetes Node with the same name is a separate
-Ceph operation. On OpenNebula 7.4.0, the controller may record one pending
+Ceph operation. On an admitted OpenNebula patch, which is exactly 7.4.0 or
+7.4.2 ([behavior by provider version](opennebula-742-candidate.md#driver-behavior-by-provider-version)),
+the controller may record one pending
 attach attempt in the existing volume history after verifying the binding,
 demand, prior release, and settled provider absence. The replacement Node
 may use the original VM or a different verified VM. For a different VM,
@@ -200,4 +202,4 @@ after its grace period. Neither path changes provider state.
 
 Public CSI regressions cover both queue modes, positive retained ownership, history preservation, unknown and conflicting evidence, late identity/control changes, cancellation, explicit manual behavior, delayed old RPCs, and restart/orphan cleanup without another Unpublish request. Provider protocol tests exercise actual XML-RPC parsing and assert zero mutations for positive and denied observations.
 
-These local tests are separate from publication and hplzdev runtime acceptance. Validate a new immutable candidate on disposable hplzdev Ceph volumes, including checksum reads during deletion/republication, ordinary cleanup and preservation of existing resources. Do not reuse earlier RC3 receipts as proof for the new candidate. This correction does not qualify OpenNebula 7.4.0 persistent SYSTEM-target LVM expansion or waive the existing production rollout/observation gates. No direct OpenNebula host action is part of this procedure.
+These local tests are separate from publication and hplzdev runtime acceptance. Validate a new immutable candidate on disposable hplzdev Ceph volumes, including checksum reads during deletion/republication, ordinary cleanup and preservation of existing resources. Do not reuse earlier RC3 receipts as proof for the new candidate. This correction does not qualify persistent SYSTEM-target LVM expansion on OpenNebula 7.4.0 or 7.4.2, or waive the existing production rollout/observation gates. No direct OpenNebula host action is part of this procedure.

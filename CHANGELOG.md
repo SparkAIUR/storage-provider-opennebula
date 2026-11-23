@@ -1,6 +1,16 @@
 # Changelog
 
-Current source target is OpenNebula 7.4.0, with no direct OpenNebula host actions. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach and the 24-hour observation remain open.
+The current candidate admits OpenNebula 7.4.2 as an exact provider patch and keeps the OpenNebula 7.4.0 behavior, with no direct OpenNebula host actions. Admission is a runtime gate based on a source audit; 7.4.2 is not natively qualified. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach, 7.4.2 native qualification and the 24-hour observation remain open.
+
+## v0.6.0-rc.1.one.7.4.2, unreleased
+
+First candidate for OpenNebula 7.4.2, built on the RC4 source. See the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for upstream evidence, behavior by provider patch and unresolved paths.
+
+- Admit Ceph Publish after Node replacement, marker readback and release verification on OpenNebula 7.4.2 as well as 7.4.0. The gate is an exact allowlist and the existing proof checks are unchanged: 7.4.1, later patches, vendor suffixes, padded replies and failed version lookups stay denied before any attach is sent. RC4 denies these paths on a 7.4.2 provider, so rolling the controller back to RC4 there removes these repair paths.
+- Keep the persistent growth prerequisite unchanged. `SYSTEM`/`SELF` growth and restoration growth are admitted on 7.4.2 by the existing 7.4.1+ rule and stay denied on 7.4.0. Add explicit 7.4.2 growth and denial regressions.
+- Stop the inventory controller from rewriting unchanged status. Conditions keep their `lastTransitionTime` until their status changes, and an unchanged datastore or node status is not written. Node diagnosis timestamps and the hotplug observation ConfigMap still write on each resync. This does not resolve the etcd stalls measured on hplsvc.
+- Align chart version `0.6.0-rc.1.one.7.4.2`, appVersion and the default driver image tag `v0.6.0-rc.1.one.7.4.2`. Helm orders this version below rc.2 through rc.4, so activation must pin it exactly. The Go SDK pin and all other dependencies are unchanged.
+- RC1 through RC4 artifacts and receipts remain frozen. Publication, native 7.4.2 verification and the repeated hplsvc observation remain separate gates. hplzdev can verify Ceph recovery and `NONE`-target growth; `SYSTEM`/`SELF` LVM growth and reattach needs an LVM-backed lab and stays open.
 
 ## v0.6.0-rc.4, unreleased
 

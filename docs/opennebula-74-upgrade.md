@@ -1,5 +1,7 @@
 OpenNebula 7.4 upgrade and qualification
 
+The `v0.6.0-rc.1.one.7.4.2` candidate admits OpenNebula 7.4.2 as a second exact provider patch at runtime; 7.4.2 is not natively qualified. Its evidence, behavior by patch and unresolved paths are in the [7.4.2 candidate notes](opennebula-742-candidate.md). The remainder of this runbook records the OpenNebula 7.4.0 work and stays in force for that patch.
+
 Current integration scope remains OpenNebula 7.4.0 with no direct OpenNebula host actions. The earlier provider upgrade choice is historical and superseded. Source integration is not a feature acceptance waiver, candidate publication or native qualification; affected-LVM growth/reattach and the hpldb 24-hour observation remain held.
 
 This candidate supports OpenNebula 7.4.x over XML-RPC. The observed target is 7.4.0; the SDK/source contract is pinned to the 7.4.1 line. Go1.27.4, Kubernetes libraries0.36.6 and CSI1.13 move together in this candidate. Current chart and application versions are defined in [Chart.yaml](../helm/opennebula-csi/Chart.yaml), with the default driver image in [values.yaml](../helm/opennebula-csi/values.yaml). The qualification targets are Kubernetes1.36 on hpldb and1.35 on hplsvc/bravo; none is accepted by this source work. Local unit, protocol, render, race and container checks do not establish provider or deployment acceptance.

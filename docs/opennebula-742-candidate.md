@@ -1,0 +1,171 @@
+# OpenNebula 7.4.2 candidate
+
+`v0.6.0-rc.1.one.7.4.2` is the first candidate prepared for OpenNebula 7.4.2. It is built on the RC4 source and changes three things: the Ceph replacement-attach version gate, inventory status writes, and the candidate version. Everything here is source and local-test evidence. No native OpenNebula 7.4.2 qualification, publication, rollout or cluster action is part of this work, and no direct OpenNebula host action was taken.
+
+This document uses two words with different meanings. A path is **admitted** on a provider patch when the driver's runtime gate permits it there. A patch is **qualified** only after native verification with recorded receipts. Admitting 7.4.2 is a runtime decision based on a source audit. It does not mean 7.4.2, or any deployment running it, is qualified.
+
+Qualification is per exact provider patch. A 7.4.0 receipt does not qualify 7.4.2, and a 7.4.2 receipt will not qualify a later patch.
+
+## Candidate identity
+
+| Field | Value |
+|---|---|
+| Release tag and image tag | `v0.6.0-rc.1.one.7.4.2` |
+| Chart `version` | `0.6.0-rc.1.one.7.4.2` |
+| Chart `appVersion` | `v0.6.0-rc.1.one.7.4.2` |
+| Base source | RC4, commit `600b8621818fec0c0f812a7e006ac70c86db7858` (tag `v0.6.0-rc.4`) |
+| Future stable line | `v0.6.0` |
+
+The chart fields are in [Chart.yaml](../helm/opennebula-csi/Chart.yaml) and the default image tag is in [values.yaml](../helm/opennebula-csi/values.yaml). `bash hack/validate-chart-version-alignment.sh v0.6.0-rc.1.one.7.4.2` checks all three against the tag.
+
+Two points need attention before publication and activation:
+
+- Semantic-version ordering places this candidate above the old `0.6.0-rc.1` and below `0.6.0-rc.2` through `0.6.0-rc.4`, because the second prerelease identifier is `1`. A Helm or Flux range that admits release candidates would still select RC4. Activation must pin this exact chart version and image digest.
+- The release workflow trigger `v*.*.*-rc.*` matches the tag. At this base commit, `hack/guard_candidate_publication.py` accepts only `vN.N.N-rc.N` and rejects it. The tag guard and the native receipt target check in `hack/upgrade_evidence.py` are owned by the release-custody change and are not modified here. Publication needs that change integrated first.
+
+## Upstream evidence
+
+OpenNebula 7.4.2 is an Enterprise Edition maintenance release. Its source is not in the public repository: there is no `release-7.4.2` tag. The audit therefore rests on the immutable public commits below, plus the public release notes.
+
+| Evidence | Reference |
+|---|---|
+| Provider readback | `one.system.version` on the `spark-prod` context returned exactly `7.4.2`. This readback was supplied to this work and was not collected by it. |
+| 7.4.0 source | [`fe684f0c`](https://github.com/OpenNebula/one/tree/fe684f0c433aacf574504fc297c9fced09cdd955), tag `release-7.4.0` |
+| 7.4.1 source | [`108d8922`](https://github.com/OpenNebula/one/tree/108d8922c2073b0950281bc3f8ed86782e527fff), tag `release-7.4.1` |
+| Public 7.4 branch head | [`a6bd64d6`](https://github.com/OpenNebula/one/commit/a6bd64d67792c353cc5f51ec808226f507775863), branch `one-7.4`. Its only parent is the 7.4.1 tag. It changes nine version files and nothing else, and [reports `7.4.2`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/include/NebulaService.h#L151-L154). |
+| 7.4.2 release notes | [Resolved issues in 7.4.2](https://docs.opennebula.io/7.4/software/release_information/release_notes/resolved_issues_742/), 76 issues |
+| 7.4.1 release notes | [Resolved issues in 7.4.1](https://docs.opennebula.io/7.4/software/release_information/release_notes/resolved_issues_741/), including #7427 |
+
+The public branch head is 7.4.1 code with a 7.4.2 version string. It is the closest immutable public source for 7.4.2, not the Enterprise release itself.
+
+### Release-note fixes
+
+Of the 76 issues listed for 7.4.2, 62 have a public fix on `master` at [`1afb6bf0`](https://github.com/OpenNebula/one/tree/1afb6bf0290a5ada6f0d1fc32aadc59954d97b38). None of those commits changes disk attach, detach, resize, image state or the Ceph and LVM attach and resize drivers. The ones that touch the core or storage drivers are:
+
+| Issue | Public commit | Area |
+|---|---|---|
+| #8163 | `66ff2dfb0` | Live migration of `fs_lvm_ssh` thin volumes |
+| #8092 | `7018e274f` | Reject live datastore migration of VMs with system snapshots |
+| #8226 | `7e57bf3cd` | LVM backup snapshot cleanup |
+| #8203 | `a4d4ca0c1` | oVirt API disk size reporting only, despite its title |
+| #8201, #8214, #8249 | `a7e6fa1e8`, `dfd6b3da7`, `fe5db114e` | VNC port release, NIC context, interactive backup checks |
+| #8183, #8191 | `6d2422604`, `c869d8566` | Quota fallbacks and migration quota rollback |
+| #7402 | `44b3d83cb` | NetApp provisioning |
+
+Fix #8203 reads the VM disk size for an attached persistent disk because the image size can lag it. That matches the detach-time update described below.
+
+Fourteen issues have no public commit: #8096, #7342, #8111, #8170, #8061, #8131, #8128, #7591, #7728, #8025, #8078, #8146, #8147 and #8228. Their titles cover OneSwap, Veeam, OneForm, OneKS, FireEdge, documentation and a virtual network update. Titles are not source evidence, so these remain unverified.
+
+### Provider contract
+
+The comparison is between the 7.4.0 tag and the public 7.4 branch head.
+
+| Driver dependency | Upstream source | Change from 7.4.0 |
+|---|---|---|
+| Version reply | [`SystemAPI.cc`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/src/rm/api/SystemAPI.cc#L24) returns `code_version` | Literal value only |
+| Attach dispatch, state machine and failure handling | `DispatchManagerActions.cc`, `LifeCycleStates.cc`, `TransferManager.cc` | Byte-identical |
+| Image ownership and state, persistent attach template | `Image.cc`, `ImagePool.cc`, `ImageManagerActions.cc` | Byte-identical |
+| Ceph attach and resize drivers | `tm_mad/ceph/ln`, `tm_mad/ceph/resize`, `vmm_mad/remotes/kvm/attach_disk` | Byte-identical |
+| Growth completion | [`LifeCycleStates.cc`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/src/lcm/LifeCycleStates.cc#L2478) updates the image size only for target `NONE` | Byte-identical |
+| Detach completion | [`VirtualMachinePool.cc`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/src/vm/VirtualMachinePool.cc#L1046-L1057) | Adds fix #7427: a successful detach of a persistent disk sets the image size when `SIZE` exceeds `ORIGINAL_SIZE`. Running and powered-off detach both use this path. |
+| VM termination | [`VirtualMachineDisk.cc`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/src/vm/VirtualMachineDisk.cc#L1131-L1152) sets the image size when `SIZE` exceeds `ORIGINAL_SIZE` | Unchanged in this function |
+| LVM resize | [`tm_mad/lvm/resize`](https://github.com/OpenNebula/one/blob/a6bd64d67792c353cc5f51ec808226f507775863/src/tm_mad/lvm/resize#L44-L52) extends by the difference from the actual volume size | Copyright line only |
+| Other VM and image API handlers | `VirtualMachineAPI.cc`, `ImageAPI.cc` | Backup and VM group checks, and the `one.image.restore` return code |
+| Remaining storage driver changes | `tm_mad/lib`, `datastore_mad/remotes/lvm*` | Backup, confinement and datastore path handling |
+
+### Go SDK pin
+
+The GoCA dependency stays at `v0.0.0-20260911155801-108d8922c207`, the 7.4.1 tag commit. The `src/oca/go` tree is identical at the 7.4.1 tag and the public 7.4 branch head (tree `1c48de3bb044789ddfee55f69d202d1039d0e86c`), and no public 7.4.2 tag exists to pin instead. No dependency changed in this candidate.
+
+## Driver behavior by provider version
+
+The driver reads `one.system.version` fresh for each decision and never caches it.
+
+| Version reply | Probe and readiness | `NONE`-target growth | `SYSTEM`/`SELF` growth and restoration growth | Ceph replacement attach, readback and release |
+|---|---|---|---|---|
+| `7.4.0` | Ready | Allowed | Denied with `FailedPrecondition` | Allowed |
+| `7.4.1` | Ready | Allowed | Allowed | Denied |
+| `7.4.2` | Ready | Allowed | Allowed | Allowed |
+| `7.4.N`, N of 3 or more | Ready | Allowed | Allowed by the existing 7.4.1+ rule | Denied |
+| A 7.4 reply with a suffix or padding, such as `7.4.2-ee` | Ready | Denied | Denied | Denied |
+| Any other reply, including a display prefix, or a failed lookup | Not ready | Denied | Denied | Denied |
+
+Two rules apply, and they differ on purpose:
+
+- **Growth** keeps the [provider growth prerequisite](opennebula-74-upgrade.md#provider-growth-metadata-prerequisite-2026-11-13). It depends on one upstream fix that later patches retain, so it accepts any canonical 7.4 patch from 1 upward. This candidate does not change that rule. It adds explicit 7.4.2 regressions.
+- **Ceph replacement attach** is an exact allowlist of `7.4.0` and `7.4.2` in `pkg/csi/opennebula/provider_version.go`. It was exactly `7.4.0` in RC4. The comparison is literal, so `7.4.1`, `7.4.3`, `7.4.2-ee` and a padded `7.4.2` are all denied. Adding a patch requires a new audit.
+
+The allowlist covers [Publish after Node replacement](ceph-same-node-recovery.md#publish-after-node-replacement): the settled-absence check before a marked attach, marker readback, accepted-detach verification, retired-source verification and destination-absence verification. The existing proof checks behind the gate are unchanged. Same-node automatic retention has no version gate and is unchanged.
+
+RC4 denies every one of these gated paths on a 7.4.2 provider. That matters for a component rollback: returning the controller to RC4 while the provider reports 7.4.2 removes Publish after Node replacement, settlement of a pending marked attempt, and convergence of a stale VolumeAttachment after a same-name Node replacement. Those operations then fail closed with an attachment-evidence error until a driver that admits 7.4.2 is restored. Attach and detach on an unchanged Node and same-node automatic retention have no version gate and are not affected by the rollback.
+
+A pending replacement attempt recorded on 7.4.0 can be settled after the provider reports 7.4.2. Its proof is the marker on the provider disk and the recorded attempt, neither of which depends on the version.
+
+## Supported paths
+
+These paths are admitted at runtime on 7.4.2, supported by the source audit and covered by local protocol tests. None is natively qualified, and each still needs native proof. See [unresolved paths](#unresolved-paths) for what the available lab can verify.
+
+- Persistent `SYSTEM`/`SELF` attach, attached growth, detach and reattach. Growth and restoration growth are admitted on 7.4.2. Source review shows the image size is updated at detach, so a reattach should start at the grown size.
+- Ceph RBD single-writer Publish after same-name Node replacement, including lost attach replies, a distinct replacement VM, abandoned attempts and stale VolumeAttachment convergence.
+- Ceph and other `NONE`-target growth, unchanged from 7.4.0.
+- Create, delete, clone, CephFS, inventory and provider error mapping. No version-specific code applies to them.
+
+## Unresolved paths
+
+1. **Enterprise source.** The 7.4.2 Enterprise source and the fourteen fixes listed above cannot be reviewed publicly. Native verification is needed to confirm attach, detach, resize and reattach behavior.
+2. **What hplzdev can verify.** A provider and Kubernetes readback captured on 2026-11-23 against the 7.4.2 provider shows that all three hplzdev nodes use Ceph system datastore 123. The only eligible image datastore is Ceph datastore 124, and the persistent fixture disk on it reports `LN_TARGET=NONE`. The LVM image datastores report `LN_TARGET=SYSTEM`, and the CSI topology guard keeps local LVM volumes off these nodes. hplzdev can therefore exercise Ceph single-writer recovery after Node replacement and `NONE`-target growth and reattach. It cannot exercise `SYSTEM`/`SELF` growth. The readback is root evidence kept outside this source tree at `plans/evidence/csi742-hplzdev-preflight-20261123/provider-datastore-readback.json`.
+3. **`SYSTEM`/`SELF` growth and reattach.** There is no positive native receipt on any patch, and the earlier 7.4.0 failure stays on record. A positive persistent LVM grow and reattach needs an LVM-backed lab and stays open. The path becomes reachable for the first time on a 7.4.2 provider, including with the RC4 driver.
+4. **Volumes already grown with a stale image size.** A `SYSTEM`/`SELF` volume expanded before the growth guard existed can have a physical volume larger than its image size. On 7.4.2 the driver will now attempt restoration growth for it at reattach. The LVM resize driver would compute a zero-size extension. Whether that command succeeds is not established from source. The driver does not repair these volumes.
+5. **VM termination with a grown disk attached.** Source shows the image size is carried over on both patches. This is not natively proven.
+6. **Replacement attempts spanning a provider upgrade.** Admitted by design as described above, and not exercised natively.
+7. **Other patches.** 7.4.1 and any patch after 7.4.2 are denied for Ceph replacement attach until audited.
+8. **Stable promotion gates.** The ordered native qualification receipts, the affected LVM growth and reattach evidence, and the repeated hplsvc health observation all remain open.
+
+Native receipts must record the observed provider version. Do not relabel RC1 through RC4 receipts for this candidate.
+
+## Inventory status writes
+
+The hplsvc RC4 observation recorded restarts of the attacher, provisioner, resizer and inventory controller. A recurrence on November 23 was traced to etcd request timeouts and lost leases during control-plane I/O stalls. The evidence does not show that CSI API writes caused those stalls, and this candidate changes no lease or infrastructure setting. The correction below removes unnecessary writes. It does not resolve the measured etcd stalls, which remain a control-plane issue.
+
+Reviewing the inventory controller for unnecessary writes found one reproducible defect. Every resync rebuilt each status condition with the current time as `lastTransitionTime`. The status therefore always differed, and the controller wrote every datastore and every node on each resync whether or not anything had changed. The default resync intervals are 60 seconds for datastores and 30 seconds for nodes.
+
+The correction keeps the recorded `lastTransitionTime` when a condition's status is unchanged, and skips the status write when the whole status is unchanged. A changed observation is still written, and a real transition still gets a new time.
+
+Two write sources remain and are not changed here:
+
+- A node whose VM is found still gets one status write per resync, because its hotplug diagnosis carries the observation time and age.
+- The hotplug observation ConfigMap is still read and updated once per node per resync.
+
+Reducing either one changes what operators see in those fields, so it needs its own reviewed change with write-count tests.
+
+## Validation
+
+Local validation ran on 2026-11-23 on the candidate source with Go 1.27.4 and Helm 3.21.4. RC4 was exported unchanged and run first as the baseline; it passed the same Go suites.
+
+| Check | Command | Result |
+|---|---|---|
+| Format and build | `gofmt -l cmd pkg`, `go build ./...` | No files listed; build passed |
+| Vet | `go vet ./...` | Passed |
+| Full Go suite | `go test -count=1 ./...` | All seven test packages passed |
+| Race suite | `go test -race -count=1 ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...` | All five packages passed with an explicit `-timeout 45m`; see the note on timing below |
+| CSI sanity | `RUN_CSI_SANITY_TESTS=1 go test ./pkg/csi/driver -run '^TestFixtureCSISanity$' -count=1 -v` | Exit 0. The test skips itself when this variable is set, as on RC4; the same fixture subset passes inside the full suite |
+| Evidence tooling | `uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'` | 17 tests passed |
+| Chart alignment | `bash hack/validate-chart-version-alignment.sh v0.6.0-rc.1.one.7.4.2` | Passed; the RC4 tag is rejected |
+| Chart lint and render | `helm lint helm/opennebula-csi`, `helm template` with each of the five example values files | Passed; each render differs from RC4 only in the driver image tag and the generated webhook certificate |
+| StorageClass reconcile render | `bash hack/validate-storageclass-reconcile-render.sh` | Passed |
+| Lint | `make lint` (golangci-lint 2.15.0) | 61 findings, identical to RC4; this candidate adds none |
+
+Timing on the validation machine was not clean. From 14:21 local time, unrelated processes held 18 of its 20 cores. The final full run took 500 seconds for the driver package, against 253 seconds for an earlier candidate run and 196 seconds for RC4 before that load began. The final race run took 1,292 seconds for the driver package, against 443 seconds for RC4 before the load. Go's default per-package timeout is 10 minutes and the CI workflows do not override it, so a race run at the default timeout on an unloaded machine is still owed. The 7.4.2 rerun adds about 12 seconds to the driver package without the race detector.
+
+Under that load, `TestControllerPublishCapacityRestorationRetries` and `TestControllerManualUnpublishPreservesUnobservedProvenance` each failed once in the first final run. Both are timing-sensitive tests this candidate does not change. Repeated 30 times under the same load, the first failed 3 times and the second twice on the unmodified RC4 export, and 4 times and never on the candidate. Both passed in the final full and race runs recorded above.
+
+These regressions were run against the RC4 behavior first and failed there:
+
+- `TestReplacementAttachAdmittedVersions` and `TestReplacementAttachVersionGate` exercise the allowlist through real XML-RPC parsing at each of the three gated entry points. An unlisted or unreadable version is denied after the single version read, with no other call. With only 7.4.0 admitted, the four 7.4.2 cases fail.
+- `TestCephReplacementPathsOnOpenNebula742` repeats the five version-sensitive Ceph replacement scenarios on 7.4.2. With only 7.4.0 admitted, all five fail, including 58 of the 70 retry cases; the other 12 are denials that hold either way. The rerun uses one mode from each family of the retry matrix. The whole matrix still runs on 7.4.0.
+- `TestControllerPublishReplacementAttachRetry` gains three more denied versions: `7.4.3`, `7.4.2-ee` and a padded `7.4.2`.
+- `TestDatastoreSyncWritesStatusOnlyWhenObservationChanges` and `TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus` count status writes through the real sync. On RC4, three unchanged resyncs of two datastores send six status writes.
+
+`TestReplacementAttachAdmittedVersionStillRequiresProof`, `TestProviderGrowthCompatibility742AdmitsAffectedTargets` and `TestProviderGrowthCompatibility742KeepsIdentityAndVersionDenials` pass on RC4 as well. They pin behavior this candidate must keep: an admitted version never replaces evidence, and growth on 7.4.2 follows the existing rule.
+
+Local fixtures are not native receipts and must not be submitted as such.
