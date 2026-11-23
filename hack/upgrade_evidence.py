@@ -114,7 +114,6 @@ def evaluate(bundle, candidate, max_age=300):
     )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
-        require(not pod["metadata"].get("deletionTimestamp"), "node pod terminating")
         require(
             any(
                 o.get("uid") == ds["metadata"]["uid"] and o.get("controller") is True
@@ -128,25 +127,27 @@ def evaluate(bundle, candidate, max_age=300):
             "old node revision",
         )
         require(pod["spec"]["nodeName"] not in nodes, "duplicate node pod")
-        nodes.add(pod["spec"]["nodeName"])
         check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
+    workloads = {}
     for workload in (bundle["controller"], bundle["inventory"]):
+        replicas = workload["spec"].get("replicas", 1)
         require(
             workload["status"].get("observedGeneration")
             == workload["metadata"]["generation"],
             "stale workload",
         )
         require(
-            workload["status"].get("readyReplicas", 0)
-            == workload["spec"].get("replicas", 1),
+            workload["status"].get("readyReplicas", 0) == replicas,
             "workload unready",
         )
+        uid = workload["metadata"]["uid"]
+        containers = containers_by_name(workload["spec"]["template"]["spec"]["containers"])
+        expected_images = {name: container["image"] for name, container in containers.items()}
+        workloads[uid] = (replicas, expected_images)
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
-    workload_uids = {
-        w["metadata"]["uid"]: w for w in (bundle["controller"], bundle["inventory"])
-    }
-    counts = {uid: 0 for uid in workload_uids}
+    counts = dict.fromkeys(workloads, 0)
     replicasets = {r["metadata"]["uid"]: r for r in bundle["replicaSets"]["items"]}
     for pod in bundle["controlPods"]["items"]:
         owners = [
@@ -164,29 +165,19 @@ def evaluate(bundle, candidate, max_age=300):
             ]
             require(len(owners) == 1, "replicaset owner ambiguous")
             uid = owners[0]
-        require(uid in workload_uids, "unowned control pod")
-        counts[uid] += 1
-        expected_images = {
-            c["name"]: c["image"]
-            for c in workload_uids[uid]["spec"]["template"]["spec"]["containers"]
-        }
-        require(
-            {c["name"]: c["image"] for c in pod["spec"]["containers"]}
-            == expected_images,
-            "control pod template differs",
-        )
+        require(uid in workloads, "unowned control pod")
         if uid == bundle["controller"]["metadata"]["uid"]:
             require(
                 pod["metadata"]["labels"].get("controller-revision-hash")
                 == bundle["controller"]["status"]["updateRevision"],
                 "old controller revision",
             )
-        check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        _, expected_images = workloads[uid]
+        require(actual_images == expected_images, "control pod template differs")
+        counts[uid] += 1
     require(
-        all(
-            counts[uid] == w["spec"].get("replicas", 1)
-            for uid, w in workload_uids.items()
-        ),
+        all(counts[uid] == replicas for uid, (replicas, _) in workloads.items()),
         "controller/inventory pod coverage differs",
     )
     require(
@@ -275,23 +266,43 @@ def resolved_aliases(images, resolved):
     return {ref: {digest, *resolved.get(ref, [])} for ref, digest in pinned.items()}
 
 
+def containers_by_name(containers):
+    require(isinstance(containers, list) and containers, "container list missing")
+    named = {}
+    for container in containers:
+        name = container.get("name") if isinstance(container, dict) else None
+        require(isinstance(name, str) and name, "container name missing")
+        require(name not in named, "duplicate container name")
+        named[name] = container
+    return named
+
+
+def pod_containers(pod):
+    declared = containers_by_name(pod.get("spec", {}).get("containers"))
+    observed = containers_by_name(pod.get("status", {}).get("containerStatuses"))
+    require(declared.keys() == observed.keys(), "pod container status coverage differs")
+    return declared, observed
+
+
 def check_pod(pod, images, resolved):
-    accepted = resolved_aliases(images, resolved)
+    require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
     require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
-    statuses = {c["name"]: c for c in pod["status"].get("containerStatuses", [])}
-    for container in pod["spec"]["containers"]:
-        name = container["name"]
+    containers, statuses = pod_containers(pod)
+    accepted = resolved_aliases(images, resolved)
+    pod_images = {name: container["image"] for name, container in containers.items()}
+    for name, image in pod_images.items():
         require(
-            name in images and container["image"] == images[name],
+            name in images and image == images[name],
             "pod image reference differs",
         )
-        actual = statuses.get(name, {})
+        actual = statuses[name]
         require(actual.get("ready") is True, "container not ready")
         digest = runtime_digest(actual.get("imageID"))
         require(
             digest in accepted[images[name]],
             "container not ready at candidate digest",
         )
+    return pod_images
 
 
 def require_candidate_target(candidate, provider):
@@ -326,7 +337,14 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     require(
         receipt["sourceCommit"] == candidate["sourceCommit"], "source custody differs"
     )
-    require(receipt["images"] == candidate["images"], "image custody differs")
+    images = candidate["images"]
+    require(receipt["images"] == images, "image custody differs")
+    stable = stable or public
+    if stable and "inventory-controller" in images:
+        require(
+            images["inventory-controller"] == images.get("opennebula-csi"),
+            "inventory controller must share the exact CSI driver image pin",
+        )
     require(
         SHA.fullmatch(candidate["sourceTree"]) is not None
         and receipt["sourceTree"] == candidate["sourceTree"],
@@ -355,7 +373,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     )
     require(receipt["providerVersion"].startswith("7.4."), "unsupported provider")
     require_candidate_target(candidate, receipt["providerVersion"])
-    clusters = TARGETS if stable or public else ("hpldb",)
+    clusters = TARGETS if stable else ("hpldb",)
     previous_end = None
     for cluster in clusters:
         result = receipt["clusters"][cluster]

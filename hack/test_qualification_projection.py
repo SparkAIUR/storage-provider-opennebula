@@ -207,6 +207,95 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         hpldb = self.receipt_p["clusters"]["hpldb"]["readback"]
         self.assertEqual(len(hpldb["revisions"]["items"]), 1)
         self.assertNotIn("spec", hpldb["helmRelease"])
+        nodes = hpldb["nodePods"]["items"]
+        self.assertEqual([pod["spec"]["nodeName"] for pod in nodes], ["node-1", "node-2", "node-3"])
+        for pod in hpldb["controlPods"]["items"]:
+            self.assertNotIn("nodeName", pod["spec"])
+
+    def test_public_node_name_policy_and_canonical_flux_revision(self):
+        readback = self.receipt_p["clusters"]["hpldb"]["readback"]
+        cases = (
+            (readback["nodePods"]["items"][0]["spec"], "nodeName", None, "missing field 'nodeName'"),
+            (readback["controlPods"]["items"][0]["spec"], "nodeName", "node-1", "unapproved field"),
+            (readback["helmRelease"]["status"], "lastAttemptedRevision", "0.6.0-dev", "expected release version"),
+        )
+        for target, key, value, message in cases:
+            with self.subTest(key=key, value=value):
+                original = target.pop(key, None)
+                if value is not None:
+                    target[key] = value
+                result = self.qualify_public()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                target.pop(key, None)
+                if original is not None:
+                    target[key] = original
+
+    def test_terminating_control_pods_fail_both_receipt_forms(self):
+        for pod_index, workload in enumerate(("controller", "inventory")):
+            with self.subTest(workload=workload):
+                restricted = copy.deepcopy(self.restricted_receipt)
+                projected = copy.deepcopy(self.receipt_p)
+                for receipt in (restricted, projected):
+                    bundle = receipt["clusters"]["hpldb"]["readback"]
+                    bundle["controlPods"]["items"][pod_index]["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
+                self.write_restricted(self.restricted_candidate, restricted)
+                results = (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(receipt=projected),
+                )
+                for result in results:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("pod terminating", result.stderr)
+
+    def test_container_identity_is_unambiguous_in_both_receipt_forms(self):
+        def with_conflicting_status(bundle):
+            statuses = bundle["controlPods"]["items"][0]["status"]["containerStatuses"]
+            good = statuses[0]
+            repository = good["imageID"].rsplit("@", 1)[0]
+            statuses.insert(0, dict(good, imageID=repository + "@sha256:" + "f" * 64))
+
+        def with_duplicate_declaration(bundle):
+            containers = bundle["nodePods"]["items"][0]["spec"]["containers"]
+            containers.append(containers[0].copy())
+
+        def with_duplicate_template(bundle):
+            containers = bundle["inventory"]["spec"]["template"]["spec"]["containers"]
+            containers.append(containers[0].copy())
+
+        def with_extra_status(bundle):
+            statuses = bundle["controlPods"]["items"][1]["status"]["containerStatuses"]
+            controller_statuses = bundle["controlPods"]["items"][0]["status"]["containerStatuses"]
+            sidecar = next(status for status in controller_statuses if status["name"] == "csi-provisioner")
+            statuses.append(sidecar.copy())
+
+        for mutate, message in (
+            (with_conflicting_status, "duplicate container name"),
+            (with_duplicate_declaration, "duplicate container name"),
+            (with_duplicate_template, "duplicate container name"),
+            (with_extra_status, "pod container status coverage differs"),
+        ):
+            with self.subTest(case=mutate.__name__):
+                restricted = copy.deepcopy(self.restricted_receipt)
+                projected = copy.deepcopy(self.receipt_p)
+                for receipt in (restricted, projected):
+                    mutate(receipt["clusters"]["hpldb"]["readback"])
+                self.write_restricted(self.restricted_candidate, restricted)
+                results = (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(receipt=projected),
+                )
+                for result in results:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
 
     def test_projection_output_is_create_only(self):
         existing = self.root / "existing.json"
@@ -440,7 +529,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             "native provider patch differs": lambda c, r: r.update(providerVersion="7.4.0"),
             "different restricted candidate": lambda c, r: r.update(restrictedCandidateSHA256="0" * 64),
             "node rollout incomplete": lambda c, r: hpldb(r)["daemonset"]["status"].update(numberReady=2),
-            "node pod terminating": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"].update(deletionTimestamp="2026-01-02T00:00:00Z"),
+            "pod terminating": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"].update(deletionTimestamp="2026-01-02T00:00:00Z"),
         }
         for message, mutate in cases.items():
             with self.subTest(message=message):

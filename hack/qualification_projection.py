@@ -50,7 +50,6 @@ KUBE_VERSION = re.compile(
     r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
 PROVIDER = re.compile(r"7\.4\.(?:0|[1-9][0-9]*)")
-SEMVER = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
 
 
 def canonical_sha256(value):
@@ -92,10 +91,11 @@ def _pick(source, keys):
 
 
 def _containers(containers):
-    return [{"name": c["name"], "image": c["image"]} for c in containers]
+    return [{"name": name, "image": container["image"]} for name, container in containers.items()]
 
 
-def _pod(alias, pod, images):
+def _pod(alias, pod, images, *, node):
+    containers, statuses = ue.pod_containers(pod)
     meta = pod["metadata"]
     out_meta = {}
     if meta.get("deletionTimestamp") is not None:
@@ -105,31 +105,24 @@ def _pod(alias, pod, images):
         out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
     if "ownerReferences" in meta:
         out_meta["ownerReferences"] = _owners(alias, meta["ownerReferences"])
-    spec = {"containers": _containers(pod["spec"]["containers"])}
-    if "nodeName" in pod["spec"]:
+    spec = {"containers": _containers(containers)}
+    if node:
         spec["nodeName"] = alias("node", pod["spec"]["nodeName"])
-    status = {"phase": pod["status"]["phase"]}
-    if "containerStatuses" in pod["status"]:
-        statuses = []
-        for s in pod["status"]["containerStatuses"]:
-            entry = {"name": s["name"]}
-            if "ready" in s:
-                entry["ready"] = s["ready"]
-            if "imageID" in s:
-                repository = images[s["name"]].rsplit("@", 1)[0]
-                entry["imageID"] = repository + "@" + ue.runtime_digest(s["imageID"])
-            statuses.append(entry)
-        status["containerStatuses"] = statuses
+    status = {"phase": pod["status"]["phase"], "containerStatuses": []}
+    for name, observed in statuses.items():
+        repository = images[name].rsplit("@", 1)[0]
+        status["containerStatuses"].append({
+            "name": name,
+            "ready": observed["ready"],
+            "imageID": repository + "@" + ue.runtime_digest(observed["imageID"]),
+        })
     return {"metadata": out_meta, "spec": spec, "status": status}
 
 
 def _workload(alias, workload):
     meta = workload["metadata"]
-    spec = {
-        "template": {
-            "spec": {"containers": _containers(workload["spec"]["template"]["spec"]["containers"])}
-        }
-    }
+    containers = ue.containers_by_name(workload["spec"]["template"]["spec"]["containers"])
+    spec = {"template": {"spec": {"containers": _containers(containers)}}}
     if "replicas" in workload["spec"]:
         spec["replicas"] = workload["spec"]["replicas"]
     status = _pick(workload["status"], ("observedGeneration", "readyReplicas"))
@@ -210,8 +203,8 @@ def _readback(alias, bundle, images, binding):
         "daemonset": projected_ds,
         "revisions": {"items": revisions},
         "replicaSets": {"items": replica_sets},
-        "nodePods": {"items": [_pod(alias, p, images) for p in bundle["nodePods"]["items"]]},
-        "controlPods": {"items": [_pod(alias, p, images) for p in bundle["controlPods"]["items"]]},
+        "nodePods": {"items": [_pod(alias, p, images, node=True) for p in bundle["nodePods"]["items"]]},
+        "controlPods": {"items": [_pod(alias, p, images, node=False) for p in bundle["controlPods"]["items"]]},
         "controller": _workload(alias, bundle["controller"]),
         "inventory": _workload(alias, bundle["inventory"]),
         "helmRelease": _flux(bundle["helmRelease"], True),
@@ -341,7 +334,6 @@ CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown")
 KUBE = Leaf("Kubernetes version", _str(KUBE_VERSION))
 PROVIDER_VERSION = Leaf("OpenNebula patch", _str(PROVIDER))
 CHART_VERSION = Leaf("release version", _release_version)
-CHART_REVISION = Leaf("chart revision", _str(SEMVER))
 REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
 
 
@@ -394,14 +386,13 @@ POD = {
         "labels": Optional({"controller-revision-hash": Optional(_alias("revision"))}),
         "ownerReferences": Optional([OWNER]),
     },
-    "spec": {"nodeName": Optional(_alias("node")), "containers": CONTAINERS},
+    "spec": {"containers": CONTAINERS},
     "status": {
         "phase": PHASE,
-        "containerStatuses": Optional(
-            [{"name": NAME, "ready": Optional(BOOL), "imageID": Optional(PIN)}]
-        ),
+        "containerStatuses": [{"name": NAME, "ready": BOOL, "imageID": PIN}],
     },
 }
+NODE_POD = {**POD, "spec": {**POD["spec"], "nodeName": _alias("node")}}
 WORKLOAD = {
     "metadata": {"uid": _alias("uid"), "generation": INT},
     "spec": {"replicas": Optional(INT), "template": {"spec": {"containers": CONTAINERS}}},
@@ -419,7 +410,7 @@ def _flux_spec(with_revision):
         "conditions": Optional([{"type": READY, "status": CONDITION}]),
     }
     if with_revision:
-        status["lastAttemptedRevision"] = Optional(CHART_REVISION)
+        status["lastAttemptedRevision"] = Optional(CHART_VERSION)
     return {"metadata": {"generation": INT}, "status": status}
 
 
@@ -436,7 +427,7 @@ READBACK = {
     },
     "revisions": {"items": [{"metadata": {"name": REVISION_NAME, "ownerReferences": [OWNER]}}]},
     "replicaSets": {"items": [{"metadata": {"uid": _alias("uid"), "ownerReferences": Optional([OWNER])}}]},
-    "nodePods": {"items": [POD]},
+    "nodePods": {"items": [NODE_POD]},
     "controlPods": {"items": [POD]},
     "controller": WORKLOAD,
     "inventory": WORKLOAD,
@@ -504,15 +495,14 @@ def validate_public(receipt, candidate, *, restricted_sha256=None):
     for result in receipt["clusters"].values():
         bundle = result["readback"]
         for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
-            for status in pod["status"].get("containerStatuses", []):
-                if "imageID" in status:
-                    # Projected runtime IDs are normalized to the candidate repository.
-                    ue.require(
-                        status["name"] in candidate["images"]
-                        and status["imageID"].rsplit("@", 1)[0]
-                        == candidate["images"][status["name"]].rsplit("@", 1)[0],
-                        "projected runtime image ID is not normalized",
-                    )
+            _, statuses = ue.pod_containers(pod)
+            for name, status in statuses.items():
+                ue.require(
+                    name in candidate["images"]
+                    and status["imageID"].rsplit("@", 1)[0]
+                    == candidate["images"][name].rsplit("@", 1)[0],
+                    "projected runtime image ID is not normalized",
+                )
     if restricted_sha256 is not None:
         ue.require(
             receipt["restrictedEvidenceSHA256"] == restricted_sha256,

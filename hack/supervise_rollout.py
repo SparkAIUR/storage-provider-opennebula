@@ -10,8 +10,10 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from evidence_input import require, strict_json_loads
-from upgrade_evidence import IMAGE_REFERENCE, TARGETS, check_pod, resolved_aliases
+from evidence_input import EvidenceError, require, strict_json_loads
+from upgrade_evidence import (
+    IMAGE_REFERENCE, TARGETS, check_pod, containers_by_name, pod_containers, resolved_aliases,
+)
 
 
 def validate_drain(receipt, candidate, context, node, uid, now):
@@ -66,18 +68,19 @@ def validate_drain(receipt, candidate, context, node, uid, now):
 
 
 def pod_ready(pod):
-    containers = pod.get("spec", {}).get("containers", [])
-    statuses = pod.get("status", {}).get("containerStatuses", [])
+    status = pod.get("status", {})
+    if status.get("phase") != "Running" or pod["metadata"].get("deletionTimestamp"):
+        return False
+    try:
+        _, statuses = pod_containers(pod)
+    except EvidenceError:
+        return False
     return (
-        bool(containers)
-        and pod.get("status", {}).get("phase") == "Running"
-        and not pod["metadata"].get("deletionTimestamp")
-        and any(
+        any(
             c.get("type") == "Ready" and c.get("status") == "True"
-            for c in pod["status"].get("conditions", [])
+            for c in status.get("conditions", [])
         )
-        and {c["name"] for c in containers} == {c["name"] for c in statuses}
-        and all(c.get("ready") is True for c in statuses)
+        and all(c.get("ready") is True for c in statuses.values())
     )
 
 
@@ -112,10 +115,11 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         ),
         "another node unavailable",
     )
-    for container in ds["spec"]["template"]["spec"]["containers"]:
+    containers = containers_by_name(ds["spec"]["template"]["spec"]["containers"])
+    for name, container in containers.items():
         require(
             IMAGE_REFERENCE.fullmatch(container["image"])
-            and container["image"] == candidate["images"][container["name"]],
+            and container["image"] == candidate["images"].get(name),
             "template candidate differs",
         )
     require(

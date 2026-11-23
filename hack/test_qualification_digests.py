@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import test_release_compatibility as compat
 import test_upgrade_evidence as fixtures
-from supervise_rollout import main as supervise, replacement_ready
+from supervise_rollout import main as supervise, pod_ready, replacement_ready
 
 H = "sha256:"
 
@@ -122,6 +122,7 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         self.prepare()
         candidate_pin = "[fd00::1]:5000/csi/driver@" + self.digest
         self.set_image_reference("opennebula-csi", candidate_pin)
+        self.set_image_reference("inventory-controller", candidate_pin)
         self.assert_qualifies()
         projected_candidate = self.root / "projected-candidate.json"
         projection = self.root / "projection.json"
@@ -143,7 +144,7 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
     def test_mirror_pins_with_same_digest_cannot_share_an_alias(self):
         self.prepare()
         mirror = "mirror.example/opennebula-csi@" + self.digest
-        self.set_image_reference("inventory-controller", mirror)
+        self.set_image_reference("csi-provisioner", mirror)
         self.assert_qualifies()
         self.candidate["resolvedImageDigests"] = {self.driver: [self.platform]}
         self.rebind()
@@ -159,6 +160,17 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
                 self.candidate["resolvedImageDigests"] = aliases
                 self.rebind()
                 self.assert_refused(message)
+
+    def test_stable_requires_inventory_to_share_the_driver_reference(self):
+        self.prepare()
+        self.assert_qualifies()
+        repository = self.driver.rsplit("@", 1)[0]
+        for reference in ("mirror.example/csi@" + self.digest, repository + "@" + self.platform):
+            with self.subTest(reference=reference):
+                self.set_image_reference("inventory-controller", reference)
+                self.assert_refused("inventory controller must share the exact CSI driver image pin")
+        result = self.qualify()
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
 
     def test_digest_embedded_in_a_longer_runtime_id_is_refused(self):
         self.prepare()
@@ -238,6 +250,22 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
         self.assertEqual(self.ready("docker-pullable://" + driver), "new-0")
         candidate = dict(self.candidate, resolvedImageDigests={driver: [H + "d" * 64]})
         self.assertEqual(self.ready("registry/driver@" + H + "d" * 64, candidate), "new-0")
+
+    def test_replacement_requires_unambiguous_status_and_no_deletion(self):
+        driver = self.candidate["images"]["driver"]
+        for case in ("duplicate status", "duplicate declaration", "terminating"):
+            with self.subTest(case=case):
+                pod = self.replacement(driver)[0]
+                statuses = pod["status"]["containerStatuses"]
+                if case == "duplicate status":
+                    statuses.insert(0, dict(statuses[0], imageID="registry/driver@" + H + "f" * 64))
+                elif case == "duplicate declaration":
+                    pod["spec"]["containers"].append(pod["spec"]["containers"][0].copy())
+                else:
+                    pod["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
+                self.assertFalse(pod_ready(pod))
+                with self.assertRaisesRegex(ValueError, "replacement not ready"):
+                    replacement_ready([pod], "old", "ds", "0", "ds-new", self.candidate)
 
     def test_bad_candidate_fails_before_any_live_command(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -84,6 +84,11 @@ class StrictEvidenceTest(unittest.TestCase):
         node = {"metadata": {"uid": "nodeuid", "name": "0"}, "spec": {"unschedulable": True}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         receipt, _ = self.drain()
         self.assertEqual(validate_live(ds, pods, node, receipt, self.candidate, "hpldb")["metadata"]["uid"], "0")
+        ambiguous_ds = wire(ds)
+        template = ambiguous_ds["spec"]["template"]["spec"]["containers"]
+        template.append(template[0].copy())
+        with self.assertRaisesRegex(ValueError, "duplicate container name"):
+            validate_live(ambiguous_ds, pods, node, receipt, self.candidate, "hpldb")
         replacement = wire(pods[0])
         replacement["metadata"]["uid"] = "replacement"
         replacement["metadata"]["labels"]["controller-revision-hash"] = "ds-new"

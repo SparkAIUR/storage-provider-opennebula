@@ -1,5 +1,6 @@
 """The promoted package takes its files and appVersion from the qualified commit."""
 
+import json
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import unittest
 
 import yaml
 
+from qualification_projection import project_unchecked
 from test_qualification_projection import HACK, ROOT, RestrictedFixture, compat, git
 
 
@@ -26,6 +28,9 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
         metadata.update(version="0.6.0-rc.1.one.7.4.2", appVersion="v0.6.0-rc.1.one.7.4.2")
         metadata.update(overrides)
         path.write_text(yaml.safe_dump(metadata))
+        return self.bind_fixture_commit()
+
+    def bind_fixture_commit(self):
         git(self.checkout, "add", ".gitignore", "helm")
         git(self.checkout, "commit", "-qm", "qualified chart fixture")
         commit = git(self.checkout, "rev-parse", "HEAD")
@@ -87,6 +92,55 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_promotion_respects_the_checkout_committed_chart_identity(self):
+        chart_bytes = subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", "HEAD:helm/opennebula-csi/Chart.yaml"],
+        )
+        (self.chart / "Chart.yaml").write_bytes(chart_bytes)
+        self.bind_fixture_commit()
+        output = self.root / "package"
+        result = self.promote(
+            output, self.restricted / "candidate.json", self.restricted / "native.json",
+        )
+        metadata = yaml.safe_load(chart_bytes)
+        identity = metadata["version"], metadata["appVersion"]
+        if identity == ("0.6.0-rc.1.one.7.4.2", "v0.6.0-rc.1.one.7.4.2"):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((output / "opennebula-csi-0.6.0.tgz").is_file())
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_promotion_refuses_an_independently_qualified_inventory_image(self):
+        self.commit_chart()
+        inventory_pin = "registry.example/inventory@sha256:" + "f" * 64
+        self.candidate["images"]["inventory-controller"] = inventory_pin
+        self.receipt["images"]["inventory-controller"] = inventory_pin
+        for cluster in self.receipt["clusters"].values():
+            bundle = cluster["readback"]
+            inventory = bundle["controlPods"]["items"][1]
+            compat.set_pod_images(inventory, self.candidate["images"], ("inventory-controller",))
+            bundle["inventory"]["spec"]["template"]["spec"]["containers"] = [
+                container.copy() for container in inventory["spec"]["containers"]
+            ]
+        self.write_restricted(self.candidate, self.receipt)
+        candidate, projection = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
+        public_candidate = self.root / "projected-candidate.json"
+        public_receipt = self.root / "projection.json"
+        public_candidate.write_text(json.dumps(candidate))
+        public_receipt.write_text(json.dumps(projection))
+        output = self.root / "package"
+        for candidate_path, receipt_path in (
+            (self.restricted / "candidate.json", self.restricted / "native.json"),
+            (public_candidate, public_receipt),
+        ):
+            with self.subTest(receipt=receipt_path.name):
+                result = self.promote(output, candidate_path, receipt_path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("inventory controller must share the exact CSI driver image pin", result.stderr)
                 self.assertFalse(output.exists())
 
 

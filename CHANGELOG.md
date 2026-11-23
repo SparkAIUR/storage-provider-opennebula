@@ -9,6 +9,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Keep detailed native receipts in restricted operator custody. Native qualification accepts only an allowlisted, hash-bound [projection](docs/release-compatibility.md#native-qualification-evidence-custody), and its new required input `restricted_evidence_sha256` binds it to the restricted receipt. The stable release attaches only a public summary and the chart. Stable promotion remains on hold until operators adopt the custody step.
 - Keep dispatch inputs out of step logs and process arguments, reject ambiguous JSON, and require all three cluster observations for public qualification. Write the compact projection as a create-only pair.
 - Check digest aliases against each exact candidate reference before rollout supervision starts. Build the stable chart from the verified Git tree after checking the committed candidate version and appVersion.
+- Require stable evidence to pin inventory to the exact CSI driver image reference. Count only live, non-terminating pods with one status per declared container. Public projections keep node aliases only for node pods and use the canonical chart version for Flux evidence.
 
 ## Unreleased release compatibility records
 
