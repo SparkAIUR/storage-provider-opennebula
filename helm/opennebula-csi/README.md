@@ -665,10 +665,12 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |
 | `preflight.provisionerSecretRefs` | `namespace/name` secret refs validated for CephFS provisioning. | `[]` | Conditional |
 
-The image used for mandatory preflight, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or malformed.
+The image used for mandatory preflight, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or violates the projection contract. The driver reads the pending input only when the flag is set.
 
 `preflight.nodeStageSecretRefs` and `preflight.provisionerSecretRefs` are only needed when validating CephFS secret wiring.
 For local-backed classes, preflight now checks `volumeBindingMode` and warns by default if `Immediate` is used instead of `WaitForFirstConsumer`.
+
+`preflight.datastores` selects datastores for the feasibility check. The live and pending StorageClass audit uses each class's datastore selectors and falls back to `driver.defaultDatastores`. With `preflight.localImmediateBindingPolicy=fail`, mandatory preflight can now reject existing local `Immediate` classes that were previously misclassified.
 
 When `preflight.enabled=true`, the ClusterRole provides cluster discovery reads, and a revision-named Role and RoleBinding in each referenced namespace grant `get` on exactly the referenced Secret names. Datastore checks include provider-enabled state.
 
@@ -720,9 +722,11 @@ The first ConfigMap GET can receive a transient `Forbidden` if the API server ha
 
 The hook requires both `storageClassReconcile.enabled` and a nonempty `storageClasses` list to render. The always-running controller keeps only `get`, `list` and `watch` on StorageClasses for the provisioner sidecar and read-only diagnostics, and the node plugin keeps only the cross-namespace `get` on PersistentVolumeClaims that its runtime uses.
 
-With `adoptUnannotated` enabled, a legacy class is eligible for adoption when its live spec exactly matches the desired spec and it has no CSI ownership or hash annotations. Both adoption and recreation require Helm ownership metadata to be absent or complete and exact. A complete claim has `app.kubernetes.io/managed-by: Helm` and `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` matching the actual Helm release. The instance label is informational. `namespaceOverride` still determines the CSI release namespace. A retained payload that omits the Helm release namespace can reconcile classes without Helm ownership metadata under the CSI rules. Classes with any Helm ownership metadata block adoption or recreation with an unverifiable owner result. Classes created or recreated from such a payload carry CSI ownership only.
+With `adoptUnannotated` enabled, a legacy class is eligible for adoption when its live spec exactly matches the desired spec and it has no CSI ownership or hash annotations. Both adoption and recreation require live Helm ownership metadata to be absent or complete and exact. A complete claim has `app.kubernetes.io/managed-by: Helm` and `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` matching the actual Helm release. The instance label is informational. `namespaceOverride` still determines the CSI release namespace.
 
-Ineligible unowned classes, missing applied hashes, manual spec changes, and live ownership conflicts fail the hook under `manualMutationPolicy: fail`. The `skip` policy leaves those classes untouched by the hook. The chart sets the reserved Helm ownership label and annotations in the reconcile payload from the actual release. Conflicting Helm ownership metadata in a manually supplied payload fails reconciliation before creation, adoption, or deletion for recreation, regardless of that policy. Helm still applies its own ownership and immutability checks during the upgrade. The hook changes only StorageClass objects.
+The chart sets the reserved Helm ownership label and annotations in the reconcile payload from the actual release. For a manual payload with `helmReleaseNamespace`, conflicting desired Helm metadata blocks creation, adoption, and deletion for recreation regardless of `manualMutationPolicy`. A retained payload without `helmReleaseNamespace` ignores desired Helm ownership metadata. It creates or recreates classes with CSI ownership only, and adoption adds only CSI annotations. A live Helm claim still blocks adoption or recreation with that payload.
+
+Ineligible unowned classes, missing applied hashes, manual spec changes, and live ownership conflicts fail the hook under `manualMutationPolicy: fail`. The `skip` policy leaves those classes untouched by the hook. Helm still applies its own ownership and immutability checks during the upgrade. The hook changes only StorageClass objects.
 
 The Job passes `--storageclass-reconcile-create-missing=false`. Its image must come from a build that supports the flag, whether the Job uses the main image configuration or a `storageClassReconcile.image` override. Older builds exit during flag parsing, before reconciliation starts.
 

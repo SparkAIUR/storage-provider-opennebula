@@ -10,6 +10,7 @@ import (
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/releaseutil"
@@ -129,7 +130,7 @@ func TestPreflightAuditsPendingStorageClasses(t *testing.T) {
 				cfg := config.LoadConfiguration()
 				cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, policy)
 				runner := NewPreflightRunner(cfg, exec, PreflightOptions{
-					PendingStorageClasses: pending, PendingStorageClassesConfigured: true,
+					PendingStorageClasses: pending, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
 				})
 				client := fake.NewSimpleClientset(tc.live...)
 				summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
@@ -235,20 +236,119 @@ func TestPendingStorageClassEnvironmentPreservesLiteralDollars(t *testing.T) {
 
 func TestPreflightRejectsMalformedPendingStorageClasses(t *testing.T) {
 	const private = "private-parameter-value"
-	for _, raw := range []string{"", private, "null", `[null]`, `[{"metadata":{"name":" "},"parameters":{"example":"` + private + `"}}]`} {
-		pending, err := ParsePendingStorageClasses(raw)
-		require.Error(t, err)
-		require.NotContains(t, err.Error(), private)
-		require.Nil(t, pending)
+	const valid = `{"metadata":{"name":"fixture.example"},"provisioner":"csi.opennebula.io","volumeBindingMode":"Immediate","allowVolumeExpansion":false,"parameters":{}}`
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty input", ""},
+		{"malformed JSON", private},
+		{"null input", "null"},
+		{"object input", valid},
+		{"null record", `[null]`},
+		{"incomplete record", `[{"metadata":{"name":"new-class"}}]`},
+		{"missing name", "[" + strings.Replace(valid, `"name":"fixture.example"`, "", 1) + "]"},
+		{"invalid name", "[" + strings.Replace(valid, "fixture.example", "invalid/"+private, 1) + "]"},
+		{"duplicate name", "[" + valid + "," + valid + "]"},
+		{"missing provisioner", "[" + strings.Replace(valid, `"provisioner":"csi.opennebula.io",`, "", 1) + "]"},
+		{"foreign provisioner", "[" + strings.Replace(valid, "csi.opennebula.io", "other.example", 1) + "]"},
+		{"missing binding mode", "[" + strings.Replace(valid, `"volumeBindingMode":"Immediate",`, "", 1) + "]"},
+		{"invalid binding mode", "[" + strings.Replace(valid, "Immediate", private, 1) + "]"},
+		{"missing expansion", "[" + strings.Replace(valid, `"allowVolumeExpansion":false,`, "", 1) + "]"},
+		{"null expansion", "[" + strings.Replace(valid, "false", "null", 1) + "]"},
+		{"missing parameters", "[" + strings.Replace(valid, `,"parameters":{}`, "", 1) + "]"},
+		{"null parameters", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":null`, 1) + "]"},
+		{"array parameters", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":[]`, 1) + "]"},
+		{"unsupported parameter", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{"`+private+`":"fixture"}`, 1) + "]"},
+		{"non-string parameter", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{"datastoreIDs":100}`, 1) + "]"},
+		{"null parameter", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{"datastoreIDs":null}`, 1) + "]"},
+		{"non-projected field", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{},"mountOptions":["`+private+`"]`, 1) + "]"},
+		{"trailing JSON", "[" + valid + "] {}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending, err := ParsePendingStorageClasses(tc.raw)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), private)
+			require.Nil(t, pending)
 
-		var out bytes.Buffer
-		err = RunPreflightCommand(context.Background(), config.LoadConfiguration(), nil, PreflightOptions{
-			PendingStorageClasses: pending, PendingStorageClassesConfigured: true,
-		}, "text", &out)
-		require.ErrorContains(t, err, "preflight checks failed")
-		require.Contains(t, out.String(), "[FAIL] pending_storageclasses:")
-		require.NotContains(t, out.String(), private)
-		require.NotContains(t, out.String(), "opennebula_auth")
+			var out bytes.Buffer
+			err = RunPreflightCommand(context.Background(), config.LoadConfiguration(), nil, PreflightOptions{
+				PendingStorageClasses: pending, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
+			}, "text", &out)
+			require.ErrorContains(t, err, "preflight checks failed")
+			require.Contains(t, out.String(), "[FAIL] pending_storageclasses:")
+			require.NotContains(t, out.String(), private)
+			require.NotContains(t, out.String(), "opennebula_auth")
+		})
+	}
+	empty, err := ParsePendingStorageClasses("[]")
+	require.NoError(t, err)
+	require.Equal(t, []storagev1.StorageClass{}, empty)
+	classes, err := ParsePendingStorageClasses("[" + valid + "]")
+	require.NoError(t, err)
+	require.Len(t, classes, 1)
+	require.Equal(t, "fixture.example", classes[0].Name)
+}
+
+func TestPreflightFeasibilitySelectionPreservesStorageClassDefaults(t *testing.T) {
+	pool := []datastoreSchema.Datastore{
+		newPreflightDatastore(100, "local-default", "fs", "local", "IMAGE", nil),
+		newPreflightDatastore(200, "rbd-preflight", "ceph", "ceph", "IMAGE", map[string]string{
+			"DISK_TYPE": "RBD", "POOL_NAME": "fixture-pool", "CEPH_HOST": "fixture-monitor",
+			"CEPH_USER": "fixture-user", "CEPH_SECRET": "fixture-reference", "BRIDGE_LIST": "192.0.2.10",
+		}),
+	}
+	for _, source := range []string{"live", "pending", "pending without flag"} {
+		for _, tc := range []struct {
+			name, backend, outcome string
+			parameters             map[string]string
+		}{
+			{name: "local default", backend: "local", outcome: "fail"},
+			{name: "explicit RBD", backend: "ceph-rbd", outcome: "pass", parameters: map[string]string{storageClassParamDatastoreIDs: "200"}},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				cfg := config.LoadConfiguration()
+				cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+				cfg.OverrideVal(config.AllowedDatastoreTypesVar, "local,ceph,cephfs")
+				cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, "fail")
+				immediate := storagev1.VolumeBindingImmediate
+				class := storagev1.StorageClass{
+					ObjectMeta: metav1.ObjectMeta{Name: "fixture"}, Provisioner: DefaultDriverName,
+					VolumeBindingMode: &immediate, AllowVolumeExpansion: boolPtrPreflight(false), Parameters: tc.parameters,
+				}
+				opts := PreflightOptions{Datastores: []string{"200"}}
+				client := fake.NewSimpleClientset()
+				if source == "live" {
+					client = fake.NewSimpleClientset(&class)
+				} else {
+					opts.PendingStorageClasses = []storagev1.StorageClass{class}
+					opts.PendingStorageClassesConfigured = true
+					opts.RequirePendingStorageClasses = source == "pending"
+				}
+				runner := NewPreflightRunner(cfg, nil, opts)
+				selection, configured, err := runner.selectionConfig()
+				require.NoError(t, err)
+				require.True(t, configured)
+				resolved, err := opennebula.ResolveDatastores(pool, selection)
+				require.NoError(t, err)
+				require.Len(t, resolved, 1)
+				require.Equal(t, 200, resolved[0].ID)
+				require.Equal(t, "ceph", resolved[0].Backend)
+
+				summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
+				if source == "pending without flag" {
+					require.Empty(t, summaries)
+					require.Equal(t, "pass", checks["local_immediate_binding"].Outcome)
+				} else {
+					require.Len(t, summaries, 1)
+					require.Equal(t, tc.backend, summaries[0].Backend)
+					require.Equal(t, tc.outcome, checks["local_immediate_binding"].Outcome)
+				}
+				defaults, ok := cfg.GetStringSlice(config.DefaultDatastoresVar)
+				require.True(t, ok)
+				require.Equal(t, []string{"100"}, defaults)
+			})
+		}
 	}
 }
 

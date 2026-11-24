@@ -20,6 +20,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -110,13 +111,13 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		}
 	}
 
-	if r.Options.RequirePendingStorageClasses && !r.Options.PendingStorageClassesConfigured {
-		appendResult("pending_storageclasses", "fail", PreflightPendingStorageClassesEnv+" is required")
-		return PreflightReport{Passed: false, Results: results}
-	}
-	if r.Options.PendingStorageClassesConfigured {
+	if r.Options.RequirePendingStorageClasses {
+		if !r.Options.PendingStorageClassesConfigured {
+			appendResult("pending_storageclasses", "fail", PreflightPendingStorageClassesEnv+" is required")
+			return PreflightReport{Passed: false, Results: results}
+		}
 		if r.Options.PendingStorageClasses == nil {
-			appendResult("pending_storageclasses", "fail", "expected a JSON array of StorageClasses with nonempty names")
+			appendResult("pending_storageclasses", "fail", "expected a JSON array of valid projected StorageClasses")
 			return PreflightReport{Passed: false, Results: results}
 		}
 		appendResult("pending_storageclasses", "pass", fmt.Sprintf("received %d chart StorageClasses", len(r.Options.PendingStorageClasses)))
@@ -210,7 +211,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 
 	kubeClient, discoClient, kubeErr := preflightKubeClients()
 	if kubeErr != nil {
-		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD || r.Options.PendingStorageClassesConfigured {
+		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD || r.Options.RequirePendingStorageClasses {
 			appendResult("kubernetes_api", "fail", fmt.Sprintf("failed to initialize Kubernetes client for preflight: %v", kubeErr))
 		} else {
 			appendResult("kubernetes_api", "skip", "Kubernetes client not available; skipping cluster-scoped preflight checks")
@@ -301,14 +302,64 @@ func writePreflightReport(report PreflightReport, output string, w io.Writer) er
 }
 
 func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
-	var classes []storagev1.StorageClass
-	if err := json.Unmarshal([]byte(raw), &classes); err != nil || classes == nil {
-		return nil, fmt.Errorf("pending StorageClasses must be a JSON array")
+	var records []struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Provisioner          string                       `json:"provisioner"`
+		VolumeBindingMode    *storagev1.VolumeBindingMode `json:"volumeBindingMode"`
+		AllowVolumeExpansion *bool                        `json:"allowVolumeExpansion"`
+		Parameters           map[string]*string           `json:"parameters"`
 	}
-	for index, class := range classes {
-		if strings.TrimSpace(class.Name) == "" {
-			return nil, fmt.Errorf("pending StorageClass at index %d has no name", index)
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&records); err != nil || records == nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, fmt.Errorf("pending StorageClasses must be a JSON array of projected StorageClasses")
+	}
+	classes := make([]storagev1.StorageClass, 0, len(records))
+	names := make(map[string]struct{}, len(records))
+	for index, record := range records {
+		name := record.Metadata.Name
+		if len(validation.IsDNS1123Subdomain(name)) != 0 {
+			return nil, fmt.Errorf("pending StorageClass at index %d has an invalid name", index)
 		}
+		if _, duplicate := names[name]; duplicate {
+			return nil, fmt.Errorf("pending StorageClass at index %d has a duplicate name", index)
+		}
+		names[name] = struct{}{}
+		if record.Provisioner != DefaultDriverName {
+			return nil, fmt.Errorf("pending StorageClass at index %d has an invalid provisioner", index)
+		}
+		if record.VolumeBindingMode == nil || (*record.VolumeBindingMode != storagev1.VolumeBindingImmediate && *record.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer) {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires a valid volumeBindingMode", index)
+		}
+		if record.AllowVolumeExpansion == nil {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires allowVolumeExpansion", index)
+		}
+		if record.Parameters == nil {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires a parameters object", index)
+		}
+		parameters := make(map[string]string, len(record.Parameters))
+		for key, value := range record.Parameters {
+			switch key {
+			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
+				preflightBackendDriverParameter, storageClassParamCephFSMounter,
+				preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter,
+				preflightNodeStageSecretNameParameter, preflightNodeStageSecretNSParameter,
+				preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter:
+				if value == nil {
+					return nil, fmt.Errorf("pending StorageClass at index %d has a non-string parameter", index)
+				}
+				parameters[key] = *value
+			default:
+				return nil, fmt.Errorf("pending StorageClass at index %d has an unsupported parameter", index)
+			}
+		}
+		classes = append(classes, storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: record.Provisioner,
+			VolumeBindingMode: record.VolumeBindingMode, AllowVolumeExpansion: record.AllowVolumeExpansion,
+			Parameters: parameters,
+		})
 	}
 	return classes, nil
 }
@@ -340,16 +391,16 @@ func ParseSecretRefsCSV(raw string) ([]SecretRef, error) {
 }
 
 func (r *PreflightRunner) selectionConfig() (opennebula.DatastoreSelectionConfig, bool, error) {
-	cfg := r.Config
+	var params map[string]string
 	if len(r.Options.Datastores) > 0 {
-		cfg.OverrideVal(config.DefaultDatastoresVar, strings.Join(r.Options.Datastores, ","))
+		params = map[string]string{storageClassParamDatastoreIDs: strings.Join(r.Options.Datastores, ",")}
 	}
 
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(nil)
+	driver := &Driver{PluginConfig: r.Config}
+	selection, err := driver.GetDatastoreSelectionConfig(params)
 	if err != nil {
 		if len(r.Options.Datastores) == 0 {
-			if defaults, ok := cfg.GetStringSlice(config.DefaultDatastoresVar); !ok || len(defaults) == 0 {
+			if defaults, ok := r.Config.GetStringSlice(config.DefaultDatastoresVar); !ok || len(defaults) == 0 {
 				return opennebula.DatastoreSelectionConfig{}, false, nil
 			}
 		}
@@ -522,13 +573,17 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		appendResult("storageclass_audit", "skip", "live StorageClass list unavailable")
 		return nil
 	}
-	census := make([]preflightStorageClass, 0, len(live.Items)+len(r.Options.PendingStorageClasses))
+	var pending []storagev1.StorageClass
+	if r.Options.RequirePendingStorageClasses {
+		pending = r.Options.PendingStorageClasses
+	}
+	census := make([]preflightStorageClass, 0, len(live.Items)+len(pending))
 	liveNames := make(map[string]struct{}, len(live.Items))
 	for _, class := range live.Items {
 		liveNames[class.Name] = struct{}{}
 		census = append(census, preflightStorageClass{class: class})
 	}
-	for _, class := range r.Options.PendingStorageClasses {
+	for _, class := range pending {
 		if _, exists := liveNames[class.Name]; !exists {
 			census = append(census, preflightStorageClass{class: class, pending: true})
 		}

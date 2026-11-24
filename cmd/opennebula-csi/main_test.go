@@ -115,3 +115,19 @@ func TestMandatoryPreflightJobRequiresPendingStorageClasses(t *testing.T) {
 		}
 	}
 }
+
+func TestPreflightIgnoresPendingStorageClassesWithoutFlag(t *testing.T) {
+	for _, payload := range []string{"fixture-invalid-pending-payload", "[]"} {
+		cmd := exec.Command(os.Args[0], "preflight-current-fixture", "--mode=preflight")
+		cmd.Env = []string{
+			config.CephBridgeIdentitiesVar + `={"version":99,"datastores":[]}`,
+			driver.PreflightPendingStorageClassesEnv + "=" + payload,
+		}
+		output, err := cmd.CombinedOutput()
+		var exitError *exec.ExitError
+		require.ErrorAs(t, err, &exitError, "%s", output)
+		require.Equal(t, 1, exitError.ExitCode(), "%s", output)
+		require.Contains(t, string(output), "[FAIL] ceph_bridge_identities")
+		require.NotContains(t, string(output), "pending_storageclasses")
+	}
+}

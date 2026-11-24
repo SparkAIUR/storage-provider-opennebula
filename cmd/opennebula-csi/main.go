@@ -122,10 +122,12 @@ func handle(cfg config.CSIPluginConfig) int {
 			RequireServiceMonitorCRD:     *requireServiceMonitorCRDs,
 			RequirePendingStorageClasses: *preflightRequirePendingStorageClasses,
 		}
-		if raw, present := os.LookupEnv(driver.PreflightPendingStorageClassesEnv); present {
-			opts.PendingStorageClassesConfigured = true
-			if pending, err := driver.ParsePendingStorageClasses(raw); err == nil {
-				opts.PendingStorageClasses = pending
+		if opts.RequirePendingStorageClasses {
+			if raw, present := os.LookupEnv(driver.PreflightPendingStorageClassesEnv); present {
+				opts.PendingStorageClassesConfigured = true
+				if pending, err := driver.ParsePendingStorageClasses(raw); err == nil {
+					opts.PendingStorageClasses = pending
+				}
 			}
 		}
 		if err := driver.RunPreflightCommand(ctx, cfg, exec.New(), opts, *output, os.Stdout); err != nil {
