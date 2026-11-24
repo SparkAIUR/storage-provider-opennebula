@@ -4,25 +4,10 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 
 ## Unreleased chart and StorageClass lifecycle review fixes
 
-- Scope preflight CephFS Secret reads to the explicitly referenced names and namespaces. Helm attempts to clean up mandatory Secret grants after hook success or Job failure and manages advisory grants with the release.
-- Advisory preflight requires each referenced Secret namespace to exist when Helm applies the grants. The Job's check outcome remains nonblocking by default. Helm may log and skip upgrade prune errors. For leftover grants, check current and pending manifests and rollback targets, verify ownership and the absence of active preflight consumers, and delete only authorized objects using their observed UIDs. [Preflight grant cleanup](docs/ceph-bridge-identities.md#preflight-grant-cleanup)
-- Use the same cleanup procedure for legacy cluster-wide grants and grants restored by rollback or re-upgrade. An exact target that restores broader grants requires separate authorization and fresh readback afterward. Publication and unaffected clusters are independent. [Rollback and re-upgrade](docs/ceph-bridge-identities.md#rollback-and-re-upgrade)
-- Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook. The hook image, including any `storageClassReconcile.image` override, must support `--storageclass-reconcile-create-missing=false`. Older builds exit during flag parsing. Direct Go calls and the manual reconcile CLI create missing classes by default.
-- Include pending chart StorageClasses in the mandatory preflight checks for local `Immediate` binding and CephFS kernel prerequisites on install and upgrade. Live classes take precedence by name, and malformed input fails preflight.
-- Pass pending StorageClass data literally to the mandatory hook. The hook image, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. Older images fail during flag parsing and block the release.
-- Limit pending StorageClass input to audited fields and CSI Secret reference presence. Mandatory rendering fails if the encoded input exceeds 96 KiB after dollar escaping.
-- Audit StorageClasses with provisioning datastore defaults independently of the preflight feasibility selector. Mandatory preflight with the `fail` policy can now reject existing local `Immediate` classes that were previously misclassified.
-- Apply controller datastore overrides only to the mandatory StorageClass audit. Fail mandatory checks for unresolved datastores or unsupported effective selection policies.
-- Require mandatory preflight to use the controller image reference or a mirror pinned to the same SHA-256 digest so the audit uses matching image-provided datastore defaults.
-- Document that mandatory preflight runs after reconcile and that a failed check can leave recreated StorageClasses in place without hook rollback. Inspect the hook Job results and current StorageClass UID and spec, and correct the failed inputs before retrying.
-- Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
-- Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.
-- Check the Helm manager label and actual release name and namespace before adopting or recreating a StorageClass. The CSI namespace override applies only to CSI ownership.
-- Recreate a Helm-owned StorageClass only when the replacement keeps its exact Helm ownership claim.
-- Run the StorageClass reconcile hook as a dedicated, hook-scoped ServiceAccount limited to the configured class names (plus unscopable create) and its own input ConfigMap. Remove StorageClass writes from the always-running controller and PersistentVolumeClaim list/watch from the node plugin.
-- Apply UID-bound operator cleanup to reconcile identities left by rejected Job creation, interrupted Helm runs, or failed cleanup deletes. [Reconcile identity cleanup](docs/ceph-bridge-identities.md#reconcile-identity-cleanup)
-- Document how to diagnose transient authorization failures in reconcile and mandatory preflight before retrying Helm. [Hook authorization failures](docs/ceph-bridge-identities.md#hook-authorization-failures)
-- Document that a superseded advisory preflight Job can report a Secret access failure after a newer upgrade prunes its grants; advisory results stay nonblocking.
+- Scope preflight CephFS Secret reads to configured names and namespaces. See [grant retention](docs/ceph-bridge-identities.md#failed-hook-retention) and [cleanup for leftover or restored grants](docs/ceph-bridge-identities.md#preflight-grant-cleanup).
+- Audit pending StorageClasses in mandatory preflight and use controller datastore defaults for that audit. See [preflight configuration](helm/opennebula-csi/README.md#preflight) for compatible images, input limits and datastore settings.
+- Defer missing StorageClasses to Helm and verify identity, deletion and ownership before recreating an existing class. Give the reconcile hook a dedicated identity and reduce controller StorageClass and node PVC permissions. [StorageClass reconciliation](helm/opennebula-csi/README.md#storageclasses)
+- See [hook failure and retry guidance](docs/ceph-bridge-identities.md#hook-authorization-failures) and [reconcile identity cleanup](docs/ceph-bridge-identities.md#reconcile-identity-cleanup) before retrying a failed upgrade.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4, unreleased

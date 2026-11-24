@@ -585,7 +585,7 @@ Example values enabling driver metrics and ServiceMonitors:
 ## Preflight validation
 
 The binary now supports a preflight mode that validates OpenNebula connectivity, datastore configuration, Ceph tooling, monitor reachability, referenced Kubernetes secrets, and optional CRD dependencies.
-For local-backed StorageClasses, preflight also warns by default when `volumeBindingMode: Immediate` is used instead of `WaitForFirstConsumer`. Set `ONE_CSI_PREFLIGHT_LOCAL_IMMEDIATE_BINDING_POLICY=fail` to make that a hard release-blocking error.
+For local-backed StorageClasses, preflight also warns by default when `volumeBindingMode: Immediate` is used instead of `WaitForFirstConsumer`. Set `ONE_CSI_PREFLIGHT_LOCAL_IMMEDIATE_BINDING_POLICY=fail` to make the CLI check fail.
 
 CLI example:
 
@@ -600,15 +600,13 @@ CLI example:
   --require-servicemonitor-crds
 ```
 
-Helm can also run preflight as an optional Job, including as a release-blocking hook:
-
-- [examples/helm-values-preflight.yaml](examples/helm-values-preflight.yaml)
+Helm can also run preflight as an optional Job. See the [chart preflight reference](helm/opennebula-csi/README.md#preflight) for release-blocking checks and [example values](examples/helm-values-preflight.yaml) to enable the Job.
 
 ## Feature gates
 
 Stable features are enabled by default. Higher-risk features remain behind feature gates.
 
-The chart renders the gates from [values.yaml](helm/opennebula-csi/values.yaml) into `ONE_CSI_FEATURE_GATES`. See the [chart reference](helm/opennebula-csi/README.md#feature-gates) for configuration and [defaultFeatureGates](pkg/csi/driver/feature_gates.go) for standalone driver defaults.
+The chart renders the gates from [values.yaml](helm/opennebula-csi/values.yaml) into `ONE_CSI_FEATURE_GATES`. See the [chart reference](helm/opennebula-csi/README.md#feature-gates) for configuration and the [configuration source](pkg/csi/config/config.go) for the standalone binary's default `ONE_CSI_FEATURE_GATES` value.
 
 - `detachedDiskExpansion` is retained for configuration compatibility; see [volume expansion](#volume-expansion) for its current restriction
 - `cephfsExpansion` enables dynamic CephFS subvolume quota resize
