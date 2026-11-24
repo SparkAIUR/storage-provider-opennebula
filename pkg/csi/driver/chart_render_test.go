@@ -213,7 +213,7 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 			require.Less(t, inputWeight, jobWeight)
 			// The hook entry point leaves missing classes to Helm and reconciles
 			// only classes that already exist.
-			require.False(t, opts.CreateMissing)
+			require.True(t, opts.DeferMissingToHelm)
 			desired, err := decodeStorageClassReconcileDesired(input.Data["storageclasses.json"])
 			require.NoError(t, err)
 			require.Len(t, desired, 2)

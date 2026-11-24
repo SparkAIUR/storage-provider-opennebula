@@ -273,7 +273,7 @@ func TestStorageClassReconcileDeletePreconditionsStopRecreationOnRace(t *testing
 			client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true)}, ownedOutdatedStorageClass("opennebula-local"))
 			seen := enforceStorageClassDeletePreconditions(t, client, func() { tc.race(t, client) })
 			var out bytes.Buffer
-			err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", CreateMissing: true}, &out)
+			err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}, &out)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.reason)
 			require.Contains(t, out.String(), "storageclass opennebula-local: blocked")
@@ -341,9 +341,9 @@ func TestStorageClassReconcileRequiresConfirmedRemovalAfterDelete(t *testing.T) 
 	flags := flag.NewFlagSet("manual", flag.ContinueOnError)
 	_, manual := BindStorageClassReconcileCLI(flags)
 	require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
-	require.True(t, manual.CreateMissing)
+	require.False(t, manual.DeferMissingToHelm)
 	hook := *manual
-	hook.CreateMissing = false
+	hook.DeferMissingToHelm = true
 
 	name := "opennebula-local"
 	desired := testDesiredStorageClass(name, true)
@@ -433,20 +433,20 @@ func TestStorageClassReconcileBlocksTerminatingClasses(t *testing.T) {
 	unowned.Annotations = nil
 
 	for _, entry := range []struct {
-		name          string
-		flags         []string
-		createMissing bool
-		policy        string
+		name        string
+		flags       []string
+		deferToHelm bool
+		policy      string
 	}{
 		{
-			name:          "manual CLI defaults",
-			createMissing: true,
-			policy:        "fail",
+			name:   "manual CLI defaults",
+			policy: "fail",
 		},
 		{
-			name:   "pre-upgrade hook with skip policy",
-			flags:  []string{"--storageclass-reconcile-create-missing=false", "--storageclass-reconcile-manual-policy=skip"},
-			policy: "skip",
+			name:        "pre-upgrade hook with skip policy",
+			flags:       []string{"--storageclass-reconcile-create-missing=false", "--storageclass-reconcile-manual-policy=skip"},
+			deferToHelm: true,
+			policy:      "skip",
 		},
 	} {
 		t.Run(entry.name, func(t *testing.T) {
@@ -454,7 +454,7 @@ func TestStorageClassReconcileBlocksTerminatingClasses(t *testing.T) {
 			_, opts := BindStorageClassReconcileCLI(flags)
 			args := []string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}
 			require.NoError(t, flags.Parse(append(args, entry.flags...)))
-			require.Equal(t, entry.createMissing, opts.CreateMissing)
+			require.Equal(t, entry.deferToHelm, opts.DeferMissingToHelm)
 			require.Equal(t, entry.policy, opts.ManualMutationPolicy)
 			require.True(t, opts.AdoptUnannotated)
 
@@ -501,17 +501,50 @@ func TestStorageClassReconcileRefusesDeleteWithoutLiveIdentity(t *testing.T) {
 	}
 }
 
+func TestStorageClassReconcileCreateMissingFlag(t *testing.T) {
+	const flagName = "storageclass-reconcile-create-missing"
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		deferToHelm bool
+	}{
+		{name: "omitted"},
+		{name: "explicit false", args: []string{"--" + flagName + "=false"}, deferToHelm: true},
+		{name: "explicit true overrides false", args: []string{"--" + flagName + "=false", "--" + flagName + "=true"}},
+		{name: "bare flag overrides false", args: []string{"--" + flagName + "=false", "--" + flagName}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := flag.NewFlagSet(tc.name, flag.ContinueOnError)
+			_, opts := BindStorageClassReconcileCLI(flags)
+			require.Equal(t, "true", flags.Lookup(flagName).DefValue)
+			require.NoError(t, flags.Parse(tc.args))
+			require.Equal(t, tc.deferToHelm, opts.DeferMissingToHelm)
+		})
+	}
+}
+
 func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing.T) {
 	added := testDesiredStorageClass("opennebula-added", true)
 	unchanged := testDesiredStorageClass("opennebula-unchanged", false)
 	unchangedLive := desiredStorageClassObject(unchanged, unchanged.SpecHash)
 	unchangedLive.UID, unchangedLive.ResourceVersion = "uid-unchanged", "3"
 
+	t.Run("direct Go defaults create missing classes", func(t *testing.T) {
+		client := reconcileFixture(t, []StorageClassReconcileDesired{added})
+		var out bytes.Buffer
+		opts := StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}
+		require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
+		require.Equal(t, "storageclass opennebula-added: created\n", out.String())
+		require.Equal(t, []string{"opennebula-added"}, storageClassCreates(client))
+		_, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})
+		require.NoError(t, err)
+	})
+
 	t.Run("manual CLI default creates missing classes", func(t *testing.T) {
 		flags := flag.NewFlagSet("manual", flag.ContinueOnError)
 		_, opts := BindStorageClassReconcileCLI(flags)
 		require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
-		require.True(t, opts.CreateMissing)
+		require.False(t, opts.DeferMissingToHelm)
 
 		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
 		var out bytes.Buffer
@@ -523,7 +556,7 @@ func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing
 	t.Run("pre-upgrade hook leaves missing classes to Helm", func(t *testing.T) {
 		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
 		var out bytes.Buffer
-		require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", CreateMissing: false}, &out))
+		require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", DeferMissingToHelm: true}, &out))
 		require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\nstorageclass opennebula-unchanged: unchanged\n", out.String())
 		require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
 		_, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})

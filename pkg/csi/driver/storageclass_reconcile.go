@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -37,12 +38,28 @@ type StorageClassReconcileOptions struct {
 	ConfigMapName        string
 	ManualMutationPolicy string
 	AdoptUnannotated     bool
-	// CreateMissing creates desired StorageClasses that do not exist yet. The
-	// manual CLI keeps the historical default (true). The chart's pre-upgrade
-	// hook passes false because Helm itself creates missing chart-managed
-	// StorageClasses after the hook; creating them first makes Helm's own
-	// create fail with an ownership/already-exists conflict.
-	CreateMissing bool
+	DeferMissingToHelm   bool
+}
+
+type storageClassCreateMissingFlag struct {
+	deferToHelm *bool
+}
+
+func (f storageClassCreateMissingFlag) String() string {
+	return strconv.FormatBool(f.deferToHelm != nil && !*f.deferToHelm)
+}
+
+func (f storageClassCreateMissingFlag) Set(value string) error {
+	createMissing, err := strconv.ParseBool(value)
+	if err != nil {
+		return err
+	}
+	*f.deferToHelm = !createMissing
+	return nil
+}
+
+func (storageClassCreateMissingFlag) IsBoolFlag() bool {
+	return true
 }
 
 func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassReconcileOptions) {
@@ -52,7 +69,7 @@ func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassRe
 	flags.StringVar(&opts.ConfigMapName, "storageclass-reconcile-configmap", "", "ConfigMap containing desired chart-managed StorageClass fingerprints")
 	flags.StringVar(&opts.ManualMutationPolicy, "storageclass-reconcile-manual-policy", storageClassManualMutationPolicyFail, "Manual StorageClass mutation policy for storageclass-reconcile mode: fail or skip")
 	flags.BoolVar(&opts.AdoptUnannotated, "storageclass-reconcile-adopt-unannotated", true, "Adopt unannotated StorageClasses only when their live spec already matches the desired chart spec")
-	flags.BoolVar(&opts.CreateMissing, "storageclass-reconcile-create-missing", true, "Create desired StorageClasses that do not exist; the Helm pre-upgrade hook sets false so Helm creates them")
+	flags.Var(storageClassCreateMissingFlag{deferToHelm: &opts.DeferMissingToHelm}, "storageclass-reconcile-create-missing", "Create desired StorageClasses that do not exist; the Helm pre-upgrade hook sets false so Helm creates them")
 	return mode, opts
 }
 
@@ -124,7 +141,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	}
 	results := make([]storageClassReconcileResult, 0, len(desired))
 	for _, item := range desired {
-		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated, opts.CreateMissing)
+		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated, opts.DeferMissingToHelm)
 		if result.Name != "" {
 			results = append(results, result)
 		}
@@ -137,7 +154,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	return nil
 }
 
-func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated, createMissing bool) (storageClassReconcileResult, error) {
+func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated, deferMissingToHelm bool) (storageClassReconcileResult, error) {
 	desired.Name = strings.TrimSpace(desired.Name)
 	if desired.Name == "" {
 		return storageClassReconcileResult{}, fmt.Errorf("desired storageclass name is required")
@@ -152,7 +169,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		if !apierrors.IsNotFound(err) {
 			return result, err
 		}
-		if !createMissing {
+		if deferMissingToHelm {
 			result.Action = "deferred"
 			result.Reason = "missing; Helm creates it after the hook"
 			return result, nil
