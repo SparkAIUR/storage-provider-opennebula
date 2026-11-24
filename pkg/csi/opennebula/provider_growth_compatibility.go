@@ -81,7 +81,7 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 			return "", nil, err
 		}
 	}
-	info, err := p.readResizeVM(ctx, vmID, restoring)
+	info, err := p.readResizeVM(ctx, vmID)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", nil, ctxErr
 	}
@@ -113,18 +113,16 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 		}
 		selected = disk
 	} else {
-		for _, disk := range info.Template.GetDisks() {
-			iid, ie := disk.GetI(shared.ImageID)
-			did, de := disk.GetI(shared.DiskID)
-			if ie != nil || de != nil || iid != imageID || did != diskID {
-				continue
-			}
-			if selected != nil {
-				return "", nil, fmt.Errorf("ambiguous attachment identity")
-			}
-			copyDisk := disk
-			selected = &copyDisk
+		// Explicit growth uses the same strict selector as completion: one
+		// attachment of the image in a unique slot equal to the dispatched one.
+		slot, disk, err := publishDiskFromVM(info, imageID, vmID)
+		if err != nil {
+			return "", nil, fmt.Errorf("ambiguous attachment identity: %w", err)
 		}
+		if slot != diskID {
+			return "", nil, fmt.Errorf("attachment identity changed")
+		}
+		selected = disk
 	}
 	if selected == nil {
 		return "", nil, fmt.Errorf("attachment identity changed")

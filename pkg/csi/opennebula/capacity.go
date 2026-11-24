@@ -34,12 +34,10 @@ func effectiveImageSize(info *img.Image) (int64, error) {
 // unique slot equal to the dispatched one; contrary evidence never yields a
 // size that could be persisted as verified capacity.
 func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vmID, diskID, imageID int, vmName string) (int64, error) {
-	info, err := p.readResizeVM(ctx, vmID, vmName != "")
+	// The strict reader refuses a response for any other VM.
+	info, err := p.readResizeVM(ctx, vmID)
 	if err != nil {
 		return 0, err
-	}
-	if info.ID != vmID {
-		return 0, fmt.Errorf("%w: resize readback returned VM %d instead of %d", ErrConflictingAttachmentEvidence, info.ID, vmID)
 	}
 	if vmName != "" {
 		if err := verifyVMName(info, vmName); err != nil {
@@ -62,7 +60,7 @@ func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vm
 // readResizeVM reads resize evidence through the strict raw VM reader for
 // explicit growth and restoration alike, so repeated or conflicting identity,
 // state or disk elements cannot be hidden by scalar decoding.
-func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int, _ bool) (*vm.VM, error) {
+func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int) (*vm.VM, error) {
 	return p.readVMInfo(ctx, vmID, vmDisks|vmState)
 }
 

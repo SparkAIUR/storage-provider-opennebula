@@ -418,7 +418,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if e != nil {
 					return nil, e
 				}
-				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
+				if e := readyCloneTarget(target, existing, name, candidate.ID, sourceVolumeID); e != nil {
 					return nil, e
 				}
 				targetSize, e := effectiveImageSize(target)
@@ -514,7 +514,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if e != nil {
 			return nil, e
 		}
-		if e := cloneTargetBoundTo(target, cloneID, name, datastore.ID); e != nil {
+		if e := readyCloneTarget(target, cloneID, name, datastore.ID, sourceVolumeID); e != nil {
 			return nil, e
 		}
 		targetSize, e := effectiveImageSize(target)
@@ -1453,8 +1453,18 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 	return volumeIDs, nil
 }
 
+// GetCapacity is advisory and read-only; it keeps the established datastore
+// resolution rather than the strict provisioning checks.
 func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selection DatastoreSelectionConfig) (int64, error) {
-	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get datastores info: %w", err)
+	}
+	resolved, err := ResolveDatastores(datastores.Datastores, selection)
+	if err != nil {
+		return 0, err
+	}
+	candidates, err := OrderDatastores(resolved, selection.Policy)
 	if err != nil {
 		return 0, err
 	}
@@ -1467,13 +1477,16 @@ func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
+	datastores, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := ResolveDatastores(datastores, selection)
+	resolved, err := resolveDatastores(datastores, selection, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := verifyProvisioningCandidates(rows, resolved); err != nil {
 		return nil, err
 	}
 
@@ -3020,6 +3033,32 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID int) error {
 	if target == nil || target.ID != imageID || target.Name != name || target.DatastoreID == nil || *target.DatastoreID != datastoreID {
 		return fmt.Errorf("%w: clone target identity or datastore differs from the authorized target", ErrCloneConflict)
+	}
+	return nil
+}
+
+// readyCloneTarget checks, on one observation, that the clone target is the
+// authorized image, is READY, and carries this source's lineage.
+func readyCloneTarget(target *img.Image, imageID int, name string, datastoreID, sourceID int) error {
+	if err := cloneTargetBoundTo(target, imageID, name, datastoreID); err != nil {
+		return err
+	}
+	if target.StateRaw != int(img.Ready) {
+		return fmt.Errorf("clone target %d is not ready on the final observation", imageID)
+	}
+	self, err := imageIdentityNumber(target, imageSelfTag)
+	if err != nil {
+		return err
+	}
+	parent, err := imageIdentityNumber(target, cloneParentTag)
+	if err != nil {
+		return err
+	}
+	if err := singleTemplateValue(target, ownerTag); err != nil {
+		return err
+	}
+	if self != imageID || parent != sourceID {
+		return fmt.Errorf("%w: clone target lineage differs from the request", ErrCloneConflict)
 	}
 	return nil
 }

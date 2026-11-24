@@ -24,6 +24,7 @@ type growthProtocolState struct {
 	completedReads                                            atomic.Int32
 	resizeCalls, metadataWrites, otherMutations, versionCalls atomic.Int32
 	sizeMB, marker                                            atomic.Int64
+	vmInfoReads                                               atomic.Int32
 }
 
 type growthFixtureConfig struct {
@@ -34,6 +35,9 @@ type growthFixtureConfig struct {
 	beforeObservation                     func(string)
 	// postResize rewrites the VM observed after the resize was dispatched.
 	postResize func(string) string
+	// fromVMInfoRead rewrites one.vm.info replies from that read onward.
+	fromVMInfoRead int32
+	rewriteVMInfo  func(string) string
 }
 
 func growthCompatibilityFixture(t *testing.T, version string, restoring bool, options ...func(*growthFixtureConfig)) (*PersistentDiskVolumeProvider, *growthProtocolState) {
@@ -80,6 +84,9 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 		case "one.vmpool.info", "one.vmpool.infoextended":
 			return true, "<VM_POOL>" + vmXML() + "</VM_POOL>", 0
 		case "one.vm.info":
+			if cfg.rewriteVMInfo != nil && st.vmInfoReads.Add(1) >= cfg.fromVMInfoRead {
+				return true, cfg.rewriteVMInfo(vmXML()), 0
+			}
 			return true, vmXML(), 0
 		case "one.system.version":
 			st.versionCalls.Add(1)
@@ -523,6 +530,29 @@ func TestProviderGrowthCompletionRejectsContradictoryReadback(t *testing.T) {
 			require.Zero(t, st.metadataWrites.Load(), "no CSI_REQUESTED_SIZE_BYTES update from a contradictory readback")
 			require.Equal(t, before, st.marker.Load())
 			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestProviderGrowthDispatchRequiresUniqueSlotAndImage(t *testing.T) {
+	// The first completion read is clean; the dispatch admission read then
+	// shows ambiguous attachment evidence, so no resize is dispatched.
+	for name, rewrite := range map[string]func(string) string{
+		"duplicate slot": func(vm string) string {
+			return strings.Replace(vm, "</TEMPLATE>", "<DISK><IMAGE_ID>9</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdc</TARGET><SIZE>256</SIZE></DISK></TEMPLATE>", 1)
+		},
+		"image attached twice": func(vm string) string {
+			return strings.Replace(vm, "</TEMPLATE>", "<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>3</DISK_ID><TARGET>vdc</TARGET><SIZE>256</SIZE></DISK></TEMPLATE>", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, st := growthCompatibilityFixture(t, "7.4.1", false, func(cfg *growthFixtureConfig) {
+				cfg.fromVMInfoRead, cfg.rewriteVMInfo = 2, rewrite
+			})
+			_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.Error(t, err)
+			require.Zero(t, st.resizeCalls.Load(), "no resize on ambiguous attachment evidence")
+			require.Zero(t, st.metadataWrites.Load())
 		})
 	}
 }

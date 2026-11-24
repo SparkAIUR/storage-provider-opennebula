@@ -80,11 +80,17 @@ when the seed predates this attempt and no clone outcome was observed (an
 earlier interrupted dispatch may still land).
 A failed Ceph command is settled three ways: it never started, Ceph answered
 with an error (`Error E...`), or its reply was lost (caller cancellation, the
-command deadline, or no Ceph answer). Only the first two prove the request did
+command deadline, a client-side `ETIMEDOUT`/`EINTR`/connection error, or no
+Ceph answer). Only the first two prove the request did
 not apply. Removal uses `--force`, which only tolerates
 an absent snapshot. Ceph still refuses to remove a snapshot with pending clones.
 
 ### Known gaps
+
+Two overlapping CreateVolume calls for the same clone can each observe the
+reserved seed absent and both treat it as their own. The CSI external
+provisioner normally serializes a claim, but closing this fully needs
+coordination across controller replicas and is not part of this change.
 
 A retry denied by a maintenance hold, or skipped for capacity, performs no
 backend access, so a reserved seed left by an earlier attempt stays until the
@@ -118,6 +124,12 @@ strict mode keeps treating that ID as having no record.
 
 The record identity also includes the provider ID its topology projection
 observed (`status.opennebula.id`).
+
+Strict resolution applies where provisioning or cloning writes. Capacity
+reporting, preflight and node recovery keep the established resolution.
+Provisioning also refuses a selected datastore whose raw row repeats an
+authority field (name, state, capacity, drivers, or Ceph/CephFS template
+attributes).
 
 Provider pool reads refuse the pool when a row's raw ID is missing or
 malformed, since such a row could be any datastore. A row listing several IDs

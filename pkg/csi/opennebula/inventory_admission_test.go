@@ -379,3 +379,35 @@ func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
 	require.Error(t, err)
 	require.Zero(t, *updates, "an image with ambiguous datastore identity is not written")
 }
+
+func TestGetCapacityKeepsEstablishedResolution(t *testing.T) {
+	// Capacity is advisory: duplicate "default" rows keep RC4 behavior while
+	// provisioning refuses them.
+	pool := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + fmt.Sprintf(admissionLocalDatastoreXML, 101, "default")
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		if method == "one.datastorepool.info" {
+			return true, "<DATASTORE_POOL>" + pool + "</DATASTORE_POOL>", 0
+		}
+		return false, "unexpected " + method, 0x800
+	})
+	capacity, err := p.GetCapacity(context.Background(), DatastoreSelectionConfig{Identifiers: []string{"default"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}})
+	require.NoError(t, err)
+	require.Positive(t, capacity)
+	mutations, err := createThroughAdmission(t, pool, DatastoreSelectionConfig{Identifiers: []string{"default"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}})
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+	require.Zero(t, mutations)
+}
+
+func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
+	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
+	p, updates, cloned := diskCloneProvenanceFixture(t, repeated, func() {})
+	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Authorize:          func(context.Context, int) error { return nil },
+		Identifiers:        []string{"100"},
+		AllowedTypes:       []string{"local"},
+		CloneRequiredBytes: 128 * sizeConversion,
+	})
+	require.True(t, *cloned)
+	require.Error(t, err)
+	require.Zero(t, *updates, "repeated lineage is not normalized")
+}

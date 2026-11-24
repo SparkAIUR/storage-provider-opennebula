@@ -179,8 +179,6 @@ const (
 	// cephFSSeedUnknown means a create was interrupted and its outcome is
 	// unknown; the seed may exist now or later.
 	cephFSSeedUnknown
-	// cephFSSeedAbsent means Ceph rejected the create.
-	cephFSSeedAbsent
 )
 
 // cephFSSeedRelease records whether the seed may be removed after cloning.
@@ -254,7 +252,14 @@ func classifyCephCommand(ctx context.Context, err error, output []byte) cephComm
 	if cephCommandInterrupted(ctx, err) {
 		return cephCommandUnknown
 	}
-	if strings.Contains(string(output), "Error E") || strings.Contains(err.Error(), "Error E") {
+	answer := string(output) + " " + err.Error()
+	for _, lost := range []string{"ETIMEDOUT", "EINTR", "ETIME", "ECONNRESET", "ENOTCONN"} {
+		if strings.Contains(answer, "Error "+lost) {
+			// The client gave up after sending; the manager may still apply it.
+			return cephCommandUnknown
+		}
+	}
+	if strings.Contains(answer, "Error E") {
 		return cephCommandRejected
 	}
 	return cephCommandUnknown
@@ -403,10 +408,6 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 		if err != nil {
 			recordDatastoreProvisioningResult(datastore.ID, false)
-			if IsDatastoreCapacityError(err) && outcome == cephFSCloneNotStarted && plan.seed == nil {
-				insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
-				continue
-			}
 			return nil, release, err
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -524,7 +525,6 @@ func (p *CephFSVolumeProvider) createTemporarySeed(ctx context.Context, seed *ce
 	}
 	if classifyCephCommand(ctx, err, output) != cephCommandUnknown {
 		// The create never started, or Ceph answered and rejected it.
-		seed.state = cephFSSeedAbsent
 		return err
 	}
 	// The create was interrupted and may have landed; read back with a
@@ -564,7 +564,7 @@ func (p *CephFSVolumeProvider) seedExists(ctx context.Context, seed cephFSTempor
 // remains when it does.
 func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed cephFSTemporarySeed, release cephFSSeedRelease, secrets map[string]string) error {
 	switch seed.state {
-	case cephFSSeedAbsent:
+	case cephFSSeedUntouched:
 		return nil
 	case cephFSSeedUnknown:
 		return fmt.Errorf("temporary CephFS seed %s on subvolume %s may exist: its creation outcome is unknown", seed.name, seed.source.SubvolumeName)

@@ -483,8 +483,11 @@ func (p *CephFSVolumeProvider) validateSharedSnapshotWith(ctx context.Context, s
 
 func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datastoreID int, strict bool) (datastoreSchema.Datastore, error) {
 	if strict {
-		pool, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(datastoreID)})
+		pool, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(datastoreID)})
 		if err != nil {
+			return datastoreSchema.Datastore{}, err
+		}
+		if _, err := selectDatastoreAuthority(rows, datastoreID); err != nil {
 			return datastoreSchema.Datastore{}, err
 		}
 		return findDatastoreByID(pool, datastoreID)
@@ -502,13 +505,16 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
+	datastores, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := ResolveDatastores(datastores, selection)
+	resolved, err := resolveDatastores(datastores, selection, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := verifyProvisioningCandidates(rows, resolved); err != nil {
 		return nil, err
 	}
 
@@ -652,7 +658,8 @@ func (p *CephFSVolumeProvider) listSnapshotNames(ctx context.Context, datastore 
 
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if strings.TrimSpace(entry.Name) == "" {
+		if strings.TrimSpace(entry.Name) == "" || strings.HasPrefix(entry.Name, cephFSSeedPrefix) {
+			// Reserved clone seeds are not CSI snapshots.
 			continue
 		}
 		names = append(names, entry.Name)

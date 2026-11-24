@@ -12,7 +12,19 @@ import (
 const imageSelfTag = "CSI_IMAGE_ID"
 const cloneParentTag = "CSI_CLONE_SOURCE_IMAGE_ID"
 
+// singleTemplateValue refuses a template key that appears more than once, so
+// ownership and lineage are never decided by which duplicate a decoder keeps.
+func singleTemplateValue(info *img.Image, key string) error {
+	if len(info.Template.GetStrs(key)) > 1 {
+		return fmt.Errorf("%w: image %d repeats %s", ErrConflictingAttachmentEvidence, info.ID, key)
+	}
+	return nil
+}
+
 func imageIdentityNumber(info *img.Image, key string) (int, error) {
+	if err := singleTemplateValue(info, key); err != nil {
+		return 0, err
+	}
 	raw, err := info.Template.GetStr(key)
 	if err != nil || raw == "" {
 		return 0, nil
@@ -28,6 +40,9 @@ func imageIdentityNumber(info *img.Image, key string) (int, error) {
 // marker is durable origin evidence even if its clone acknowledgement was lost.
 // Normalize self and parent together before an image is used as a clone source.
 func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Context, info *img.Image) (*img.Image, error) {
+	if err := singleTemplateValue(info, ownerTag); err != nil {
+		return nil, err
+	}
 	owner, err := info.Template.GetStr(ownerTag)
 	if err != nil || owner != "csi.opennebula.io" {
 		return nil, fmt.Errorf("image %d is not owned by this CSI driver", info.ID)
@@ -67,6 +82,9 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 	}
 	recorded, e := imageIdentityNumber(current, imageSelfTag)
 	recordedParent, e2 := imageIdentityNumber(current, cloneParentTag)
+	if err := singleTemplateValue(current, ownerTag); err != nil {
+		return nil, err
+	}
 	currentOwner, e3 := current.Template.GetStr(ownerTag)
 	if e != nil || e2 != nil || e3 != nil || current.ID != info.ID || current.Name != info.Name || currentOwner != owner || recorded != info.ID || recordedParent != parent {
 		return nil, fmt.Errorf("image identity normalization readback differs")
