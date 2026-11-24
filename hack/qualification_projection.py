@@ -34,9 +34,6 @@ RESTRICTED_KIND = "OpenNebulaNativeQualification/v1"
 CLUSTER_ORDER = tuple(ue.TARGETS)
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
-KUBE_VERSION = re.compile(
-    r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
-)
 
 
 def canonical_sha256(value):
@@ -84,8 +81,6 @@ def _pod(alias, pod, images, *, node):
     containers, statuses = ue.pod_containers(pod)
     meta = pod["metadata"]
     out_meta = {}
-    if meta.get("deletionTimestamp") is not None:
-        out_meta["deletionTimestamp"] = meta["deletionTimestamp"]
     revision = meta.get("labels", {}).get("controller-revision-hash")
     if revision is not None:
         out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
@@ -203,7 +198,7 @@ def _readback(alias, bundle, images, binding, expected_revision):
         "candidateSHA256": binding,
         "cluster": bundle["cluster"],
         "clusterUID": alias("uid", bundle["clusterUID"]),
-        "kubernetesVersion": bundle["kubernetesVersion"],
+        "kubernetesVersion": ue.kubernetes_minor(bundle["kubernetesVersion"]),
         "daemonset": projected_ds,
         "revisions": {"items": revisions},
         "replicaSets": {"items": replica_sets},
@@ -338,7 +333,7 @@ PHASE = Leaf("pod phase", lambda v: v in ("Pending", "Running", "Succeeded", "Fa
 STRATEGY = Leaf("update strategy", lambda v: v in ("OnDelete", "RollingUpdate"))
 READY = Leaf("Ready condition", lambda v: v == "Ready")
 CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown"))
-KUBE = Leaf("Kubernetes version", _str(KUBE_VERSION))
+KUBE = Leaf("Kubernetes version", _str(ue.KUBERNETES_MINOR))
 PROVIDER_VERSION = Leaf("OpenNebula patch", _str(OPENNEBULA_74_PATCH))
 CHART_VERSION = Leaf("release version", _release_version)
 REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
@@ -389,7 +384,6 @@ OWNER = {"uid": _alias("uid"), "controller": Leaf("controller true", lambda v: v
 CONTAINERS = [{"name": NAME, "image": PIN}]
 POD = {
     "metadata": {
-        "deletionTimestamp": Optional(TIME),
         "labels": Optional({"controller-revision-hash": Optional(_alias("revision"))}),
         "ownerReferences": Optional([OWNER]),
     },

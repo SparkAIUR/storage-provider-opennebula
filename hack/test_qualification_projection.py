@@ -359,26 +359,35 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 if original is not None:
                     target[key] = original
 
-    def test_terminating_control_pods_fail_both_receipt_forms(self):
-        for pod_index, workload in enumerate(("controller", "inventory")):
+    def test_termination_fails_restricted_validation_and_is_unapproved_in_public(self):
+        for workload, pod_list, pod_index in (
+            ("node", "nodePods", 0),
+            ("controller", "controlPods", 0),
+            ("inventory", "controlPods", 1),
+        ):
             with self.subTest(workload=workload):
                 restricted = copy.deepcopy(self.restricted_receipt)
                 projected = copy.deepcopy(self.receipt_p)
                 for receipt in (restricted, projected):
                     bundle = receipt["clusters"]["hpldb"]["readback"]
-                    bundle["controlPods"]["items"][pod_index]["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
+                    bundle[pod_list]["items"][pod_index]["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
                 self.write_restricted(self.restricted_candidate, restricted)
+                candidate_output = self.root / "rejected-candidate.json"
+                evidence_output = self.root / "rejected-projection.json"
                 results = (
-                    self.cli(
+                    (self.cli(
                         "qualify", "--stable",
                         "--candidate", str(self.restricted / "candidate.json"),
                         "--evidence", str(self.restricted / "native.json"),
-                    ),
-                    self.qualify_public(receipt=projected),
+                    ), "pod terminating"),
+                    (self.project_command(candidate_output, evidence_output), "pod terminating"),
+                    (self.qualify_public(receipt=projected), "unapproved field"),
                 )
-                for result in results:
+                for result, message in results:
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("pod terminating", result.stderr)
+                    self.assertIn(message, result.stderr)
+                self.assertFalse(candidate_output.exists())
+                self.assertFalse(evidence_output.exists())
 
     def test_stable_requires_each_control_workload_to_have_observed_pods(self):
         for index, workload in enumerate(("controller", "inventory")):
@@ -518,23 +527,54 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertFalse(candidate.exists())
                 self.assertFalse(receipt.exists())
 
-    def test_projection_preserves_supported_native_version_and_empty_alias_map(self):
+    def test_projection_keeps_kubernetes_major_minor_and_empty_alias_map(self):
         candidate, receipt = self.restricted_candidate, self.restricted_receipt
         candidate["resolvedImageDigests"] = {}
-        receipt["clusters"]["hplsvc"]["readback"]["kubernetesVersion"] = "v1.35.0+k3s1"
+        receipt["clusters"]["hplsvc"]["readback"]["kubernetesVersion"] = "v1.35.0+k3s1-private"
         receipt["clusters"]["bravo"]["readback"]["kubernetesVersion"] = "v1.35.0-rc.1+build.2"
         self.write_restricted(candidate, receipt)
         out = self.root / "supported"
         self.project_files(out)
-        projected = json.loads((out / "native-projection.json").read_text())
-        versions = [projected["clusters"][c]["readback"]["kubernetesVersion"] for c in ("hplsvc", "bravo")]
-        self.assertEqual(versions, ["v1.35.0+k3s1", "v1.35.0-rc.1+build.2"])
+        projected_bytes = (out / "native-projection.json").read_bytes()
+        self.assertNotIn(b"k3s1-private", projected_bytes)
+        self.assertNotIn(b"build.2", projected_bytes)
+        projected = json.loads(projected_bytes)
+        versions = {name: result["readback"]["kubernetesVersion"] for name, result in projected["clusters"].items()}
+        self.assertEqual(versions, {"hpldb": "v1.36", "hplsvc": "v1.35", "bravo": "v1.35"})
         self.assertEqual(json.loads((out / "candidate.json").read_text())["resolvedImageDigests"], {})
         result = self.cli(
             "qualify", "--public", "--candidate", str(out / "candidate.json"),
             "--evidence", str(out / "native-projection.json"),
         )
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+    def test_qualification_requires_exact_target_kubernetes_minor_and_version_form(self):
+        cases = (
+            (False, "v1.360.0", "unexpected Kubernetes minor"),
+            (False, "v1.35.2", "unexpected Kubernetes minor"),
+            (False, "v1.36", "invalid Kubernetes version"),
+            (False, "v1.36.bad", "invalid Kubernetes version"),
+            (False, "vv1.36.2", "invalid Kubernetes version"),
+            (True, "v1.360", "unexpected Kubernetes minor"),
+            (True, "v1.35", "unexpected Kubernetes minor"),
+            (True, "v1.36.2+k3s1-private", "expected Kubernetes version"),
+        )
+        for public, version, message in cases:
+            with self.subTest(public=public, version=version):
+                receipt = copy.deepcopy(self.receipt_p if public else self.restricted_receipt)
+                receipt["clusters"]["hpldb"]["readback"]["kubernetesVersion"] = version
+                if public:
+                    result = self.qualify_public(receipt=receipt)
+                    self.assertNotIn("k3s1-private", result.stderr + result.stdout)
+                else:
+                    self.write_restricted(self.restricted_candidate, receipt)
+                    result = self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_realistic_stable_projection_fits_workflow_dispatch(self):
         candidate, receipt = self.restricted_candidate, self.restricted_receipt
@@ -755,7 +795,6 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             "native provider patch differs": lambda c, r: r.update(providerVersion="7.4.0"),
             "different restricted candidate": lambda c, r: r.update(restrictedCandidateSHA256="0" * 64),
             "node rollout incomplete": lambda c, r: hpldb(r)["daemonset"]["status"].update(numberReady=2),
-            "pod terminating": lambda c, r: hpldb(r)["nodePods"]["items"][0]["metadata"].update(deletionTimestamp="2026-01-02T00:00:00Z"),
         }
         for message, mutate in cases.items():
             with self.subTest(message=message):

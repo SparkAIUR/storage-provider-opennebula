@@ -30,6 +30,12 @@ NATIVE_GATES = (
 )
 SHA = re.compile(r"[0-9a-f]{40}")
 OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
+_VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+KUBERNETES_GIT_VERSION = re.compile(
+    rf"(?P<minor>{KUBERNETES_MINOR.pattern})\.[0-9]+"
+    rf"(?:-{_VERSION_SUFFIX})?(?:\+{_VERSION_SUFFIX})?"
+)
 # CRI imageID forms that name a registry manifest: containerd/CRI-O report
 # `repo@sha256:...`, dockershim reports `docker-pullable://repo@sha256:...`.
 # A bare `sha256:...` or `docker://sha256:...` is a local image (config) ID,
@@ -54,7 +60,14 @@ def ready(obj):
     )
 
 
-def evaluate(bundle, candidate, max_age=300):
+def kubernetes_minor(version, *, public=False):
+    pattern = KUBERNETES_MINOR if public else KUBERNETES_GIT_VERSION
+    match = pattern.fullmatch(version) if isinstance(version, str) else None
+    require(match is not None, "invalid Kubernetes version")
+    return version if public else match["minor"]
+
+
+def evaluate(bundle, candidate, max_age=300, *, public=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
@@ -76,7 +89,7 @@ def evaluate(bundle, candidate, max_age=300):
     )
     count, minor = TARGETS[cluster]
     require(
-        bundle["kubernetesVersion"].lstrip("v").startswith(minor + "."),
+        kubernetes_minor(bundle["kubernetesVersion"], public=public) == f"v{minor}",
         "unexpected Kubernetes minor",
     )
     require(
@@ -432,7 +445,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             "final readback is outside observation end",
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
-        evaluate(result["readback"], candidate, max_age=None)
+        evaluate(result["readback"], candidate, max_age=None, public=public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
             fields = (
