@@ -227,8 +227,20 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 	require.Equal(t, recordedGone.ResourceVersion, read(gone.Name).ResourceVersion, "an unchanged missing node is not rewritten")
 	ready := read("node-test")
 	require.Equal(t, inventoryv1alpha1.NodePhaseReady, ready.Status.Phase)
-	require.NotNil(t, ready.Status.Hotplug.Diagnosis.LastObservedAt)
-	require.True(t, ready.Status.Hotplug.Diagnosis.LastObservedAt.After(past.Time), "hotplug observation time advances")
+	diagnosis := ready.Status.Hotplug.Diagnosis
+	require.NotNil(t, diagnosis.LastObservedAt)
+	require.True(t, diagnosis.LastObservedAt.After(past.Time), "hotplug observation time advances")
+	require.True(t, diagnosis.FirstObservedAt.Equal(&past), "first observation time is preserved")
+	require.True(t, diagnosis.LastChangedAt.Equal(&past), "last change time is preserved")
+
+	refreshedConfigMap, err := configMaps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var persisted opennebula.HotplugObservation
+	require.NoError(t, json.Unmarshal([]byte(refreshedConfigMap.Data["node-test"]), &persisted))
+	require.True(t, persisted.LastObservedAt.After(past.Time), "persisted observation time advances")
+	require.True(t, persisted.FirstObservedAt.Equal(past.Time), "persisted first observation time is preserved")
+	require.True(t, persisted.LastChangedAt.Equal(past.Time), "persisted last change time is preserved")
+
 	for _, condition := range ready.Status.Conditions {
 		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", condition.Type)
 	}
