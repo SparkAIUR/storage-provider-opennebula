@@ -529,13 +529,34 @@ func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, hist
 	}) {
 		return true
 	}
-	// The inventory omits images with conflicting or unverifiable identity, so
-	// its silence alone does not prove release of the recorded attachment.
-	if history.LastSuccessfulOpenNebulaVMID <= 0 {
-		return true
+	// The inventory may be stale, partial, or omit images with conflicting or
+	// unverifiable identity, so its silence alone does not prove release.
+	return !r.pvlessCephReleaseProven(ctx, history.VolumeID, history.LastSuccessfulImageID, history.LastSuccessfulOpenNebulaVMID)
+}
+
+// pvlessCephReleaseProven requires a positive, global release proof for the
+// pinned image: either the strict attachment readback reports that exact image
+// with zero owners and the recorded VM is verified free of it, or the pinned
+// image is authoritatively deleted with no remaining VM disk reference. A
+// missing recorded VM, another owner, or any unknown readback is not proof.
+func (r *AttachmentReconciler) pvlessCephReleaseProven(ctx context.Context, volume string, imageID, vmID int) bool {
+	if imageID <= 0 || vmID <= 0 {
+		return false
 	}
-	_, err := r.server.volumeProvider.GetVolumeInNode(ctx, history.LastSuccessfulImageID, history.LastSuccessfulOpenNebulaVMID)
-	return !errors.Is(err, opennebula.ErrAttachmentNotFound) && !opennebula.IsAuthoritativeVolumeAbsence(err)
+	provider := r.server.volumeProvider
+	inspector, inspects := provider.(opennebula.VolumeAttachmentInspector)
+	vmAbsence, verifiesVM := provider.(opennebula.VMVolumeAbsenceVerifier)
+	if inspects && verifiesVM {
+		metadata, err := inspector.InspectVolumeAttachment(ctx, volume, "")
+		if err == nil && metadata != nil && metadata.ImageID == imageID && metadata.ImageName == volume &&
+			metadata.ImageRunningVMs == 0 && len(metadata.ImageVMIDs) == 0 && len(metadata.DiskRecords) == 0 {
+			return vmAbsence.VerifyVolumeAbsentFromVM(ctx, volume, imageID, vmID) == nil
+		}
+	}
+	if deleted, ok := provider.(opennebula.VolumeAbsenceVerifier); ok {
+		return deleted.VerifyVolumeAbsent(ctx, volume, imageID, vmID) == nil
+	}
+	return false
 }
 
 func (r *AttachmentReconciler) cleanupNodeScopedState(ctx context.Context, existingNodes map[string]struct{}) {

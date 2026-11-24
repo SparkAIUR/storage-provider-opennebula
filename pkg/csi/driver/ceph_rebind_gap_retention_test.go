@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,6 +233,140 @@ func TestPVlessHistoryCleanupUnchangedWithoutCephAuthority(t *testing.T) {
 			defer wire.mu.Unlock()
 			require.Empty(t, wire.mutations)
 			require.Equal(t, 256, wire.disks[41], "provider still reports the attachment")
+		})
+	}
+}
+
+// The PV-gap release proof must be global and positive. A stale or partial
+// initial census plus a retired recorded VM is not proof while another VM owns
+// the pinned image or its ownership readback is unknown; a verified global
+// release or an authoritatively deleted image still allows ordinary cleanup.
+func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
+	for _, mode := range []string{
+		"old-vm-gone-other-owner", // partial census, VM 41 retired, VM 43 owns image 7: retained until VM 43 releases
+		"old-vm-gone-image-lag",   // VM 41 retired but the image still records it as owner: retained
+		"unknown-image-readback",  // image readback unavailable: retained until it is readable
+		"image-deleted",           // pinned image authoritatively gone with no disk references: cleared
+		"global-release",          // zero owners and VM 41 verified free of the image: cleared
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			const volume = "volume-test"
+			pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+				annotationBackend: "ceph", annotationDatastoreID: "100",
+			})
+			pv.Status.Phase = corev1.VolumeBound
+			pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("128Mi")}
+			pvc.Status.Phase = corev1.ClaimBound
+			pvc.Spec.AccessModes = pv.Spec.AccessModes
+			pvc.Spec.Resources.Requests = pv.Spec.Capacity.DeepCopy()
+			pvc.Status.Capacity = pv.Spec.Capacity.DeepCopy()
+			node := newReadyNode("node-old", true)
+			driver := newStickyTestDriver(t, pv, pvc, node)
+			driver.nodeID = node.Name
+			driver.featureGates = defaultFeatureGates()
+			driver.PluginConfig.OverrideVal(config.StuckAttachmentReconcilerEnabledVar, true)
+			var protocol *nodeAttachmentProtocol
+			var partialCensus atomic.Bool
+			var censusReads atomic.Int32
+			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if !partialCensus.Load() {
+					return
+				}
+				if method == "one.vmpool.info" || method == "one.vmpool.infoextended" {
+					censusReads.Add(1)
+					return
+				}
+				// After the inventory census, VM 43 is observed owning the image.
+				if censusReads.Load() > 0 && (method == "one.imagepool.info" || method == "one.image.info") && partialCensus.CompareAndSwap(true, false) {
+					protocol.mu.Lock()
+					protocol.disks[43] = 128
+					protocol.vmNames[43] = "node-other"
+					protocol.mu.Unlock()
+				}
+			})
+			protocol = wire
+			wire.mu.Lock()
+			wire.ceph, wire.version = true, "7.4.0"
+			wire.disks[41], wire.marker = 128, 128*1024*1024
+			wire.vmNames = map[int]string{}
+			wire.mu.Unlock()
+			server := NewControllerServer(driver, provider, nil)
+			kube := driver.kubeRuntime.client.(*fake.Clientset)
+			client := reviewControllerClient(t, server)
+
+			publish := newPublishReq(volume, node.Name)
+			publish.VolumeContext = map[string]string{paramPVName: pv.Name, paramPVCName: pvc.Name, paramPVCNamespace: pvc.Namespace}
+			publish.VolumeCapability.GetMount().FsType = "ext4"
+			_, err := client.ControllerPublishVolume(ctx, publish)
+			require.NoError(t, err)
+			published, err := server.readAttachmentHistory(ctx, volume)
+			require.NoError(t, err)
+			require.True(t, cephHistoryHasObservedAuthority(published))
+			require.Equal(t, 41, published.LastSuccessfulOpenNebulaVMID)
+			require.Equal(t, 7, published.LastSuccessfulImageID)
+
+			require.NoError(t, kube.CoreV1().PersistentVolumes().Delete(ctx, pv.Name, metav1.DeleteOptions{}))
+			require.NoError(t, kube.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(ctx, pvc.Name, metav1.DeleteOptions{}))
+			wire.mu.Lock()
+			switch mode {
+			case "old-vm-gone-other-owner":
+				delete(wire.disks, 41)
+				wire.omitOriginalVM, wire.missingOriginalVM = true, true
+				partialCensus.Store(true)
+			case "old-vm-gone-image-lag":
+				wire.omitOriginalVM, wire.missingOriginalVM = true, true
+			case "unknown-image-readback":
+				delete(wire.disks, 41)
+				wire.failMethod = "one.image.info"
+			case "image-deleted":
+				delete(wire.disks, 41)
+				wire.missingImage = true
+			case "global-release":
+				delete(wire.disks, 41)
+			}
+			wire.mu.Unlock()
+
+			reconciler := NewAttachmentReconciler(server)
+			pass := func() VolumeHistoryRecord {
+				t.Helper()
+				require.NoError(t, reconciler.ReconcileOnce(ctx))
+				record, err := server.readAttachmentHistory(ctx, volume)
+				require.NoError(t, err)
+				return record
+			}
+			if mode == "image-deleted" || mode == "global-release" {
+				require.Equal(t, VolumeHistoryRecord{}, pass(), "a positive global release proof keeps ordinary cleanup")
+				_, cached := driver.volumeHistory.Get(volume)
+				require.False(t, cached)
+				wire.mu.Lock()
+				defer wire.mu.Unlock()
+				require.Empty(t, wire.mutations)
+				return
+			}
+			require.Equal(t, published, pass(), "release is not globally proven")
+			if mode == "old-vm-gone-other-owner" {
+				require.Positive(t, censusReads.Load())
+				require.False(t, partialCensus.Load(), "the other owner must appear after the inventory census")
+			}
+			require.Equal(t, published, pass(), "retention is stable while release stays unproven")
+			_, cached := driver.volumeHistory.Get(volume)
+			require.True(t, cached)
+
+			wire.mu.Lock()
+			switch mode {
+			case "old-vm-gone-other-owner":
+				delete(wire.disks, 43)
+			case "old-vm-gone-image-lag":
+				delete(wire.disks, 41)
+			case "unknown-image-readback":
+				wire.failMethod = ""
+			}
+			wire.mu.Unlock()
+			require.Equal(t, VolumeHistoryRecord{}, pass(), "cleanup resumes once global release is proven")
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			require.Empty(t, wire.mutations)
 		})
 	}
 }
