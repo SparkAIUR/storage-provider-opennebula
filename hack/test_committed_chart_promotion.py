@@ -208,12 +208,11 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
         self.commit_chart()
         driver_pin = self.candidate["images"]["opennebula-csi"]
         driver_digest = driver_pin.split("@", 1)[1]
-        for name, inventory_pin, packaging_error in (
-            ("identical", driver_pin, None),
-            ("mirror", "registry.example/inventory@" + driver_digest,
-             "chart requires the qualified inventory and CSI driver image references to match"),
-            ("different", "registry.example/inventory@sha256:" + "f" * 64,
-             "inventory controller must share the exact CSI driver image digest"),
+        pin_error = "inventory controller must share the exact CSI driver image reference"
+        for name, inventory_pin in (
+            ("identical", driver_pin),
+            ("mirror", "registry.example/inventory@" + driver_digest),
+            ("different", driver_pin.split("@", 1)[0] + "@sha256:" + "f" * 64),
         ):
             with self.subTest(inventory=name):
                 self.candidate["images"]["inventory-controller"] = inventory_pin
@@ -227,14 +226,20 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                     ]
                 self.write_restricted(self.candidate, self.receipt)
                 projected = self.root / name
-                if name != "different":
-                    qualification = self.cli(
-                        "qualify", "--stable", "--candidate", str(self.restricted / "candidate.json"),
-                        "--evidence", str(self.restricted / "native.json"),
-                    )
+                qualification = self.cli(
+                    "qualify", "--stable", "--candidate", str(self.restricted / "candidate.json"),
+                    "--evidence", str(self.restricted / "native.json"),
+                )
+                if name == "identical":
                     self.assertEqual((qualification.returncode, qualification.stdout), (0, "true\n"), qualification.stderr)
                     self.project_files(projected)
                 else:
+                    self.assertEqual((qualification.returncode, qualification.stdout), (1, ""))
+                    self.assertIn(pin_error, qualification.stderr)
+                    projection = self.project_command(projected / "candidate.json", projected / "native-projection.json")
+                    self.assertEqual((projection.returncode, projection.stdout), (1, ""))
+                    self.assertIn(pin_error, projection.stderr)
+                    self.assertFalse(projected.exists())
                     candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
                     projected.mkdir()
                     (projected / "candidate.json").write_text(json.dumps(candidate))
@@ -246,9 +251,9 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                     with self.subTest(receipt=receipt_path.name):
                         output = self.root / f"package-{name}-{receipt_path.stem}"
                         result = self.promote(output, candidate_path, receipt_path)
-                        if packaging_error is not None:
+                        if name != "identical":
                             self.assertNotEqual(result.returncode, 0)
-                            self.assertIn(packaging_error, result.stderr)
+                            self.assertIn(pin_error, result.stderr)
                             self.assertFalse(output.exists())
                             continue
                         self.assertEqual(result.returncode, 0, result.stderr)

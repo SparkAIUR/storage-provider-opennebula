@@ -56,10 +56,6 @@ def main():
         images = candidate["images"]
         driver_pin = images["opennebula-csi"]
         require(
-            images.get("inventory-controller", driver_pin) == driver_pin,
-            "chart requires the qualified inventory and CSI driver image references to match",
-        )
-        require(
             a.version == candidate["chartVersion"].split("-rc.")[0],
             "stable version does not match qualified candidate",
         )

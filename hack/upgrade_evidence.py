@@ -35,11 +35,13 @@ OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
 _URI_REG_NAME_CHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
 _URI_PCHAR = rf"(?:{_URI_REG_NAME_CHAR}|[:@])"
 _URI_PATH_CHAR = rf"(?:{_URI_PCHAR}|/)"
+FILE_ARTIFACT_URI = re.compile(
+    rf"file://(?:localhost)?/{_URI_PCHAR}{_URI_PATH_CHAR}*", re.IGNORECASE | re.ASCII
+)
 ARTIFACT_URI = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*):"
-    rf"(?://(?:(?P<host>{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
+    rf"(?://(?P<host>{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
     rf"(?::(?P<port>[0-9]+))?(?:/{_URI_PATH_CHAR}*)?"
-    rf"|(?P<local_path>/{_URI_PCHAR}{_URI_PATH_CHAR}*))"
     rf"|(?:/(?!/)|{_URI_PCHAR}){_URI_PATH_CHAR}*)"
     rf"(?:\?(?:{_URI_PCHAR}|[/?])*)?(?:#(?:{_URI_PCHAR}|[/?])*)?"
 )
@@ -413,13 +415,14 @@ def nonempty_text(value):
 
 
 def is_absolute_uri(value):
-    match = ARTIFACT_URI.fullmatch(value) if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return False
+    if value[:5].lower() == "file:":
+        return FILE_ARTIFACT_URI.fullmatch(value) is not None
+    match = ARTIFACT_URI.fullmatch(value)
     if match is None:
         return False
-    scheme = match["scheme"].lower()
-    if match["local_path"] is not None:
-        return scheme == "file"
-    if scheme in ("http", "https") and match["host"] is None:
+    if match["scheme"].lower() in ("http", "https") and match["host"] is None:
         return False
     if match["ipv6"] is not None:
         try:
@@ -457,10 +460,10 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             {"opennebula-csi", *PACKAGED_SIDECARS.values()} <= images.keys(),
             "candidate is missing packaged image pins",
         )
-    if stable and "inventory-controller" in images:
+        driver_pin = images["opennebula-csi"]
         require(
-            pinned_digest(images["inventory-controller"]) == pinned_digest(images["opennebula-csi"]),
-            "inventory controller must share the exact CSI driver image digest",
+            images.get("inventory-controller", driver_pin) == driver_pin,
+            "inventory controller must share the exact CSI driver image reference",
         )
     require(
         SHA.fullmatch(candidate["sourceTree"]) is not None
