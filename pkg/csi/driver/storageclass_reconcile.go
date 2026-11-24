@@ -343,20 +343,11 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 		sc.VolumeBindingMode = &value
 	}
 	ensureStorageClassReconcileAnnotations(sc, desired, desiredHash)
-	helmName := strings.TrimSpace(desired.ReleaseName)
-	helmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
-	if helmNamespace == "" {
+	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
 		delete(sc.Annotations, storageClassHelmReleaseNameAnnotation)
 		delete(sc.Annotations, storageClassHelmReleaseNamespaceAnnotation)
 		if sc.Labels[storageClassManagedByLabel] == "Helm" {
 			delete(sc.Labels, storageClassManagedByLabel)
-		}
-	} else if sc.Labels[storageClassManagedByLabel] == "Helm" {
-		if _, ok := sc.Annotations[storageClassHelmReleaseNameAnnotation]; !ok {
-			sc.Annotations[storageClassHelmReleaseNameAnnotation] = helmName
-		}
-		if _, ok := sc.Annotations[storageClassHelmReleaseNamespaceAnnotation]; !ok {
-			sc.Annotations[storageClassHelmReleaseNamespaceAnnotation] = helmNamespace
 		}
 	}
 	if reason := storageClassHelmOwnershipBlockReason(sc, desired); reason != "" {

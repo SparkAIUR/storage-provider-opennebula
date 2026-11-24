@@ -347,6 +347,15 @@ func TestStorageClassReconcileRejectsInvalidDesiredHelmOwnership(t *testing.T) {
 		manager     string
 		annotations map[string]string
 	}{
+		{name: "Helm manager only", manager: "Helm"},
+		{
+			name: "Helm manager without release namespace", manager: "Helm",
+			annotations: map[string]string{"meta.helm.sh/release-name": "rel"},
+		},
+		{
+			name: "Helm manager without release name", manager: "Helm",
+			annotations: map[string]string{"meta.helm.sh/release-namespace": storageClassFixtureHelmNamespace},
+		},
 		{
 			name: "custom manager with release name", manager: "custom",
 			annotations: map[string]string{"meta.helm.sh/release-name": "rel"},
