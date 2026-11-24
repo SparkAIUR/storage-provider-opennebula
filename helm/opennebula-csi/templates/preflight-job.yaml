@@ -73,10 +73,38 @@ spec:
 {{ include "opennebula-csi.driverCommonEnv" . | nindent 12 }}
           {{- if .Values.preflight.failReleaseOnError }}
             {{- $pending := list }}
+            {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
+            {{- $presenceParameters := list
+              "csi.storage.k8s.io/provisioner-secret-name" "csi.storage.k8s.io/provisioner-secret-namespace"
+              "csi.storage.k8s.io/node-stage-secret-name" "csi.storage.k8s.io/node-stage-secret-namespace"
+              "csi.storage.k8s.io/controller-expand-secret-name" "csi.storage.k8s.io/controller-expand-secret-namespace" }}
             {{- range .Values.storageClasses }}
-            {{- $pending = append $pending (include "opennebula-csi.storageClassManifest" (dict "root" $ "class" .) | fromYaml) }}
+              {{- $class := include "opennebula-csi.storageClassManifest" (dict "root" $ "class" .) | fromYaml }}
+              {{- $source := $class.parameters | default dict }}
+              {{- $params := dict }}
+              {{- range $valueParameters }}
+                {{- if hasKey $source . }}
+                  {{- $_ := set $params . (get $source .) }}
+                {{- end }}
+              {{- end }}
+              {{- range $presenceParameters }}
+                {{- if (get $source . | trim) }}
+                  {{- $_ := set $params . "present" }}
+                {{- end }}
+              {{- end }}
+              {{- $pending = append $pending (dict
+                "metadata" (dict "name" (dig "metadata" "name" "" $class))
+                "provisioner" $class.provisioner
+                "volumeBindingMode" $class.volumeBindingMode
+                "allowVolumeExpansion" $class.allowVolumeExpansion
+                "parameters" $params) }}
+            {{- end }}
+            {{- $encoded := $pending | toJson | replace "$" "$$" }}
+            {{- $limit := 98304 }}
+            {{- if gt (len $encoded) $limit }}
+              {{- fail (printf "configured storageClasses projection is too large for mandatory preflight: encoded size %d bytes exceeds the 96 KiB (%d bytes) limit; reduce the number of classes or shorten audited parameter values" (len $encoded) $limit) }}
             {{- end }}
             - name: ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES
-              value: {{ $pending | toJson | replace "$" "$$" | quote }}
+              value: {{ $encoded | quote }}
           {{- end }}
 {{- end }}

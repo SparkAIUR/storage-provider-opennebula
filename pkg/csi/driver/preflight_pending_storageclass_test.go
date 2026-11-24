@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -115,7 +116,15 @@ func TestPreflightAuditsPendingStorageClasses(t *testing.T) {
 					ordinary = append(ordinary, class)
 				}
 				require.Len(t, ordinary, len(tc.classes))
-				require.ElementsMatch(t, ordinary, pending)
+				require.Len(t, pending, len(ordinary))
+				var ordinaryNames, projectedNames []string
+				for _, class := range ordinary {
+					ordinaryNames = append(ordinaryNames, class.Name)
+				}
+				for _, class := range pending {
+					projectedNames = append(projectedNames, class.Name)
+				}
+				require.ElementsMatch(t, ordinaryNames, projectedNames)
 
 				cfg := config.LoadConfiguration()
 				cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, policy)
@@ -187,36 +196,26 @@ func TestAdvisoryPreflightOmitsPendingStorageClasses(t *testing.T) {
 
 func TestPendingStorageClassEnvironmentPreservesLiteralDollars(t *testing.T) {
 	const fixtureCredential = "fixture-only-credential"
-	const literalMounter = "$(ONE_AUTH)"
-	rendered, err := renderUpgradeChart(t, map[string]any{
-		"preflight": map[string]any{"enabled": true, "failReleaseOnError": true},
-		"storageClasses": []any{map[string]any{
-			"name": "literal-ceph",
-			"parameters": map[string]any{
-				"driver":                       "cephfs",
-				storageClassParamCephFSMounter: literalMounter,
-				"literalDollars":               "$ $$ $(ONE_AUTH)",
-			},
-		}},
+	const literalMounter = "$(ONE_AUTH) $ $$"
+	rendered, err := renderMandatoryPreflightClasses(t, map[string]any{
+		"name": "literal-ceph",
+		"parameters": map[string]any{
+			preflightBackendDriverParameter: "cephfs",
+			storageClassParamCephFSMounter:  literalMounter,
+		},
 	})
 	require.NoError(t, err)
 	var ordinary storagev1.StorageClass
 	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-storageclass.yaml"]), &ordinary))
 	require.Equal(t, literalMounter, ordinary.Parameters[storageClassParamCephFSMounter])
-	var job batchv1.Job
-	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
-	require.Len(t, job.Spec.Template.Spec.Containers, 1)
-	var encoded string
-	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
-		if variable.Name == PreflightPendingStorageClassesEnv {
-			encoded = variable.Value
-		}
-	}
+	encoded := pendingStorageClassJobInput(t, rendered)
 	require.Contains(t, encoded, "$$(ONE_AUTH)")
-	delivered := strings.NewReplacer("$$", "$", literalMounter, fixtureCredential).Replace(encoded)
+	delivered := strings.NewReplacer("$$", "$", "$(ONE_AUTH)", fixtureCredential).Replace(encoded)
 	pending, err := ParsePendingStorageClasses(delivered)
 	require.NoError(t, err)
-	require.Equal(t, []storagev1.StorageClass{ordinary}, pending)
+	require.Len(t, pending, 1)
+	require.Equal(t, ordinary.Name, pending[0].Name)
+	require.Equal(t, ordinary.Parameters, pending[0].Parameters)
 
 	runner := NewPreflightRunner(config.LoadConfiguration(), nil, PreflightOptions{
 		PendingStorageClasses: pending, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
@@ -231,7 +230,6 @@ func TestPendingStorageClassEnvironmentPreservesLiteralDollars(t *testing.T) {
 		require.Contains(t, out.String(), literalMounter)
 		require.NotContains(t, out.String(), fixtureCredential)
 		require.NotContains(t, out.String(), delivered)
-		require.NotContains(t, out.String(), "literalDollars")
 	}
 }
 
@@ -252,4 +250,216 @@ func TestPreflightRejectsMalformedPendingStorageClasses(t *testing.T) {
 		require.NotContains(t, out.String(), private)
 		require.NotContains(t, out.String(), "opennebula_auth")
 	}
+}
+
+func TestPendingStorageClassProjectionOmitsUnusedData(t *testing.T) {
+	const annotation = "discarded-annotation"
+	largeAnnotation := annotation + strings.Repeat("x", 140*1024)
+	rendered, err := renderMandatoryPreflightClasses(t,
+		map[string]any{
+			"name":                 "bounded",
+			"volumeBindingMode":    "WaitForFirstConsumer",
+			"allowVolumeExpansion": true,
+			"reclaimPolicy":        "Retain",
+			"annotations":          map[string]any{"fixture.example/annotation": largeAnnotation},
+			"labels":               map[string]any{"fixture.example/label": "discarded-label"},
+			"mountOptions":         []any{"discarded-mount"},
+			"allowedTopologies": []any{map[string]any{"matchLabelExpressions": []any{
+				map[string]any{"key": "fixture.example/topology", "values": []any{"discarded-topology"}},
+			}}},
+			"parameters": map[string]any{
+				storageClassParamDatastoreIDs:                300,
+				storageClassParamDatastoreSelectionPolicy:    "ordered",
+				storageClassParamCephFSMounter:               "fuse",
+				preflightBackendDriverParameter:              "cephfs",
+				preflightProvisionerSecretNameParameter:      " provisioner-fixture-name ",
+				preflightProvisionerSecretNSParameter:        "provisioner-fixture-namespace",
+				preflightNodeStageSecretNameParameter:        "node-stage-fixture-name",
+				preflightNodeStageSecretNSParameter:          "node-stage-fixture-namespace",
+				preflightControllerExpandSecretNameParameter: "expansion-fixture-name",
+				preflightControllerExpandSecretNSParameter:   "expansion-fixture-namespace",
+				"unrelatedParameter":                         "discarded-parameter",
+			},
+		},
+		map[string]any{
+			"name": "whitespace",
+			"parameters": map[string]any{
+				preflightNodeStageSecretNameParameter: " \t ",
+				preflightNodeStageSecretNSParameter:   "namespace-only-fixture",
+			},
+		},
+	)
+	require.NoError(t, err)
+	var ordinary storagev1.StorageClass
+	documents := releaseutil.SplitManifests(rendered["opennebula-csi/templates/csi-storageclass.yaml"])
+	require.Len(t, documents, 2)
+	require.NoError(t, yaml.UnmarshalStrict([]byte(documents["manifest-0"]), &ordinary))
+	require.Equal(t, "bounded", ordinary.Name)
+	require.Equal(t, largeAnnotation, ordinary.Annotations["fixture.example/annotation"])
+	encoded := pendingStorageClassJobInput(t, rendered)
+	require.Less(t, len(encoded), 2048)
+	for _, omitted := range []string{
+		annotation, "discarded-label", "discarded-mount", "discarded-topology", "discarded-parameter",
+		"provisioner-fixture-name", "provisioner-fixture-namespace", "node-stage-fixture-name", "node-stage-fixture-namespace",
+		"expansion-fixture-name", "expansion-fixture-namespace", "namespace-only-fixture",
+	} {
+		require.NotContains(t, encoded, omitted)
+	}
+	projected, err := ParsePendingStorageClasses(encoded)
+	require.NoError(t, err)
+	waiting := storagev1.VolumeBindingWaitForFirstConsumer
+	immediate := storagev1.VolumeBindingImmediate
+	require.Equal(t, []storagev1.StorageClass{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "bounded"}, Provisioner: DefaultDriverName,
+			VolumeBindingMode: &waiting, AllowVolumeExpansion: boolPtrPreflight(true),
+			Parameters: map[string]string{
+				storageClassParamDatastoreIDs:                "300",
+				storageClassParamDatastoreSelectionPolicy:    "ordered",
+				storageClassParamCephFSMounter:               "fuse",
+				preflightBackendDriverParameter:              "cephfs",
+				preflightProvisionerSecretNameParameter:      "present",
+				preflightProvisionerSecretNSParameter:        "present",
+				preflightNodeStageSecretNameParameter:        "present",
+				preflightNodeStageSecretNSParameter:          "present",
+				preflightControllerExpandSecretNameParameter: "present",
+				preflightControllerExpandSecretNSParameter:   "present",
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "whitespace"}, Provisioner: DefaultDriverName,
+			VolumeBindingMode: &immediate, AllowVolumeExpansion: boolPtrPreflight(false),
+			Parameters: map[string]string{preflightNodeStageSecretNSParameter: "present"},
+		},
+	}, projected)
+}
+
+func TestPendingStorageClassProjectionLimitIncludesDollarEscaping(t *testing.T) {
+	const limit = 96 * 1024
+	params := map[string]any{storageClassParamCephFSMounter: "$"}
+	class := map[string]any{"name": "bounded", "parameters": params}
+	rendered, err := renderMandatoryPreflightClasses(t, class)
+	require.NoError(t, err)
+	baseSize := len(pendingStorageClassJobInput(t, rendered))
+	require.Less(t, baseSize, limit)
+
+	params[storageClassParamCephFSMounter] = "$" + strings.Repeat("x", limit-baseSize)
+	rendered, err = renderMandatoryPreflightClasses(t, class)
+	require.NoError(t, err)
+	require.Len(t, pendingStorageClassJobInput(t, rendered), limit)
+
+	params[storageClassParamCephFSMounter] = strings.Repeat("$", limit/2)
+	_, err = renderMandatoryPreflightClasses(t, class)
+	require.ErrorContains(t, err, "configured storageClasses projection is too large for mandatory preflight")
+	require.ErrorContains(t, err, "exceeds the 96 KiB (98304 bytes) limit")
+	require.Regexp(t, "encoded size [0-9]+ bytes", err.Error())
+}
+
+func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
+	pool := []datastoreSchema.Datastore{
+		newPreflightDatastore(100, "local-a", "fs", "local", "IMAGE", nil),
+		newPreflightDatastore(200, "ceph-a", "ceph", "ceph", "IMAGE", map[string]string{
+			"DISK_TYPE": "RBD", "POOL_NAME": "fixture-pool", "CEPH_HOST": "fixture-monitor",
+			"CEPH_USER": "fixture-user", "CEPH_SECRET": "fixture-reference", "BRIDGE_LIST": "192.0.2.10",
+		}),
+		newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", map[string]string{
+			"SPARKAI_CSI_SHARE_BACKEND": "cephfs", "SPARKAI_CSI_CEPHFS_FS_NAME": "cephfs-prod",
+			"SPARKAI_CSI_CEPHFS_ROOT_PATH": "/kubernetes", "SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP": "csi", "CEPH_HOST": "mon1,mon2",
+		}),
+	}
+	procFile := filepath.Join(t.TempDir(), "filesystems")
+	require.NoError(t, os.WriteFile(procFile, []byte("nodev\tceph\n"), 0o644))
+	oldProc := sharedFilesystemProcFilesystemsPath
+	sharedFilesystemProcFilesystemsPath = procFile
+	t.Cleanup(func() { sharedFilesystemProcFilesystemsPath = oldProc })
+
+	cases := []struct{ name, ids, backend, mounter, local, kernel string }{
+		{name: "local", ids: "100", backend: "local", local: "fail", kernel: "skip"},
+		{name: "rbd", ids: "200", backend: "ceph-rbd", local: "pass", kernel: "skip"},
+		{name: "fuse", ids: "300", backend: "cephfs", mounter: "fuse", local: "pass", kernel: "skip"},
+		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass"},
+		{name: "mixed", ids: "100,300", backend: "mixed", local: "fail", kernel: "skip"},
+	}
+	classes := make([]any, 0, len(cases))
+	for _, tc := range cases {
+		classes = append(classes, map[string]any{
+			"name": tc.name,
+			"parameters": map[string]any{
+				storageClassParamDatastoreIDs:  tc.ids,
+				storageClassParamCephFSMounter: tc.mounter,
+			},
+		})
+	}
+	rendered, err := renderMandatoryPreflightClasses(t, classes...)
+	require.NoError(t, err)
+	ordinary := map[string]storagev1.StorageClass{}
+	for _, document := range releaseutil.SplitManifests(rendered["opennebula-csi/templates/csi-storageclass.yaml"]) {
+		var class storagev1.StorageClass
+		require.NoError(t, yaml.UnmarshalStrict([]byte(document), &class))
+		ordinary[class.Name] = class
+	}
+	projected, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
+	require.NoError(t, err)
+	require.Len(t, projected, len(cases))
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, "fail")
+	cfg.OverrideVal(config.AllowedDatastoreTypesVar, "local,ceph,cephfs")
+	cfg.OverrideVal(config.FeatureGatesVar, "cephfsKernelMounts=false")
+	exec := &testingexec.FakeExec{LookPathFunc: func(path string) (string, error) { return path, nil }}
+
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			liveClass := ordinary[tc.name]
+			pendingClass := projected[index]
+			require.Equal(t, tc.name, pendingClass.Name)
+			require.Equal(t, tc.name, liveClass.Name)
+			liveRunner := NewPreflightRunner(cfg, exec, PreflightOptions{})
+			live, liveChecks := runPreflightStorageClassAudit(liveRunner, fake.NewSimpleClientset(&liveClass), pool)
+			pendingRunner := NewPreflightRunner(cfg, exec, PreflightOptions{
+				PendingStorageClasses: []storagev1.StorageClass{pendingClass}, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
+			})
+			pending, pendingChecks := runPreflightStorageClassAudit(pendingRunner, fake.NewSimpleClientset(), pool)
+			require.Len(t, pending, 1)
+			require.Len(t, live, 1)
+			require.Equal(t, tc.backend, pending[0].Backend)
+			require.Equal(t, tc.mounter, pending[0].Mounter)
+			require.True(t, pending[0].Pending)
+			live[0].Pending = true
+			require.Equal(t, live, pending)
+			require.Equal(t, tc.local, liveChecks["local_immediate_binding"].Outcome)
+			require.Equal(t, tc.local, pendingChecks["local_immediate_binding"].Outcome)
+			require.Equal(t, tc.kernel, liveChecks["cephfs_kernel_mount_prereqs"].Outcome)
+			require.Equal(t, tc.kernel, pendingChecks["cephfs_kernel_mount_prereqs"].Outcome)
+			if tc.mounter == "kernel" {
+				require.Contains(t, pending[0].Warnings, "cephfs kernel mounts requested but feature gate cephfsKernelMounts is disabled")
+				for _, checks := range []map[string]PreflightCheckResult{liveChecks, pendingChecks} {
+					for _, result := range checks {
+						require.NotEqual(t, "fail", result.Outcome, result.Check)
+					}
+				}
+			}
+		})
+	}
+}
+
+func renderMandatoryPreflightClasses(t *testing.T, classes ...any) (map[string]string, error) {
+	t.Helper()
+	return renderUpgradeChart(t, map[string]any{
+		"preflight":      map[string]any{"enabled": true, "failReleaseOnError": true},
+		"storageClasses": classes,
+	})
+}
+
+func pendingStorageClassJobInput(t *testing.T, rendered map[string]string) string {
+	t.Helper()
+	var job batchv1.Job
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
+		if variable.Name == PreflightPendingStorageClassesEnv {
+			return variable.Value
+		}
+	}
+	t.Fatal("mandatory Job is missing the pending StorageClass input")
+	return ""
 }

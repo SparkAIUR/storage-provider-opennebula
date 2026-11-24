@@ -42,7 +42,17 @@ type PreflightOptions struct {
 	RequirePendingStorageClasses    bool
 }
 
-const PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
+const (
+	PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
+
+	preflightBackendDriverParameter              = "driver"
+	preflightProvisionerSecretNameParameter      = "csi.storage.k8s.io/provisioner-secret-name"
+	preflightProvisionerSecretNSParameter        = "csi.storage.k8s.io/provisioner-secret-namespace"
+	preflightNodeStageSecretNameParameter        = "csi.storage.k8s.io/node-stage-secret-name"
+	preflightNodeStageSecretNSParameter          = "csi.storage.k8s.io/node-stage-secret-namespace"
+	preflightControllerExpandSecretNameParameter = "csi.storage.k8s.io/controller-expand-secret-name"
+	preflightControllerExpandSecretNSParameter   = "csi.storage.k8s.io/controller-expand-secret-namespace"
+)
 
 type PreflightCheckResult struct {
 	Check   string `json:"check"`
@@ -610,13 +620,13 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass, 
 					summary.Warnings = append(summary.Warnings, err.Error())
 				}
 			}
-			if !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/provisioner-secret-name", "csi.storage.k8s.io/provisioner-secret-namespace") {
+			if !hasCompleteCSISecretRef(storageClass.Parameters, preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs provisioner secret refs incomplete")
 			}
-			if !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/node-stage-secret-name", "csi.storage.k8s.io/node-stage-secret-namespace") {
+			if !hasCompleteCSISecretRef(storageClass.Parameters, preflightNodeStageSecretNameParameter, preflightNodeStageSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs node-stage secret refs incomplete")
 			}
-			if allowExpansion && !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/controller-expand-secret-name", "csi.storage.k8s.io/controller-expand-secret-namespace") {
+			if allowExpansion && !hasCompleteCSISecretRef(storageClass.Parameters, preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs controller-expand secret refs incomplete")
 			}
 			if mounter == string(sharedFilesystemMounterKernel) {
@@ -679,7 +689,7 @@ func storageClassBackendSummary(cfg config.CSIPluginConfig, pool []datastoreSche
 	if storageClassUsesLocalBackend(cfg, pool, storageClass) {
 		return "local"
 	}
-	driverName := strings.ToLower(strings.TrimSpace(storageClass.Parameters["driver"]))
+	driverName := strings.ToLower(strings.TrimSpace(storageClass.Parameters[preflightBackendDriverParameter]))
 	switch driverName {
 	case "cephfs":
 		return "cephfs"

@@ -674,7 +674,9 @@ When `preflight.enabled=true`, the ClusterRole provides cluster discovery reads,
 
 With `preflight.failReleaseOnError=true`, the hook requires `credentials.existingSecret.name` and the referenced CephFS Secrets to exist before installation. Helm creates the hook RBAC before the Job and attempts to remove the namespaced grants after success or when a Job fails while Helm watches for completion. Use the scoped cleanup procedure for any grants left behind.
 
-On install and upgrade, mandatory preflight also audits the chart's pending StorageClasses for the local `Immediate` policy and CephFS kernel prerequisites. The Job includes the rendered classes as read-only input. A live class with the same name takes precedence. Preflight identifies pending classes in its report. Helm creates any missing classes after the hook completes.
+On install and upgrade, mandatory preflight also audits the chart's pending StorageClasses for the local `Immediate` policy and CephFS kernel prerequisites. The Job carries only the fields the audit reads, with presence markers for CSI Secret references. A live class with the same name takes precedence. Preflight identifies pending classes in its report. Helm creates any missing classes after the hook completes.
+
+Helm fails mandatory preflight rendering if the encoded pending StorageClass data exceeds 96 KiB (98,304 bytes) after dollar escaping. The error reports the encoded size and limit. To fit the limit, reduce the number of classes in the release or shorten the audited parameters.
 
 A mandatory preflight Secret GET can receive a transient `Forbidden` if the API server has yet to observe the new binding. The Job fails and blocks the release. On upgrade, StorageClass reconcile runs first when both hooks are enabled and may already have written changes. Inspect the failed Job or Pod logs and verify the Secret reference and grant before retrying. [Hook authorization failures](../../docs/ceph-bridge-identities.md#hook-authorization-failures)
 

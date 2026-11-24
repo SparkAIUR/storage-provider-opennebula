@@ -10,6 +10,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook. The hook image, including any `storageClassReconcile.image` override, must support `--storageclass-reconcile-create-missing=false`. Older builds exit during flag parsing. Direct Go calls and the manual reconcile CLI create missing classes by default.
 - Include pending chart StorageClasses in the mandatory preflight checks for local `Immediate` binding and CephFS kernel prerequisites on install and upgrade. Live classes take precedence by name, and malformed input fails preflight.
 - Pass pending StorageClass data literally to the mandatory hook. The hook image, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. Older images fail during flag parsing and block the release.
+- Limit pending StorageClass input to audited fields and CSI Secret reference presence. Mandatory rendering fails if the encoded input exceeds 96 KiB after dollar escaping.
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
 - Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.
 - Check the Helm manager label and actual release name and namespace before adopting or recreating a StorageClass. The CSI namespace override applies only to CSI ownership.
