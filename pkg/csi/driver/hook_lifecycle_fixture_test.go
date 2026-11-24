@@ -55,13 +55,15 @@ func hookFailureLifecycleFixture(t *testing.T, objects map[string][]byte, store 
 	// ConfigMap and Job; reconcile SA, ClusterRole, ClusterRoleBinding, Role
 	// and RoleBinding.
 	require.Len(t, hooks, 11)
-	completed := []*release.Hook{}
+	var cleanupKeys []string
 	for _, hook := range hooks {
 		// Helm adds before-hook-creation when no explicit policy is present.
 		if len(hook.DeletePolicies) == 0 {
 			hook.DeletePolicies = []release.HookDeletePolicy{release.HookBeforeHookCreation}
 		}
-		key := hook.Kind + "/" + hook.Name
+		var object metav1.PartialObjectMetadata
+		require.NoError(t, yaml.Unmarshal([]byte(hook.Manifest), &object))
+		key := hook.Kind + "/" + object.Namespace + "/" + hook.Name
 		if hasPolicy(hook, release.HookBeforeHookCreation) {
 			delete(store, key)
 		}
@@ -77,14 +79,14 @@ func hookFailureLifecycleFixture(t *testing.T, objects map[string][]byte, store 
 				delete(store, key)
 			}
 			// Helm cleans earlier successful hooks on a later hook failure.
-			for _, earlier := range completed {
-				if hasPolicy(earlier, release.HookSucceeded) {
-					delete(store, earlier.Kind+"/"+earlier.Name)
-				}
+			for _, earlier := range cleanupKeys {
+				delete(store, earlier)
 			}
 			return hooks
 		}
-		completed = append(completed, hook)
+		if hasPolicy(hook, release.HookSucceeded) {
+			cleanupKeys = append(cleanupKeys, key)
+		}
 	}
 	t.Fatalf("failure component %s was not executed", failedComponent)
 	return nil
@@ -94,14 +96,16 @@ func TestHookLifecycleFixturePreservesRC1FailureAndLaterInputs(t *testing.T) {
 	store := map[string]string{}
 	legacyName := "fixture-opennebula-csi-preflight"
 	legacyInput := "fixture-opennebula-csi-storageclass-reconcile"
+	otherAccount := "fixture-opennebula-csi-preflight-r20"
 	oldJob := batchv1.Job{TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"}, ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: "fixture", UID: "rc1-job"}, Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{ServiceAccountName: legacyName}}}, Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}}
 	oldObjects := map[string]any{
-		"Job/" + legacyName:                oldJob,
-		"ServiceAccount/" + legacyName:     corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: "fixture"}},
-		"ClusterRole/" + legacyName:        rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyName}},
-		"ClusterRoleBinding/" + legacyName: rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyName}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: legacyName}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: legacyName, Namespace: "fixture"}}},
-		"ConfigMap/" + legacyInput:         corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: legacyInput, Namespace: "fixture"}, Data: map[string]string{"storageclasses.json": `[{"name":"rc1-preserved-input"}]`}},
-		"Pod/rc1-failed-pod":               corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rc1-failed-pod", Namespace: "fixture", OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: legacyName, UID: "rc1-job"}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed}},
+		"Job/fixture/" + legacyName:              oldJob,
+		"ServiceAccount/fixture/" + legacyName:   corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: "fixture"}},
+		"ServiceAccount/fixture/" + otherAccount: corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: otherAccount, Namespace: "fixture"}},
+		"ClusterRole//" + legacyName:             rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyName}},
+		"ClusterRoleBinding//" + legacyName:      rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyName}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: legacyName}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: legacyName, Namespace: "fixture"}}},
+		"ConfigMap/fixture/" + legacyInput:       corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: legacyInput, Namespace: "fixture"}, Data: map[string]string{"storageclasses.json": `[{"name":"rc1-preserved-input"}]`}},
+		"Pod/fixture/rc1-failed-pod":             corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rc1-failed-pod", Namespace: "fixture", OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: legacyName, UID: "rc1-job"}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed}},
 	}
 	for key, object := range oldObjects {
 		raw, err := json.Marshal(object)
@@ -121,37 +125,34 @@ func TestHookLifecycleFixturePreservesRC1FailureAndLaterInputs(t *testing.T) {
 		}
 		hooks := hookFailureLifecycleFixture(t, objects, store, failComponent)
 		for key, old := range initial {
-			require.Equal(t, old, store[key], "RC1 failed resource/input changed: %s", key)
+			require.Equal(t, old, store[key], "existing resource/input changed: %s", key)
 		}
 		for key, old := range previousInputs {
 			require.Equal(t, old, store[key], "earlier RC2 failed revision input changed: %s", key)
 		}
 		failedJobFound := false
 		for _, hook := range hooks {
-			key := hook.Kind + "/" + hook.Name
-			var metadata struct {
-				Metadata struct{ Labels map[string]string }
-			}
-			require.NoError(t, yaml.Unmarshal([]byte(hook.Manifest), &metadata))
-			if hook.Kind == "Job" && metadata.Metadata.Labels["app.kubernetes.io/component"] == failComponent {
+			var object metav1.PartialObjectMetadata
+			require.NoError(t, yaml.Unmarshal([]byte(hook.Manifest), &object))
+			key := hook.Kind + "/" + object.Namespace + "/" + hook.Name
+			if hook.Kind == "Job" && object.Labels["app.kubernetes.io/component"] == failComponent {
 				failedJobFound = true
 				require.Contains(t, store, key)
 				var job batchv1.Job
 				require.NoError(t, yaml.Unmarshal([]byte(store[key]), &job))
 				require.Nil(t, job.Spec.TTLSecondsAfterFinished)
 				if failComponent == "preflight" {
-					require.Contains(t, store, "ServiceAccount/"+job.Spec.Template.Spec.ServiceAccountName)
+					require.Contains(t, store, "ServiceAccount/"+job.Namespace+"/"+job.Spec.Template.Spec.ServiceAccountName)
 				}
 				if failComponent == "storageclass-reconcile" {
 					for _, arg := range job.Spec.Template.Spec.Containers[0].Args {
 						if name, ok := strings.CutPrefix(arg, "--storageclass-reconcile-configmap="); ok {
-							require.Contains(t, store, "ConfigMap/"+name)
+							require.Contains(t, store, "ConfigMap/"+job.Namespace+"/"+name)
 						}
 					}
 				}
 			}
-			if metadata.Metadata.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" && hook.Kind != "Job" && hook.Kind != "ConfigMap" {
-				// The reconcile identity's grants never outlive the hook run.
+			if object.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" && hook.Kind != "Job" && hook.Kind != "ConfigMap" {
 				require.NotContains(t, store, key, "reconcile hook grant must be removed after a later Job failure")
 				continue
 			}
@@ -162,8 +163,8 @@ func TestHookLifecycleFixturePreservesRC1FailureAndLaterInputs(t *testing.T) {
 				if hook.Kind == "ClusterRoleBinding" {
 					var binding rbacv1.ClusterRoleBinding
 					require.NoError(t, yaml.Unmarshal([]byte(store[key]), &binding))
-					require.Contains(t, store, "ClusterRole/"+binding.RoleRef.Name)
-					require.Contains(t, store, "ServiceAccount/"+binding.Subjects[0].Name)
+					require.Contains(t, store, "ClusterRole//"+binding.RoleRef.Name)
+					require.Contains(t, store, "ServiceAccount/"+binding.Subjects[0].Namespace+"/"+binding.Subjects[0].Name)
 				}
 			}
 		}

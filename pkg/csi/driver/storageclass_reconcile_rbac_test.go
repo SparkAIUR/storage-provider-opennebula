@@ -29,7 +29,10 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const reconcileRBACNamespace = "csi-system"
+const (
+	rbacReleaseNamespace   = "csi-system"
+	reconcileRBACNamespace = "csi-override"
+)
 
 // renderedChart is every rendered document, typed by kind and keyed the way
 // the API server stores it.
@@ -41,14 +44,14 @@ type renderedChart struct {
 	configMaps map[string]corev1.ConfigMap
 }
 
-func renderChartForRBAC(t *testing.T, revision int, values map[string]interface{}) renderedChart {
+func renderChartForRBAC(t *testing.T, releaseName string, revision int, values map[string]interface{}) renderedChart {
 	t.Helper()
 	chart, err := loader.Load("../../../helm/opennebula-csi")
 	require.NoError(t, err)
 	if _, ok := values["credentials"]; !ok {
 		values["credentials"] = map[string]interface{}{"existingSecret": map[string]interface{}{"name": "fixture"}}
 	}
-	ctx, err := chartutil.ToRenderValues(chart, values, chartutil.ReleaseOptions{Name: "rel", Namespace: reconcileRBACNamespace, Revision: revision, IsUpgrade: true}, chartutil.DefaultCapabilities)
+	ctx, err := chartutil.ToRenderValues(chart, values, chartutil.ReleaseOptions{Name: releaseName, Namespace: rbacReleaseNamespace, Revision: revision, IsUpgrade: true}, chartutil.DefaultCapabilities)
 	require.NoError(t, err)
 	files, err := engine.Render(chart, ctx)
 	require.NoError(t, err)
@@ -86,7 +89,8 @@ func renderChartForRBAC(t *testing.T, revision int, values map[string]interface{
 			}
 			require.NoError(t, yaml.Unmarshal(doc, &meta))
 			key := meta.Kind + "/" + meta.Metadata.Namespace + "/" + meta.Metadata.Name
-			require.NotContains(t, out.docs, key, "duplicate rendered object")
+			_, duplicate := out.docs[key]
+			require.False(t, duplicate, "duplicate rendered object %s", key)
 			out.docs[key] = string(doc)
 			switch meta.Kind {
 			case "ClusterRole":
@@ -119,12 +123,21 @@ func renderChartForRBAC(t *testing.T, revision int, values map[string]interface{
 	return out
 }
 
+func (c renderedChart) jobServiceAccount(t *testing.T, job batchv1.Job) rbacv1.Subject {
+	t.Helper()
+	account := rbacv1.Subject{Kind: "ServiceAccount", Name: job.Spec.Template.Spec.ServiceAccountName, Namespace: job.Namespace}
+	_, exists := c.docs["ServiceAccount/"+account.Namespace+"/"+account.Name]
+	require.True(t, exists, "missing ServiceAccount %s/%s for Job %s", account.Namespace, account.Name, job.Name)
+	return account
+}
+
 func reconcileRBACValues(enabled bool, classes ...string) map[string]interface{} {
 	list := []interface{}{}
 	for index, name := range classes {
 		list = append(list, map[string]interface{}{"name": name, "parameters": map[string]interface{}{"datastoreIDs": fmt.Sprint(100 + index)}})
 	}
 	return map[string]interface{}{
+		"namespaceOverride":     reconcileRBACNamespace,
 		"storageClassReconcile": map[string]interface{}{"enabled": enabled},
 		"storageClasses":        list,
 		"preflight":             map[string]interface{}{"enabled": true, "failReleaseOnError": true},
@@ -132,10 +145,17 @@ func reconcileRBACValues(enabled bool, classes ...string) map[string]interface{}
 }
 
 func TestStorageClassReconcileHookHasDedicatedLeastPrivilegeIdentity(t *testing.T) {
-	rendered := renderChartForRBAC(t, 14, reconcileRBACValues(true, "one-local", "one-cephfs"))
+	rendered := renderChartForRBAC(t, "rel", 14, reconcileRBACValues(true, "one-local", "one-cephfs"))
 	job := rendered.jobs["storageclass-reconcile"]
-	account := rbacv1.Subject{Kind: "ServiceAccount", Name: job.Spec.Template.Spec.ServiceAccountName, Namespace: job.Namespace}
+	require.Equal(t, reconcileRBACNamespace, job.Namespace)
+	account := rendered.jobServiceAccount(t, job)
 	require.Equal(t, "rel-opennebula-csi-storageclass-reconcile-r14", account.Name)
+	var clusterBinding rbacv1.ClusterRoleBinding
+	require.NoError(t, yaml.Unmarshal([]byte(rendered.docs["ClusterRoleBinding//"+account.Name]), &clusterBinding))
+	require.Equal(t, []rbacv1.Subject{account}, clusterBinding.Subjects)
+	var namespaceBinding rbacv1.RoleBinding
+	require.NoError(t, yaml.Unmarshal([]byte(rendered.docs["RoleBinding/"+account.Namespace+"/"+account.Name]), &namespaceBinding))
+	require.Equal(t, []rbacv1.Subject{account}, namespaceBinding.Subjects)
 	controllerAccount := rbacv1.Subject{Kind: "ServiceAccount", Name: "rel-opennebula-csi-controller-sa", Namespace: reconcileRBACNamespace}
 	require.NotEqual(t, controllerAccount.Name, account.Name)
 	input := "rel-opennebula-csi-storageclass-reconcile-r14"
@@ -155,14 +175,16 @@ func TestStorageClassReconcileHookHasDedicatedLeastPrivilegeIdentity(t *testing.
 		require.False(t, rendered.allows(account, verb, "storage.k8s.io", "storageclasses", "", ""), verb)
 	}
 	require.False(t, rendered.allows(account, "patch", "storage.k8s.io", "storageclasses", "", "one-local"))
-	// Only its own input ConfigMap, only get, only in the release namespace.
-	require.True(t, rendered.allows(account, "get", "", "configmaps", reconcileRBACNamespace, input))
-	require.False(t, rendered.allows(account, "get", "", "configmaps", reconcileRBACNamespace, "rel-opennebula-csi-storageclass-reconcile-r13"))
-	require.False(t, rendered.allows(account, "get", "", "configmaps", "default", input))
-	for _, verb := range []string{"list", "update", "delete", "create"} {
-		require.False(t, rendered.allows(account, verb, "", "configmaps", reconcileRBACNamespace, input), verb)
+	// Only its own input ConfigMap, only get, only in the Job namespace.
+	require.True(t, rendered.allows(account, "get", "", "configmaps", job.Namespace, input))
+	require.False(t, rendered.allows(account, "get", "", "configmaps", job.Namespace, "rel-opennebula-csi-storageclass-reconcile-r13"))
+	for _, namespace := range []string{"default", rbacReleaseNamespace} {
+		require.False(t, rendered.allows(account, "get", "", "configmaps", namespace, input))
 	}
-	require.False(t, rendered.allows(account, "get", "", "secrets", reconcileRBACNamespace, "fixture"))
+	for _, verb := range []string{"list", "update", "delete", "create"} {
+		require.False(t, rendered.allows(account, verb, "", "configmaps", job.Namespace, input), verb)
+	}
+	require.False(t, rendered.allows(account, "get", "", "secrets", job.Namespace, "fixture"))
 	require.False(t, rendered.allows(account, "get", "", "persistentvolumeclaims", "default", "data"))
 
 	// All identity hooks declare Helm's cleanup policy and run before the Job,
@@ -224,7 +246,7 @@ func TestStorageClassReconcileIdentityAbsentWhenHookDisabled(t *testing.T) {
 		"no classes": reconcileRBACValues(true),
 	} {
 		t.Run(name, func(t *testing.T) {
-			rendered := renderChartForRBAC(t, 3, values)
+			rendered := renderChartForRBAC(t, "rel", 3, values)
 			for key := range rendered.docs {
 				require.NotContains(t, key, "storageclass-reconcile", key)
 			}
@@ -237,7 +259,7 @@ func TestStorageClassReconcileIdentityAbsentWhenHookDisabled(t *testing.T) {
 }
 
 func TestNodePluginKeepsOnlyPointClaimReads(t *testing.T) {
-	rendered := renderChartForRBAC(t, 1, reconcileRBACValues(false))
+	rendered := renderChartForRBAC(t, "rel", 1, reconcileRBACValues(false))
 	node := rbacv1.Subject{Kind: "ServiceAccount", Name: "rel-opennebula-csi-node-sa", Namespace: reconcileRBACNamespace}
 	// Cross-namespace bound-claim point GET used by the node runtime.
 	for _, namespace := range []string{"default", "tenant-a"} {
@@ -256,14 +278,17 @@ func TestStorageClassReconcileRunsWithinRenderedHookPermissions(t *testing.T) {
 	const name = "opennebula-local"
 	values := reconcileRBACValues(true, name, "opennebula-added")
 	values["storageClasses"].([]interface{})[0].(map[string]interface{})["allowVolumeExpansion"] = true
-	rendered := renderChartForRBAC(t, 9, values)
+	rendered := renderChartForRBAC(t, "rel", 9, values)
 	job := rendered.jobs["storageclass-reconcile"]
-	account := rbacv1.Subject{Kind: "ServiceAccount", Name: job.Spec.Template.Spec.ServiceAccountName, Namespace: job.Namespace}
+	require.Equal(t, reconcileRBACNamespace, job.Namespace)
+	account := rendered.jobServiceAccount(t, job)
 	_, opts, err := parseStorageClassJobArgs(job.Spec.Template.Spec.Containers[0].Args)
 	require.NoError(t, err)
 	input := rendered.configMaps[opts.ConfigMapName]
+	require.Equal(t, job.Namespace, opts.Namespace)
+	require.Equal(t, job.Namespace, input.Namespace)
 
-	previous := renderChartForRBAC(t, 8, reconcileRBACValues(true, name))
+	previous := renderChartForRBAC(t, "rel", 8, reconcileRBACValues(true, name))
 	var live storagev1.StorageClass
 	for key, doc := range previous.docs {
 		if strings.HasPrefix(key, "StorageClass//"+name) {
@@ -274,7 +299,7 @@ func TestStorageClassReconcileRunsWithinRenderedHookPermissions(t *testing.T) {
 	live.UID, live.ResourceVersion = "uid-live", "5"
 	// Helm stamps its ownership annotations when it applies the rendered class.
 	live.Annotations["meta.helm.sh/release-name"] = "rel"
-	live.Annotations["meta.helm.sh/release-namespace"] = reconcileRBACNamespace
+	live.Annotations["meta.helm.sh/release-namespace"] = rbacReleaseNamespace
 
 	client := fake.NewSimpleClientset(&input, &live)
 	denied := []string{}

@@ -9,9 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
-	"helm.sh/helm/v3/pkg/engine"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/releaseutil"
 	batchv1 "k8s.io/api/batch/v1"
@@ -36,67 +34,18 @@ type renderedRBAC struct {
 
 func renderPreflightRBAC(t *testing.T, releaseName string, revision int, preflight map[string]interface{}) preflightRBAC {
 	t.Helper()
-	chart, err := loader.Load("../../../helm/opennebula-csi")
-	require.NoError(t, err)
-	values := map[string]interface{}{
-		"credentials": map[string]interface{}{"existingSecret": map[string]interface{}{"name": "fixture"}},
-		"preflight":   preflight,
-	}
-	ctx, err := chartutil.ToRenderValues(chart, values, chartutil.ReleaseOptions{Name: releaseName, Namespace: "csi-system", Revision: revision, IsUpgrade: true}, chartutil.DefaultCapabilities)
-	require.NoError(t, err)
-	rendered, err := engine.Render(chart, ctx)
-	require.NoError(t, err)
-
-	out := preflightRBAC{renderedRBAC: renderedRBAC{
-		clusterRoles: map[string]rbacv1.ClusterRole{},
-		roles:        map[string]rbacv1.Role{},
-	}}
+	rendered := renderChartForRBAC(t, releaseName, revision, map[string]interface{}{"preflight": preflight})
 	files := map[string]string{}
-	seen := map[string]struct{}{}
-	for path, raw := range rendered {
-		if !strings.Contains(path, "/templates/preflight-") {
-			continue
-		}
-		files[path] = raw
-		for _, doc := range strings.Split(raw, "\n---") {
-			var meta struct {
-				Kind     string
-				Metadata struct{ Name, Namespace string }
-			}
-			require.NoError(t, yaml.Unmarshal([]byte(doc), &meta))
-			if meta.Kind == "" {
-				continue
-			}
-			key := meta.Kind + "/" + meta.Metadata.Namespace + "/" + meta.Metadata.Name
-			_, duplicate := seen[key]
-			require.False(t, duplicate, "duplicate rendered object %s", key)
-			seen[key] = struct{}{}
-			switch meta.Kind {
-			case "Job":
-				require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &out.job))
-			case "ClusterRole":
-				var role rbacv1.ClusterRole
-				require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &role))
-				out.clusterRoles[role.Name] = role
-			case "ClusterRoleBinding":
-				var binding rbacv1.ClusterRoleBinding
-				require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &binding))
-				out.clusterRoleBindings = append(out.clusterRoleBindings, binding)
-			case "Role":
-				var role rbacv1.Role
-				require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &role))
-				out.roles[role.Namespace+"/"+role.Name] = role
-			case "RoleBinding":
-				var binding rbacv1.RoleBinding
-				require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &binding))
-				out.roleBindings = append(out.roleBindings, binding)
-			}
+	for path, raw := range rendered.files {
+		if strings.Contains(path, "/templates/preflight-") {
+			files[path] = raw
 		}
 	}
 	hooks, _, err := releaseutil.SortManifests(files, chartutil.DefaultCapabilities.APIVersions, releaseutil.InstallOrder)
 	require.NoError(t, err)
-	out.hooks = hooks
-	return out
+	job := rendered.jobs["preflight"]
+	rendered.jobServiceAccount(t, job)
+	return preflightRBAC{renderedRBAC: rendered.renderedRBAC, job: job, hooks: hooks}
 }
 
 func (r preflightRBAC) allowsNamedSecret(verb string, ref SecretRef) bool {
@@ -172,29 +121,42 @@ func jobSecretRefs(t *testing.T, job batchv1.Job) map[string][]string {
 	return refs
 }
 
-func assertPreflightSecretGrants(t *testing.T, rendered preflightRBAC, account string, expected map[string][]string) {
+func assertPreflightSecretGrants(t *testing.T, rendered preflightRBAC, account string, expected map[string][]string, advisory bool) {
 	t.Helper()
-	subjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: "csi-system"}}
+	subjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: rbacReleaseNamespace}}
 	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: account}
-	require.Len(t, rendered.roles, len(expected))
-	require.Len(t, rendered.roleBindings, len(expected))
-	for namespace, names := range expected {
-		key := namespace + "/" + account
-		require.Contains(t, rendered.roles, key)
-		rules := rendered.roles[key].Rules
-		require.Len(t, rules, 1, key)
-		rule := rules[0]
+	roleCount := 0
+	for _, role := range rendered.roles {
+		if role.Name != account {
+			continue
+		}
+		roleCount++
+		require.Contains(t, expected, role.Namespace)
+		require.Len(t, role.Rules, 1, role.Namespace)
+		rule := role.Rules[0]
 		rule.ResourceNames = slices.Sorted(slices.Values(rule.ResourceNames))
 		require.Equal(t, rbacv1.PolicyRule{
-			APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: names,
-		}, rule, key)
+			APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: expected[role.Namespace],
+		}, rule, role.Namespace)
+		if advisory {
+			require.Empty(t, role.Annotations)
+		}
 	}
+	require.Equal(t, len(expected), roleCount)
+	bindingCount := 0
 	for _, binding := range rendered.roleBindings {
+		if binding.Name != account {
+			continue
+		}
+		bindingCount++
 		require.Contains(t, expected, binding.Namespace)
-		require.Equal(t, account, binding.Name)
 		require.Equal(t, roleRef, binding.RoleRef)
 		require.Equal(t, subjects, binding.Subjects)
+		if advisory {
+			require.Empty(t, binding.Annotations)
+		}
 	}
+	require.Equal(t, len(expected), bindingCount)
 }
 
 func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
@@ -251,18 +213,23 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 				account := rendered.job.Spec.Template.Spec.ServiceAccountName
 				require.NotEmpty(t, account)
 
-				require.Len(t, rendered.clusterRoles, 1)
+				require.Contains(t, rendered.clusterRoles, account)
 				require.ElementsMatch(t, []rbacv1.PolicyRule{
 					{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses", "csidrivers"}, Verbs: []string{"get", "list"}},
 					{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"}, Verbs: []string{"get", "list"}},
 				}, rendered.clusterRoles[account].Rules)
-				require.Len(t, rendered.clusterRoleBindings, 1)
-				clusterBinding := rendered.clusterRoleBindings[0]
-				require.Equal(t, account, clusterBinding.Name)
+				var clusterBindings []rbacv1.ClusterRoleBinding
+				for _, binding := range rendered.clusterRoleBindings {
+					if binding.Name == account {
+						clusterBindings = append(clusterBindings, binding)
+					}
+				}
+				require.Len(t, clusterBindings, 1)
+				clusterBinding := clusterBindings[0]
 				require.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: account}, clusterBinding.RoleRef)
-				require.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: "csi-system"}}, clusterBinding.Subjects)
+				require.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: rbacReleaseNamespace}}, clusterBinding.Subjects)
 
-				assertPreflightSecretGrants(t, rendered, account, tc.secretNames)
+				assertPreflightSecretGrants(t, rendered, account, tc.secretNames, !mandatory)
 				require.Equal(t, tc.secretNames, jobSecretRefs(t, rendered.job))
 				namespaces := slices.Sorted(maps.Keys(tc.secretNames))
 				otherNamespaces := append([]string{"default"}, namespaces...)
@@ -290,12 +257,6 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 				if !mandatory {
 					require.Empty(t, rendered.hooks)
 					require.Equal(t, "keep", rendered.clusterRoles[account].Annotations["helm.sh/resource-policy"])
-					for _, role := range rendered.roles {
-						require.Empty(t, role.Annotations)
-					}
-					for _, binding := range rendered.roleBindings {
-						require.Empty(t, binding.Annotations)
-					}
 					return
 				}
 
@@ -372,7 +333,7 @@ func TestPreflightNamespacedSecretGrantMatchesBinaryParsing(t *testing.T) {
 		},
 	})
 	account := rendered.job.Spec.Template.Spec.ServiceAccountName
-	assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-trim": {"trimmed-secret"}})
+	assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-trim": {"trimmed-secret"}}, false)
 	var nodeRefs []SecretRef
 	for _, arg := range rendered.job.Spec.Template.Spec.Containers[0].Args {
 		if raw, ok := strings.CutPrefix(arg, "--preflight-node-stage-secrets="); ok {
@@ -403,8 +364,7 @@ func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
 					map[string]interface{}{"namespace": true, "name": "cephfs"},
 				},
 			})
-			require.Empty(t, rendered.roles)
-			require.Empty(t, rendered.roleBindings)
+			assertPreflightSecretGrants(t, rendered, rendered.job.Spec.Template.Spec.ServiceAccountName, nil, !mandatory)
 			args := rendered.job.Spec.Template.Spec.Containers[0].Args
 			require.Contains(t, args, "--preflight-node-stage-secrets=ceph-csi/%!s(int=123)")
 			require.Contains(t, args, "--preflight-provisioner-secrets=%!s(bool=true)/cephfs")
@@ -414,7 +374,7 @@ func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
 
 func TestPreflightNamespacedGrantsKeepRevisionNames(t *testing.T) {
 	refs := []interface{}{map[string]interface{}{"namespace": "ceph-csi", "name": "cephfs"}}
-	for _, name := range []string{"fixture", strings.Repeat("long-release-", 6)} {
+	for _, name := range []string{"fixture", longHookReleaseName} {
 		previous := ""
 		for _, revision := range []int{12, 13, 105} {
 			rendered := renderPreflightRBAC(t, name, revision, map[string]interface{}{"enabled": true, "nodeStageSecretRefs": refs})
@@ -423,7 +383,7 @@ func TestPreflightNamespacedGrantsKeepRevisionNames(t *testing.T) {
 			require.True(t, strings.HasSuffix(account, fmt.Sprintf("-preflight-r%d", revision)), account)
 			require.NotEqual(t, previous, account)
 			previous = account
-			assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-csi": {"cephfs"}})
+			assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-csi": {"cephfs"}}, false)
 		}
 	}
 }

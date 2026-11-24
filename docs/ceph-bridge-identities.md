@@ -60,6 +60,15 @@ For current candidate versions, publication ownership, artifact preservation and
 
 A clearly named Helm lifecycle fixture parses real rendered hooks through Helm's manifest sorter, seeds the fixed-name RC1 failed Job/Pod/bootstrap/input state, then models Helm 3.21.4 cleanup after later hook failures across RC2 revisions. It proves retained inputs and references without claiming a live Helm run. Long-name and multi-digit revision render checks are separate. Root's read-only post-attempt comparison found existing hpldb StorageClass specs unchanged; this repair preserves hook order. The unrelated queue regression fixture seeds its intended empty ConfigMap and bounds its Patch barrier, while retaining all admission, cancellation and completion-order assertions. Production queue behavior is unchanged.
 
+### Hook authorization failures
+
+Helm can start a hook Job as soon as it creates the ordered bindings, before the API server authorizing the Job's requests observes them. With `backoffLimit: 0`, a transient `Forbidden` can fail an otherwise valid attempt.
+
+- Reconcile reads its revision's input ConfigMap before reading any StorageClass. A denial on that first GET stops the hook before any StorageClass write.
+- Mandatory preflight fails and blocks the release if it cannot read a configured Secret. When both hooks are enabled on upgrade, reconcile runs first and may already have written StorageClass changes.
+
+Inspect the failed Job or Pod logs for the exact denied request before retrying. Check the ServiceAccount namespace and name, the resource reference, and the grant in the failed revision's manifest. Correct any missing grant or incorrect reference. If the configuration is valid and the first read appears to have failed during RBAC propagation, follow the existing Helm procedure for a new attempt with a new revision. Preserve the failed revision's evidence.
+
 ## Preflight grant cleanup
 
 Use this procedure for legacy cluster-wide Secret grants on clusters that ran a pre-fix chart with preflight Secret refs, namespaced grants left by failed hooks or advisory pruning, and grants restored by rollback or re-upgrade. The chart renders grants for the current revision. Operators verify and revoke eligible leftovers. Publication and upgrades on unaffected clusters are independent of this cleanup. The same checks apply to [reconcile identity cleanup](#reconcile-identity-cleanup).

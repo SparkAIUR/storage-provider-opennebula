@@ -14,6 +14,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Recreate a Helm-owned StorageClass only when the replacement keeps its exact Helm ownership claim.
 - Run the StorageClass reconcile hook as a dedicated, hook-scoped ServiceAccount limited to the configured class names (plus unscopable create) and its own input ConfigMap. Remove StorageClass writes from the always-running controller and PersistentVolumeClaim list/watch from the node plugin.
 - Apply UID-bound operator cleanup to reconcile identities left by rejected Job creation, interrupted Helm runs, or failed cleanup deletes. [Reconcile identity cleanup](docs/ceph-bridge-identities.md#reconcile-identity-cleanup)
+- Document how to diagnose transient authorization failures in reconcile and mandatory preflight before retrying Helm. [Hook authorization failures](docs/ceph-bridge-identities.md#hook-authorization-failures)
 - Document that a superseded advisory preflight Job can report a Secret access failure after a newer upgrade prunes its grants; advisory results stay nonblocking.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
