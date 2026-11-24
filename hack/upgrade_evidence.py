@@ -36,7 +36,7 @@ _URI_REG_NAME_CHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
 _URI_PCHAR = rf"(?:{_URI_REG_NAME_CHAR}|[:@])"
 _URI_PATH_CHAR = rf"(?:{_URI_PCHAR}|/)"
 FILE_ARTIFACT_URI = re.compile(
-    rf"file://(?:localhost)?/{_URI_PCHAR}{_URI_PATH_CHAR}*", re.IGNORECASE | re.ASCII
+    rf"file:(?://(?:localhost)?)?/{_URI_PCHAR}{_URI_PATH_CHAR}*", re.IGNORECASE | re.ASCII
 )
 ARTIFACT_URI = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*):"
