@@ -304,6 +304,16 @@ func (m *VolumeHistoryManager) lockWrite(ctx context.Context, volumeID string) (
 }
 
 func (m *VolumeHistoryManager) Clear(ctx context.Context, volumeID string) error {
+	return m.clearUnlessRetained(ctx, volumeID, nil)
+}
+
+var errVolumeHistoryRetained = fmt.Errorf("volume history is retained")
+
+// clearUnlessRetained deletes the durable record only when retain, evaluated
+// under the record's write lock against the exact durable value, allows it.
+// The delete is conditional on that same value, so a record replaced after
+// the decision is never removed by a decision made for its predecessor.
+func (m *VolumeHistoryManager) clearUnlessRetained(ctx context.Context, volumeID string, retain func(VolumeHistoryRecord) bool) error {
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
@@ -326,6 +336,9 @@ func (m *VolumeHistoryManager) Clear(ctx context.Context, volumeID string) error
 				}
 				if history.PendingReplacementAttach != nil {
 					return fmt.Errorf("replacement attachment holds volume history")
+				}
+				if retain != nil && retain(history) {
+					return errVolumeHistoryRetained
 				}
 				if err := m.runtime.deleteConfigMapKeyIfCurrent(ctx, cm, volumeID, raw); err != nil {
 					return err

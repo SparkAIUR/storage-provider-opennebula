@@ -155,7 +155,7 @@ func (r *AttachmentReconciler) reconcileOnce(ctx context.Context) error {
 	for idx := range nodeList.Items {
 		existingNodes[strings.TrimSpace(nodeList.Items[idx].Name)] = struct{}{}
 	}
-	r.cleanupStaleDriverState(ctx, presentHandles, existingNodes)
+	r.cleanupStaleDriverState(ctx, presentHandles, existingNodes, attachments)
 
 	podsByClaim := make(map[string][]*corev1.Pod)
 	for idx := range podList.Items {
@@ -473,7 +473,7 @@ func attachmentNodesByVM(vmNames opennebula.VMNameInventory, nodes []corev1.Node
 	return byVM
 }
 
-func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvByHandle map[string]*corev1.PersistentVolume, existingNodes map[string]struct{}) {
+func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvByHandle map[string]*corev1.PersistentVolume, existingNodes map[string]struct{}, attachments []opennebula.ObservedAttachment) {
 	if r == nil || r.server == nil || r.server.driver == nil {
 		return
 	}
@@ -487,7 +487,9 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	if r.server.driver.volumeHistory != nil {
 		for volumeID := range r.server.driver.volumeHistory.Snapshot() {
 			if pvByHandle[volumeID] == nil {
-				_ = r.server.driver.volumeHistory.Clear(ctx, volumeID)
+				_ = r.server.driver.volumeHistory.clearUnlessRetained(ctx, volumeID, func(history VolumeHistoryRecord) bool {
+					return r.retainPVlessCephHistory(ctx, history, attachments)
+				})
 			}
 		}
 	}
@@ -509,6 +511,52 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 		r.cleanupNodeScopedState(ctx, existingNodes)
 		r.cleanupLocalDeviceReports(ctx, pvByHandle, existingNodes)
 	}
+}
+
+// retainPVlessCephHistory keeps the observed Ceph attachment identity of a
+// volume whose PV is momentarily absent, such as during a static PV
+// reclaim/rebind, until the predecessor attachment is proven gone. Clearing it
+// earlier would let a same-name Node replacement reach ordinary Publish
+// without the prior Node UID that replacement verification depends on.
+// Records without observed Ceph authority keep the ordinary cleanup.
+func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, history VolumeHistoryRecord, attachments []opennebula.ObservedAttachment) bool {
+	if !cephHistoryHasObservedAuthority(history) || strings.TrimSpace(history.LastSuccessfulNodeUID) == "" {
+		return false
+	}
+	if slices.ContainsFunc(attachments, func(attachment opennebula.ObservedAttachment) bool {
+		return attachment.VolumeHandle == history.VolumeID ||
+			(history.LastSuccessfulImageID > 0 && attachment.ImageID == history.LastSuccessfulImageID)
+	}) {
+		return true
+	}
+	// The inventory may be stale, partial, or omit images with conflicting or
+	// unverifiable identity, so its silence alone does not prove release.
+	return !r.pvlessCephReleaseProven(ctx, history.VolumeID, history.LastSuccessfulImageID, history.LastSuccessfulOpenNebulaVMID)
+}
+
+// pvlessCephReleaseProven requires a positive, global release proof for the
+// pinned image: either the strict attachment readback reports that exact image
+// with zero owners and the recorded VM is verified free of it, or the pinned
+// image is authoritatively deleted with no remaining VM disk reference. A
+// missing recorded VM, another owner, or any unknown readback is not proof.
+func (r *AttachmentReconciler) pvlessCephReleaseProven(ctx context.Context, volume string, imageID, vmID int) bool {
+	if imageID <= 0 || vmID <= 0 {
+		return false
+	}
+	provider := r.server.volumeProvider
+	inspector, inspects := provider.(opennebula.VolumeAttachmentInspector)
+	vmAbsence, verifiesVM := provider.(opennebula.VMVolumeAbsenceVerifier)
+	if inspects && verifiesVM {
+		metadata, err := inspector.InspectVolumeAttachment(ctx, volume, "")
+		if err == nil && metadata != nil && metadata.ImageID == imageID && metadata.ImageName == volume &&
+			metadata.ImageRunningVMs == 0 && len(metadata.ImageVMIDs) == 0 && len(metadata.DiskRecords) == 0 {
+			return vmAbsence.VerifyVolumeAbsentFromVM(ctx, volume, imageID, vmID) == nil
+		}
+	}
+	if deleted, ok := provider.(opennebula.VolumeAbsenceVerifier); ok {
+		return deleted.VerifyVolumeAbsent(ctx, volume, imageID, vmID) == nil
+	}
+	return false
 }
 
 func (r *AttachmentReconciler) cleanupNodeScopedState(ctx context.Context, existingNodes map[string]struct{}) {
