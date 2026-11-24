@@ -1071,3 +1071,69 @@ func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing
 		require.Equal(t, unchangedLive, kept)
 	})
 }
+
+// A Helm-installed class carries Helm's ownership claim. Replacing it is only
+// allowed when the replacement keeps that exact claim; a manual payload that
+// would recreate it without the claim must stop before the delete.
+func TestStorageClassReconcileRecreateKeepsVerifiedHelmOwner(t *testing.T) {
+	const name = "opennebula-local"
+	ctx := context.Background()
+	helmOwned := func() *storagev1.StorageClass {
+		prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+		live := prior[name].DeepCopy()
+		live.UID, live.ResourceVersion = "uid-helm", "21"
+		live.Labels["app.kubernetes.io/managed-by"] = "Helm"
+		live.Annotations["meta.helm.sh/release-name"] = "rel"
+		live.Annotations["meta.helm.sh/release-namespace"] = storageClassFixtureHelmNamespace
+		return live
+	}
+
+	t.Run("manual payload without the claim is blocked before delete", func(t *testing.T) {
+		live := helmOwned()
+		_, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+		desired, err := decodeStorageClassReconcileDesired(input.Data[storageClassReconcileDataKey])
+		require.NoError(t, err)
+		require.Len(t, desired, 1)
+		require.Equal(t, storageClassFixtureHelmNamespace, desired[0].HelmReleaseNamespace)
+		delete(desired[0].Labels, "app.kubernetes.io/managed-by")
+		delete(desired[0].Annotations, "meta.helm.sh/release-name")
+		delete(desired[0].Annotations, "meta.helm.sh/release-namespace")
+		payload, err := json.Marshal(desired)
+		require.NoError(t, err)
+		input.Data[storageClassReconcileDataKey] = string(payload)
+		client := fake.NewSimpleClientset(input, live.DeepCopy())
+
+		var out bytes.Buffer
+		err = RunStorageClassReconcile(ctx, client, StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name}, &out)
+		require.ErrorContains(t, err, storageClassDropsHelmOwnershipReason)
+		require.Equal(t, "storageclass opennebula-local: blocked ("+storageClassDropsHelmOwnershipReason+")\n", out.String())
+		for _, action := range client.Actions() {
+			if action.GetResource() == storageClassGVR {
+				require.Contains(t, []string{"get"}, action.GetVerb())
+			}
+		}
+		kept, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, live, kept)
+	})
+
+	t.Run("chart hook payload recreates with the identical claim", func(t *testing.T) {
+		live := helmOwned()
+		rendered, prefix := renderStorageClassReconcileTemplates(t, storageClassReconcileValues(name, true))
+		var input corev1.ConfigMap
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"storageclass-reconcile-configmap.yaml"]), &input))
+		var job batchv1.Job
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"storageclass-reconcile-job.yaml"]), &job))
+		_, opts, err := parseStorageClassJobArgs(job.Spec.Template.Spec.Containers[0].Args)
+		require.NoError(t, err)
+		client := fake.NewSimpleClientset(&input, live)
+
+		require.NoError(t, RunStorageClassReconcile(ctx, client, opts, nil))
+		require.Equal(t, []string{name}, storageClassCreates(client))
+		recreated, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, "Helm", recreated.Labels["app.kubernetes.io/managed-by"])
+		require.Equal(t, "rel", recreated.Annotations["meta.helm.sh/release-name"])
+		require.Equal(t, storageClassFixtureHelmNamespace, recreated.Annotations["meta.helm.sh/release-namespace"])
+	})
+}

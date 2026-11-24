@@ -11,6 +11,8 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
 - Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.
 - Check the Helm manager label and actual release name and namespace before adopting or recreating a StorageClass. The CSI namespace override applies only to CSI ownership.
+- Recreate a Helm-owned StorageClass only when the replacement keeps its exact Helm ownership claim.
+- Document that a superseded advisory preflight Job can report a Secret access failure after a newer upgrade prunes its grants; advisory results stay nonblocking.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4, unreleased

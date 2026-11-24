@@ -160,6 +160,9 @@ This entry records the scope of the separate Publish path in [Publish after Node
 - HUMAN approved blocking StorageClass adoption for foreign or partial ownership. An exact-match legacy class is eligible when CSI ownership and hash annotations are absent and Helm ownership is absent or exact. Recreation also requires absent or exact Helm ownership. The manager label and both Helm release annotations establish the Helm claim. The hook payload carries the actual Helm namespace alongside the CSI namespace. Older payloads that omit the Helm namespace can authorize CSI-only reconciliation, and any live Helm ownership metadata blocks adoption or recreation. Creation and recreation from such a payload omit Helm ownership metadata. The `skip` policy leaves ineligible classes untouched.
 - AI uses the ordinary Helm StorageClass manifests and their applied hashes as the oracle for the hook payload and Go hashing. The prior-state fixture comes from its own Helm render. The unit fixtures use fixed hashes captured from the chart.
 - AI applies the same Helm ownership check to the desired StorageClass before creation or before deleting an existing class for recreation. The chart stamps the reserved manager label and release annotations into the reconcile payload from the actual Helm release. Conflicting claims in manually supplied payloads fail reconciliation without changing the live class.
+- AI blocks recreation of a Helm-owned StorageClass unless the replacement carries the identical Helm manager label and release annotations, so a manual payload cannot strip Helm ownership through delete and recreate. The chart-rendered hook payload always carries that claim.
+- AI accepts, under the approved ordinary Helm management of advisory grants, that an advisory preflight Job superseded by a newer upgrade before its Secret reads can report an access failure. Advisory results are nonblocking; mandatory preflight is unaffected.
+- HUMAN kept the distinct StorageClass delete diagnostics (`simplify-reconcile-delete-errors` declined); every branch stops before recreation.
 
 AI recorded the following findings inherited from RC4 `600b8621818fec0c0f812a7e006ac70c86db7858`. They are deferred to root for triage, with chart packaging and qualification digest work assigned to the release worker. Their source changes are outside this chart patch.
 
@@ -179,9 +182,12 @@ AI recorded the following findings inherited from RC4 `600b8621818fec0c0f812a7e0
 - `cephfs-clone-denial-leaves-source-snapshot` at `pkg/csi/opennebula/cephfs.go:232,282,287,889,966`. A denied CephFS clone can leave a source snapshot behind.
 - `gitops-validator-applies-patches-for-other-releases` at `hack/validate_upgrade_gitops.py:74-138,144`. The validator can apply patches intended for a different HelmRelease. Deferred to root and the release worker.
 - `inventory-topology-write-can-cross-node-replacement` at `pkg/inventory/controller/controller.go:407,430,645`, `pkg/csi/driver/manual_node_targeting.go:325-336`, and `pkg/csi/driver/topology.go:17,36,99`. A topology write can target a replacement Node with the same name. Deferred to root.
+- `lab-cluster-check-rebinds-relative-kubeconfig` at `hack/validate-release-lab.sh` and `hack/validate-staging-cephfs.sh:23,31,39,43,48,72,77`. A relative kubeconfig can resolve to a different cluster after the scripts change directory. Deferred to root.
+- `lab-namespace-create-failure-allows-adoption` at `hack/validate-release-lab.sh:126,127` and its later workload steps. A failed namespace create can let two lab runs share one namespace. Deferred to root.
+- `create-volume-can-succeed-outside-requisite-topology` at `pkg/csi/driver/topology.go:32,51`, `pkg/csi/driver/controllerserver.go:140,351,429,450,477`, and `pkg/csi/opennebula/datastore.go:188`. CreateVolume can place a disk outside the request's requisite topology. Deferred to root.
 
 HUMAN declined `simplify-unused-hook-image-helpers` at `helm/opennebula-csi/templates/_helpers.tpl:76` as unrelated chart cleanup.
 
-HUMAN declined `simplify-duplicate-preflight-cleanup-simulator` at `pkg/csi/driver/preflight_rbac_render_test.go:305` to retain the required rendered behavior evidence for namespaced grant cleanup.
+AI declined `simplify-duplicate-preflight-cleanup-simulator` at `pkg/csi/driver/preflight_rbac_render_test.go:305` to retain the required rendered behavior evidence for namespaced grant cleanup.
 
-HUMAN declined `simplify-unrelated-config-default-fixtures` at `pkg/csi/config/config_test.go:12`. The fixtures keep default-value assertions independent of ambient files and environment variables, as the feature-gate defaults test does. The isolation applies only to tests.
+AI declined `simplify-unrelated-config-default-fixtures` at `pkg/csi/config/config_test.go:12`. The fixtures keep default-value assertions independent of ambient files and environment variables, as the feature-gate defaults test does. The isolation applies only to tests.

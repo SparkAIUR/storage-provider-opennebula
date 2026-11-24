@@ -266,6 +266,9 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 	if reason != "" {
 		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
 	}
+	if !storageClassHelmClaimPreserved(live, replacement) {
+		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, storageClassDropsHelmOwnershipReason)
+	}
 	deleteOptions := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}}
 	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, deleteOptions); err != nil {
 		result.Action = "blocked"
@@ -403,6 +406,26 @@ func storageClassHelmOwnershipBlockReason(sc *storagev1.StorageClass, desired St
 		return storageClassForeignOwnershipReason
 	}
 	return ""
+}
+
+const storageClassDropsHelmOwnershipReason = "replacement would drop Helm ownership"
+
+// storageClassHelmClaimPreserved reports whether a replacement keeps the live
+// object's Helm ownership claim. A live class without any Helm claim imposes
+// nothing; a Helm-owned class may only be replaced by an object carrying the
+// identical manager label and release annotations, so a manual payload can
+// never strip Helm's ownership through delete and recreate.
+func storageClassHelmClaimPreserved(live, replacement *storagev1.StorageClass) bool {
+	liveName, hasName := live.Annotations[storageClassHelmReleaseNameAnnotation]
+	liveNamespace, hasNamespace := live.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	liveManager, hasManager := live.Labels[storageClassManagedByLabel]
+	if !hasName && !hasNamespace && liveManager != "Helm" {
+		return true
+	}
+	return hasName && hasNamespace && hasManager &&
+		replacement.Annotations[storageClassHelmReleaseNameAnnotation] == liveName &&
+		replacement.Annotations[storageClassHelmReleaseNamespaceAnnotation] == liveNamespace &&
+		replacement.Labels[storageClassManagedByLabel] == liveManager
 }
 
 func blockStorageClassOwnership(result storageClassReconcileResult, desired StorageClassReconcileDesired, policy, reason string) (storageClassReconcileResult, error) {
