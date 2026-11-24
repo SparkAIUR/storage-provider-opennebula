@@ -10,8 +10,8 @@ import re
 import subprocess
 import tempfile
 from contextlib import ExitStack
+from ipaddress import IPv6Address
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
@@ -32,8 +32,14 @@ NATIVE_GATES = (
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
+_URI_REG_NAME_CHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
+_URI_PCHAR = rf"(?:{_URI_REG_NAME_CHAR}|[:@])"
 ARTIFACT_URI = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*:(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+"
+    rf"[A-Za-z][A-Za-z0-9+.-]*:"
+    rf"(?://(?:{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
+    rf"(?::(?P<port>[0-9]+))?(?:/(?:{_URI_PCHAR}|/)*)?"
+    rf"|(?:/(?!/)|{_URI_PCHAR})(?:{_URI_PCHAR}|/)*)"
+    rf"(?:\?(?:{_URI_PCHAR}|[/?])*)?(?:#(?:{_URI_PCHAR}|[/?])*)?"
 )
 PACKAGED_SIDECARS = {
     "provisioner": "csi-provisioner",
@@ -405,13 +411,16 @@ def nonempty_text(value):
 
 
 def is_absolute_uri(value):
-    if not isinstance(value, str) or not ARTIFACT_URI.fullmatch(value):
+    match = ARTIFACT_URI.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         return False
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    return bool(parsed.netloc or parsed.path)
+    if match["ipv6"] is not None:
+        try:
+            IPv6Address(match["ipv6"])
+        except ValueError:
+            return False
+    port = (match["port"] or "0").lstrip("0") or "0"
+    return len(port) <= 5 and int(port) <= 65535
 
 
 def validate_receipt(receipt, candidate, stable=False, public=False):
