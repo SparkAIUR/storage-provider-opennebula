@@ -298,6 +298,8 @@ func TestStorageClassReconcileHookUsesHelmReleaseOwnership(t *testing.T) {
 	desired, err := decodeStorageClassReconcileDesired(input.Data[storageClassReconcileDataKey])
 	require.NoError(t, err)
 	require.Len(t, desired, 1)
+	require.Equal(t, "rel", desired[0].ReleaseName)
+	require.Equal(t, "default", desired[0].ReleaseNamespace)
 	wantLabels := map[string]string{"app.kubernetes.io/managed-by": "Helm", "example.com/class": "local"}
 	wantAnnotations := map[string]string{
 		"meta.helm.sh/release-name":                                  "rel",
@@ -332,6 +334,68 @@ func TestStorageClassReconcileHookUsesHelmReleaseOwnership(t *testing.T) {
 	}
 	for key, value := range wantAnnotations {
 		require.Equal(t, value, recreated.Annotations[key], key)
+	}
+}
+
+func TestStorageClassReconcileRejectsIncompleteCSIReleaseIdentity(t *testing.T) {
+	const name = "opennebula-local"
+	const blocked = "desired CSI release identity incomplete"
+	ctx := context.Background()
+	target, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	adoptable := target[name].DeepCopy()
+	adoptable.Annotations, adoptable.Labels = nil, nil
+	manualPayload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{testDesiredStorageClass(name, true)})
+	flags := flag.NewFlagSet("manual", flag.ContinueOnError)
+	_, opts := BindStorageClassReconcileCLI(flags)
+	require.NoError(t, flags.Parse([]string{
+		"--mode=storageclass-reconcile",
+		"--storageclass-reconcile-namespace=" + input.Namespace,
+		"--storageclass-reconcile-configmap=" + input.Name,
+	}))
+
+	for _, field := range []string{"releaseName", "releaseNamespace"} {
+		for _, invalid := range []struct {
+			name  string
+			value json.RawMessage
+		}{{name: "omitted"}, {name: "whitespace", value: json.RawMessage(`" \t "`)}} {
+			t.Run(field+"/"+invalid.name, func(t *testing.T) {
+				var payload []map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal([]byte(manualPayload), &payload))
+				if invalid.value == nil {
+					delete(payload[0], field)
+				} else {
+					payload[0][field] = invalid.value
+				}
+				raw, err := json.Marshal(payload)
+				require.NoError(t, err)
+				configMap := input.DeepCopy()
+				configMap.Data[storageClassReconcileDataKey] = string(raw)
+
+				for _, operation := range []struct {
+					name    string
+					objects []runtime.Object
+				}{{name: "create", objects: []runtime.Object{configMap}}, {name: "adopt", objects: []runtime.Object{configMap, adoptable.DeepCopy()}}} {
+					t.Run(operation.name, func(t *testing.T) {
+						client := fake.NewSimpleClientset(operation.objects...)
+						var out bytes.Buffer
+						require.ErrorContains(t, RunStorageClassReconcile(ctx, client, *opts, &out), blocked)
+						require.Equal(t, "storageclass "+name+": blocked ("+blocked+")\n", out.String())
+						for _, action := range client.Actions() {
+							if action.GetResource() == storageClassGVR {
+								require.Equal(t, "get", action.GetVerb())
+							}
+						}
+						after, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+						if operation.name == "adopt" {
+							require.NoError(t, err)
+							require.Equal(t, adoptable, after)
+						} else {
+							require.True(t, apierrors.IsNotFound(err), "%v", err)
+						}
+					})
+				}
+			})
+		}
 	}
 }
 

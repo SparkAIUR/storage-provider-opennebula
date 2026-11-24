@@ -241,7 +241,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
 	}
 	if !owned {
-		if reason := desiredStorageClassHelmOwnershipBlockReason(desired); reason != "" {
+		if reason := desiredStorageClassOwnershipBlockReason(desired); reason != "" {
 			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
 		}
 		updated := live.DeepCopy()
@@ -269,7 +269,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 	if reason != "" {
 		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
 	}
-	if !storageClassHelmClaimPreserved(live, replacement) {
+	if storageClassHasHelmClaim(live.ObjectMeta) && !storageClassHasHelmClaim(replacement.ObjectMeta) {
 		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, storageClassDropsHelmOwnershipReason)
 	}
 	deleteOptions := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}}
@@ -323,7 +323,7 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 }
 
 func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) (*storagev1.StorageClass, string) {
-	if reason := desiredStorageClassHelmOwnershipBlockReason(desired); reason != "" {
+	if reason := desiredStorageClassOwnershipBlockReason(desired); reason != "" {
 		return nil, reason
 	}
 	annotations := cloneStringMap(desired.Annotations)
@@ -362,7 +362,10 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 	return sc, ""
 }
 
-func desiredStorageClassHelmOwnershipBlockReason(desired StorageClassReconcileDesired) string {
+func desiredStorageClassOwnershipBlockReason(desired StorageClassReconcileDesired) string {
+	if strings.TrimSpace(desired.ReleaseName) == "" || strings.TrimSpace(desired.ReleaseNamespace) == "" {
+		return "desired CSI release identity incomplete"
+	}
 	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
 		return ""
 	}
@@ -405,42 +408,29 @@ func storageClassHasCSIAnnotations(sc *storagev1.StorageClass) bool {
 	return false
 }
 
+func storageClassHasHelmClaim(metadata metav1.ObjectMeta) bool {
+	_, hasHelmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
+	_, hasHelmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	return hasHelmName || hasHelmNamespace || metadata.Labels[storageClassManagedByLabel] == "Helm"
+}
+
 func storageClassHelmOwnershipBlockReason(metadata metav1.ObjectMeta, desired StorageClassReconcileDesired) string {
-	helmName, hasHelmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
-	helmNamespace, hasHelmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
-	managedByHelm := metadata.Labels[storageClassManagedByLabel] == "Helm"
-	if !managedByHelm && !hasHelmName && !hasHelmNamespace {
+	if !storageClassHasHelmClaim(metadata) {
 		return ""
 	}
 	desiredHelmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
 	if desiredHelmNamespace == "" {
 		return "Helm owner unverifiable: payload lacks Helm release namespace"
 	}
-	if !managedByHelm || helmName == "" || helmName != strings.TrimSpace(desired.ReleaseName) || helmNamespace != desiredHelmNamespace {
+	helmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
+	helmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	if metadata.Labels[storageClassManagedByLabel] != "Helm" || helmName == "" || helmName != strings.TrimSpace(desired.ReleaseName) || helmNamespace != desiredHelmNamespace {
 		return storageClassForeignOwnershipReason
 	}
 	return ""
 }
 
 const storageClassDropsHelmOwnershipReason = "replacement would drop Helm ownership"
-
-// storageClassHelmClaimPreserved reports whether a replacement keeps the live
-// object's Helm ownership claim. A live class without any Helm claim imposes
-// nothing; a Helm-owned class may only be replaced by an object carrying the
-// identical manager label and release annotations, so a manual payload can
-// never strip Helm's ownership through delete and recreate.
-func storageClassHelmClaimPreserved(live, replacement *storagev1.StorageClass) bool {
-	liveName, hasName := live.Annotations[storageClassHelmReleaseNameAnnotation]
-	liveNamespace, hasNamespace := live.Annotations[storageClassHelmReleaseNamespaceAnnotation]
-	liveManager, hasManager := live.Labels[storageClassManagedByLabel]
-	if !hasName && !hasNamespace && liveManager != "Helm" {
-		return true
-	}
-	return hasName && hasNamespace && hasManager &&
-		replacement.Annotations[storageClassHelmReleaseNameAnnotation] == liveName &&
-		replacement.Annotations[storageClassHelmReleaseNamespaceAnnotation] == liveNamespace &&
-		replacement.Labels[storageClassManagedByLabel] == liveManager
-}
 
 func blockStorageClassOwnership(result storageClassReconcileResult, desired StorageClassReconcileDesired, policy, reason string) (storageClassReconcileResult, error) {
 	result.Action = "blocked"
