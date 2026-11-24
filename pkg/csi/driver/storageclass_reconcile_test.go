@@ -13,6 +13,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 	"helm.sh/helm/v3/pkg/releaseutil"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -279,6 +280,61 @@ func TestStorageClassReconcileLegacyPayloadDoesNotInferHelmOwner(t *testing.T) {
 	}
 }
 
+func TestStorageClassReconcileHookUsesHelmReleaseOwnership(t *testing.T) {
+	const name = "opennebula-local"
+	ctx := context.Background()
+	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+	live := prior[name].DeepCopy()
+	live.UID, live.ResourceVersion = "uid-verified", "7"
+	values := storageClassReconcileValues(name, true)
+	values["labels"] = map[string]any{"app.kubernetes.io/managed-by": "custom", "example.com/class": "local"}
+	values["annotations"] = map[string]any{
+		"meta.helm.sh/release-name": "old-release", "meta.helm.sh/release-namespace": "default",
+		"example.com/class-description": "local volumes",
+	}
+	rendered, prefix := renderStorageClassReconcileTemplates(t, values)
+	var input corev1.ConfigMap
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"storageclass-reconcile-configmap.yaml"]), &input))
+	desired, err := decodeStorageClassReconcileDesired(input.Data[storageClassReconcileDataKey])
+	require.NoError(t, err)
+	require.Len(t, desired, 1)
+	wantLabels := map[string]string{"app.kubernetes.io/managed-by": "Helm", "example.com/class": "local"}
+	wantAnnotations := map[string]string{
+		"meta.helm.sh/release-name":                                  "rel",
+		"meta.helm.sh/release-namespace":                             storageClassFixtureHelmNamespace,
+		"example.com/class-description":                              "local volumes",
+		"storage-provider.opennebula.sparkaiur.io/release-namespace": "default",
+	}
+	for key, value := range wantLabels {
+		require.Equal(t, value, desired[0].Labels[key], key)
+	}
+	for key, value := range wantAnnotations {
+		require.Equal(t, value, desired[0].Annotations[key], key)
+	}
+
+	var job batchv1.Job
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"storageclass-reconcile-job.yaml"]), &job))
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	mode, opts, err := parseStorageClassJobArgs(job.Spec.Template.Spec.Containers[0].Args)
+	require.NoError(t, err)
+	require.Equal(t, "storageclass-reconcile", mode)
+	require.True(t, opts.DeferMissingToHelm)
+	client := fake.NewSimpleClientset(&input, live)
+	var out bytes.Buffer
+	require.NoError(t, RunStorageClassReconcile(ctx, client, opts, &out))
+	require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\n", out.String())
+	require.Equal(t, []string{name}, storageClassCreates(client))
+	recreated, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, chartStorageClassExpandableHash, storageClassLiveSpecHash(recreated))
+	for key, value := range wantLabels {
+		require.Equal(t, value, recreated.Labels[key], key)
+	}
+	for key, value := range wantAnnotations {
+		require.Equal(t, value, recreated.Annotations[key], key)
+	}
+}
+
 func TestStorageClassReconcileRejectsInvalidDesiredHelmOwnership(t *testing.T) {
 	const name = "opennebula-local"
 	const blocked = "invalid desired Helm ownership: foreign or partial ownership"
@@ -492,7 +548,7 @@ func storageClassReconcileValues(name string, allowExpansion bool) map[string]an
 	}
 }
 
-func renderStorageClassReconcileFixture(t *testing.T, classes ...any) (map[string]*storagev1.StorageClass, *corev1.ConfigMap) {
+func renderStorageClassReconcileTemplates(t *testing.T, classes ...any) (map[string]string, string) {
 	t.Helper()
 	chart, err := loader.Load("../../../helm/opennebula-csi")
 	require.NoError(t, err)
@@ -505,7 +561,12 @@ func renderStorageClassReconcileFixture(t *testing.T, classes ...any) (map[strin
 	require.NoError(t, err)
 	rendered, err := engine.Render(chart, values)
 	require.NoError(t, err)
-	prefix := chart.Metadata.Name + "/templates/"
+	return rendered, chart.Metadata.Name + "/templates/"
+}
+
+func renderStorageClassReconcileFixture(t *testing.T, classes ...any) (map[string]*storagev1.StorageClass, *corev1.ConfigMap) {
+	t.Helper()
+	rendered, prefix := renderStorageClassReconcileTemplates(t, classes...)
 	objects := make(map[string]*storagev1.StorageClass, len(classes))
 	for _, doc := range releaseutil.SplitManifests(rendered[prefix+"csi-storageclass.yaml"]) {
 		var class storagev1.StorageClass
