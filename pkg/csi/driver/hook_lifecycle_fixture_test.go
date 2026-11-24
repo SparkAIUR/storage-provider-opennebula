@@ -51,7 +51,10 @@ func hookFailureLifecycleFixture(t *testing.T, objects map[string][]byte, store 
 		}
 		return false
 	}
-	require.Len(t, hooks, 6)
+	// Preflight Job, SA, ClusterRole, ClusterRoleBinding; reconcile input
+	// ConfigMap and Job; reconcile SA, ClusterRole, ClusterRoleBinding, Role
+	// and RoleBinding.
+	require.Len(t, hooks, 11)
 	completed := []*release.Hook{}
 	for _, hook := range hooks {
 		// Helm adds before-hook-creation when no explicit policy is present.
@@ -146,6 +149,11 @@ func TestHookLifecycleFixturePreservesRC1FailureAndLaterInputs(t *testing.T) {
 						}
 					}
 				}
+			}
+			if metadata.Metadata.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" && hook.Kind != "Job" && hook.Kind != "ConfigMap" {
+				// The reconcile identity's grants never outlive the hook run.
+				require.NotContains(t, store, key, "reconcile hook grant must be removed after a later Job failure")
+				continue
 			}
 			if hook.Kind == "ConfigMap" || hook.Kind == "ServiceAccount" || hook.Kind == "ClusterRole" || hook.Kind == "ClusterRoleBinding" {
 				require.Contains(t, store, key, "successful hook input/bootstrap must survive later Job failure")

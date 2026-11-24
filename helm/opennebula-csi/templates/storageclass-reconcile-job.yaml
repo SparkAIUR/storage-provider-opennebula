@@ -28,7 +28,7 @@ spec:
         app.kubernetes.io/component: storageclass-reconcile
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ include "opennebula-csi.controllerServiceAccountName" . }}
+      serviceAccountName: {{ include "opennebula-csi.revisionName" (dict "root" . "component" "storageclass-reconcile") }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}

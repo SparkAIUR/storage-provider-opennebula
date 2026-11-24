@@ -170,5 +170,5 @@ func TestHookObjectsDoNotChangeWhenChartVersionIsPromoted(t *testing.T) {
 			compared++
 		}
 	}
-	require.Equal(t, 6, compared) // two Jobs, three bootstrap objects and the paired input ConfigMap
+	require.Equal(t, 11, compared) // two Jobs, preflight SA/ClusterRole/ClusterRoleBinding, the paired input ConfigMap and the reconcile SA/ClusterRole/ClusterRoleBinding/Role/RoleBinding
 }

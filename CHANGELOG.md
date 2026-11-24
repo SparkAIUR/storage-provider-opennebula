@@ -12,6 +12,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.
 - Check the Helm manager label and actual release name and namespace before adopting or recreating a StorageClass. The CSI namespace override applies only to CSI ownership.
 - Recreate a Helm-owned StorageClass only when the replacement keeps its exact Helm ownership claim.
+- Run the StorageClass reconcile hook as a dedicated, hook-scoped ServiceAccount limited to the configured class names (plus unscopable create) and its own input ConfigMap. Remove StorageClass writes from the always-running controller and PersistentVolumeClaim list/watch from the node plugin.
 - Document that a superseded advisory preflight Job can report a Secret access failure after a newer upgrade prunes its grants; advisory results stay nonblocking.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
