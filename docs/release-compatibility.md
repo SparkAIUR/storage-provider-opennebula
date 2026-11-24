@@ -195,7 +195,7 @@ python3 hack/upgrade_evidence.py project \
 
 - Exact source commit and tree, exact OCI image pins, the release version, the provider patch, fixed cluster labels, typed status counters, readiness and observation timestamps. Kubernetes versions are reduced to `v<major>.<minor>`. The full `gitVersion`, including its patch and any prerelease or build identifiers, stays in restricted custody. Restricted validation rejects terminating pods before projection, and the public allowlist excludes pod deletion timestamps.
 - Opaque per-receipt aliases such as `uid-3`, `node-2` and `revision-1` in place of cluster, workload and pod UIDs, daemonset pod node names, revision hashes and the quarantine inventory. The projection omits controller and inventory pod placement. Aliases are assigned in a fixed order, so projecting the same receipt twice gives identical bytes. Ownership, equality, uniqueness and coverage checks keep their meaning.
-- The candidate node revision, the ReplicaSets needed to verify captured control-pod ownership, and controller owner references.
+- The candidate node revision, pod revision labels for the node DaemonSet and controller StatefulSet, the ReplicaSets needed to verify captured control-pod ownership, and controller owner references. Inventory pods use ownership and readiness evidence.
 - Runtime image IDs normalized to `<candidate repository>@<runtime digest>`, after the complete-digest check.
 - Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. `backendReceiptsSHA256` is kept as is.
 - `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.

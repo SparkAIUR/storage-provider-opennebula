@@ -9,6 +9,7 @@ relationship check the stable validator performs must still reject tampering.
 """
 
 import copy
+import datetime as dt
 import hashlib
 import json
 import os
@@ -287,6 +288,17 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             )
         result = self.qualify_public(candidate, projected)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        revision_label = "controller-revision-hash"
+        node_meta = readback["nodePods"]["items"][0]["metadata"]
+        controller_meta, inventory_meta = (pod["metadata"] for pod in readback["controlPods"]["items"])
+        self.assertEqual(node_meta["labels"][revision_label], candidate["nodeRevisions"]["hpldb"])
+        self.assertEqual(controller_meta["labels"][revision_label], readback["controller"]["status"]["updateRevision"])
+        self.assertNotIn("labels", inventory_meta)
+        inventory_meta["labels"] = {revision_label: "revision-999"}
+        result = self.qualify_public(candidate, projected)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unapproved field", result.stderr)
+        del inventory_meta["labels"]
         for refs in (
             revision["metadata"]["ownerReferences"],
             readback["nodePods"]["items"][0]["metadata"]["ownerReferences"],
@@ -340,11 +352,14 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("pod Ready condition is not True", result.stderr)
 
-    def test_public_node_name_policy_and_canonical_flux_revision(self):
+    def test_public_pod_metadata_policy_and_canonical_flux_revision(self):
         readback = self.receipt_p["clusters"]["hpldb"]["readback"]
+        inventory_meta = readback["controlPods"]["items"][1]["metadata"]
+        self.assertNotIn("labels", inventory_meta)
         cases = (
             (readback["nodePods"]["items"][0]["spec"], "nodeName", None, "missing field 'nodeName'"),
             (readback["controlPods"]["items"][0]["spec"], "nodeName", "node-1", "unapproved field"),
+            (inventory_meta, "labels", {"controller-revision-hash": "revision-999"}, "unapproved field"),
             (readback["helmRelease"]["status"], "lastAttemptedRevision", "0.6.0-dev", "expected release version"),
         )
         for target, key, value, message in cases:
@@ -625,7 +640,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             self.assertEqual(tuple(c["name"] for c in inventory["spec"]["containers"]), ("inventory-controller",))
         self.assertLessEqual(len(json.dumps(payload)), 65535, "release-workflow blocker: dispatch payload exceeds 65535")
 
-    def test_inventory_requires_updated_replicas_in_both_receipt_forms(self):
+    def test_only_stable_qualification_requires_updated_inventory_replicas(self):
         restricted = copy.deepcopy(self.restricted_receipt)
         bundle = restricted["clusters"]["hpldb"]["readback"]
         inventory = bundle["inventory"]
@@ -656,6 +671,9 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertIn("unapproved field", result.stderr)
         del projected_inventory["status"]["updateRevision"]
 
+        candidate_path = self.restricted / "candidate.json"
+        receipt_path = self.restricted / "native.json"
+        readback_path = self.restricted / "readback.json"
         for updated in (0, None, 2):
             with self.subTest(updated=updated):
                 for status in (inventory["status"], projected_inventory["status"]):
@@ -664,11 +682,16 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     else:
                         status["updatedReplicas"] = updated
                 self.write_restricted(self.restricted_candidate, restricted)
+                readback_path.write_text(json.dumps(dict(bundle, capturedAt=dt.datetime.now(dt.timezone.utc).isoformat())))
+                ordinary = self.cli("check", "--candidate", str(candidate_path), "--evidence", str(readback_path))
+                self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+                self.assertIs(json.loads(ordinary.stdout)["ready"], True)
+                native = self.cli("qualify", "--candidate", str(candidate_path), "--evidence", str(receipt_path))
+                self.assertEqual((native.returncode, native.stdout), (0, "true\n"), native.stderr)
                 results = (
                     self.cli(
                         "qualify", "--stable",
-                        "--candidate", str(self.restricted / "candidate.json"),
-                        "--evidence", str(self.restricted / "native.json"),
+                        "--candidate", str(candidate_path), "--evidence", str(receipt_path),
                     ),
                     self.qualify_public(projected_candidate, projected),
                 )

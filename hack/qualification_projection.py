@@ -77,13 +77,14 @@ def _containers(containers):
     return [{"name": name, "image": container["image"]} for name, container in containers.items()]
 
 
-def _pod(alias, pod, images, *, node):
+def _pod(alias, pod, images, *, node, controller=False):
     containers, statuses = ue.pod_containers(pod)
     meta = pod["metadata"]
     out_meta = {}
-    revision = meta.get("labels", {}).get("controller-revision-hash")
-    if revision is not None:
-        out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
+    if node or controller:
+        revision = meta.get("labels", {}).get("controller-revision-hash")
+        if revision is not None:
+            out_meta["labels"] = {"controller-revision-hash": alias("revision", revision)}
     if "ownerReferences" in meta:
         out_meta["ownerReferences"] = _owners(alias, meta["ownerReferences"])
     spec = {"containers": _containers(containers)}
@@ -184,6 +185,7 @@ def _readback(alias, bundle, images, binding, expected_revision):
             }
         )
     replica_sets = []
+    replicasets_by_uid = {rs["metadata"]["uid"]: rs for rs in bundle["replicaSets"]["items"]}
     control_owners = _control_owner_uids(bundle)
     for rs in bundle["replicaSets"]["items"]:
         uid = rs["metadata"]["uid"]
@@ -193,6 +195,7 @@ def _readback(alias, bundle, images, binding, expected_revision):
         if "ownerReferences" in rs["metadata"]:
             meta["ownerReferences"] = _owners(alias, rs["metadata"]["ownerReferences"])
         replica_sets.append({"metadata": meta})
+    controller_uid = bundle["controller"]["metadata"]["uid"]
     return {
         "capturedAt": bundle["capturedAt"],
         "candidateSHA256": binding,
@@ -203,7 +206,13 @@ def _readback(alias, bundle, images, binding, expected_revision):
         "revisions": {"items": revisions},
         "replicaSets": {"items": replica_sets},
         "nodePods": {"items": [_pod(alias, p, images, node=True) for p in bundle["nodePods"]["items"]]},
-        "controlPods": {"items": [_pod(alias, p, images, node=False) for p in bundle["controlPods"]["items"]]},
+        "controlPods": {"items": [
+            _pod(
+                alias, pod, images, node=False,
+                controller=ue.control_pod_workload_uid(pod, replicasets_by_uid) == controller_uid,
+            )
+            for pod in bundle["controlPods"]["items"]
+        ]},
         "controller": _workload(alias, bundle["controller"]),
         "inventory": _workload(alias, bundle["inventory"], inventory=True),
         "helmRelease": _flux(bundle["helmRelease"], True),

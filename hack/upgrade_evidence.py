@@ -67,7 +67,26 @@ def kubernetes_minor(version, *, public=False):
     return version if public else match["minor"]
 
 
-def evaluate(bundle, candidate, max_age=300, *, public=False):
+def control_pod_workload_uid(pod, replicasets):
+    owners = [
+        o["uid"]
+        for o in pod["metadata"].get("ownerReferences", [])
+        if o.get("controller") is True
+    ]
+    require(len(owners) == 1, "control pod owner ambiguous")
+    uid = owners[0]
+    if uid not in replicasets:
+        return uid
+    owners = [
+        o["uid"]
+        for o in replicasets[uid]["metadata"].get("ownerReferences", [])
+        if o.get("controller") is True
+    ]
+    require(len(owners) == 1, "replicaset owner ambiguous")
+    return owners[0]
+
+
+def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
@@ -167,7 +186,7 @@ def evaluate(bundle, candidate, max_age=300, *, public=False):
         )
         ready_replicas = workload["status"].get("readyReplicas")
         require(type(ready_replicas) is int and ready_replicas == replicas, "workload unready")
-        if key == "inventory":
+        if stable and key == "inventory":
             updated_replicas = workload["status"].get("updatedReplicas")
             require(
                 type(updated_replicas) is int and updated_replicas == replicas,
@@ -182,21 +201,7 @@ def evaluate(bundle, candidate, max_age=300, *, public=False):
     counts = dict.fromkeys(workloads, 0)
     replicasets = {r["metadata"]["uid"]: r for r in bundle["replicaSets"]["items"]}
     for pod in bundle["controlPods"]["items"]:
-        owners = [
-            o["uid"]
-            for o in pod["metadata"].get("ownerReferences", [])
-            if o.get("controller") is True
-        ]
-        require(len(owners) == 1, "control pod owner ambiguous")
-        uid = owners[0]
-        if uid in replicasets:
-            owners = [
-                o["uid"]
-                for o in replicasets[uid]["metadata"].get("ownerReferences", [])
-                if o.get("controller") is True
-            ]
-            require(len(owners) == 1, "replicaset owner ambiguous")
-            uid = owners[0]
+        uid = control_pod_workload_uid(pod, replicasets)
         require(uid in workloads, "unowned control pod")
         if uid == bundle["controller"]["metadata"]["uid"]:
             require(
@@ -204,6 +209,8 @@ def evaluate(bundle, candidate, max_age=300, *, public=False):
                 == bundle["controller"]["status"]["updateRevision"],
                 "old controller revision",
             )
+        elif public:
+            require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
         actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
         _, expected_images = workloads[uid]
         require(actual_images == expected_images, "control pod template differs")
@@ -445,7 +452,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             "final readback is outside observation end",
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
-        evaluate(result["readback"], candidate, max_age=None, public=public)
+        evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
             fields = (
