@@ -438,13 +438,14 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 with self.subTest(workload=workload, replicas=replicas):
                     restricted = copy.deepcopy(self.restricted_receipt)
                     projected = copy.deepcopy(self.receipt_p)
-                    for receipt in (restricted, projected):
-                        readback = receipt["clusters"]["hpldb"]["readback"]
+                    raw_bundle = restricted["clusters"]["hpldb"]["readback"]
+                    for readback in (raw_bundle, projected["clusters"]["hpldb"]["readback"]):
                         readback[workload]["spec"]["replicas"] = replicas
                         if replicas == 0:
                             readback[workload]["status"].pop("readyReplicas")
                         del readback["controlPods"]["items"][index]
                     self.write_restricted(self.restricted_candidate, restricted)
+                    self.assert_ordinary_pod_checks(raw_bundle, error=message if replicas else None)
                     results = (
                         self.cli(
                             "qualify", "--stable",
@@ -487,9 +488,13 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             with self.subTest(case=mutate.__name__):
                 restricted = copy.deepcopy(self.restricted_receipt)
                 projected = copy.deepcopy(self.receipt_p)
-                for receipt in (restricted, projected):
-                    mutate(receipt["clusters"]["hpldb"]["readback"])
+                raw_bundle = restricted["clusters"]["hpldb"]["readback"]
+                for readback in (raw_bundle, projected["clusters"]["hpldb"]["readback"]):
+                    mutate(readback)
                 self.write_restricted(self.restricted_candidate, restricted)
+                self.assert_ordinary_pod_checks(
+                    raw_bundle, error=None if mutate is with_extra_status else message,
+                )
                 results = (
                     self.cli(
                         "qualify", "--stable",
@@ -608,6 +613,10 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     self.assertNotIn("k3s1-private", result.stderr + result.stdout)
                 else:
                     self.write_restricted(self.restricted_candidate, receipt)
+                    ordinary_error = None if version in ("v1.36.bad", "vv1.36.2") else "unexpected Kubernetes minor"
+                    self.assert_ordinary_pod_checks(
+                        receipt["clusters"]["hpldb"]["readback"], error=ordinary_error,
+                    )
                     result = self.cli(
                         "qualify", "--stable",
                         "--candidate", str(self.restricted / "candidate.json"),

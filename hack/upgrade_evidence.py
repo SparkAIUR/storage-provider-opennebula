@@ -107,8 +107,10 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
         "readback candidate binding differs",
     )
     count, minor = TARGETS[cluster]
+    version = bundle["kubernetesVersion"]
     require(
-        kubernetes_minor(bundle["kubernetesVersion"], public=public) == f"v{minor}",
+        kubernetes_minor(version, public=public) == f"v{minor}"
+        if stable else version.lstrip("v").startswith(minor + "."),
         "unexpected Kubernetes minor",
     )
     require(
@@ -179,14 +181,18 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
     for key in ("controller", "inventory"):
         workload = bundle[key]
         replicas = workload["spec"].get("replicas", 1)
-        require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
+        if stable:
+            require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
         require(
             workload["status"].get("observedGeneration")
             == workload["metadata"]["generation"],
             "stale workload",
         )
-        ready_replicas = workload["status"].get("readyReplicas")
-        require(type(ready_replicas) is int and ready_replicas == replicas, "workload unready")
+        ready_replicas = workload["status"].get("readyReplicas", 0)
+        require(
+            ready_replicas == replicas and (not stable or type(ready_replicas) is int),
+            "workload unready",
+        )
         if stable and key == "inventory":
             updated_replicas = workload["status"].get("updatedReplicas")
             require(
@@ -194,10 +200,9 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
                 "inventory rollout incomplete",
             )
         uid = workload["metadata"]["uid"]
-        require(uid not in workloads, "controller/inventory workload identity is ambiguous")
-        containers = containers_by_name(workload["spec"]["template"]["spec"]["containers"])
-        expected_images = {name: container["image"] for name, container in containers.items()}
-        workloads[uid] = (replicas, expected_images)
+        if stable:
+            require(uid not in workloads, "controller/inventory workload identity is ambiguous")
+        workloads[uid] = workload
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
     counts = dict.fromkeys(workloads, 0)
     replicasets = {r["metadata"]["uid"]: r for r in bundle["replicaSets"]["items"]}
@@ -215,11 +220,17 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
         if stable:
             require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
         actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
-        _, expected_images = workloads[uid]
+        containers = containers_by_name(
+            workloads[uid]["spec"]["template"]["spec"]["containers"], strict=stable,
+        )
+        expected_images = {name: container["image"] for name, container in containers.items()}
         require(actual_images == expected_images, "control pod template differs")
         counts[uid] += 1
     require(
-        all(counts[uid] == replicas for uid, (replicas, _) in workloads.items()),
+        all(
+            counts[uid] == workload["spec"].get("replicas", 1)
+            for uid, workload in workloads.items()
+        ),
         "controller/inventory pod coverage differs",
     )
     require(
@@ -303,21 +314,29 @@ def resolved_aliases(images, resolved):
     return {ref: {digest, *resolved.get(ref, [])} for ref, digest in pinned.items()}
 
 
-def containers_by_name(containers):
-    require(isinstance(containers, list) and containers, "container list missing")
+def containers_by_name(containers, *, strict=True):
+    if strict:
+        require(isinstance(containers, list) and containers, "container list missing")
     named = {}
     for container in containers:
-        name = container.get("name") if isinstance(container, dict) else None
-        require(isinstance(name, str) and name, "container name missing")
+        if strict:
+            require(
+                isinstance(container, dict) and isinstance(container.get("name"), str) and container["name"],
+                "container name missing",
+            )
+        name = container["name"]
         require(name not in named, "duplicate container name")
         named[name] = container
     return named
 
 
-def pod_containers(pod):
-    declared = containers_by_name(pod.get("spec", {}).get("containers"))
-    observed = containers_by_name(pod.get("status", {}).get("containerStatuses"))
-    require(declared.keys() == observed.keys(), "pod container status coverage differs")
+def pod_containers(pod, *, strict=True):
+    declared = containers_by_name(pod.get("spec", {}).get("containers"), strict=strict)
+    observed = containers_by_name(pod.get("status", {}).get("containerStatuses", []), strict=strict)
+    require(
+        declared.keys() == observed.keys() if strict else declared.keys() <= observed.keys(),
+        "pod container status coverage differs",
+    )
     return declared, observed
 
 
@@ -337,7 +356,7 @@ def check_pod(pod, images, resolved, *, stable=False):
     require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
     if stable:
         require(pod_condition_ready(pod), "pod Ready condition is not True")
-    containers, statuses = pod_containers(pod)
+    containers, statuses = pod_containers(pod, strict=stable)
     accepted = resolved_aliases(images, resolved)
     pod_images = {name: container["image"] for name, container in containers.items()}
     for name, image in pod_images.items():
