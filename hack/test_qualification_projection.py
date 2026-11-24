@@ -125,9 +125,13 @@ class RestrictedFixture:
                 pod["spec"]["nodeName"] = f"dummy-secret-node-{index}"
             bundle["controller"]["status"]["updateRevision"] = "dummy-secret-rev"
             bundle["revisions"]["items"][0]["metadata"]["name"] = "opennebula-csi-node-dummy-secret-rev"
-            for gate in result["tests"].values():
-                gate["commands"] = ["ssh root@dummy-secret-host.internal onevm show 42"]
-                gate["artifactURI"] = "s3://dummy-secret-bucket/receipts/42"
+            for gate_name, gate in result["tests"].items():
+                identity = f"{cluster}/{gate_name}"
+                gate["commands"] = [f'printf "%s\\n" "DUMMY-SECRET {identity}"', "onevm show 42"]
+                gate["artifactURI"] = f"s3://dummy-secret-bucket/receipts/{identity}%20proof"
+                gate["backendReceiptsSHA256"] = hashlib.sha256(
+                    f"fixture-backend-receipt:{identity}".encode("utf-8")
+                ).hexdigest()
             result["operatorNotes"] = "DUMMY-SECRET-notes"
         for cluster in candidate["nodeRevisions"]:
             candidate["nodeRevisions"][cluster] = "dummy-secret-rev"
@@ -349,6 +353,19 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         )
         for name in ("candidate.json", "native-projection.json"):
             self.assertFalse(leaks((self.public / name).read_bytes()), name)
+        for cluster, restricted in self.restricted_receipt["clusters"].items():
+            projected_gates = self.receipt_p["clusters"][cluster]["tests"]
+            self.assertEqual(projected_gates.keys(), restricted["tests"].keys())
+            for gate, evidence in restricted["tests"].items():
+                with self.subTest(cluster=cluster, gate=gate):
+                    commands = json.dumps(evidence["commands"], sort_keys=True, separators=(",", ":"))
+                    projected = projected_gates[gate]
+                    self.assertEqual(projected["commandsSHA256"], hashlib.sha256(commands.encode("utf-8")).hexdigest())
+                    self.assertEqual(
+                        projected["artifactURISHA256"],
+                        hashlib.sha256(evidence["artifactURI"].encode("utf-8")).hexdigest(),
+                    )
+                    self.assertEqual(projected["backendReceiptsSHA256"], evidence["backendReceiptsSHA256"])
         again = self.root / "again"
         self.project_files(again)
         for name in ("candidate.json", "native-projection.json"):
