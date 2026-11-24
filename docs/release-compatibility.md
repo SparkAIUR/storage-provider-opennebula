@@ -223,6 +223,7 @@ Stable qualification requires the inventory controller, when pinned, to share th
 
 Stable promotion stays on hold until operators can produce the restricted receipt in custody, dispatch native qualification with its projection, and close these release gates.
 
+- Reviewers must be independent of the dispatcher for native qualification and stable promotion. The current environment checks require configured reviewers and do not enforce that separation. The coordinator must approve how to enforce independent approval.
 - The chart worker and release integration must align the RC4 chart version, appVersion, and default image tag in the RC1 source with `v0.6.0-rc.1.one.7.4.2` while preserving the published RC4 candidate record.
 - The coordinator must approve a projection contract that binds counted inventory pods to the ReplicaSet for the current Deployment template. Deployment ownership and updated replica counts alone leave the pod-to-template relationship unverified.
 - The coordinator must approve an evidence contract that independently binds the deployed chart bytes to the published candidate chart SHA-256, for example using the Flux HelmChart `status.artifact.digest`. The current HelmRelease `status.lastAttemptedRevision` carries only the version.

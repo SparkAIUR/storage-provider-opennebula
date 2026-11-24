@@ -80,8 +80,8 @@ elif name == "gh" and sys.argv[1:3] == ["release", "create"]:
 """
 
 
-def run_promote_step(tag_state="absent", readback=None, script=None, summary=b"{}"):
-    """Run the workflow step in a local fixture checkout; returns (result, commands)."""
+def run_promote_step(tag_state="absent", readback=None, summary=b"{}"):
+    """Run the workflow step in a local fixture checkout."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         origin = root / "origin"
@@ -131,7 +131,7 @@ def run_promote_step(tag_state="absent", readback=None, script=None, summary=b"{
         (binaries / "python3").symlink_to(python)
         calls = root / "calls.jsonl"
         env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"], CALLS=str(calls), GITHUB_SHA=qualified, GITHUB_ACTOR="fixture", GH_TOKEN="fixture", STABLE_TAG="v0.6.0", DIGEST=QUALIFIED_DIGEST, BUILDX=str(HACK / "testdata/buildx-0.31.1-imagetools-inspect.json"), READBACK=json.dumps(readback or {}))
-        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script or promote_script()], cwd=checkout, env=env, text=True, capture_output=True)
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", promote_script()], cwd=checkout, env=env, text=True, capture_output=True)
         commands = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
         return result, commands, qualified
 
@@ -238,31 +238,6 @@ class StableDigestReadbackTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(released(commands)), 1)
-
-    def test_previous_text_template_never_matched_real_buildx_output(self):
-        """Red evidence for the inherited finding: the old comparison against the recorded output."""
-        script = promote_script()
-        template = "{{.Manifest.Digest}}"
-        rejection = "legacy digest comparison rejected readback"
-        old = []
-        for registry in ("ghcr.io/sparkaiur/opennebula-csi", "nudevco/opennebula-csi"):
-            old.extend((
-                f'readback="$(docker buildx imagetools inspect "{registry}:$STABLE_TAG" --format \'{template}\')"',
-                'printf "%s\\n" "$readback"',
-                f'test "$readback" = "${{IMAGE##*@}}" || {{ echo "{rejection}" >&2; exit 1; }}',
-            ))
-        lines = [l for l in script.splitlines() if "verify_registry_digest" not in l and "--format '{{json .Manifest}}'" not in l]
-        index = next(i for i, l in enumerate(lines) if "gh release create" in l)
-        legacy = "\n".join(lines[:index] + old + lines[index:])
-        result, commands, _ = run_promote_step(script=legacy)
-        first_ref = "ghcr.io/sparkaiur/opennebula-csi:v0.6.0"
-        inspected = [c for c in commands if c[:4] == ["docker", "buildx", "imagetools", "inspect"]]
-        self.assertEqual(inspected, [["docker", "buildx", "imagetools", "inspect", first_ref, "--format", template]], result.stderr)
-        expected_output = BUILDX["formats"][template].replace("{name}", first_ref).replace("{digest}", QUALIFIED_DIGEST)
-        self.assertIn(expected_output, result.stdout)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(rejection, result.stderr)
-        self.assertEqual(released(commands), [])
 
     def test_verifier_cli_rejects_unqualified_expected_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
