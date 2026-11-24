@@ -29,7 +29,8 @@ NATIVE_GATES = (
     "diskSnapshotsRejected",
 )
 SHA = re.compile(r"[0-9a-f]{40}")
-OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
 KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
 _VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 KUBERNETES_GIT_VERSION = re.compile(
@@ -387,6 +388,10 @@ def require_candidate_target(candidate, provider):
     )
 
 
+def nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 def validate_receipt(receipt, candidate, stable=False, public=False):
     """Validate a restricted receipt, or (public=True) an allowlisted projection.
 
@@ -411,8 +416,8 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     stable = stable or public
     if stable and "inventory-controller" in images:
         require(
-            images["inventory-controller"] == images.get("opennebula-csi"),
-            "inventory controller must share the exact CSI driver image pin",
+            pinned_digest(images["inventory-controller"]) == pinned_digest(images.get("opennebula-csi")),
+            "inventory controller must share the exact CSI driver image digest",
         )
     require(
         SHA.fullmatch(candidate["sourceTree"]) is not None
@@ -429,9 +434,11 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             "restricted evidence binding missing",
         )
     else:
+        approval = receipt.get("approval")
         require(
-            receipt["approval"]["operator"] and receipt["approval"]["changeReference"],
-            "trusted operator approval missing",
+            isinstance(approval, dict)
+            and all(nonempty_text(approval.get(key)) for key in ("operator", "changeReference")),
+            "trusted operator approval is missing or invalid",
         )
     require(
         receipt["candidateSHA256"]
@@ -472,15 +479,22 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
         evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
-            fields = (
-                ("commandsSHA256", "backendReceiptsSHA256", "artifactURISHA256")
-                if public
-                else ("commands", "backendReceiptsSHA256", "artifactURI")
-            )
+            message = "missing or invalid captured native test evidence: " + gate
+            require(isinstance(evidence, dict) and evidence.get("result") == "passed", message)
+            if public:
+                require(
+                    all(evidence.get(field) for field in ("commandsSHA256", "backendReceiptsSHA256", "artifactURISHA256")),
+                    message,
+                )
+                continue
+            commands = evidence.get("commands")
+            backend_hash = evidence.get("backendReceiptsSHA256")
+            uri = evidence.get("artifactURI")
             require(
-                evidence.get("result") == "passed"
-                and all(evidence.get(field) for field in fields),
-                "missing captured native test evidence: " + gate,
+                isinstance(commands, list) and commands and all(nonempty_text(command) for command in commands)
+                and isinstance(backend_hash, str) and SHA256_HEX.fullmatch(backend_hash)
+                and isinstance(uri, str) and uri and uri == uri.strip(),
+                message,
             )
     return True
 
@@ -637,11 +651,13 @@ def main():
         )
         candidate = strict_json_loads(args.candidate.read_bytes())
         evidence = strict_json_loads(args.evidence.read_bytes())
-        result = (
-            evaluate(evidence, candidate)
-            if args.command == "check"
-            else validate_receipt(evidence, candidate, args.stable)
-        )
+        if args.command == "check":
+            result = evaluate(evidence, candidate)
+        else:
+            try:
+                result = validate_receipt(evidence, candidate, args.stable)
+            except EvidenceError as exc:
+                parser.exit(1, f"{exc}\n")
         print(json.dumps(result))
         return
     import qualification_projection as qp

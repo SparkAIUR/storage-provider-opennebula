@@ -32,7 +32,6 @@ PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
 RESTRICTED_KIND = "OpenNebulaNativeQualification/v1"
 CLUSTER_ORDER = tuple(ue.TARGETS)
-HEX64 = re.compile(r"[0-9a-f]{64}")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 
 
@@ -330,7 +329,7 @@ def _release_version(value):
 
 INT = Leaf("non-negative integer", lambda v: type(v) is int and v >= 0)
 BOOL = Leaf("boolean", lambda v: type(v) is bool)
-HASH = Leaf("sha256 hex", _str(HEX64))
+HASH = Leaf("sha256 hex", _str(ue.SHA256_HEX))
 SHA1 = Leaf("git object id", _str(ue.SHA))
 PIN = Leaf("digest-pinned image", _str(ue.IMAGE_REFERENCE))
 OCI = Leaf("sha256 digest", _str(ue.OCI_DIGEST))

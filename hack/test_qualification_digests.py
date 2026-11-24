@@ -161,14 +161,17 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
                 self.rebind()
                 self.assert_refused(message)
 
-    def test_stable_requires_inventory_to_share_the_driver_reference(self):
+    def test_stable_accepts_an_inventory_mirror_of_the_driver_digest(self):
         self.prepare()
         self.assert_qualifies()
-        repository = self.driver.rsplit("@", 1)[0]
-        for reference in ("mirror.example/csi@" + self.digest, repository + "@" + self.platform):
-            with self.subTest(reference=reference):
-                self.set_image_reference("inventory-controller", reference)
-                self.assert_refused("inventory controller must share the exact CSI driver image pin")
+        self.set_image_reference("inventory-controller", "mirror.example/csi@" + self.digest)
+        self.assert_qualifies()
+        inventory = self.receipt["clusters"]["hpldb"]["readback"]["controlPods"]["items"][1]
+        inventory["spec"]["containers"][0]["image"] = self.driver
+        self.write_receipt()
+        self.assert_refused("pod image reference differs")
+        self.set_image_reference("inventory-controller", "mirror.example/csi@" + self.platform)
+        self.assert_refused("inventory controller must share the exact CSI driver image digest")
         result = self.qualify()
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
 

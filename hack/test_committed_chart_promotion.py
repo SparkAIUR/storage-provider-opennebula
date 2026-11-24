@@ -1,5 +1,6 @@
 """The promoted package takes its files and appVersion from the qualified commit."""
 
+import copy
 import json
 import shutil
 import subprocess
@@ -153,34 +154,90 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
             self.assertFalse(output.exists())
 
-    def test_promotion_refuses_an_independently_qualified_inventory_image(self):
+    def test_restricted_entrypoints_reject_invalid_attestations_before_writing(self):
         self.commit_chart()
-        inventory_pin = "registry.example/inventory@sha256:" + "f" * 64
-        self.candidate["images"]["inventory-controller"] = inventory_pin
-        self.receipt["images"]["inventory-controller"] = inventory_pin
-        for cluster in self.receipt["clusters"].values():
-            bundle = cluster["readback"]
-            inventory = bundle["controlPods"]["items"][1]
-            compat.set_pod_images(inventory, self.candidate["images"], ("inventory-controller",))
-            bundle["inventory"]["spec"]["template"]["spec"]["containers"] = [
-                container.copy() for container in inventory["spec"]["containers"]
-            ]
-        self.write_restricted(self.candidate, self.receipt)
-        candidate, projection = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
-        public_candidate = self.root / "projected-candidate.json"
-        public_receipt = self.root / "projection.json"
-        public_candidate.write_text(json.dumps(candidate))
-        public_receipt.write_text(json.dumps(projection))
-        output = self.root / "package"
-        for candidate_path, receipt_path in (
-            (self.restricted / "candidate.json", self.restricted / "native.json"),
-            (public_candidate, public_receipt),
-        ):
-            with self.subTest(receipt=receipt_path.name):
-                result = self.promote(output, candidate_path, receipt_path)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("inventory controller must share the exact CSI driver image pin", result.stderr)
-                self.assertFalse(output.exists())
+        approval_error = "trusted operator approval is missing or invalid\n"
+        gate = ("clusters", "hpldb", "tests", "createDelete")
+        gate_error = "missing or invalid captured native test evidence: createDelete\n"
+        inputs = (
+            (("approval", "operator"), True, approval_error),
+            (("approval", "operator"), "", approval_error),
+            (("approval", "changeReference"), True, approval_error),
+            (("approval", "changeReference"), "", approval_error),
+            ((*gate, "commands"), [], gate_error),
+            ((*gate, "commands"), [""], gate_error),
+            ((*gate, "commands"), [True], gate_error),
+            ((*gate, "commands"), "DUMMY-SECRET-command", gate_error),
+            ((*gate, "backendReceiptsSHA256"), "a" * 63, gate_error),
+            ((*gate, "backendReceiptsSHA256"), "DUMMY-SECRET-short", gate_error),
+            ((*gate, "backendReceiptsSHA256"), "A" * 64, gate_error),
+            ((*gate, "artifactURI"), True, gate_error),
+            ((*gate, "artifactURI"), "", gate_error),
+            ((*gate, "artifactURI"), " s3://DUMMY-SECRET-artifact ", gate_error),
+        )
+        candidate_path = self.restricted / "candidate.json"
+        receipt_path = self.restricted / "native.json"
+        candidate_output, receipt_output = self.root / "candidate.json", self.root / "projection.json"
+        package_output = self.root / "package"
+        for path, value, message in inputs:
+            with self.subTest(path=path, value=value):
+                receipt = copy.deepcopy(self.receipt)
+                target = receipt
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                self.write_restricted(self.candidate, receipt)
+                for entrypoint, result in (
+                    ("qualify", self.cli(
+                        "qualify", "--stable", "--candidate", str(candidate_path), "--evidence", str(receipt_path),
+                    )),
+                    ("project", self.project_command(candidate_output, receipt_output)),
+                    ("promote_chart", self.promote(package_output, candidate_path, receipt_path)),
+                ):
+                    with self.subTest(entrypoint=entrypoint):
+                        self.assertEqual((result.returncode, result.stderr), (1, message))
+                        self.assertEqual(result.stdout, "")
+                for output in (candidate_output, receipt_output, package_output):
+                    self.assertFalse(output.exists())
+
+    def test_promotion_requires_inventory_to_share_the_driver_digest(self):
+        self.commit_chart()
+        driver_digest = self.candidate["images"]["opennebula-csi"].split("@", 1)[1]
+        for name, digest, accepted in (("mirror", driver_digest, True), ("different", "sha256:" + "f" * 64, False)):
+            with self.subTest(inventory=name):
+                inventory_pin = "registry.example/inventory@" + digest
+                self.candidate["images"]["inventory-controller"] = inventory_pin
+                self.receipt["images"]["inventory-controller"] = inventory_pin
+                for cluster in self.receipt["clusters"].values():
+                    bundle = cluster["readback"]
+                    inventory = bundle["controlPods"]["items"][1]
+                    compat.set_pod_images(inventory, self.candidate["images"], ("inventory-controller",))
+                    bundle["inventory"]["spec"]["template"]["spec"]["containers"] = [
+                        container.copy() for container in inventory["spec"]["containers"]
+                    ]
+                self.write_restricted(self.candidate, self.receipt)
+                projected = self.root / name
+                if accepted:
+                    self.project_files(projected)
+                else:
+                    candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
+                    projected.mkdir()
+                    (projected / "candidate.json").write_text(json.dumps(candidate))
+                    (projected / "native-projection.json").write_text(json.dumps(receipt))
+                for candidate_path, receipt_path in (
+                    (self.restricted / "candidate.json", self.restricted / "native.json"),
+                    (projected / "candidate.json", projected / "native-projection.json"),
+                ):
+                    with self.subTest(receipt=receipt_path.name):
+                        output = self.root / f"package-{name}-{receipt_path.stem}"
+                        result = self.promote(output, candidate_path, receipt_path)
+                        if accepted:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertTrue((output / "opennebula-csi-0.6.0.tgz").is_file())
+                        else:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("inventory controller must share the exact CSI driver image digest", result.stderr)
+                            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
