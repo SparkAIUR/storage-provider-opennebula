@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -168,6 +167,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	resolved := make([]Datastore, 0, len(selection.Identifiers))
 	seen := make(map[int]struct{}, len(selection.Identifiers))
 	topologyFiltered := make([]int, 0)
+	var topologyConflict error
 	for _, identifier := range selection.Identifiers {
 		if strict && defaultCount > 1 && strings.EqualFold(strings.TrimSpace(identifier), "default") {
 			return nil, fmt.Errorf("%w: default datastore alias matches %d datastores", ErrConflictingAttachmentEvidence, defaultCount)
@@ -205,22 +205,15 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			return nil, err
 		}
 		normalized.Backend = profile.Type
-		if strict && profile.Type != datastoreTypeCephFS && len(selection.RequiredSystemDatastores) != 0 {
-			declared := compatibleSystemDatastores(candidate)
-			for _, id := range selection.RequiredSystemDatastores {
-				if _, exists := poolByID[id]; !exists || !slices.Contains(declared, id) {
-					continue
-				}
-				system, err := selectDatastoreAuthority(authority, id)
-				if err != nil {
-					return nil, err
-				}
-				if normalizeDatastoreCategory(system) != string(datastoreSchema.System) {
-					return nil, fmt.Errorf("%w: datastore %d does not identify a system datastore", ErrConflictingAttachmentEvidence, id)
-				}
+		if strict {
+			var conflict error
+			normalized.CompatibleSystemDatastores, conflict = verifiedSystemDatastores(candidate, authority, selection.RequiredSystemDatastores)
+			if conflict != nil && profile.Type != datastoreTypeCephFS {
+				topologyConflict = conflict
 			}
+		} else {
+			normalized.CompatibleSystemDatastores = EffectiveCompatibleSystemDatastores(candidate, pool)
 		}
-		normalized.CompatibleSystemDatastores = EffectiveCompatibleSystemDatastores(candidate, pool)
 
 		if _, ok := seen[normalized.ID]; ok {
 			continue
@@ -234,6 +227,9 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	}
 
 	if len(resolved) == 0 {
+		if topologyConflict != nil {
+			return nil, topologyConflict
+		}
 		if len(topologyFiltered) > 0 {
 			return nil, &datastoreTopologyError{message: fmt.Sprintf("no configured datastores are compatible with required system datastores %v; filtered datastores: %v", selection.RequiredSystemDatastores, topologyFiltered)}
 		}

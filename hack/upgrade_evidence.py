@@ -54,6 +54,7 @@ PACKAGED_SIDECARS = {
     "liveness": "liveness-probe",
     "snapshotter": "csi-snapshotter",
 }
+REQUIRED_NODE_CONTAINERS = {"opennebula-csi", PACKAGED_SIDECARS["registrar"], PACKAGED_SIDECARS["liveness"]}
 KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
 _VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 KUBERNETES_GIT_VERSION = re.compile(
@@ -130,7 +131,7 @@ def rollout_node_images(ds, revision, expected_revision, images):
     )
     containers = containers_by_name(live_template["spec"]["containers"])
     require(
-        {"opennebula-csi", PACKAGED_SIDECARS["registrar"], PACKAGED_SIDECARS["liveness"]} <= containers.keys(),
+        REQUIRED_NODE_CONTAINERS <= containers.keys(),
         "required node containers missing from current template",
     )
     pins = {name: container["image"] for name, container in containers.items()}
@@ -213,7 +214,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     )
     if lab:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
-    if stable or lab:
+    strict_pods = stable or lab
+    if strict_pods:
         uids = [
             pod.get("metadata", {}).get("uid")
             for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
@@ -239,7 +241,9 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             "old node revision",
         )
         require(pod["spec"]["nodeName"] not in nodes, "duplicate node pod")
-        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable or lab)
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
+        if stable:
+            require(REQUIRED_NODE_CONTAINERS <= actual_images.keys(), "required node containers missing from pod")
         if lab:
             require(actual_images == node_pins, "node pod template differs")
         nodes.add(pod["spec"]["nodeName"])
@@ -248,7 +252,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     for key in ("controller", "inventory"):
         workload = bundle[key]
         replicas = workload["spec"].get("replicas", 1)
-        if stable:
+        if strict_pods:
             require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
         require(
             workload["status"].get("observedGeneration")
@@ -257,22 +261,25 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         )
         ready_replicas = workload["status"].get("readyReplicas", 0)
         require(
-            ready_replicas == replicas and (not stable or type(ready_replicas) is int),
+            ready_replicas == replicas and (not strict_pods or type(ready_replicas) is int),
             "workload unready",
         )
-        if stable and key == "inventory":
+        if strict_pods and key == "inventory":
             updated_replicas = workload["status"].get("updatedReplicas")
             require(
                 type(updated_replicas) is int and updated_replicas == replicas,
                 "inventory rollout incomplete",
             )
         uid = workload["metadata"]["uid"]
-        if stable:
-            require(uid not in workloads, "controller/inventory workload identity is ambiguous")
+        if strict_pods:
+            require(nonempty_text(uid) and uid not in workloads, "controller/inventory workload identity is ambiguous")
         workloads[uid] = workload
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
     counts = dict.fromkeys(workloads, 0)
-    replicasets = {r["metadata"]["uid"]: r for r in bundle["replicaSets"]["items"]}
+    replica_set_list = bundle["replicaSets"]["items"]
+    replicasets = {r["metadata"]["uid"]: r for r in replica_set_list}
+    if lab:
+        require(len(replicasets) == len(replica_set_list) and all(map(nonempty_text, replicasets)), "ReplicaSet identity is ambiguous")
     for pod in bundle["controlPods"]["items"]:
         uid = control_pod_workload_uid(pod, replicasets)
         require(uid in workloads, "unowned control pod")
@@ -284,11 +291,11 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             )
         elif public:
             require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
-        if stable:
+        if strict_pods:
             require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
-        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
         containers = containers_by_name(
-            workloads[uid]["spec"]["template"]["spec"]["containers"], strict=stable,
+            workloads[uid]["spec"]["template"]["spec"]["containers"], strict=strict_pods,
         )
         expected_images = {name: container["image"] for name, container in containers.items()}
         require(actual_images == expected_images, "control pod template differs")

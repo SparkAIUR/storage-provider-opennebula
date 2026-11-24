@@ -195,36 +195,103 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(evaluate(self.bundle, self.candidate)["ready"])
 
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from upgrade_evidence import main
+
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
-        self.assertEqual(evaluate(bundle, candidate)["nodes"], ["0", "1", "2"])
+        inventory_rs = {
+            "metadata": {
+                "name": "opennebula-csi-inventory-fixture",
+                "uid": "inventory-fixture-rs",
+                "ownerReferences": [{"kind": "Deployment", "uid": "inventory", "controller": True}],
+            },
+        }
+        bundle["replicaSets"]["items"] = [inventory_rs]
+        bundle["controlPods"]["items"][1]["metadata"]["ownerReferences"] = [
+            {"kind": "ReplicaSet", "uid": "inventory-fixture-rs", "controller": True},
+        ]
+
+        def resource(kind, key, api_version="apps/v1"):
+            return {"apiVersion": api_version, "kind": kind, **bundle[key]}
+
+        responses = {
+            ("get", "namespace", "kube-system"): {
+                "apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": "kube-system", "uid": "fixture-lab-uid"},
+            },
+            ("version",): {"serverVersion": {"gitVersion": "v1.36.6"}},
+            ("-n", "kube-system", "get", "daemonset", "opennebula-csi-node"): resource("DaemonSet", "daemonset"),
+            ("-n", "kube-system", "get", "statefulset", "opennebula-csi-controller"): resource("StatefulSet", "controller"),
+            ("-n", "kube-system", "get", "deployment", "opennebula-csi-inventory"): resource("Deployment", "inventory"),
+            ("-n", "kube-system", "get", "controllerrevisions"): resource("ControllerRevisionList", "revisions"),
+            ("-n", "kube-system", "get", "replicasets", "-l", "app.kubernetes.io/instance=opennebula-csi"): resource("ReplicaSetList", "replicaSets"),
+            ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component=node"): resource("PodList", "nodePods", "v1"),
+            ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)"): resource("PodList", "controlPods", "v1"),
+            ("-n", "kube-system", "get", "helmrelease", "opennebula-csi"): resource("HelmRelease", "helmRelease", "helm.toolkit.fluxcd.io/v2"),
+            ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
+        }
+        seen = set()
+
+        def output(command, **kwargs):
+            self.assertEqual(command[:5], ["rtk", "proxy", "kc", "hplzdev", "--request-timeout=15s"])
+            self.assertEqual(command[-2:], ["-o", "json"])
+            query = tuple(command[5:-2])
+            seen.add(query)
+            return json.dumps(responses[query])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate_path = Path(tmp) / "candidate.json"
+            candidate_path.write_text(json.dumps(candidate))
+            argv = ["upgrade_evidence.py", "collect", "--context", "hplzdev", "--candidate", str(candidate_path)]
+            with (
+                patch("sys.argv", argv),
+                patch("upgrade_evidence.subprocess.check_output", side_effect=output),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                main()
+                observed = json.loads(stdout.getvalue())
+                self.assertEqual(seen, set(responses))
+                self.assertEqual(observed["clusterUID"], "fixture-lab-uid")
+                self.assertEqual(observed["candidateSHA256"], bundle["candidateSHA256"])
+                self.assertFalse(observed["readWriteVerified"])
+                self.assertFalse(observed["registrationVerified"])
+                self.assertIsNone(observed["quarantineExceptions"])
+                candidate["clusterUIDs"]["hplzdev"] = "wrong-uid"
+                with self.assertRaisesRegex(ValueError, "wrong live cluster"):
+                    collect("hplzdev", candidate)
+                candidate["clusterUIDs"]["hplzdev"] = "fixture-lab-uid"
+
+        observed.update(registrationVerified=True, readWriteVerified=True, quarantineExceptions=[])
+        self.assertEqual(evaluate(observed, candidate)["nodes"], ["0", "1", "2"])
         with self.assertRaisesRegex(ValueError, "unknown target"):
-            evaluate(bundle, candidate, stable=True)
-        stale = copy.deepcopy(bundle)
+            evaluate(observed, candidate, stable=True)
+        stale = copy.deepcopy(observed)
         stale["revisions"]["items"][0]["data"]["spec"]["template"]["spec"]["containers"].pop()
         with self.assertRaisesRegex(ValueError, "current daemonset template"):
             evaluate(stale, candidate)
-        missing = copy.deepcopy(bundle)
+        missing = copy.deepcopy(observed)
         missing["nodePods"]["items"][0]["spec"]["containers"].pop()
         missing["nodePods"]["items"][0]["status"]["containerStatuses"].pop()
         with self.assertRaisesRegex(ValueError, "node pod template"):
             evaluate(missing, candidate)
-
-        def output(command, **kwargs):
-            self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
-            self.assertNotIn("secrets", command)
-            return json.dumps({
-                "metadata": {"uid": "fixture-lab-uid"},
-                "serverVersion": {"gitVersion": "v1.36.6"},
-            })
-
-        with patch("upgrade_evidence.subprocess.check_output", side_effect=output):
-            observed = collect("hplzdev", candidate)
-            self.assertEqual(observed["clusterUID"], bundle["clusterUID"])
-            self.assertEqual(observed["candidateSHA256"], bundle["candidateSHA256"])
-            self.assertFalse(observed["readWriteVerified"])
-            candidate["clusterUIDs"]["hplzdev"] = "wrong-uid"
-            with self.assertRaisesRegex(ValueError, "wrong live cluster"):
-                collect("hplzdev", candidate)
+        for index, workload in enumerate(("controller", "inventory")):
+            with self.subTest(workload=workload):
+                latest = copy.deepcopy(observed)
+                pod = latest["controlPods"]["items"][index]
+                pod["metadata"]["deletionTimestamp"] = latest["capturedAt"]
+                with self.assertRaisesRegex(ValueError, "pod terminating"):
+                    evaluate(latest, candidate)
+                del pod["metadata"]["deletionTimestamp"]
+                pod["status"]["conditions"][0]["status"] = "False"
+                with self.assertRaisesRegex(ValueError, "pod Ready condition is not True"):
+                    evaluate(latest, candidate)
+                pod["status"]["conditions"][0]["status"] = "True"
+                pod["status"]["containerStatuses"].append({
+                    "name": "unreported-sidecar", "imageID": candidate["images"]["driver"], "ready": True,
+                })
+                with self.assertRaisesRegex(ValueError, "pod container status coverage differs"):
+                    evaluate(latest, candidate)
 
     def test_incomplete_and_wrong_identity_rejected(self):
         for field, value in [
@@ -372,6 +439,7 @@ class SupervisionTest(unittest.TestCase):
             p["metadata"].update(uid=str(i), name="plugin-" + str(i))
             p["metadata"]["labels"]["controller-revision-hash"] = "old"
             p["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+        pods[0]["metadata"]["labels"] = {}
         node = {
             "metadata": {"uid": "nodeuid", "name": "0"},
             "spec": {"unschedulable": True},
@@ -382,7 +450,7 @@ class SupervisionTest(unittest.TestCase):
             "remainingFuseProcesses": [],
             "command": "inspection",
             "outputSHA256": "c" * 64,
-            "namespaceIDs": ["mnt:1"],
+            "namespaceIDs": [4026531840],
         }
         receipt = {
             "kind": "OpenNebulaFuseDrain/v1",
@@ -487,11 +555,13 @@ class SupervisionTest(unittest.TestCase):
             c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
-            for scenario in ("dry run", "execute", "foreign revision", "wrong approval"):
+            for scenario in ("dry run", "execute", "foreign revision", "wrong approval", "malformed mount namespace"):
                 with self.subTest(scenario=scenario):
-                    approved = receipt.copy()
+                    approved = copy.deepcopy(receipt)
                     if scenario == "wrong approval":
                         approved["operatorApproval"] = "replace hplzdev/0/another-pod"
+                    if scenario == "malformed mount namespace":
+                        approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
 
                     def output(command, **kwargs):
@@ -516,8 +586,8 @@ class SupervisionTest(unittest.TestCase):
                         patch("supervise_rollout.subprocess.run") as mutate,
                         redirect_stdout(io.StringIO()) as out,
                     ):
-                        if scenario in ("foreign revision", "wrong approval"):
-                            with self.assertRaisesRegex(ValueError, "not owned|approval missing"):
+                        if scenario in ("foreign revision", "wrong approval", "malformed mount namespace"):
+                            with self.assertRaisesRegex(ValueError, "not owned|approval missing|mount/process inspection malformed"):
                                 main()
                             mutate.assert_not_called()
                             continue
@@ -675,6 +745,13 @@ class PromoteCLITest(unittest.TestCase):
                 for n, pod in enumerate(bundle["nodePods"]["items"]):
                     pod["metadata"]["uid"] = f"pod-{n}"
                     pod["spec"]["nodeName"] = str(n)
+                    names = ("opennebula-csi", "csi-node-driver-registrar", "liveness-probe")
+                    pod["spec"]["containers"] = [
+                        {"name": name, "image": candidate["images"][name]} for name in names
+                    ]
+                    pod["status"]["containerStatuses"] = [
+                        {"name": name, "imageID": candidate["images"][name], "ready": True} for name in names
+                    ]
                 gates = [
                     "createDelete",
                     "attachDetach",

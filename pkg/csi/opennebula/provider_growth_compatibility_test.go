@@ -38,6 +38,7 @@ type growthFixtureConfig struct {
 	// fromVMInfoRead rewrites one.vm.info replies from that read onward.
 	fromVMInfoRead      int32
 	rewriteVMInfo       func(string) string
+	alterImage          func(string) string
 	alterPostWriteImage func(string) string
 }
 
@@ -80,6 +81,9 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 			return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
 		case "one.image.info":
 			reply := image()
+			if cfg.alterImage != nil {
+				reply = cfg.alterImage(reply)
+			}
 			if st.metadataWrites.Load() > 0 {
 				st.postWriteImageReads.Add(1)
 				if cfg.alterPostWriteImage != nil {
@@ -250,6 +254,8 @@ func TestProviderGrowthCompatibility742RejectsUnverifiedImageReadback(t *testing
 		name, field, replacement string
 	}{
 		{"wrong image ID", "<ID>7</ID>", "<ID>8</ID>"},
+		{"wrong handle", "<NAME>volume-test</NAME>", "<NAME>another-volume</NAME>"},
+		{"repeated size", "<SIZE>128</SIZE>", "<SIZE>999</SIZE><SIZE>128</SIZE>"},
 		{"missing marker", verifiedMarker, ""},
 		{"duplicate marker", verifiedMarker, verifiedMarker + verifiedMarker},
 		{"stale marker", verifiedMarker, "<CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"},
@@ -728,5 +734,95 @@ func TestProviderGrowthRechecksCompletionAfterImageRead(t *testing.T) {
 			require.Zero(t, st.metadataWrites.Load())
 			require.Zero(t, st.otherMutations.Load())
 		})
+	}
+}
+
+func TestProviderRestorationRechecksProviderAfterAdmission(t *testing.T) {
+	for _, beforeWrite := range []string{"resize", "capacity", "unchanged"} {
+		t.Run(beforeWrite, func(t *testing.T) {
+			var replaced atomic.Bool
+			p, st := growthCompatibilityFixture(t, "7.4.2", true, func(cfg *growthFixtureConfig) {
+				cfg.fromVMInfoRead = 1
+				cfg.rewriteVMInfo = func(xml string) string {
+					if replaced.Load() {
+						return strings.Replace(xml, "<IMAGE_ID>7</IMAGE_ID>", "<IMAGE_ID>9</IMAGE_ID>", 1)
+					}
+					return xml
+				}
+			})
+			admissions := 0
+			ctx := WithPublishMutationAuthorization(context.Background(), "volume-test", "node-test", 11, 7, func(context.Context) error {
+				admissions++
+				replaced.Store((beforeWrite == "resize" && admissions == 1) || (beforeWrite == "capacity" && admissions == 2))
+				return nil
+			})
+			err := p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7)
+			switch beforeWrite {
+			case "resize":
+				require.Error(t, err)
+				require.True(t, replaced.Load())
+				require.Equal(t, 1, admissions)
+				require.Zero(t, st.resizeCalls.Load())
+				require.Zero(t, st.metadataWrites.Load())
+			case "capacity":
+				require.Error(t, err)
+				require.True(t, replaced.Load())
+				require.Equal(t, 2, admissions)
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.Zero(t, st.metadataWrites.Load())
+			case "unchanged":
+				require.NoError(t, err)
+				require.Equal(t, 2, admissions)
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+			}
+			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestProviderGrowthRejectsConflictingImageAtWriteBoundaries(t *testing.T) {
+	for _, restoring := range []bool{false, true} {
+		for _, tc := range []struct{ phase, field, replacement string }{
+			{"entry", "<ID>7</ID>", "<ID>9</ID><ID>7</ID>"},
+			{"dispatch", "<PERSISTENT>1</PERSISTENT>", "<PERSISTENT>0</PERSISTENT><PERSISTENT>1</PERSISTENT>"},
+			{"dispatch", "<NAME>volume-test</NAME>", "<NAME>other-volume</NAME>"},
+			{"capacity", "<SIZE>128</SIZE>", "<SIZE>128</SIZE><SIZE>999</SIZE>"},
+			{"capacity", "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>999999999</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s/restoration=%t", tc.phase, tc.field, restoring), func(t *testing.T) {
+				var st *growthProtocolState
+				var reported atomic.Bool
+				p, state := growthCompatibilityFixture(t, "7.4.2", restoring, func(cfg *growthFixtureConfig) {
+					cfg.alterImage = func(xml string) string {
+						if tc.phase == "entry" ||
+							(tc.phase == "dispatch" && st.versionCalls.Load() > 0 && st.resizeCalls.Load() == 0) ||
+							(tc.phase == "capacity" && st.resizeCalls.Load() > 0 && st.metadataWrites.Load() == 0) {
+							reported.Store(true)
+							return strings.Replace(xml, tc.field, tc.replacement, 1)
+						}
+						return xml
+					}
+				})
+				st = state
+				beforeMarker := st.marker.Load()
+				var err error
+				if restoring {
+					err = p.RestoreVolumeCapacity(context.Background(), "volume-test", 11, 7)
+				} else {
+					_, err = p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+				}
+				require.Error(t, err)
+				if tc.phase == "capacity" {
+					require.EqualValues(t, 1, st.resizeCalls.Load())
+				} else {
+					require.Zero(t, st.resizeCalls.Load())
+				}
+				require.True(t, reported.Load())
+				require.Zero(t, st.metadataWrites.Load())
+				require.Zero(t, st.otherMutations.Load())
+				require.Equal(t, beforeMarker, st.marker.Load())
+			})
+		}
 	}
 }

@@ -248,6 +248,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 		"unknown-image-readback",  // image readback unavailable: retained until it is readable
 		"image-deleted",           // pinned image authoritatively gone with no disk references: cleared
 		"owner-during-pinned-read",
+		"owner-during-handle-lookup",
 		"global-release", // zero owners and VM 41 verified free of the image: cleared
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -285,7 +286,9 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 					return
 				}
 				// After the inventory census, VM 43 is observed owning the image.
-				if censusReads.Load() > 0 && (method == "one.imagepool.info" || method == "one.image.info") && partialCensus.CompareAndSwap(true, false) {
+				if censusReads.Load() > 0 &&
+					(method == "one.imagepool.info" || (method == "one.image.info" && mode != "owner-during-handle-lookup")) &&
+					partialCensus.CompareAndSwap(true, false) {
 					protocol.mu.Lock()
 					protocol.disks[43] = 128
 					protocol.vmNames[43] = "node-other"
@@ -332,6 +335,9 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			case "owner-during-pinned-read":
 				delete(wire.disks, 41)
 				ownerDuringPinnedRead.Store(true)
+			case "owner-during-handle-lookup":
+				delete(wire.disks, 41)
+				partialCensus.Store(true)
 			case "global-release":
 				delete(wire.disks, 41)
 			}
@@ -355,7 +361,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 				return
 			}
 			require.Equal(t, published, pass(), "release is not globally proven")
-			if mode == "old-vm-gone-other-owner" {
+			if mode == "old-vm-gone-other-owner" || mode == "owner-during-handle-lookup" {
 				require.Positive(t, censusReads.Load())
 				require.False(t, partialCensus.Load(), "the other owner must appear after the inventory census")
 			}
@@ -368,7 +374,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 
 			wire.mu.Lock()
 			switch mode {
-			case "old-vm-gone-other-owner", "owner-during-pinned-read":
+			case "old-vm-gone-other-owner", "owner-during-pinned-read", "owner-during-handle-lookup":
 				delete(wire.disks, 43)
 			case "old-vm-gone-image-lag":
 				delete(wire.disks, 41)

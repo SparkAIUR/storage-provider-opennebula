@@ -3,6 +3,7 @@ package opennebula
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -64,11 +65,29 @@ func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID in
 	return p.readVMInfo(ctx, vmID, vmDisks|vmState)
 }
 
-func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imageID int, restoring bool) (*img.Image, error) {
-	if restoring {
-		return p.readImageInfo(ctx, imageID)
+func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imageID int, volume string, ownership bool) (*img.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return p.readOrdinaryImageInfo(ctx, imageID)
+	required := []string{"ID", "NAME", "SIZE"}
+	read := p.readScopedImageInfo
+	if ownership {
+		read = p.readAttachmentImageInfo
+	}
+	info, err := read(ctx, imageID, required...)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.ID != imageID || info.Name != volume {
+		return nil, fmt.Errorf("%w: resize image identity differs from the expected ID or handle", ErrConflictingAttachmentEvidence)
+	}
+	if info.Size <= 0 || int64(info.Size) > math.MaxInt64/sizeConversion {
+		return nil, fmt.Errorf("%w: resize image capacity is invalid or out of range", ErrConflictingAttachmentEvidence)
+	}
+	return info, nil
 }
 
 func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
@@ -91,15 +110,17 @@ func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
 	return diskSizeBytesFromTemplate(disk)
 }
 
-func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, identity attachmentVMIdentity, diskID, id int, size int64) error {
+func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, size int64) error {
 	vmID, vmName := identity.id, identity.name
 	restoring := vmName != ""
-	info, err := p.readResizeImage(ctx, id, restoring)
+	if restoring {
+		if err := p.verifyPublishMutation(ctx, vmID, id, vmName, nil); err != nil {
+			return err
+		}
+	}
+	info, err := p.readResizeImage(ctx, id, volume, restoring)
 	if err != nil {
 		return err
-	}
-	if info.ID != id {
-		return fmt.Errorf("image identity changed before recording verified capacity")
 	}
 	existing, err := effectiveImageSize(info)
 	if err != nil {
@@ -113,42 +134,34 @@ func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, 
 	if err := tpl.AddPair(requestedSizeTag, strconv.FormatInt(size, 10)); err != nil {
 		return err
 	}
+	var actual int64
 	if restoring {
-		err := p.verifyPublishMutation(ctx, vmID, id, vmName, func() error {
-			_, disk, err := p.observeGrowthTarget(ctx, identity, diskID, id)
-			if err != nil {
-				return err
-			}
-			actual, err := diskSizeBytesFromTemplate(*disk)
-			if err != nil {
-				return err
-			}
-			if actual != completed {
-				return fmt.Errorf("completed capacity changed before recording it")
-			}
-			return nil
-		})
+		_, disk, err := p.observeGrowthTarget(ctx, identity, diskID, info)
+		if err != nil {
+			return err
+		}
+		actual, err = diskSizeBytesFromTemplate(*disk)
 		if err != nil {
 			return err
 		}
 	} else {
-		actual, err := p.completedDiskSize(ctx, vmID, diskID, id, vmName)
+		actual, err = p.completedDiskSize(ctx, vmID, diskID, id, vmName)
 		if err != nil {
 			return err
 		}
-		if actual != completed {
-			return fmt.Errorf("completed capacity changed before recording it")
-		}
+	}
+	if actual != completed {
+		return fmt.Errorf("completed capacity changed before recording it")
 	}
 	if err := p.ctrl.Image(id).UpdateContext(ctx, tpl.String(), parameters.Merge); err != nil {
 		return err
 	}
-	info, err = p.readResizeImage(ctx, id, restoring)
+	info, err = p.readResizeImage(ctx, id, volume, false)
 	if err != nil {
 		return err
 	}
 	markers := info.Template.GetStrs(requestedSizeTag)
-	if info.ID != id || len(markers) != 1 || markers[0] != strconv.FormatInt(size, 10) {
+	if len(markers) != 1 || markers[0] != strconv.FormatInt(size, 10) {
 		return fmt.Errorf("verified size metadata readback failed for image %d", id)
 	}
 	return nil
@@ -160,12 +173,9 @@ func (p *PersistentDiskVolumeProvider) RestoreVolumeCapacity(ctx context.Context
 }
 
 func (p *PersistentDiskVolumeProvider) restoreVolumeCapacity(ctx context.Context, volume string, imageID int, identity attachmentVMIdentity) error {
-	info, err := p.readImageInfo(ctx, imageID)
+	info, err := p.readResizeImage(ctx, imageID, volume, false)
 	if err != nil {
 		return err
-	}
-	if info.ID != imageID || info.Name != volume {
-		return fmt.Errorf("image identity changed before capacity verification")
 	}
 	raw, err := info.Template.GetStr(requestedSizeTag)
 	if err != nil || raw == "" {
@@ -204,7 +214,7 @@ func (p *PersistentDiskVolumeProvider) restoreVolumeCapacity(ctx context.Context
 		return err
 	}
 	if actual < desired {
-		_, err = p.expandAttachedDisk(ctx, identity, slot, imageID, desired)
+		_, err = p.expandAttachedDisk(ctx, volume, identity, slot, imageID, desired)
 		return err
 	}
 	return nil

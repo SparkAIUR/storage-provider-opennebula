@@ -267,6 +267,12 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 	if imageID < 0 {
 		return fmt.Errorf("image identity is required to verify volume absence")
 	}
+	if _, err := p.lookupImageID(ctx, volume); !errors.Is(err, ErrVolumeNotFound) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("volume handle now resolves to a live image")
+	}
 	if _, err := p.ctrl.Image(imageID).InfoContext(ctx, true); !IsAuthoritativeVolumeAbsence(err) {
 		if err != nil {
 			return fmt.Errorf("cannot verify pinned image absence: %w", err)
@@ -292,12 +298,6 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 		if err := p.verifyPinnedVMDiskAbsent(ctx, imageID, vmID, vms); err != nil {
 			return err
 		}
-	}
-	if _, err := p.lookupImageID(ctx, volume); !errors.Is(err, ErrVolumeNotFound) {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("volume handle now resolves to a live image")
 	}
 	return ctx.Err()
 }
@@ -342,6 +342,13 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 	if imageID <= 0 || vmID <= 0 {
 		return fmt.Errorf("pinned image and VM identities are required")
 	}
+	liveID, err := p.lookupImageID(ctx, volume)
+	if err != nil {
+		return err
+	}
+	if liveID != imageID {
+		return fmt.Errorf("live image identity changed while checking VM absence")
+	}
 	metadata, err := p.inspectVolumeAttachment(WithExpectedImageID(ctx, imageID), volume, "", vmID, false)
 	if err != nil {
 		return err
@@ -354,13 +361,6 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 	}
 	if imageWide && metadata.ImageRunningVMs != 0 {
 		return fmt.Errorf("image still has VM owners")
-	}
-	liveID, err := p.lookupImageID(ctx, volume)
-	if err != nil {
-		return err
-	}
-	if liveID != imageID {
-		return fmt.Errorf("live image identity changed while checking VM absence")
 	}
 	return ctx.Err()
 }
@@ -683,7 +683,9 @@ func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume 
 	if size <= 0 {
 		return 0, fmt.Errorf("requested capacity must be positive")
 	}
-	id, current, err := p.volumeExists(ctx, volume, p.readOrdinaryImageInfo)
+	id, current, err := p.volumeExists(ctx, volume, func(ctx context.Context, id int) (*img.Image, error) {
+		return p.readResizeImage(ctx, id, volume, false)
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -700,17 +702,17 @@ func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume 
 		}
 		return 0, &datastoreConfigError{message: "detached disk growth is unsupported; attach the volume and retry"}
 	}
-	return p.expandAttachedDisk(ctx, attachmentVMIdentity{id: vmID}, diskID, id, size)
+	return p.expandAttachedDisk(ctx, volume, attachmentVMIdentity{id: vmID}, diskID, id, size)
 }
 
-func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, identity attachmentVMIdentity, diskID, id int, size int64) (int64, error) {
+func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, size int64) (int64, error) {
 	vmID, vmName := identity.id, identity.name
 	actual, err := p.completedDiskSize(ctx, vmID, diskID, id, vmName)
 	if err != nil {
 		return 0, err
 	}
 	if actual < size && actual > 0 {
-		if err := p.authorizePersistentDiskGrowth(ctx, identity, diskID, id); err != nil {
+		if err := p.authorizePersistentDiskGrowth(ctx, volume, identity, diskID, id); err != nil {
 			return 0, err
 		}
 		mb := size / sizeConversion
@@ -733,7 +735,7 @@ func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, i
 	if err != nil {
 		return 0, err
 	}
-	if err := p.persistVerifiedSize(ctx, identity, diskID, id, completed); err != nil {
+	if err := p.persistVerifiedSize(ctx, volume, identity, diskID, id, completed); err != nil {
 		return 0, err
 	}
 	return completed, nil
@@ -1751,6 +1753,9 @@ func diskSizeBytesFromTemplate(disk shared.Disk) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if sizeMB <= 0 || int64(sizeMB) > math.MaxInt64/sizeConversion {
+		return 0, fmt.Errorf("%w: VM disk capacity is invalid or out of range", ErrConflictingAttachmentEvidence)
+	}
 	return int64(sizeMB) * sizeConversion, nil
 }
 
@@ -1779,7 +1784,10 @@ func WithPublishMutationAuthorization(ctx context.Context, volume, node string, 
 func (p *PersistentDiskVolumeProvider) verifyPublishMutation(ctx context.Context, vmID, imageID int, vmName string, verifyTarget func() error) error {
 	admitted, ok := ctx.Value(publishMutationKey{}).(publishMutationAdmission)
 	if !ok {
-		return verifyTarget()
+		if verifyTarget != nil {
+			return verifyTarget()
+		}
+		return ctx.Err()
 	}
 	if admitted.vmID != vmID || admitted.imageID != imageID {
 		return status.Error(codes.Unavailable, "publish mutation target differs from admission")
@@ -1805,8 +1813,10 @@ func (p *PersistentDiskVolumeProvider) verifyPublishMutation(ctx context.Context
 	if err != nil || currentVM != vmID || (vmName != "" && vmName != currentName) {
 		return status.Error(codes.Unavailable, "publish mutation VM identity is unverified")
 	}
-	if err := verifyTarget(); err != nil {
-		return err
+	if verifyTarget != nil {
+		if err := verifyTarget(); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1919,7 +1929,7 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 		if seen[key] {
 			return fmt.Errorf("%w: repeated image field %s", ErrConflictingAttachmentEvidence, key)
 		}
-		if slices.Contains(required, key) {
+		if slices.Contains(required, key) || (key == "PERSISTENT" && slices.Contains(required, "SIZE")) {
 			invalid := func() error {
 				return fmt.Errorf("%w: required image field %s is invalid", ErrConflictingAttachmentEvidence, key)
 			}
@@ -1933,9 +1943,13 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 						return invalid()
 					}
 				}
+			} else if key == "NAME" {
+				if len(field.Children) != 0 || strings.TrimSpace(field.Value) == "" {
+					return invalid()
+				}
 			} else {
 				value, err := strconv.Atoi(strings.TrimSpace(field.Value))
-				if len(field.Children) != 0 || err != nil || value < 0 {
+				if len(field.Children) != 0 || err != nil || value < 0 || (key == "PERSISTENT" && value > 1) {
 					return invalid()
 				}
 			}
@@ -1959,6 +1973,12 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 			if seen[key] {
 				return fmt.Errorf("%w: repeated image template field %s", ErrConflictingAttachmentEvidence, key)
 			}
+			if key == requestedSizeTag && slices.Contains(required, "SIZE") {
+				value, err := strconv.ParseInt(field.Value, 10, 64)
+				if len(field.Children) != 0 || err != nil || value <= 0 {
+					return fmt.Errorf("%w: invalid image template capacity", ErrConflictingAttachmentEvidence)
+				}
+			}
 			seen[key] = true
 		}
 	}
@@ -1969,8 +1989,8 @@ func (p *PersistentDiskVolumeProvider) readImageInfo(ctx context.Context, imageI
 	return p.readScopedImageInfo(ctx, imageID)
 }
 
-func (p *PersistentDiskVolumeProvider) readAttachmentImageInfo(ctx context.Context, imageID int) (*img.Image, error) {
-	info, err := p.readScopedImageInfo(ctx, imageID, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
+func (p *PersistentDiskVolumeProvider) readAttachmentImageInfo(ctx context.Context, imageID int, required ...string) (*img.Image, error) {
+	info, err := p.readScopedImageInfo(ctx, imageID, append(required, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")...)
 	if err != nil {
 		return nil, err
 	}
@@ -1988,10 +2008,6 @@ func (p *PersistentDiskVolumeProvider) readAttachmentImageInfo(ctx context.Conte
 		owners[id] = true
 	}
 	return info, verifyImageOwnershipState(img.State(info.StateRaw), info.RunningVMs)
-}
-
-func (p *PersistentDiskVolumeProvider) readOrdinaryImageInfo(ctx context.Context, imageID int) (*img.Image, error) {
-	return p.ctrl.Image(imageID).InfoContext(ctx, true)
 }
 
 func (p *PersistentDiskVolumeProvider) readScopedImageInfo(ctx context.Context, imageID int, required ...string) (*img.Image, error) {

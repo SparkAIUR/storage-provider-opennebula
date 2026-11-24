@@ -228,6 +228,28 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("stable qualification target set differs", result.stderr)
 
+    def test_stable_node_pods_require_the_chart_driver_registrar_and_liveness_probe(self):
+        for missing in ("opennebula-csi", "csi-node-driver-registrar", "liveness-probe"):
+            with self.subTest(missing=missing):
+                restricted = copy.deepcopy(self.restricted_receipt)
+                projected = copy.deepcopy(self.receipt_p)
+                for receipt in (restricted, projected):
+                    node_pods = receipt["clusters"]["hpldb"]["readback"]["nodePods"]["items"]
+                    for pod in node_pods:
+                        pod["spec"]["containers"] = [c for c in pod["spec"]["containers"] if c["name"] != missing]
+                        pod["status"]["containerStatuses"] = [c for c in pod["status"]["containerStatuses"] if c["name"] != missing]
+                self.write_restricted(self.restricted_candidate, restricted)
+                for result in (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(receipt=projected),
+                ):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("required node containers missing from pod", result.stderr)
+
     def test_restricted_qualify_requires_absolute_artifact_locators(self):
         candidate = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"

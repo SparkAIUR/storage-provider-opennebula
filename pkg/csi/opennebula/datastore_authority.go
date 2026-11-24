@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -231,6 +232,28 @@ func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, ident
 		}
 	}
 	return verified, authority, nil
+}
+
+func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datastoreAuthorityXML, required []int) ([]int, error) {
+	var effective []int
+	var conflict error
+	for _, id := range compatibleSystemDatastores(candidate) {
+		system, err := selectDatastoreAuthority(rows, id)
+		if err == nil && (normalizeDatastoreCategory(system) != string(datastoreSchema.System) || strings.TrimSpace(system.TMMad) == "") {
+			err = fmt.Errorf("%w: datastore %d lacks system category or transfer driver evidence", ErrConflictingAttachmentEvidence, id)
+		}
+		if err != nil {
+			if errors.Is(err, ErrConflictingAttachmentEvidence) && slices.Contains(required, id) {
+				conflict = err
+			}
+			continue
+		}
+		if ValidateImageSystemDatastoreCompatibility(candidate, system) == nil {
+			effective = append(effective, id)
+		}
+	}
+	sort.Ints(effective)
+	return slices.Compact(effective), conflict
 }
 
 // verifyProvisioningCandidates checks each selected candidate's raw pool row

@@ -443,6 +443,35 @@ func TestProvisioningVerifiesRequiredSystemDatastoreRawAuthority(t *testing.T) {
 	require.Equal(t, 1, mutations)
 }
 
+func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
+	image := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,9,10,11,12,13</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
+	pool := "<DATASTORE_POOL>" + image +
+		`<DATASTORE><ID>0</ID><NAME>verified-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		<DATASTORE><ID>9</ID><NAME>conflicting-driver</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		<DATASTORE><ID>10</ID><NAME>image-only</NAME><TYPE>IMAGE</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		<DATASTORE><ID>11</ID><NAME>driver-missing</NAME><TYPE>SYSTEM</TYPE></DATASTORE>
+		<DATASTORE><ID>12</ID><NAME>incompatible</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD></DATASTORE>
+		<DATASTORE><ID>13</ID><NAME>duplicate-a</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		<DATASTORE><ID>13</ID><NAME>duplicate-b</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		</DATASTORE_POOL>`
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		require.Equal(t, "one.datastorepool.info", method)
+		return true, pool, 0
+	})
+	for _, required := range [][]int{nil, {0}, {9, 0}} {
+		t.Run(fmt.Sprint(required), func(t *testing.T) {
+			selection := DatastoreSelectionConfig{
+				Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredSystemDatastores: required,
+			}
+			result, err := p.ResolveProvisioningDatastores(context.Background(), selection)
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Equal(t, []int{0}, result[0].CompatibleSystemDatastores)
+		})
+	}
+}
+
 func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
 	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})
