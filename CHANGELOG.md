@@ -4,15 +4,9 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 
 ## Unreleased release tooling review corrections
 
-- Read back promoted stable image tags through the structured Buildx manifest descriptor (`{{json .Manifest}}`) and compare its exact digest for both registries. `{{.Manifest.Digest}}` prints a multi-line text block, so the previous check could never pass after the tags were created. The no-overwrite guard is unchanged.
-- Compare complete runtime image digests in native qualification and rollout supervision. Unknown runtime ID forms, substring matches, and blank, partial or cross-image `resolvedImageDigests` are refused.
-- Keep detailed native receipts in restricted operator custody. Native qualification accepts only an allowlisted, hash-bound [projection](docs/release-compatibility.md#native-qualification-evidence-custody), and its new required input `restricted_evidence_sha256` binds it to the restricted receipt. The stable release attaches only a public summary and the chart. Stable promotion remains on hold until operators adopt the custody step.
-- Keep dispatch inputs out of step logs and process arguments, reject ambiguous JSON, and require all three cluster observations for public qualification. Write the compact projection as a create-only pair.
-- Check digest aliases against each exact candidate reference before rollout supervision starts. Build the stable chart from the verified Git tree after checking the committed candidate version and appVersion.
-- Require stable evidence to pin inventory to the exact CSI driver image reference. Count only live, non-terminating pods with one status per declared container. Public projections keep node aliases only for node pods and use the canonical chart version for Flux evidence.
-- Bind qualification and promotion to a reviewer-approved `projection_sha256` of the exact projection bytes. Require Kubernetes `Ready=True` for each counted pod, and retain only the node revision and ReplicaSets used in qualification.
-- Keep the qualification artifact to two projected files. Require positive controller and inventory coverage and a complete OpenNebula 7.4 patch version. Retain only controller owner references in the projection.
-- Require inventory rollout completion and reject ambiguous registry descriptors. Supply reviewed qualification hashes through one approval file.
+- Verify stable image tags through structured [registry readback](docs/release-compatibility.md#read-back-the-published-release) and package the chart from the qualified Git tree.
+- Validate complete [runtime image digests](docs/opennebula-74-upgrade.md#runtime-image-evidence) in native qualification and rollout supervision.
+- Keep native receipts in [operator custody](docs/release-compatibility.md#native-qualification-evidence-custody). Add reviewed hashes for public qualification, tighten stable workload evidence, and publish a summary with the promoted chart.
 
 ## Unreleased release compatibility records
 
