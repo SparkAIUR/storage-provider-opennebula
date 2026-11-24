@@ -663,3 +663,70 @@ func TestProviderGrowthDispatchRequiresUniqueSlotAndImage(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderGrowthRechecksSlotAfterVersionRead(t *testing.T) {
+	for _, restoring := range []bool{false, true} {
+		t.Run(fmt.Sprint(restoring), func(t *testing.T) {
+			var replaced atomic.Bool
+			p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(cfg *growthFixtureConfig) {
+				cfg.versionReply = func() (bool, string, int) {
+					replaced.Store(true)
+					return true, "7.4.2", 0
+				}
+				cfg.fromVMInfoRead = 1
+				cfg.rewriteVMInfo = func(xml string) string {
+					if replaced.Load() {
+						return strings.Replace(xml, "<IMAGE_ID>7</IMAGE_ID>", "<IMAGE_ID>9</IMAGE_ID>", 1)
+					}
+					return xml
+				}
+			})
+			var err error
+			if restoring {
+				err = p.RestoreVolumeCapacity(context.Background(), "volume-test", 11, 7)
+			} else {
+				_, err = p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			}
+			require.Error(t, err)
+			require.EqualValues(t, 1, st.versionCalls.Load())
+			require.Zero(t, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestProviderGrowthRechecksCompletionAfterImageRead(t *testing.T) {
+	for _, restoring := range []bool{false, true} {
+		t.Run(fmt.Sprint(restoring), func(t *testing.T) {
+			var st *growthProtocolState
+			var replaced atomic.Bool
+			p, state := growthCompatibilityFixture(t, "7.4.2", restoring, func(cfg *growthFixtureConfig) {
+				cfg.pendingReads = 0
+				cfg.beforeObservation = func(method string) {
+					if method == "one.image.info" && st.completedReads.Load() > 0 && st.metadataWrites.Load() == 0 {
+						replaced.Store(true)
+					}
+				}
+				cfg.postResize = func(xml string) string {
+					if replaced.Load() {
+						return strings.Replace(xml, "<IMAGE_ID>7</IMAGE_ID>", "<IMAGE_ID>9</IMAGE_ID>", 1)
+					}
+					return xml
+				}
+			})
+			st = state
+			var err error
+			if restoring {
+				err = p.RestoreVolumeCapacity(context.Background(), "volume-test", 11, 7)
+			} else {
+				_, err = p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			}
+			require.Error(t, err)
+			require.True(t, replaced.Load())
+			require.EqualValues(t, 1, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -135,13 +136,14 @@ func NewDatastoreSelector(policy DatastoreSelectionPolicy) (DatastoreSelector, e
 // ResolveDatastores resolves configured identifiers for read-only callers
 // (capacity, preflight, recovery) with the established semantics.
 func ResolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return resolveDatastores(pool, selection, false)
+	return resolveDatastores(pool, selection, nil)
 }
 
 // resolveDatastores additionally refuses, when strict (provisioning and
 // cloning), a requested datastore whose ID or "default" alias matches more
 // than one pool row.
-func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig, strict bool) ([]Datastore, error) {
+func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig, authority []datastoreAuthorityXML) ([]Datastore, error) {
+	strict := authority != nil
 	if len(selection.Identifiers) == 0 {
 		return nil, &datastoreConfigError{message: "no datastores configured for provisioning"}
 	}
@@ -203,6 +205,21 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			return nil, err
 		}
 		normalized.Backend = profile.Type
+		if strict && profile.Type != datastoreTypeCephFS && len(selection.RequiredSystemDatastores) != 0 {
+			declared := compatibleSystemDatastores(candidate)
+			for _, id := range selection.RequiredSystemDatastores {
+				if _, exists := poolByID[id]; !exists || !slices.Contains(declared, id) {
+					continue
+				}
+				system, err := selectDatastoreAuthority(authority, id)
+				if err != nil {
+					return nil, err
+				}
+				if normalizeDatastoreCategory(system) != string(datastoreSchema.System) {
+					return nil, fmt.Errorf("%w: datastore %d does not identify a system datastore", ErrConflictingAttachmentEvidence, id)
+				}
+			}
+		}
 		normalized.CompatibleSystemDatastores = EffectiveCompatibleSystemDatastores(candidate, pool)
 
 		if _, ok := seen[normalized.ID]; ok {

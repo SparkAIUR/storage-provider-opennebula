@@ -640,6 +640,25 @@ func TestMandatoryPreflightRejectsPodDependentDatastoreInputs(t *testing.T) {
 	}
 }
 
+func TestMandatoryPreflightReservesCensusAliases(t *testing.T) {
+	for _, source := range []struct{ section, key string }{{"driver", "env"}, {"controller", "extraEnv"}} {
+		for _, alias := range []string{preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy} {
+			t.Run(source.section+"/"+alias, func(t *testing.T) {
+				values := map[string]any{
+					"preflight":    map[string]any{"enabled": true, "failReleaseOnError": true},
+					source.section: map[string]any{source.key: preflightControllerEnvValues(t, corev1.EnvVar{Name: alias, Value: "fixture-override"})["extraEnv"]},
+				}
+				_, err := renderUpgradeChart(t, values)
+				require.ErrorContains(t, err, "mandatory preflight reserves "+alias+" in "+source.section+"."+source.key)
+				require.NotContains(t, err.Error(), "fixture-override")
+				values["preflight"] = map[string]any{"enabled": true, "failReleaseOnError": false}
+				_, err = renderUpgradeChart(t, values)
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
 func TestMandatoryPreflightAcceptsNullDatastoreEnvSources(t *testing.T) {
 	selector := map[string]any{"name": "settings", "key": "datastore-ids", "optional": true}
 	objectRef := corev1.LocalObjectReference{Name: "settings"}

@@ -537,21 +537,14 @@ func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, hist
 // pvlessCephReleaseProven requires a positive, global release proof for the
 // pinned image: either the strict attachment readback reports that exact image
 // with zero owners and the recorded VM is verified free of it, or the pinned
-// image is authoritatively deleted with no remaining VM disk reference. A
-// missing recorded VM, another owner, or any unknown readback is not proof.
+// image is authoritatively deleted with no remaining VM disk reference.
 func (r *AttachmentReconciler) pvlessCephReleaseProven(ctx context.Context, volume string, imageID, vmID int) bool {
 	if imageID <= 0 || vmID <= 0 {
 		return false
 	}
 	provider := r.server.volumeProvider
-	inspector, inspects := provider.(opennebula.VolumeAttachmentInspector)
-	vmAbsence, verifiesVM := provider.(opennebula.VMVolumeAbsenceVerifier)
-	if inspects && verifiesVM {
-		metadata, err := inspector.InspectVolumeAttachment(ctx, volume, "")
-		if err == nil && metadata != nil && metadata.ImageID == imageID && metadata.ImageName == volume &&
-			metadata.ImageRunningVMs == 0 && len(metadata.ImageVMIDs) == 0 && len(metadata.DiskRecords) == 0 {
-			return vmAbsence.VerifyVolumeAbsentFromVM(ctx, volume, imageID, vmID) == nil
-		}
+	if release, ok := provider.(opennebula.VolumeReleaseVerifier); ok && release.VerifyVolumeReleased(ctx, volume, imageID, vmID) == nil {
+		return true
 	}
 	if deleted, ok := provider.(opennebula.VolumeAbsenceVerifier); ok {
 		return deleted.VerifyVolumeAbsent(ctx, volume, imageID, vmID) == nil

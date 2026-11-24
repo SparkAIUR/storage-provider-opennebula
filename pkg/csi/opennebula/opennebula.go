@@ -145,6 +145,10 @@ type VolumeAbsenceVerifier interface {
 	VerifyVolumeAbsent(ctx context.Context, volume string, imageID int, vmIDs ...int) error
 }
 
+type VolumeReleaseVerifier interface {
+	VerifyVolumeReleased(ctx context.Context, volume string, imageID, vmID int) error
+}
+
 type VMVolumeAbsenceVerifier interface {
 	VerifyVolumeAbsentFromVM(ctx context.Context, volume string, imageID, vmID int) error
 }

@@ -208,6 +208,26 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(leaks(self.receipt_bytes))
 
+    def test_hplzdev_cannot_join_or_replace_a_stable_target(self):
+        for substitute in (False, True):
+            with self.subTest(substitute=substitute):
+                candidate = copy.deepcopy(self.restricted_candidate)
+                receipt = copy.deepcopy(self.restricted_receipt)
+                for key in ("clusterUIDs", "nodeRevisions", "quarantineExceptions"):
+                    candidate[key]["hplzdev"] = candidate[key]["hpldb"]
+                receipt["clusters"]["hplzdev"] = copy.deepcopy(receipt["clusters"]["hpldb"])
+                receipt["clusters"]["hplzdev"]["readback"]["cluster"] = "hplzdev"
+                if substitute:
+                    del receipt["clusters"]["hpldb"]
+                self.write_restricted(candidate, receipt)
+                result = self.cli(
+                    "qualify", "--stable",
+                    "--candidate", str(self.restricted / "candidate.json"),
+                    "--evidence", str(self.restricted / "native.json"),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stable qualification target set differs", result.stderr)
+
     def test_restricted_qualify_requires_absolute_artifact_locators(self):
         candidate = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"

@@ -247,7 +247,8 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 		"old-vm-gone-image-lag",   // VM 41 retired but the image still records it as owner: retained
 		"unknown-image-readback",  // image readback unavailable: retained until it is readable
 		"image-deleted",           // pinned image authoritatively gone with no disk references: cleared
-		"global-release",          // zero owners and VM 41 verified free of the image: cleared
+		"owner-during-pinned-read",
+		"global-release", // zero owners and VM 41 verified free of the image: cleared
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
@@ -267,9 +268,15 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			driver.featureGates = defaultFeatureGates()
 			driver.PluginConfig.OverrideVal(config.StuckAttachmentReconcilerEnabledVar, true)
 			var protocol *nodeAttachmentProtocol
-			var partialCensus atomic.Bool
+			var partialCensus, ownerDuringPinnedRead atomic.Bool
 			var censusReads atomic.Int32
 			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if method == "one.vm.info" && ownerDuringPinnedRead.CompareAndSwap(true, false) {
+					protocol.mu.Lock()
+					protocol.disks[43] = 128
+					protocol.vmNames[43] = "node-other"
+					protocol.mu.Unlock()
+				}
 				if !partialCensus.Load() {
 					return
 				}
@@ -322,6 +329,9 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			case "image-deleted":
 				delete(wire.disks, 41)
 				wire.missingImage = true
+			case "owner-during-pinned-read":
+				delete(wire.disks, 41)
+				ownerDuringPinnedRead.Store(true)
 			case "global-release":
 				delete(wire.disks, 41)
 			}
@@ -349,13 +359,16 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 				require.Positive(t, censusReads.Load())
 				require.False(t, partialCensus.Load(), "the other owner must appear after the inventory census")
 			}
+			if mode == "owner-during-pinned-read" {
+				require.False(t, ownerDuringPinnedRead.Load())
+			}
 			require.Equal(t, published, pass(), "retention is stable while release stays unproven")
 			_, cached := driver.volumeHistory.Get(volume)
 			require.True(t, cached)
 
 			wire.mu.Lock()
 			switch mode {
-			case "old-vm-gone-other-owner":
+			case "old-vm-gone-other-owner", "owner-during-pinned-read":
 				delete(wire.disks, 43)
 			case "old-vm-gone-image-lag":
 				delete(wire.disks, 41)

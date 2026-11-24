@@ -50,7 +50,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			imageXML := func(id int) string {
 				return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>%d</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>%d</CSI_CLONE_SOURCE_IMAGE_ID></TEMPLATE></IMAGE>`, id, names[id], sizes[id], self[id], parent[id])
 			}
-			// Missing parent must be absent, not the invalid value zero.
+			// The original source has no parent.
 			imageXMLValid := func(id int) string {
 				return strings.ReplaceAll(imageXML(id), "<CSI_CLONE_SOURCE_IMAGE_ID>0</CSI_CLONE_SOURCE_IMAGE_ID>", "")
 			}
@@ -150,9 +150,72 @@ func TestCloneProvenanceRejectsNameOnlyWithoutMutation(t *testing.T) {
 	p := lifecycleFixture(t, func(string) (bool, string, int) { mutations++; return false, "unexpected", 0x800 })
 	var target img.Image
 	require.NoError(t, xml.Unmarshal([]byte(`<IMAGE><ID>8</ID><NAME>child</NAME><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`), &target))
-	_, err := p.verifiedCloneTarget(context.Background(), &target, 7)
+	err := p.verifyCloneTarget(context.Background(), &target, 0)
 	require.ErrorIs(t, err, ErrCloneConflict)
 	require.Zero(t, mutations)
+}
+
+func TestCloneFinalReadbackRequiresOwnerAndExplicitZeroParent(t *testing.T) {
+	const source = `<IMAGE><ID>0</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>0</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+	const target = `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>0</CSI_CLONE_SOURCE_IMAGE_ID></TEMPLATE></IMAGE>`
+	for _, existing := range []bool{false, true} {
+		for _, tc := range []struct{ name, old, replacement string }{
+			{name: "explicit zero parent"},
+			{name: "missing parent", old: "<CSI_CLONE_SOURCE_IMAGE_ID>0</CSI_CLONE_SOURCE_IMAGE_ID>"},
+			{name: "missing self", old: "<CSI_IMAGE_ID>8</CSI_IMAGE_ID>"},
+			{name: "missing owner", old: "<OWNER>csi.opennebula.io</OWNER>"},
+			{name: "different owner", old: "<OWNER>csi.opennebula.io</OWNER>", replacement: "<OWNER>operator</OWNER>"},
+		} {
+			t.Run(fmt.Sprintf("existing=%t/%s", existing, tc.name), func(t *testing.T) {
+				var args []fixtureParam
+				clones, targetReads := 0, 0
+				p := lifecycleFixture(t, func(method string) (bool, string, int) {
+					switch method {
+					case "one.imagepool.info":
+						body := source
+						if existing {
+							body += target
+						}
+						return true, "<IMAGE_POOL>" + body + "</IMAGE_POOL>", 0
+					case "one.image.info":
+						if args[1].number() == 0 {
+							return true, source, 0
+						}
+						require.Equal(t, 8, args[1].number())
+						targetReads++
+						if targetReads == 3 {
+							return true, strings.Replace(target, tc.old, tc.replacement, 1), 0
+						}
+						return true, target, 0
+					case "one.datastorepool.info":
+						return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
+					case "one.image.clone":
+						require.Zero(t, args[1].number())
+						clones++
+						return true, "8", 0
+					default:
+						t.Errorf("unexpected operation %s", method)
+						return false, "unexpected", 0x800
+					}
+				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}}
+				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
+				require.Equal(t, 3, targetReads)
+				if existing {
+					require.Zero(t, clones)
+				} else {
+					require.Equal(t, 1, clones)
+				}
+				if tc.old == "" {
+					require.NoError(t, err)
+					require.EqualValues(t, 128*1024*1024, result.CapacityBytes)
+				} else {
+					require.Error(t, err)
+					require.Nil(t, result)
+				}
+			})
+		}
+	}
 }
 
 func TestCloneFreshTargetCapacityReadback(t *testing.T) {

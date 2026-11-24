@@ -35,6 +35,14 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 	if err != nil {
 		return err
 	}
+	if vmName == "" {
+		if err := p.verifyGrowthImage(ctx, imageID); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return deny(err.Error())
+		}
+	}
 	version, err := p.ctrl.SystemVersionContext(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
@@ -52,19 +60,20 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 	if target != "NONE" && patch < 1 {
 		return deny(fmt.Sprintf("provider %s lacks persistent %s-target detach metadata support", version, target))
 	}
-	if vmName != "" {
-		return p.verifyPublishMutation(ctx, vmID, imageID, vmName, func() error {
-			current, err := observe()
-			if err != nil {
-				return err
-			}
-			if current != target {
-				return deny("restoration disk transfer target changed")
-			}
-			return nil
-		})
+	recheck := func() error {
+		current, err := observe()
+		if err != nil {
+			return err
+		}
+		if current != target {
+			return deny("disk transfer target changed")
+		}
+		return nil
 	}
-	return nil
+	if vmName != "" {
+		return p.verifyPublishMutation(ctx, vmID, imageID, vmName, recheck)
+	}
+	return recheck()
 }
 
 func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, identity attachmentVMIdentity, diskID, imageID int) (string, *shared.Disk, error) {
@@ -132,11 +141,6 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 	}
 	if marker, _ := selected.Get("RESIZE"); marker != "" && marker != "NO" && marker != "0" && marker != "false" {
 		return "", nil, fmt.Errorf("disk growth remains pending")
-	}
-	if !restoring {
-		if err := p.verifyGrowthImage(ctx, imageID); err != nil {
-			return "", nil, err
-		}
 	}
 	persistent, _ := selected.Get("PERSISTENT")
 	clone, _ := selected.Get("CLONE")

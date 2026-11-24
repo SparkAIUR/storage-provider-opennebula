@@ -17,6 +17,7 @@ from evidence_input import EvidenceError, canonical_json, require, strict_json_l
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
+ROLLOUT_TARGETS = {**TARGETS, "hplzdev": (3, "1.36")}
 NATIVE_GATES = (
     "createDelete",
     "attachDetach",
@@ -109,6 +110,34 @@ def control_pod_workload_uid(pod, replicasets):
     return owners[0]
 
 
+def rollout_node_images(ds, revision, expected_revision, images):
+    ds_meta = ds["metadata"]
+    revision_meta = revision["metadata"]
+    require(
+        revision_meta["name"] == ds_meta["name"] + "-" + expected_revision
+        and any(
+            o.get("uid") == ds_meta["uid"] and o.get("controller") is True
+            for o in revision_meta.get("ownerReferences", [])
+        ),
+        "candidate revision not owned by daemonset",
+    )
+    live_template = ds["spec"]["template"]
+    revision_template = revision["data"]["spec"]["template"]
+    require(
+        revision_template.get("$patch") == "replace"
+        and {k: v for k, v in revision_template.items() if k != "$patch"} == live_template,
+        "candidate revision does not match current daemonset template",
+    )
+    containers = containers_by_name(live_template["spec"]["containers"])
+    require(
+        {"opennebula-csi", PACKAGED_SIDECARS["registrar"], PACKAGED_SIDECARS["liveness"]} <= containers.keys(),
+        "required node containers missing from current template",
+    )
+    pins = {name: container["image"] for name, container in containers.items()}
+    require(all(images.get(name) == pin for name, pin in pins.items()), "template candidate differs")
+    return pins
+
+
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
@@ -127,11 +156,14 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "readback candidate binding differs",
     )
-    count, minor = TARGETS[cluster]
+    targets = TARGETS if stable else ROLLOUT_TARGETS
+    require(cluster in targets, "unknown target for this evidence")
+    count, minor = targets[cluster]
+    lab = cluster == "hplzdev"
     version = bundle["kubernetesVersion"]
     require(
         kubernetes_minor(version, public=public) == f"v{minor}"
-        if stable else version.lstrip("v").startswith(minor + "."),
+        if stable or lab else version.lstrip("v").startswith(minor + "."),
         "unexpected Kubernetes minor",
     )
     require(
@@ -179,14 +211,17 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         ),
         "revision not owned by daemonset",
     )
-    if stable:
+    if lab:
+        node_pins = rollout_node_images(ds, revision, expected_revision, images)
+    if stable or lab:
         uids = [
             pod.get("metadata", {}).get("uid")
             for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
         ]
         require(
             all(nonempty_text(uid) for uid in uids) and len(set(uids)) == len(uids),
-            "stable qualification requires distinct, non-empty pod UIDs",
+            "stable qualification requires distinct, non-empty pod UIDs"
+            if stable else "rollout requires distinct, non-empty pod UIDs",
         )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
@@ -204,7 +239,9 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             "old node revision",
         )
         require(pod["spec"]["nodeName"] not in nodes, "duplicate node pod")
-        check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable or lab)
+        if lab:
+            require(actual_images == node_pins, "node pod template differs")
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     workloads = {}
@@ -508,6 +545,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     require_candidate_target(candidate, provider)
     clusters = TARGETS if stable else ("hpldb",)
     if stable:
+        require(set(receipt["clusters"]) == set(TARGETS), "stable qualification target set differs")
         cluster_uids = candidate.get("clusterUIDs")
         message = "stable qualification requires distinct, non-empty cluster UIDs"
         require(isinstance(cluster_uids, dict), message)
@@ -566,7 +604,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
 
 
 def collect(context, candidate=None):
-    require(context in TARGETS, "unknown target")
+    require(context in ROLLOUT_TARGETS, "unknown target")
 
     def get(*args):
         output = subprocess.check_output(
@@ -586,6 +624,12 @@ def collect(context, candidate=None):
         return strict_json_loads(output)
 
     ns = get("get", "namespace", "kube-system")
+    if context == "hplzdev":
+        uid = ns["metadata"]["uid"]
+        require(
+            candidate and nonempty_text(uid) and uid == candidate["clusterUIDs"].get(context),
+            "wrong live cluster",
+        )
     return {
         "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
@@ -680,7 +724,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
-    c.add_argument("--context", choices=TARGETS, required=True)
+    c.add_argument("--context", choices=ROLLOUT_TARGETS, required=True)
     c.add_argument("--candidate", type=Path, required=True)
     for command in ("check", "qualify", "project", "summary"):
         c = sub.add_parser(command)

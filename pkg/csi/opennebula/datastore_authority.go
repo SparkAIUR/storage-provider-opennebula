@@ -22,8 +22,8 @@ type datastoreAuthorityXML struct {
 	Body string   `xml:",innerxml"`
 }
 
-func (p *PersistentDiskVolumeProvider) readDatastoreAuthorityPool(ctx context.Context) ([]datastoreAuthorityXML, error) {
-	response, err := p.ctrl.Client.DatastorePoolInfo(ctx)
+func readDatastoreAuthorityPool(ctx context.Context, ctrl *goca.Controller) ([]datastoreAuthorityXML, error) {
+	response, err := ctrl.Client.DatastorePoolInfo(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}

@@ -392,6 +392,10 @@ Create chart name and version as used by the chart label.
 {{- $census := list -}}
 {{- range $source, $entries := dict "driver.env" .Values.driver.env "controller.extraEnv" .Values.controller.extraEnv -}}
   {{- range $env := $entries -}}
+    {{- $original := replace "ONE_CSI_PREFLIGHT_CENSUS_" "ONE_CSI_" $env.name -}}
+    {{- if and (ne $original $env.name) (hasKey $settings $original) -}}
+      {{- fail (printf "mandatory preflight reserves %s in %s" $env.name $source) -}}
+    {{- end -}}
     {{- with $setting := get $settings $env.name -}}
       {{- $value := get $env "value" -}}
       {{- if kindIs "invalid" $value -}}

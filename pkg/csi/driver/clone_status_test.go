@@ -40,8 +40,86 @@ func TestCreateVolumeCloneSentinelStatuses(t *testing.T) {
 			})
 			require.Nil(t, response)
 			require.Equal(t, tc.code, status.Code(err))
-			require.Equal(t, tc.err.Error(), status.Convert(err).Message())
+			if tc.code == codes.AlreadyExists {
+				require.Equal(t, "the existing image does not match the requested clone", status.Convert(err).Message())
+			} else {
+				require.Equal(t, tc.err.Error(), status.Convert(err).Message())
+			}
 			provider.AssertExpectations(t)
+		})
+	}
+}
+
+func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
+	const private = "/private/cephfs/source-handle"
+	conflict := fmt.Errorf("datastore 100 secret provider detail %s: %w", private, opennebula.ErrConflictingAttachmentEvidence)
+	snapshot, err := opennebula.EncodeSharedVolumeSnapshotID(opennebula.SharedVolumeSnapshotMetadata{
+		DatastoreID: 100, FSName: "fixture-filesystem", SubvolumeGroup: "fixture-group",
+		SubvolumeName: "fixture-subvolume", SnapshotName: "fixture-snapshot",
+	})
+	require.NoError(t, err)
+	for _, operation := range []string{"resolve", "disk create", "disk clone", "shared create", "shared clone", "shared restore", "invalid shared source"} {
+		t.Run(operation, func(t *testing.T) {
+			block := &MockOpenNebulaVolumeProviderTestify{}
+			shared := &MockSharedFilesystemProviderTestify{}
+			server := getTestControllerServerWithAllowedTypes(block, shared, "local,cephfs")
+			server.driver.featureGates.CephFSClones = true
+			server.driver.featureGates.CephFSSnapshots = true
+			req := &csi.CreateVolumeRequest{
+				Name:               "child",
+				VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("child", "node").VolumeCapability},
+				Parameters:         map[string]string{storageClassParamDatastoreIDs: "100"},
+			}
+			backend := "local"
+			wantCode := codes.Unavailable
+			wantMessage := "provider storage evidence conflicts; retry after provider reconciliation"
+			switch operation {
+			case "resolve":
+				block.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore(nil), conflict).Once()
+			case "disk create":
+				block.On("VolumeExists", mock.Anything, "child").Return(-1, -1, nil).Once()
+				block.On("CreateVolume", mock.Anything, "child", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return((*opennebula.VolumeCreateResult)(nil), conflict).Once()
+			case "disk clone":
+				block.On("CloneVolume", mock.Anything, "child", private, mock.Anything).Return((*opennebula.VolumeCreateResult)(nil), conflict).Once()
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: private}}}
+			case "shared create":
+				backend = "cephfs"
+				shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), conflict).Once()
+			case "shared clone":
+				backend = "cephfs"
+				shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), conflict).Once()
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: private}}}
+			case "shared restore":
+				backend = "cephfs"
+				restoreErr := fmt.Errorf("cannot inspect shared snapshot %q: %w", snapshot, conflict)
+				shared.On("CloneSharedVolume", mock.Anything, mock.MatchedBy(func(req opennebula.SharedVolumeCloneRequest) bool {
+					return req.SourceSnapshotID == snapshot
+				})).Return((*opennebula.SharedVolumeCreateResult)(nil), restoreErr).Once()
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapshot}}}
+			case "invalid shared source":
+				backend = "cephfs"
+				invalidSnapshot := snapshot + "/private-source"
+				_, invalidSource := opennebula.DecodeSharedVolumeSnapshotID(invalidSnapshot)
+				require.Error(t, invalidSource)
+				shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), invalidSource).Once()
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: invalidSnapshot}}}
+				wantCode = codes.InvalidArgument
+				wantMessage = "verify that the CephFS content source and destination use valid datastores"
+			}
+			if operation != "resolve" {
+				block.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+					Return([]opennebula.Datastore{{ID: 100, Type: backend, Backend: backend}}, nil).Once()
+			}
+			if backend == "cephfs" {
+				req.Secrets = map[string]string{"adminID": "fixture", "adminKey": "fixture"}
+			}
+			resp, err := reviewControllerClient(t, server).CreateVolume(context.Background(), req)
+			require.Nil(t, resp)
+			require.Equal(t, wantCode, status.Code(err))
+			require.Equal(t, wantMessage, status.Convert(err).Message())
+			block.AssertExpectations(t)
+			shared.AssertExpectations(t)
 		})
 	}
 }

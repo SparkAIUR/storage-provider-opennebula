@@ -483,14 +483,11 @@ func (p *CephFSVolumeProvider) validateSharedSnapshotWith(ctx context.Context, s
 
 func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datastoreID int, strict bool) (datastoreSchema.Datastore, error) {
 	if strict {
-		pool, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(datastoreID)})
+		rows, err := readDatastoreAuthorityPool(ctx, p.ctrl)
 		if err != nil {
 			return datastoreSchema.Datastore{}, err
 		}
-		if _, err := selectDatastoreAuthority(rows, datastoreID); err != nil {
-			return datastoreSchema.Datastore{}, err
-		}
-		return findDatastoreByID(pool, datastoreID)
+		return selectDatastoreAuthority(rows, datastoreID)
 	}
 	pool, err := p.ctrl.Datastores().InfoContext(ctx)
 	if err != nil {
@@ -510,7 +507,7 @@ func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := resolveDatastores(datastores, selection, true)
+	resolved, err := resolveDatastores(datastores, selection, rows)
 	if err != nil {
 		return nil, err
 	}

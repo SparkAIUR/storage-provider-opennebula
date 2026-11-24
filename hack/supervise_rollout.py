@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from upgrade_evidence import (
-    IMAGE_REFERENCE, TARGETS, check_pod, containers_by_name, pod_containers, resolved_aliases,
+    IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
+    pod_containers, resolved_aliases, rollout_node_images,
 )
 
 
@@ -50,9 +51,12 @@ def validate_drain(receipt, candidate, context, node, uid, now):
             "FUSE references remain",
         )
         require(
-            evidence["command"]
-            and evidence["outputSHA256"]
-            and evidence["namespaceIDs"],
+            nonempty_text(evidence["command"])
+            and isinstance(evidence["outputSHA256"], str)
+            and SHA256_HEX.fullmatch(evidence["outputSHA256"])
+            and isinstance(evidence["namespaceIDs"], list)
+            and evidence["namespaceIDs"]
+            and all(nonempty_text(ns) for ns in evidence["namespaceIDs"]),
             "mount/process inspection missing",
         )
     require(
@@ -60,7 +64,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         "kernel mounts/VM attachments not preserved",
     )
     require(
-        receipt["consumerPods"] is not None, "named FUSE consumer inventory missing"
+        isinstance(receipt["consumerPods"], list), "named FUSE consumer inventory missing"
     )
     return True
 
@@ -83,9 +87,10 @@ def pod_ready(pod):
 
 
 def validate_live(ds, pods, node, receipt, candidate, context):
-    count = TARGETS[context][0]
+    count = ROLLOUT_TARGETS[context][0]
     require(
-        node["metadata"]["uid"] == receipt["nodeUID"]
+        nonempty_text(node["metadata"]["uid"])
+        and node["metadata"]["uid"] == receipt["nodeUID"]
         and node["metadata"]["name"] == receipt["node"],
         "node UID differs",
     )
@@ -110,7 +115,9 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         all(
             ds["status"].get(k) == count
             for k in ("desiredNumberScheduled", "numberReady", "numberAvailable")
-        ),
+        )
+        and ds["status"].get("numberMisscheduled", 0) == 0
+        and ds["status"].get("numberUnavailable", 0) == 0,
         "another node unavailable",
     )
     containers = containers_by_name(ds["spec"]["template"]["spec"]["containers"])
@@ -138,16 +145,19 @@ def validate_live(ds, pods, node, receipt, candidate, context):
     matching = [p for p in pods if p["spec"]["nodeName"] == node["metadata"]["name"]]
     require(len(matching) == 1, "node pod ambiguous")
     pod = matching[0]
-    require(pod["metadata"]["uid"] == receipt["nodePodUID"], "node pod changed")
     require(
-        pod["metadata"]["labels"].get("controller-revision-hash")
-        != candidate["nodeRevisions"][context],
-        "node already upgraded",
+        nonempty_text(pod["metadata"]["uid"]) and pod["metadata"]["uid"] == receipt["nodePodUID"],
+        "node pod changed",
+    )
+    require(
+        nonempty_text(pod["metadata"]["labels"].get("controller-revision-hash"))
+        and pod["metadata"]["labels"]["controller-revision-hash"] != candidate["nodeRevisions"][context],
+        "old node revision missing or node already upgraded",
     )
     return pod
 
 
-def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate):
+def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate, node_pins=None):
     require(all(p["metadata"]["uid"] != old_uid for p in pods), "old node pod remains")
     matching = [p for p in pods if p["spec"]["nodeName"] == node]
     require(len(matching) == 1 and pod_ready(matching[0]), "replacement not ready")
@@ -163,13 +173,19 @@ def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate):
         pod["metadata"]["labels"].get("controller-revision-hash") == revision,
         "replacement revision differs",
     )
-    check_pod(pod, candidate["images"], candidate.get("resolvedImageDigests", {}))
-    return pod["metadata"]["uid"]
+    observed = check_pod(
+        pod, candidate["images"], candidate.get("resolvedImageDigests", {}),
+        stable=node_pins is not None,
+    )
+    uid = pod["metadata"]["uid"]
+    if node_pins is not None:
+        require(observed == node_pins and nonempty_text(uid), "replacement template or UID differs")
+    return uid
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--context", choices=TARGETS, required=True)
+    p.add_argument("--context", choices=ROLLOUT_TARGETS, required=True)
     p.add_argument("--node", required=True)
     p.add_argument("--candidate", type=Path, required=True)
     p.add_argument("--drain", type=Path, required=True)
@@ -191,20 +207,31 @@ def main():
 
     ns = get("get", "ns", "kube-system")
     require(
-        ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
+        nonempty_text(ns["metadata"]["uid"])
+        and ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
         "wrong live cluster",
     )
     selector = (
         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi"
     )
 
+    revision_hash = candidate["nodeRevisions"][args.context]
+
     def live():
         ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
+        pins = None
+        if args.context == "hplzdev":
+            require(nonempty_text(revision_hash), "candidate revision missing")
+            revision = get(
+                "-n", "kube-system", "get", "controllerrevision",
+                ds["metadata"]["name"] + "-" + revision_hash,
+            )
+            pins = rollout_node_images(ds, revision, revision_hash, candidate["images"])
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
         node = get("get", "node", args.node)
-        return ds, validate_live(ds, pods, node, receipt, candidate, args.context)
+        return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
 
-    ds, pod = live()
+    ds, pod, node_pins = live()
     validate_drain(
         receipt,
         candidate,
@@ -229,7 +256,7 @@ def main():
             "consumer replacement on node",
         )
     # Recheck both external authority and original evidence expiry after all consumer awaits.
-    current_ds, current_pod = live()
+    current_ds, current_pod, _ = live()
     require(
         current_ds["metadata"]["uid"] == ds["metadata"]["uid"]
         and current_ds["metadata"]["resourceVersion"]
@@ -284,14 +311,15 @@ def main():
                     pod["metadata"]["uid"],
                     ds["metadata"]["uid"],
                     args.node,
-                    candidate["nodeRevisions"][args.context],
+                    revision_hash,
                     candidate,
+                    node_pins,
                 )
                 break
             except ValueError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        "replacement not verified within30m; stop and retain evidence"
+                        "replacement not verified within 30m; stop and retain evidence"
                     )
                 time.sleep(5)
         action["nextGate"] = (

@@ -124,12 +124,20 @@ func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, 
 				return err
 			}
 			if actual != completed {
-				return fmt.Errorf("restoration completed capacity changed before recording it")
+				return fmt.Errorf("completed capacity changed before recording it")
 			}
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+	} else {
+		actual, err := p.completedDiskSize(ctx, vmID, diskID, id, vmName)
+		if err != nil {
+			return err
+		}
+		if actual != completed {
+			return fmt.Errorf("completed capacity changed before recording it")
 		}
 	}
 	if err := p.ctrl.Image(id).UpdateContext(ctx, tpl.String(), parameters.Merge); err != nil {

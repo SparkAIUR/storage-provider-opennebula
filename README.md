@@ -21,7 +21,7 @@ This fork is focused on Omni deployments on OpenNebula and removes the old requi
 
 ## Validated Staging Matrix
 
-The staging lab validated the following matrix on earlier releases. The [native qualification gates](docs/opennebula-74-upgrade.md) for the current 7.4.0 target remain open.
+The staging lab validated the following matrix on earlier releases. RC4 targets OpenNebula 7.4.0. The [OpenNebula 7.4.2 RC1 notes](docs/opennebula-742-candidate.md#unresolved-paths) track the open qualification gates for the current candidate.
 
 - local RWO volumes on an OpenNebula image datastore
 - Ceph RBD RWO volumes on a Ceph-backed image datastore with a Ceph system datastore

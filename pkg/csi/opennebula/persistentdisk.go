@@ -331,6 +331,14 @@ func (p *PersistentDiskVolumeProvider) verifyPinnedVMDiskAbsent(ctx context.Cont
 }
 
 func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsentFromVM(ctx context.Context, volume string, imageID, vmID int) error {
+	return p.verifyVolumeAttachmentAbsence(ctx, volume, imageID, vmID, false)
+}
+
+func (p *PersistentDiskVolumeProvider) VerifyVolumeReleased(ctx context.Context, volume string, imageID, vmID int) error {
+	return p.verifyVolumeAttachmentAbsence(ctx, volume, imageID, vmID, true)
+}
+
+func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context.Context, volume string, imageID, vmID int, imageWide bool) error {
 	if imageID <= 0 || vmID <= 0 {
 		return fmt.Errorf("pinned image and VM identities are required")
 	}
@@ -343,6 +351,9 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsentFromVM(ctx context.Cont
 		return err
 	} else if present {
 		return fmt.Errorf("pinned VM still owns the image")
+	}
+	if imageWide && metadata.ImageRunningVMs != 0 {
+		return fmt.Errorf("image still has VM owners")
 	}
 	liveID, err := p.lookupImageID(ctx, volume)
 	if err != nil {
@@ -408,7 +419,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
 					return nil, e
 				}
-				if _, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID); e != nil {
 					return nil, e
 				}
 				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
@@ -501,8 +512,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		_, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID)
-		if e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -1105,7 +1115,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.
 		return nil, fmt.Errorf("image identity changed before attach")
 	}
 
-	datastorePool, err := p.readDatastoreAuthorityPool(ctx)
+	datastorePool, err := readDatastoreAuthorityPool(ctx, p.ctrl)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect datastores before attach: %w", err)
 	}
@@ -1482,7 +1492,7 @@ func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := resolveDatastores(datastores, selection, true)
+	resolved, err := resolveDatastores(datastores, selection, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -2780,6 +2790,14 @@ func (p *PersistentDiskVolumeProvider) inspectVolumeAttachment(ctx context.Conte
 		}
 	}
 
+	vms, err := p.readAttachmentVMs(ctx, volumeID, attachmentVMIdentity{id: requestedNodeID, name: requestedVMName, lookupName: node}, expectedAbsentVMID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list virtual machines while inspecting volume %d attachment metadata: %w", volumeID, err)
+	}
+	if err := p.verifyPinnedVMDiskAbsent(ctx, volumeID, expectedAbsentVMID, vms); err != nil {
+		return nil, err
+	}
+
 	imageInfo, err := readImage(ctx, volumeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect image %d attachment metadata: %w", volumeID, err)
@@ -2806,10 +2824,6 @@ func (p *PersistentDiskVolumeProvider) inspectVolumeAttachment(ctx context.Conte
 		requestedVMName: requestedVMName,
 	}
 
-	vms, err := p.readAttachmentVMs(ctx, volumeID, attachmentVMIdentity{id: requestedNodeID, name: requestedVMName, lookupName: node}, expectedAbsentVMID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list virtual machines while inspecting volume %d attachment metadata: %w", volumeID, err)
-	}
 	var incompleteDiskEvidence error
 	for _, vmInfo := range vms {
 		disks := vmInfo.Template.GetDisks()
@@ -2845,9 +2859,6 @@ func (p *PersistentDiskVolumeProvider) inspectVolumeAttachment(ctx context.Conte
 	}
 	if err := metadata.VerifyOwnership(); err != nil {
 		return metadata, err
-	}
-	if err := p.verifyPinnedVMDiskAbsent(ctx, volumeID, expectedAbsentVMID, vms); err != nil {
-		return nil, err
 	}
 	return metadata, nil
 }
@@ -2949,7 +2960,7 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 			if imageInfo.DatastoreID != nil {
 				if poolReads == 0 || (poolReads == 1 && transientDatastorePoolRead(datastoreErr) && ctx.Err() == nil) {
 					poolReads++
-					datastorePool, datastoreErr = p.readDatastoreAuthorityPool(ctx)
+					datastorePool, datastoreErr = readDatastoreAuthorityPool(ctx, p.ctrl)
 				}
 				backendErr := datastoreErr
 				if backendErr == nil {
@@ -2985,7 +2996,7 @@ func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Contex
 }
 
 func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, datastoreID int) (Datastore, error) {
-	pool, err := p.readDatastoreAuthorityPool(ctx)
+	pool, err := readDatastoreAuthorityPool(ctx, p.ctrl)
 	if err != nil {
 		return Datastore{}, fmt.Errorf("cannot inspect attachment datastore %d: %w", datastoreID, err)
 	}
@@ -3046,38 +3057,7 @@ func readyCloneTarget(target *img.Image, imageID int, name string, datastoreID, 
 	if target.StateRaw != int(img.Ready) {
 		return fmt.Errorf("clone target %d is not ready on the final observation", imageID)
 	}
-	self, err := imageIdentityNumber(target, imageSelfTag)
-	if err != nil {
-		return err
-	}
-	parent, err := imageIdentityNumber(target, cloneParentTag)
-	if err != nil {
-		return err
-	}
-	if err := singleTemplateValue(target, ownerTag); err != nil {
-		return err
-	}
-	if self != imageID || parent != sourceID {
-		return fmt.Errorf("%w: clone target lineage differs from the request", ErrCloneConflict)
-	}
-	return nil
-}
-
-func findDatastoreByID(pool []datastoreSchema.Datastore, id int) (datastoreSchema.Datastore, error) {
-	var found *datastoreSchema.Datastore
-	for i := range pool {
-		if pool[i].ID != id {
-			continue
-		}
-		if found != nil {
-			return datastoreSchema.Datastore{}, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, id)
-		}
-		found = &pool[i]
-	}
-	if found == nil {
-		return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", id)}
-	}
-	return *found, nil
+	return verifyCloneLineage(target, sourceID)
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

@@ -125,6 +125,14 @@ These paths are admitted at runtime on 7.4.2, supported by the source audit and 
 
 Native receipts must record the observed provider version. Do not relabel RC1 through RC4 receipts for this candidate.
 
+## Supervised hplzdev rollout
+
+After source approval and protected candidate publication, freeze the hplzdev candidate evidence with chart version `0.6.0-rc.1.one.7.4.2`, the published image pins and runtime digest aliases, the live `kube-system` UID, and the owned ControllerRevision hash for the current OnDelete DaemonSet template. Use the [one-node drain and approval procedure](opennebula-74-upgrade.md) for each of the three nodes. The operator owns cordoning, consumer shutdown, mount and process inspection, VM attachment verification, and cleanup.
+
+Run `python3 hack/supervise_rollout.py --context hplzdev --node NODE --candidate candidate.json --drain drain.json`. Review the dry-run action. Add `--execute` only with current drain evidence and explicit approval for that exact Pod UID. The supervisor issues one graceful replacement and verifies the new Pod at the pinned revision and runtime digests. Verify CSI registration, mount ownership, preserved attachments, and disposable read/write before restoring named consumers or advancing to another node.
+
+Collect private readback with `python3 hack/upgrade_evidence.py collect --context hplzdev --candidate candidate.json > readback.json`. Complete the registration, read/write and quarantine attestations from captured evidence, then run `python3 hack/upgrade_evidence.py check --candidate candidate.json --evidence readback.json`. Keep the candidate, drain receipt, action output and readback with the operator. This Ceph-only rollout provides operational candidate evidence. Stable qualification still requires hpldb, hplsvc and Bravo in order, and affected LVM growth and reattach still require native LVM evidence.
+
 ## Inventory status writes
 
 The hplsvc RC4 observation recorded restarts of the attacher, provisioner, resizer and inventory controller. A recurrence on November 23 was traced to etcd request timeouts and lost leases during control-plane I/O stalls. The evidence does not show that CSI API writes caused those stalls, and this candidate changes no lease or infrastructure setting. The correction below removes unnecessary writes. It does not resolve the measured etcd stalls, which remain a control-plane issue.

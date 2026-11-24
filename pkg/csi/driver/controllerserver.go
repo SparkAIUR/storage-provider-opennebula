@@ -104,6 +104,14 @@ func (s *ControllerServer) StartBackgroundWorkers(ctx context.Context) {
 	}
 }
 
+func provisioningConflictStatus(err error) error {
+	klog.V(0).ErrorS(err, "Provider evidence blocked volume provisioning", "method", "CreateVolume")
+	if errors.Is(err, opennebula.ErrConflictingAttachmentEvidence) {
+		return status.Error(codes.Unavailable, "provider storage evidence conflicts; retry after provider reconciliation")
+	}
+	return status.Error(codes.AlreadyExists, "the existing image does not match the requested clone")
+}
+
 func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	started := time.Now()
 	backend := "unknown"
@@ -150,7 +158,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			// Ambiguous datastore identity is refused without mutation and may
 			// clear once the provider pool is consistent again.
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, provisioningConflictStatus(err)
 		}
 		if opennebula.IsDatastoreTopologyError(err) {
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
@@ -247,13 +255,14 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				switch {
 				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-					return nil, status.Error(codes.Unavailable, cloneErr.Error())
+					return nil, provisioningConflictStatus(cloneErr)
 				case opennebula.IsDatastoreTopologyError(cloneErr):
 					s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 					return nil, status.Error(codes.ResourceExhausted, cloneErr.Error())
 				case opennebula.IsDatastoreConfigError(cloneErr):
 					s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-					return nil, status.Error(codes.InvalidArgument, cloneErr.Error())
+					klog.V(0).ErrorS(cloneErr, "CephFS clone datastore configuration rejected", "method", "CreateVolume")
+					return nil, status.Error(codes.InvalidArgument, "verify that the CephFS content source and destination use valid datastores")
 				case opennebula.IsDatastoreCapacityError(cloneErr):
 					s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 					return nil, status.Error(codes.ResourceExhausted, cloneErr.Error())
@@ -299,7 +308,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			switch {
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-				return nil, status.Error(codes.Unavailable, sharedErr.Error())
+				return nil, provisioningConflictStatus(sharedErr)
 			case opennebula.IsDatastoreTopologyError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 				s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, sharedErr.Error())
@@ -363,13 +372,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				switch {
 				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-					return nil, status.Error(codes.Unavailable, err.Error())
+					return nil, provisioningConflictStatus(err)
 				case errors.Is(err, opennebula.ErrCloneCapacity):
 					s.driver.metrics.RecordOperation("create_volume", backend, "out_of_range", time.Since(started))
 					return nil, status.Error(codes.OutOfRange, err.Error())
 				case errors.Is(err, opennebula.ErrCloneConflict):
 					s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
-					return nil, status.Error(codes.AlreadyExists, err.Error())
+					return nil, provisioningConflictStatus(err)
 				case opennebula.IsDatastoreTopologyError(err):
 					s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 					return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -467,7 +476,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		switch {
 		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, provisioningConflictStatus(err)
 		case opennebula.IsDatastoreTopologyError(err):
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())

@@ -51,11 +51,11 @@ func TestInventoryTopologyRefusesAmbiguousDatastoreRecord(t *testing.T) {
 }
 
 func TestInventoryTopologyUsesCanonicalDatastoreRecord(t *testing.T) {
-	r := topologyRuntime(t, topologyRecord("ds-100", 100, 100, 0, 101), topologyRecord("ds-200", 200, 200, 9))
+	r := topologyRuntime(t, topologyRecord("ds-100", 100, 100, 102, 101), topologyRecord("ds-200", 200, 200, 9))
 	values, reason, err := r.compatibleSystemDatastoresForDatastore(context.Background(), 100)
 	require.NoError(t, err)
 	require.Empty(t, reason)
-	require.Equal(t, []string{"101"}, values)
+	require.Equal(t, []string{"101", "102"}, values)
 	_, err = r.OpenNebulaDatastoreByID(context.Background(), 300)
 	require.Error(t, err)
 }

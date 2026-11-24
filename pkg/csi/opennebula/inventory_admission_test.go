@@ -3,6 +3,7 @@ package opennebula
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -292,11 +293,10 @@ func TestInventoryAdmissionMultiIDClaimOnDefaultIsRefused(t *testing.T) {
 
 // diskCloneProvenanceFixture acknowledges a clone of image 7 into target 8.
 // The target inherits the source's CSI_IMAGE_ID and needs provenance.
-func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) (*PersistentDiskVolumeProvider, *int, *bool) {
+func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) (*PersistentDiskVolumeProvider, *int, *bool, *string) {
 	source := `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
 	var args []fixtureParam
 	cloned, updates := false, 0
-	normalized := false
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		switch method {
 		case "one.imagepool.info":
@@ -307,9 +307,6 @@ func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) 
 			return true, "<IMAGE_POOL>" + body + "</IMAGE_POOL>", 0
 		case "one.image.info":
 			if args[1].number() == 8 {
-				if normalized {
-					return true, strings.Replace(targetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID>", 1), 0
-				}
 				return true, targetXML, 0
 			}
 			return true, source, 0
@@ -321,20 +318,39 @@ func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) 
 			return true, "8", 0
 		case "one.image.update":
 			updates++
-			normalized = true
+			require.Equal(t, 8, args[1].number())
+			require.Equal(t, 1, args[3].number())
+			for _, field := range strings.Split(strings.TrimSpace(args[2].String), "\n") {
+				key, quoted, found := strings.Cut(field, "=")
+				require.True(t, found)
+				key = strings.TrimSpace(key)
+				require.Contains(t, []string{"CSI_IMAGE_ID", "CSI_CLONE_SOURCE_IMAGE_ID"}, key)
+				value, err := strconv.Unquote(strings.TrimSpace(quoted))
+				require.NoError(t, err)
+				_, err = strconv.Atoi(value)
+				require.NoError(t, err)
+				openTag, closeTag := "<"+key+">", "</"+key+">"
+				if start := strings.Index(targetXML, openTag); start >= 0 {
+					end := strings.Index(targetXML[start:], closeTag)
+					require.NotEqual(t, -1, end)
+					targetXML = targetXML[:start] + openTag + value + targetXML[start+end:]
+				} else {
+					targetXML = strings.Replace(targetXML, "</TEMPLATE>", openTag+value+closeTag+"</TEMPLATE>", 1)
+				}
+			}
 			return true, "8", 0
 		default:
 			return false, "unexpected " + method, 0x800
 		}
 	}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-	return p, &updates, &cloned
+	return p, &updates, &cloned, &targetXML
 }
 
 const diskCloneTargetXML = `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
 
 func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 	held := false
-	p, updates, cloned := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() { held = true })
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() { held = true })
 	denied := fmt.Errorf("datastore 100 entered maintenance")
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize: func(context.Context, int) error {
@@ -353,7 +369,7 @@ func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 }
 
 func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
-	p, updates, cloned := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() {})
+	p, updates, cloned, target := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() {})
 	result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
@@ -363,12 +379,14 @@ func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, *cloned)
 	require.Equal(t, 1, *updates, "an admitted target receives provenance")
+	require.Contains(t, *target, "<CSI_IMAGE_ID>8</CSI_IMAGE_ID>")
+	require.Contains(t, *target, "<CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID>")
 	require.Equal(t, 100, result.Datastore.ID)
 }
 
 func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID><DATASTORE_ID>100</DATASTORE_ID>", 1)
-	p, updates, cloned := diskCloneProvenanceFixture(t, repeated, func() {})
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
@@ -383,7 +401,8 @@ func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
 func TestGetCapacityKeepsEstablishedResolution(t *testing.T) {
 	// Capacity is advisory: duplicate "default" rows keep RC4 behavior while
 	// provisioning refuses them.
-	pool := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + fmt.Sprintf(admissionLocalDatastoreXML, 101, "default")
+	last := strings.Replace(fmt.Sprintf(admissionLocalDatastoreXML, 101, "default"), "<FREE_MB>10000</FREE_MB>", "<FREE_MB>3000</FREE_MB>", 1)
+	pool := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + last
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		if method == "one.datastorepool.info" {
 			return true, "<DATASTORE_POOL>" + pool + "</DATASTORE_POOL>", 0
@@ -392,15 +411,41 @@ func TestGetCapacityKeepsEstablishedResolution(t *testing.T) {
 	})
 	capacity, err := p.GetCapacity(context.Background(), DatastoreSelectionConfig{Identifiers: []string{"default"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}})
 	require.NoError(t, err)
-	require.Positive(t, capacity)
+	require.EqualValues(t, 3000*1024*1024, capacity)
 	mutations, err := createThroughAdmission(t, pool, DatastoreSelectionConfig{Identifiers: []string{"default"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}})
 	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 	require.Zero(t, mutations)
 }
 
+func TestProvisioningVerifiesRequiredSystemDatastoreRawAuthority(t *testing.T) {
+	image := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,9</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
+	const system = `<DATASTORE><ID>%d</ID><NAME>system</NAME>%s</DATASTORE>`
+	const ambiguous = "<TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><TM_MAD>fs_lvm_ssh</TM_MAD>"
+	selection := DatastoreSelectionConfig{
+		Identifiers: []string{"default"}, AllowedTypes: []string{"local"}, RequiredSystemDatastores: []int{0},
+	}
+	for _, tc := range []struct{ name, fields string }{
+		{"root driver", ambiguous},
+		{"root type", "<TYPE>IMAGE</TYPE><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD>"},
+		{"fallback type", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>IMAGE</TYPE><TYPE>SYSTEM</TYPE></TEMPLATE>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutations, err := createThroughAdmission(t, image+fmt.Sprintf(system, 0, tc.fields), selection)
+			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			require.Zero(t, mutations)
+		})
+	}
+	mutations, err := createThroughAdmission(t, image+
+		fmt.Sprintf(system, 0, "<TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD>")+
+		fmt.Sprintf(system, 9, ambiguous), selection)
+	require.NoError(t, err)
+	require.Equal(t, 1, mutations)
+}
+
 func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
-	p, updates, cloned := diskCloneProvenanceFixture(t, repeated, func() {})
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
