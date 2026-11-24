@@ -34,11 +34,13 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
 _URI_REG_NAME_CHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
 _URI_PCHAR = rf"(?:{_URI_REG_NAME_CHAR}|[:@])"
+_URI_PATH_CHAR = rf"(?:{_URI_PCHAR}|/)"
 ARTIFACT_URI = re.compile(
-    rf"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*):"
-    rf"(?://(?P<host>{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
-    rf"(?::(?P<port>[0-9]+))?(?:/(?:{_URI_PCHAR}|/)*)?"
-    rf"|(?:/(?!/)|{_URI_PCHAR})(?:{_URI_PCHAR}|/)*)"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*):"
+    rf"(?://(?:(?P<host>{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
+    rf"(?::(?P<port>[0-9]+))?(?:/{_URI_PATH_CHAR}*)?"
+    rf"|(?P<local_path>/{_URI_PCHAR}{_URI_PATH_CHAR}*))"
+    rf"|(?:/(?!/)|{_URI_PCHAR}){_URI_PATH_CHAR}*)"
     rf"(?:\?(?:{_URI_PCHAR}|[/?])*)?(?:#(?:{_URI_PCHAR}|[/?])*)?"
 )
 PACKAGED_SIDECARS = {
@@ -414,7 +416,10 @@ def is_absolute_uri(value):
     match = ARTIFACT_URI.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return False
-    if match["scheme"].lower() in ("http", "https") and match["host"] is None:
+    scheme = match["scheme"].lower()
+    if match["local_path"] is not None:
+        return scheme == "file"
+    if scheme in ("http", "https") and match["host"] is None:
         return False
     if match["ipv6"] is not None:
         try:
