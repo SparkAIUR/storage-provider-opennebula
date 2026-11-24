@@ -155,7 +155,7 @@ func (r *AttachmentReconciler) reconcileOnce(ctx context.Context) error {
 	for idx := range nodeList.Items {
 		existingNodes[strings.TrimSpace(nodeList.Items[idx].Name)] = struct{}{}
 	}
-	r.cleanupStaleDriverState(ctx, presentHandles, existingNodes)
+	r.cleanupStaleDriverState(ctx, presentHandles, existingNodes, attachments)
 
 	podsByClaim := make(map[string][]*corev1.Pod)
 	for idx := range podList.Items {
@@ -473,7 +473,7 @@ func attachmentNodesByVM(vmNames opennebula.VMNameInventory, nodes []corev1.Node
 	return byVM
 }
 
-func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvByHandle map[string]*corev1.PersistentVolume, existingNodes map[string]struct{}) {
+func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvByHandle map[string]*corev1.PersistentVolume, existingNodes map[string]struct{}, attachments []opennebula.ObservedAttachment) {
 	if r == nil || r.server == nil || r.server.driver == nil {
 		return
 	}
@@ -487,7 +487,9 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	if r.server.driver.volumeHistory != nil {
 		for volumeID := range r.server.driver.volumeHistory.Snapshot() {
 			if pvByHandle[volumeID] == nil {
-				_ = r.server.driver.volumeHistory.Clear(ctx, volumeID)
+				_ = r.server.driver.volumeHistory.clearUnlessRetained(ctx, volumeID, func(history VolumeHistoryRecord) bool {
+					return r.retainPVlessCephHistory(ctx, history, attachments)
+				})
 			}
 		}
 	}
@@ -509,6 +511,31 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 		r.cleanupNodeScopedState(ctx, existingNodes)
 		r.cleanupLocalDeviceReports(ctx, pvByHandle, existingNodes)
 	}
+}
+
+// retainPVlessCephHistory keeps the observed Ceph attachment identity of a
+// volume whose PV is momentarily absent, such as during a static PV
+// reclaim/rebind, until the predecessor attachment is proven gone. Clearing it
+// earlier would let a same-name Node replacement reach ordinary Publish
+// without the prior Node UID that replacement verification depends on.
+// Records without observed Ceph authority keep the ordinary cleanup.
+func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, history VolumeHistoryRecord, attachments []opennebula.ObservedAttachment) bool {
+	if !cephHistoryHasObservedAuthority(history) || strings.TrimSpace(history.LastSuccessfulNodeUID) == "" {
+		return false
+	}
+	if slices.ContainsFunc(attachments, func(attachment opennebula.ObservedAttachment) bool {
+		return attachment.VolumeHandle == history.VolumeID ||
+			(history.LastSuccessfulImageID > 0 && attachment.ImageID == history.LastSuccessfulImageID)
+	}) {
+		return true
+	}
+	// The inventory omits images with conflicting or unverifiable identity, so
+	// its silence alone does not prove release of the recorded attachment.
+	if history.LastSuccessfulOpenNebulaVMID <= 0 {
+		return true
+	}
+	_, err := r.server.volumeProvider.GetVolumeInNode(ctx, history.LastSuccessfulImageID, history.LastSuccessfulOpenNebulaVMID)
+	return !errors.Is(err, opennebula.ErrAttachmentNotFound) && !opennebula.IsAuthoritativeVolumeAbsence(err)
 }
 
 func (r *AttachmentReconciler) cleanupNodeScopedState(ctx context.Context, existingNodes map[string]struct{}) {
