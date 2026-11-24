@@ -1,0 +1,115 @@
+{{- $storageClassReconcile := (get .Values "storageClassReconcile") | default dict -}}
+{{- $storageClassReconcileEnabled := (get $storageClassReconcile "enabled") | default false -}}
+{{- if and $storageClassReconcileEnabled .Values.storageClasses }}
+{{- /*
+Dedicated identity for the pre-upgrade StorageClass reconcile
+Job. Every object is a pre-upgrade hook so it exists before the Job even on the
+first upgrade from a chart that ran the Job as the controller. Helm attempts
+cleanup after hook success or a Job failure it observes while watching.
+Grants can remain if Job creation is rejected, Helm is interrupted, or an
+API delete fails.
+The failed Job and its input ConfigMap keep their own retention policies.
+*/}}
+{{- $name := include "opennebula-csi.revisionName" (dict "root" . "component" "storageclass-reconcile") }}
+{{- $namespace := include "opennebula-csi.namespace" . }}
+{{- $classNames := list -}}
+{{- range .Values.storageClasses }}
+{{- $classNames = append $classNames (.name | toString | trim) -}}
+{{- end }}
+{{- $classNames = $classNames | uniq }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: storageclass-reconcile
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: storageclass-reconcile
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  # Read, adopt and replace only the chart-configured StorageClasses.
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    resourceNames: {{ $classNames | toJson }}
+    verbs: ["get", "update", "delete"]
+  # Kubernetes cannot scope create by resourceNames. The reconciler creates
+  # only configured names.
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: storageclass-reconcile
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: storageclass-reconcile
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  # The revision's own input ConfigMap only.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: storageclass-reconcile
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}

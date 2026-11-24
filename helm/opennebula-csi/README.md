@@ -665,10 +665,28 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |
 | `preflight.provisionerSecretRefs` | `namespace/name` secret refs validated for CephFS provisioning. | `[]` | Conditional |
 
+Mandatory preflight inherits the controller driver image by default so the StorageClass audit uses the same image-provided datastore defaults. A `preflight.image` override must render the same image reference or pin the same `sha256:` digest with 64 lowercase hexadecimal characters. Advisory preflight supports independent image overrides.
+
+The image used for mandatory preflight must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or violates the projection contract. The driver reads the pending input only when the flag is set.
+
 `preflight.nodeStageSecretRefs` and `preflight.provisionerSecretRefs` are only needed when validating CephFS secret wiring.
 For local-backed classes, preflight now checks `volumeBindingMode` and warns by default if `Immediate` is used instead of `WaitForFirstConsumer`.
 
-When `preflight.enabled=true` and `preflight.failReleaseOnError=true`, the hook requires `credentials.existingSecret.name` to exist before installation. Inline credentials cannot bootstrap this hook. Dedicated hook RBAC is created before the Job; referenced CephFS secrets must also exist. Datastore checks include provider-enabled state. See the [bridge identity and failed-hook retention contract](../../docs/ceph-bridge-identities.md) for bridge prerequisites and retained resources.
+`preflight.datastores` selects datastores for the feasibility check. When the list is empty, feasibility uses the shared driver defaults. The mandatory StorageClass audit uses each class's datastore selectors and falls back to the effective controller defaults. With `preflight.localImmediateBindingPolicy=fail`, mandatory preflight can reject existing local `Immediate` classes that older charts misclassified.
+
+The mandatory StorageClass audit uses the controller's effective settings for `ONE_CSI_DEFAULT_DATASTORES`, `ONE_CSI_ALLOWED_DATASTORE_TYPES`, and `ONE_CSI_DATASTORE_SELECTION_POLICY`. The Job passes `controller.extraEnv` overrides to the audit under `ONE_CSI_PREFLIGHT_CENSUS_*` names. A missing optional key leaves the preceding value in effect. An empty override uses the same configuration file or built-in fallback as the controller.
+
+With mandatory preflight enabled, use literals without variable expansion or `valueFrom` references to a single ConfigMap or Secret key in the workload namespace for these three variables in `driver.env` and `controller.extraEnv`. A literal can include `valueFrom: null`, and a key reference can include `value: null` or additional null source fields. For Pod-dependent values, set `driver.defaultDatastores`, `driver.allowedDatastoreTypes`, or `driver.datastoreSelectionPolicy` directly instead. An unsupported policy fails the mandatory check that uses it. If a live or pending CSI StorageClass has unresolved provisioning datastores or an unsupported policy, `storageclass_datastore_resolution` fails independently of the local binding policy.
+
+When `preflight.enabled=true`, the ClusterRole grants `get` and `list` on StorageClasses, CSIDrivers and CRDs. A revision-named Role and RoleBinding in each referenced namespace grant `get` on exactly the referenced Secret names. Helm trims each namespace and name and grants access only for pairs of nonempty strings. The Job still receives malformed references and can fail validation at runtime. Datastore checks include provider-enabled state.
+
+With `preflight.failReleaseOnError=true`, the hook requires `credentials.existingSecret.name` and the referenced CephFS Secrets to exist before installation. See [failed-hook retention](../../docs/ceph-bridge-identities.md#failed-hook-retention) for grant lifetimes.
+
+On install and upgrade, mandatory preflight audits pending chart StorageClasses for the local `Immediate` policy and CephFS kernel prerequisites. The Job passes the audited fields in `ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES`, with presence markers for CSI Secret references. A live class with the same name takes precedence even when the chart proposes a change to that class. Preflight identifies pending classes in its report.
+
+Helm fails mandatory preflight rendering if the encoded pending StorageClass data exceeds 96 KiB (98,304 bytes) after dollar escaping. The error reports the encoded size and limit. To fit the limit, reduce the number of classes in the release or shorten the audited parameters.
+
+With `preflight.failReleaseOnError=false`, consult [advisory preflight grant lifetimes](../../docs/ceph-bridge-identities.md#failed-hook-retention) for namespace requirements and superseded Job failures. For leftover grants, including legacy cluster-wide or restored grants, follow the [preflight grant cleanup procedure](../../docs/ceph-bridge-identities.md#preflight-grant-cleanup).
 
 ### Snapshotter
 
@@ -696,9 +714,21 @@ The sidecar requires snapshot CRDs. Enabling it does not change the driver's [sn
 | `storageClasses[].allowedTopologies` | Optional Kubernetes StorageClass topology selector. Use this to pre-filter local/LVM classes to compatible `topology.opennebula.sparkaiur.io/system-ds` values. | none | No |
 | `storageClasses[].parameters` | Driver parameters injected into the StorageClass. | none | No |
 
-Rendered StorageClasses are fingerprinted with `storage-provider.opennebula.sparkaiur.io/*` annotations. The optional `storageClassReconcile` pre-upgrade hook creates missing classes and recreates chart-owned classes when their desired spec hash changes, provided the live spec still matches the previously applied hash. The hash covers the fields in [storageClassSpecHash](../../pkg/csi/driver/storageclass_reconcile.go), including mutable settings such as expansion and mount options.
+Rendered StorageClasses carry fingerprints in `storage-provider.opennebula.sparkaiur.io/*` annotations. The optional `storageClassReconcile` pre-upgrade hook recreates existing chart-owned classes when their desired spec hash changes, provided the live spec still matches the previously applied hash. The hash covers the fields in [storageClassSpecHash](../../pkg/csi/driver/storageclass_reconcile.go), including mutable settings such as expansion and mount options.
 
-Legacy classes without an applied hash can be adopted when their live spec exactly matches the desired spec and `adoptUnannotated` is enabled. Otherwise, unowned classes, missing applied hashes, and manual spec changes fail the hook under `manualMutationPolicy: fail`; `skip` leaves them alone in the hook. Skipping does not make an incompatible immutable change safe for Helm's later upgrade step. The hook changes StorageClass objects only; it does not rewrite PVCs or PVs.
+The hook Job runs as its own revision-named ServiceAccount. It may get, update and delete only the configured `storageClasses[]` names and get only its own input ConfigMap in the Job's namespace. It may also create StorageClasses because Kubernetes cannot scope create by name. See [reconcile identity cleanup](../../docs/ceph-bridge-identities.md#reconcile-identity-cleanup) for hook ordering and retention. Before retrying a failed upgrade, see [hook authorization failures](../../docs/ceph-bridge-identities.md#hook-authorization-failures) for checks and the effects of a later mandatory preflight failure.
+
+The hook requires both `storageClassReconcile.enabled` and a nonempty `storageClasses` list to render. The always-running controller keeps only `get`, `list` and `watch` on StorageClasses for the provisioner sidecar and read-only diagnostics, and the node plugin keeps only the cross-namespace `get` on PersistentVolumeClaims that its runtime uses.
+
+With `adoptUnannotated` enabled, a legacy class is eligible for adoption when its live spec exactly matches the desired spec and it has no CSI ownership or hash annotations. Both adoption and recreation require live Helm ownership metadata to be absent or complete and exact. A complete claim has `app.kubernetes.io/managed-by: Helm` and `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` matching the actual Helm release. The instance label is informational. `namespaceOverride` still determines the CSI release namespace.
+
+The chart sets the reserved Helm ownership label and annotations in the reconcile payload from the actual release. A manual payload must supply the CSI release name and namespace. With `helmReleaseNamespace` set, desired Helm ownership metadata must be absent or a complete, exact claim. If the live class has a Helm claim, the replacement must carry the identical claim before reconcile can delete the live class. Invalid desired ownership or loss of a live Helm claim blocks the write regardless of `manualMutationPolicy`. A retained payload without `helmReleaseNamespace` ignores desired Helm ownership metadata. It creates or recreates classes with CSI ownership only, and adoption adds only CSI annotations. A live Helm claim still blocks adoption or recreation with that payload.
+
+Ineligible unowned classes, missing applied hashes, manual spec changes, and live ownership conflicts fail the hook under `manualMutationPolicy: fail`. The `skip` policy leaves those classes untouched by the hook. Helm still applies its own ownership and immutability checks during the upgrade. The hook changes only StorageClass objects.
+
+The Job passes `--storageclass-reconcile-create-missing=false` and reports missing classes as `deferred`. Helm creates them after the hook completes. The manual `--mode=storageclass-reconcile` CLI creates missing classes by default and accepts the same flag to skip creation. The hook image, including a `storageClassReconcile.image` override, must support the flag. Older builds exit during flag parsing, before reconciliation starts.
+
+Both the pre-upgrade hook and manual CLI block adoption or deletion of an already terminating StorageClass and preserve unchanged and skipped results. Deletion requires the verified UID and resourceVersion as API preconditions. Any delete error, including `NotFound`, stops reconciliation before recreation. After an accepted delete, only a fresh read returning `NotFound` permits recreation.
 
 For reconcile Job and input ConfigMap naming and retention, see the [failed-hook retention contract](../../docs/ceph-bridge-identities.md#failed-hook-retention).
 
@@ -706,7 +736,7 @@ For reconcile Job and input ConfigMap naming and retention, see the [failed-hook
 | --- | --- | --- | --- |
 | `storageClassReconcile.enabled` | Enable the pre-upgrade StorageClass fingerprint/recreate hook when `storageClasses[]` is non-empty. | `false` | No |
 | `storageClassReconcile.manualMutationPolicy` | Hook policy for unowned classes, missing applied hashes, or manual spec changes; `fail` or `skip`. | `fail` | No |
-| `storageClassReconcile.adoptUnannotated` | Adopt unannotated legacy StorageClasses only when their live spec exactly matches the desired chart spec. | `true` | No |
+| `storageClassReconcile.adoptUnannotated` | Adopt exact-match legacy StorageClasses with absent CSI ownership and hash annotations and absent or matching Helm ownership. | `true` | No |
 | `storageClassReconcile.image.repository` | Override image repository for the reconcile hook. Empty falls back to `image.repository`. | `""` | No |
 | `storageClassReconcile.image.tag` | Override image tag for the reconcile hook. Empty falls back to `image.tag`. | `""` | No |
 | `storageClassReconcile.image.digest` | Digest for an explicitly overridden repository or tag. Without either override, the hook uses the main `image` configuration, including its digest. | unset | No |

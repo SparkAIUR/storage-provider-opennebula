@@ -14,6 +14,11 @@ First candidate for OpenNebula 7.4.2, built on the published RC4 source. Native 
 - Add [exact OpenNebula patch records](docs/release-compatibility.md) that bind candidate intent or native-verified stable scope to approved release readback and immutable artifacts.
 - Accept candidate tags that name their OpenNebula target, such as `v0.6.0-rc.1.one.7.4.2`, in the publication guard and the record helper. Legacy `-rc.N` candidates and the `v0.6.0` stable name are unchanged. A record is rejected when its tag and its approved provider patch differ.
 - Reject a native receipt whose provider patch differs from the target named by its candidate. Native qualification, stable promotion, and stable chart packaging enforce this directly.
+- Scope preflight CephFS Secret reads to configured names and namespaces. See [grant retention](docs/ceph-bridge-identities.md#failed-hook-retention) and [cleanup for leftover or restored grants](docs/ceph-bridge-identities.md#preflight-grant-cleanup).
+- Audit pending StorageClasses in mandatory preflight and use controller datastore defaults for that audit. See [preflight configuration](helm/opennebula-csi/README.md#preflight) for compatible images, input limits and datastore settings.
+- Defer missing StorageClasses to Helm and verify identity, deletion and ownership before recreating an existing class. Give the reconcile hook a dedicated identity and reduce controller StorageClass and node PVC permissions. [StorageClass reconciliation](helm/opennebula-csi/README.md#storageclasses)
+- See [hook failure and retry guidance](docs/ceph-bridge-identities.md#hook-authorization-failures) and [reconcile identity cleanup](docs/ceph-bridge-identities.md#reconcile-identity-cleanup) before retrying a failed upgrade.
+- Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4
 

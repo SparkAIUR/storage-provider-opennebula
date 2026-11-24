@@ -57,6 +57,7 @@ var (
 	hotplugDiagnoseNode            = flag.String("hotplug-node", "", "Optional Kubernetes node name for hotplug-diagnose mode")
 )
 
+var preflightRequirePendingStorageClasses = flag.Bool("preflight-require-pending-storageclasses", false, "Require the pending StorageClass environment input during preflight")
 var mode, storageClassReconcileOptions = driver.BindStorageClassReconcileCLI(flag.CommandLine)
 
 func main() {
@@ -114,11 +115,20 @@ func handle(cfg config.CSIPluginConfig) int {
 			return 1
 		}
 		opts := driver.PreflightOptions{
-			Datastores:               splitCSV(*preflightDatastores),
-			NodeStageSecretRefs:      nodeStageRefs,
-			ProvisionerSecretRefs:    provisionerRefs,
-			RequireSnapshotCRDs:      *requireSnapshotCRDs,
-			RequireServiceMonitorCRD: *requireServiceMonitorCRDs,
+			Datastores:                   splitCSV(*preflightDatastores),
+			NodeStageSecretRefs:          nodeStageRefs,
+			ProvisionerSecretRefs:        provisionerRefs,
+			RequireSnapshotCRDs:          *requireSnapshotCRDs,
+			RequireServiceMonitorCRD:     *requireServiceMonitorCRDs,
+			RequirePendingStorageClasses: *preflightRequirePendingStorageClasses,
+		}
+		if opts.RequirePendingStorageClasses {
+			if raw, present := os.LookupEnv(driver.PreflightPendingStorageClassesEnv); present {
+				opts.PendingStorageClassesConfigured = true
+				if pending, err := driver.ParsePendingStorageClasses(raw); err == nil {
+					opts.PendingStorageClasses = pending
+				}
+			}
 		}
 		if err := driver.RunPreflightCommand(ctx, cfg, exec.New(), opts, *output, os.Stdout); err != nil {
 			klog.Errorf("Preflight failed: %v", err)

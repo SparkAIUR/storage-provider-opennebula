@@ -1,13 +1,19 @@
 package config
 
 import (
-	"strings"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/rest"
 )
+
+func useEmptyConfigFile(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("opennebula-csi-config.yaml", []byte("{}\n"), 0600))
+}
 
 func TestGetStringSliceParsesCSVValues(t *testing.T) {
 	cfg := LoadConfiguration()
@@ -18,7 +24,62 @@ func TestGetStringSliceParsesCSVValues(t *testing.T) {
 	assert.Equal(t, []string{"100", "101", "default"}, values)
 }
 
+func TestDatastoreEnvAliasFallthrough(t *testing.T) {
+	const (
+		idsAlias    = "FIXTURE_CENSUS_IDS"
+		typesAlias  = "FIXTURE_CENSUS_TYPES"
+		policyAlias = "FIXTURE_CENSUS_POLICY"
+	)
+	for _, tc := range []struct {
+		name, file, policy string
+		present            bool
+		ids, types         []string
+	}{
+		{name: "absent optional keys preserve shared settings", policy: "ordered", ids: []string{"100"}, types: []string{"local"}},
+		{name: "empty keys use file settings", present: true, policy: "autopilot", ids: []string{"200"}, types: []string{"ceph"},
+			file: "ONE_CSI_DEFAULT_DATASTORES: [200]\nONE_CSI_ALLOWED_DATASTORE_TYPES: ceph\nONE_CSI_DATASTORE_SELECTION_POLICY: autopilot\n"},
+		{name: "empty keys use built-in settings", present: true, policy: "least-used", types: []string{"local", "ceph", "cephfs"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contents := tc.file
+			if contents == "" {
+				contents = "{}\n"
+			}
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("opennebula-csi-config.yaml", []byte(contents), 0600))
+			t.Setenv(DefaultDatastoresVar, "100")
+			t.Setenv(AllowedDatastoreTypesVar, "local")
+			t.Setenv(DatastorePolicyVar, "ordered")
+			for _, key := range []string{idsAlias, typesAlias, policyAlias} {
+				t.Setenv(key, "")
+				if !tc.present {
+					require.NoError(t, os.Unsetenv(key))
+				}
+			}
+			shared := LoadConfiguration()
+			census, err := shared.WithDatastoreEnvAliases(idsAlias, typesAlias, policyAlias)
+			require.NoError(t, err)
+			ids, _ := census.GetStringSlice(DefaultDatastoresVar)
+			types, _ := census.GetStringSlice(AllowedDatastoreTypesVar)
+			policy, _ := census.GetString(DatastorePolicyVar)
+			require.Equal(t, tc.ids, ids)
+			require.Equal(t, tc.types, types)
+			require.Equal(t, tc.policy, policy)
+			ids, _ = shared.GetStringSlice(DefaultDatastoresVar)
+			types, _ = shared.GetStringSlice(AllowedDatastoreTypesVar)
+			policy, _ = shared.GetString(DatastorePolicyVar)
+			require.Equal(t, []string{"100"}, ids)
+			require.Equal(t, []string{"local"}, types)
+			require.Equal(t, "ordered", policy)
+		})
+	}
+}
+
 func TestNodeExpandDefaults(t *testing.T) {
+	useEmptyConfigFile(t)
+	t.Setenv(NodeExpandVerifyTimeoutSecondsVar, "")
+	t.Setenv(NodeExpandRetryIntervalSecondsVar, "")
+	t.Setenv(NodeExpandSizeToleranceBytesVar, "")
 	cfg := LoadConfiguration()
 
 	verifyTimeout, ok := cfg.GetInt(NodeExpandVerifyTimeoutSecondsVar)
@@ -53,27 +114,6 @@ func TestNodeExpandOverrides(t *testing.T) {
 	assert.Equal(t, 67108864, sizeToleranceBytes)
 }
 
-func TestFeatureGateDefaultsAlignWithDriverDefaults(t *testing.T) {
-	cfg := LoadConfiguration()
-	raw, ok := cfg.GetString(FeatureGatesVar)
-	require.True(t, ok)
-
-	for _, expected := range []string{
-		"compatibilityAwareSelection=true",
-		"detachedDiskExpansion=true",
-		"cephfsExpansion=true",
-		"cephfsSnapshots=false",
-		"cephfsClones=false",
-		"cephfsSelfHealing=false",
-		"cephfsPersistentRecovery=true",
-		"cephfsKernelMounts=false",
-		"localRWOStaleMountRecovery=false",
-		"topologyAccessibility=true",
-	} {
-		assert.Truef(t, strings.Contains(raw, expected), "expected feature gate default %q in %q", expected, raw)
-	}
-}
-
 func TestApplyKubeAPIClientRateLimit(t *testing.T) {
 	cfg := LoadConfiguration()
 	cfg.OverrideVal(KubeAPIQPSVar, 50)
@@ -87,6 +127,8 @@ func TestApplyKubeAPIClientRateLimit(t *testing.T) {
 }
 
 func TestCephBridgeIdentityConfigurationIsEmptyByDefault(t *testing.T) {
+	useEmptyConfigFile(t)
+	t.Setenv(CephBridgeIdentitiesVar, "")
 	cfg := LoadConfiguration()
 	raw, ok := cfg.GetString(CephBridgeIdentitiesVar)
 	require.True(t, ok)

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -32,12 +34,30 @@ type SecretRef struct {
 }
 
 type PreflightOptions struct {
-	Datastores               []string
-	NodeStageSecretRefs      []SecretRef
-	ProvisionerSecretRefs    []SecretRef
-	RequireSnapshotCRDs      bool
-	RequireServiceMonitorCRD bool
+	Datastores                      []string
+	NodeStageSecretRefs             []SecretRef
+	ProvisionerSecretRefs           []SecretRef
+	RequireSnapshotCRDs             bool
+	RequireServiceMonitorCRD        bool
+	PendingStorageClasses           []storagev1.StorageClass
+	PendingStorageClassesConfigured bool
+	RequirePendingStorageClasses    bool
 }
+
+const (
+	PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
+	preflightCensusDefaultDatastores  = "ONE_CSI_PREFLIGHT_CENSUS_DEFAULT_DATASTORES"
+	preflightCensusAllowedTypes       = "ONE_CSI_PREFLIGHT_CENSUS_ALLOWED_DATASTORE_TYPES"
+	preflightCensusDatastorePolicy    = "ONE_CSI_PREFLIGHT_CENSUS_DATASTORE_SELECTION_POLICY"
+
+	preflightBackendDriverParameter              = "driver"
+	preflightProvisionerSecretNameParameter      = "csi.storage.k8s.io/provisioner-secret-name"
+	preflightProvisionerSecretNSParameter        = "csi.storage.k8s.io/provisioner-secret-namespace"
+	preflightNodeStageSecretNameParameter        = "csi.storage.k8s.io/node-stage-secret-name"
+	preflightNodeStageSecretNSParameter          = "csi.storage.k8s.io/node-stage-secret-namespace"
+	preflightControllerExpandSecretNameParameter = "csi.storage.k8s.io/controller-expand-secret-name"
+	preflightControllerExpandSecretNSParameter   = "csi.storage.k8s.io/controller-expand-secret-namespace"
+)
 
 type PreflightCheckResult struct {
 	Check   string `json:"check"`
@@ -47,6 +67,7 @@ type PreflightCheckResult struct {
 
 type PreflightStorageClassSummary struct {
 	Name                 string   `json:"name"`
+	Pending              bool     `json:"pending,omitempty"`
 	Backend              string   `json:"backend"`
 	Mounter              string   `json:"mounter,omitempty"`
 	VolumeBindingMode    string   `json:"volumeBindingMode"`
@@ -94,6 +115,18 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		}
 	}
 
+	if r.Options.RequirePendingStorageClasses {
+		if !r.Options.PendingStorageClassesConfigured {
+			appendResult("pending_storageclasses", "fail", PreflightPendingStorageClassesEnv+" is required")
+			return PreflightReport{Passed: false, Results: results}
+		}
+		if r.Options.PendingStorageClasses == nil {
+			appendResult("pending_storageclasses", "fail", "expected a JSON array of valid projected StorageClasses")
+			return PreflightReport{Passed: false, Results: results}
+		}
+		appendResult("pending_storageclasses", "pass", fmt.Sprintf("received %d chart StorageClasses", len(r.Options.PendingStorageClasses)))
+	}
+
 	bridgeIdentities, err := loadCephBridgeIdentities(r.Config)
 	if err != nil {
 		appendResult("ceph_bridge_identities", "fail", err.Error())
@@ -135,7 +168,11 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 	} else {
 		resolvedDatastores, err = opennebula.ResolveDatastores(datastorePool.Datastores, selection)
 		if err != nil {
-			appendResult("datastore_resolution", "fail", err.Error())
+			message := err.Error()
+			if r.Options.RequirePendingStorageClasses {
+				message = "unable to resolve datastores for the feasibility check; verify the preflight selector and driver datastore settings"
+			}
+			appendResult("datastore_resolution", "fail", message)
 			return PreflightReport{Passed: false, Results: results}
 		}
 		names := make([]string, 0, len(resolvedDatastores))
@@ -182,7 +219,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 
 	kubeClient, discoClient, kubeErr := preflightKubeClients()
 	if kubeErr != nil {
-		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD {
+		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD || r.Options.RequirePendingStorageClasses {
 			appendResult("kubernetes_api", "fail", fmt.Sprintf("failed to initialize Kubernetes client for preflight: %v", kubeErr))
 		} else {
 			appendResult("kubernetes_api", "skip", "Kubernetes client not available; skipping cluster-scoped preflight checks")
@@ -219,25 +256,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 			appendResult("servicemonitor_crd", "skip", "ServiceMonitor CRD validation was not requested")
 		}
 
-		storageClassSummaries := r.inspectStorageClasses(ctx, kubeClient, datastorePool.Datastores)
-		if anyCephFSKernelMounter(storageClassSummaries) {
-			switch err := r.validateCephFSKernelMounterRuntime(); {
-			case err == nil:
-				appendResult("cephfs_kernel_mount_prereqs", "pass", "kernel CephFS StorageClasses have local runtime prerequisites available")
-			default:
-				appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
-			}
-		} else {
-			appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
-		}
-
-		outcome, message := r.checkLocalImmediateBinding(ctx, kubeClient, datastorePool.Datastores)
-		appendResult("local_immediate_binding", outcome, message)
-		results = append(results, PreflightCheckResult{
-			Check:   "storageclass_audit",
-			Outcome: "pass",
-			Message: fmt.Sprintf("inspected %d CSI StorageClasses", len(storageClassSummaries)),
-		})
+		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, datastorePool.Datastores, appendResult)
 		return PreflightReport{
 			Passed:         !failed,
 			Results:        results,
@@ -253,8 +272,10 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 }
 
 func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec utilexec.Interface, opts PreflightOptions, output string, w io.Writer) error {
-	report := NewPreflightRunner(cfg, exec, opts).Run(ctx)
+	return writePreflightReport(NewPreflightRunner(cfg, exec, opts).Run(ctx), output, w)
+}
 
+func writePreflightReport(report PreflightReport, output string, w io.Writer) error {
 	switch strings.ToLower(strings.TrimSpace(output)) {
 	case "", "text":
 		for _, result := range report.Results {
@@ -268,7 +289,7 @@ func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec u
 					warnings = strings.Join(summary.Warnings, "; ")
 				}
 				fmt.Fprintf(w, "- %s backend=%s mounter=%s binding=%s expansion=%t validation=%s warnings=%s\n",
-					summary.Name, summary.Backend, summary.Mounter, summary.VolumeBindingMode, summary.AllowVolumeExpansion, summary.ValidationSupport, warnings)
+					preflightStorageClassName(summary.Name, summary.Pending), summary.Backend, summary.Mounter, summary.VolumeBindingMode, summary.AllowVolumeExpansion, summary.ValidationSupport, warnings)
 			}
 		}
 	case "json":
@@ -286,6 +307,69 @@ func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec u
 	}
 
 	return nil
+}
+
+func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
+	var records []struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Provisioner          string                       `json:"provisioner"`
+		VolumeBindingMode    *storagev1.VolumeBindingMode `json:"volumeBindingMode"`
+		AllowVolumeExpansion *bool                        `json:"allowVolumeExpansion"`
+		Parameters           map[string]*string           `json:"parameters"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&records); err != nil || records == nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, fmt.Errorf("pending StorageClasses must be a JSON array of projected StorageClasses")
+	}
+	classes := make([]storagev1.StorageClass, 0, len(records))
+	names := make(map[string]struct{}, len(records))
+	for index, record := range records {
+		name := record.Metadata.Name
+		if len(validation.IsDNS1123Subdomain(name)) != 0 {
+			return nil, fmt.Errorf("pending StorageClass at index %d has an invalid name", index)
+		}
+		if _, duplicate := names[name]; duplicate {
+			return nil, fmt.Errorf("pending StorageClass at index %d has a duplicate name", index)
+		}
+		names[name] = struct{}{}
+		if record.Provisioner != DefaultDriverName {
+			return nil, fmt.Errorf("pending StorageClass at index %d has an invalid provisioner", index)
+		}
+		if record.VolumeBindingMode == nil || (*record.VolumeBindingMode != storagev1.VolumeBindingImmediate && *record.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer) {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires a valid volumeBindingMode", index)
+		}
+		if record.AllowVolumeExpansion == nil {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires allowVolumeExpansion", index)
+		}
+		if record.Parameters == nil {
+			return nil, fmt.Errorf("pending StorageClass at index %d requires a parameters object", index)
+		}
+		parameters := make(map[string]string, len(record.Parameters))
+		for key, value := range record.Parameters {
+			switch key {
+			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
+				preflightBackendDriverParameter, storageClassParamCephFSMounter,
+				preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter,
+				preflightNodeStageSecretNameParameter, preflightNodeStageSecretNSParameter,
+				preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter:
+				if value == nil {
+					return nil, fmt.Errorf("pending StorageClass at index %d has a non-string parameter", index)
+				}
+				parameters[key] = *value
+			default:
+				return nil, fmt.Errorf("pending StorageClass at index %d has an unsupported parameter", index)
+			}
+		}
+		classes = append(classes, storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: record.Provisioner,
+			VolumeBindingMode: record.VolumeBindingMode, AllowVolumeExpansion: record.AllowVolumeExpansion,
+			Parameters: parameters,
+		})
+	}
+	return classes, nil
 }
 
 func ParseSecretRefsCSV(raw string) ([]SecretRef, error) {
@@ -315,22 +399,27 @@ func ParseSecretRefsCSV(raw string) ([]SecretRef, error) {
 }
 
 func (r *PreflightRunner) selectionConfig() (opennebula.DatastoreSelectionConfig, bool, error) {
-	cfg := r.Config
+	var params map[string]string
 	if len(r.Options.Datastores) > 0 {
-		cfg.OverrideVal(config.DefaultDatastoresVar, strings.Join(r.Options.Datastores, ","))
+		params = map[string]string{storageClassParamDatastoreIDs: strings.Join(r.Options.Datastores, ",")}
 	}
 
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(nil)
+	driver := &Driver{PluginConfig: r.Config}
+	selection, err := driver.GetDatastoreSelectionConfig(params)
 	if err != nil {
 		if len(r.Options.Datastores) == 0 {
-			if defaults, ok := cfg.GetStringSlice(config.DefaultDatastoresVar); !ok || len(defaults) == 0 {
+			if defaults, ok := r.Config.GetStringSlice(config.DefaultDatastoresVar); !ok || len(defaults) == 0 {
 				return opennebula.DatastoreSelectionConfig{}, false, nil
 			}
 		}
 		return opennebula.DatastoreSelectionConfig{}, false, err
 	}
 
+	if r.Options.RequirePendingStorageClasses {
+		if _, err := opennebula.NewDatastoreSelector(selection.Policy); err != nil {
+			return opennebula.DatastoreSelectionConfig{}, false, fmt.Errorf("unsupported datastore selection policy for the feasibility check; verify driver.datastoreSelectionPolicy")
+		}
+	}
 	return selection, true, nil
 }
 
@@ -477,23 +566,99 @@ func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface,
 	return client, client.Discovery(), nil
 }
 
-func (r *PreflightRunner) checkLocalImmediateBinding(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore) (string, string) {
-	policy := normalizeLocalImmediateBindingPolicy(r.Config)
-	storageClasses, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return "fail", fmt.Sprintf("failed to list storage classes for local binding validation: %v", err)
-	}
+type preflightStorageClass struct {
+	class      storagev1.StorageClass
+	pending    bool
+	datastores []opennebula.Datastore
+}
 
+func preflightStorageClassName(name string, pending bool) string {
+	if pending {
+		return name + " (pending chart class)"
+	}
+	return name
+}
+
+func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore, appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
+	live, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		appendResult("cephfs_kernel_mount_prereqs", "skip", "live StorageClass list unavailable")
+		appendResult("local_immediate_binding", "fail", fmt.Sprintf("failed to list storage classes for local binding validation: %v", err))
+		appendResult("storageclass_audit", "skip", "live StorageClass list unavailable")
+		return nil
+	}
+	var pending []storagev1.StorageClass
+	if r.Options.RequirePendingStorageClasses {
+		pending = r.Options.PendingStorageClasses
+	}
+	census := make([]preflightStorageClass, 0, len(live.Items)+len(pending))
+	liveNames := make(map[string]struct{}, len(live.Items))
+	for _, class := range live.Items {
+		liveNames[class.Name] = struct{}{}
+		if class.Provisioner == DefaultDriverName {
+			census = append(census, preflightStorageClass{class: class})
+		}
+	}
+	for _, class := range pending {
+		if _, exists := liveNames[class.Name]; !exists && class.Provisioner == DefaultDriverName {
+			census = append(census, preflightStorageClass{class: class, pending: true})
+		}
+	}
+	censusConfig := r.Config
+	if r.Options.RequirePendingStorageClasses {
+		censusConfig, err = r.Config.WithDatastoreEnvAliases(preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy)
+		if err != nil {
+			appendResult("storageclass_datastore_resolution", "fail", "failed to load datastore configuration for the StorageClass audit")
+			return nil
+		}
+	}
+	driver := &Driver{PluginConfig: censusConfig}
+	var unresolved []string
+	for i := range census {
+		entry := &census[i]
+		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
+		if err == nil && r.Options.RequirePendingStorageClasses {
+			_, err = opennebula.NewDatastoreSelector(selection.Policy)
+		}
+		if err == nil {
+			entry.datastores, _ = opennebula.ResolveDatastores(pool, selection)
+		}
+		if len(entry.datastores) == 0 {
+			unresolved = append(unresolved, preflightStorageClassName(entry.class.Name, entry.pending))
+		}
+	}
+	if r.Options.RequirePendingStorageClasses {
+		if len(unresolved) > 0 {
+			appendResult("storageclass_datastore_resolution", "fail", "unable to resolve provisioning datastores for StorageClasses: "+strings.Join(unresolved, ", "))
+		} else {
+			appendResult("storageclass_datastore_resolution", "pass", "resolved provisioning datastores for all CSI StorageClasses")
+		}
+	}
+	summaries := r.inspectStorageClasses(census)
+	if anyCephFSKernelMounter(summaries) {
+		if err := r.validateCephFSKernelMounterRuntime(); err != nil {
+			appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
+		} else {
+			appendResult("cephfs_kernel_mount_prereqs", "pass", "kernel CephFS StorageClasses have local runtime prerequisites available")
+		}
+	} else {
+		appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
+	}
+	outcome, message := r.checkLocalImmediateBinding(census)
+	appendResult("local_immediate_binding", outcome, message)
+	appendResult("storageclass_audit", "pass", fmt.Sprintf("inspected %d CSI StorageClasses", len(summaries)))
+	return summaries
+}
+
+func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass) (string, string) {
+	policy := normalizeLocalImmediateBindingPolicy(r.Config)
 	warnings := make([]string, 0)
-	for _, storageClass := range storageClasses.Items {
-		if storageClass.Provisioner != DefaultDriverName {
-			continue
-		}
-		if !storageClassUsesLocalBackend(r.Config, pool, storageClass) {
-			continue
-		}
-		if volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {
-			warnings = append(warnings, fmt.Sprintf("%s uses Immediate binding for local-backed provisioning", storageClass.Name))
+	for _, entry := range census {
+		storageClass := entry.class
+		if volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer && slices.ContainsFunc(entry.datastores, func(ds opennebula.Datastore) bool {
+			return ds.Backend == "local"
+		}) {
+			warnings = append(warnings, fmt.Sprintf("%s uses Immediate binding for local-backed provisioning", preflightStorageClassName(storageClass.Name, entry.pending)))
 		}
 	}
 
@@ -506,17 +671,11 @@ func (r *PreflightRunner) checkLocalImmediateBinding(ctx context.Context, client
 	return "warn", strings.Join(warnings, "; ")
 }
 
-func (r *PreflightRunner) inspectStorageClasses(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore) []PreflightStorageClassSummary {
-	storageClasses, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil
-	}
+func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) []PreflightStorageClassSummary {
 	summaries := make([]PreflightStorageClassSummary, 0)
-	for _, storageClass := range storageClasses.Items {
-		if storageClass.Provisioner != DefaultDriverName {
-			continue
-		}
-		backend := storageClassBackendSummary(r.Config, pool, storageClass)
+	for _, entry := range census {
+		storageClass := entry.class
+		backend := storageClassBackendSummary(entry.datastores, storageClass.Parameters[preflightBackendDriverParameter])
 		mounter := ""
 		if backend == "cephfs" {
 			normalized, err := normalizeSharedFilesystemMounter(storageClass.Parameters[storageClassParamCephFSMounter])
@@ -533,13 +692,14 @@ func (r *PreflightRunner) inspectStorageClasses(ctx context.Context, client kube
 		}
 		summary := PreflightStorageClassSummary{
 			Name:                 storageClass.Name,
+			Pending:              entry.pending,
 			Backend:              backend,
 			Mounter:              mounter,
 			VolumeBindingMode:    mode,
 			AllowVolumeExpansion: allowExpansion,
 			ValidationSupport:    validationSupportForBackend(backend),
 		}
-		if backend == "mixed" {
+		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 		}
 		if backend == "local" && volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {
@@ -554,13 +714,13 @@ func (r *PreflightRunner) inspectStorageClasses(ctx context.Context, client kube
 					summary.Warnings = append(summary.Warnings, err.Error())
 				}
 			}
-			if !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/provisioner-secret-name", "csi.storage.k8s.io/provisioner-secret-namespace") {
+			if !hasCompleteCSISecretRef(storageClass.Parameters, preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs provisioner secret refs incomplete")
 			}
-			if !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/node-stage-secret-name", "csi.storage.k8s.io/node-stage-secret-namespace") {
+			if !hasCompleteCSISecretRef(storageClass.Parameters, preflightNodeStageSecretNameParameter, preflightNodeStageSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs node-stage secret refs incomplete")
 			}
-			if allowExpansion && !hasCompleteCSISecretRef(storageClass.Parameters, "csi.storage.k8s.io/controller-expand-secret-name", "csi.storage.k8s.io/controller-expand-secret-namespace") {
+			if allowExpansion && !hasCompleteCSISecretRef(storageClass.Parameters, preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs controller-expand secret refs incomplete")
 			}
 			if mounter == string(sharedFilesystemMounterKernel) {
@@ -600,38 +760,24 @@ func validationSupportForBackend(_ string) string {
 	return "manual"
 }
 
-func storageClassBackendSummary(cfg config.CSIPluginConfig, pool []datastoreSchema.Datastore, storageClass storagev1.StorageClass) string {
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(storageClass.Parameters)
-	if err == nil {
-		datastores, resolveErr := opennebula.ResolveDatastores(pool, selection)
-		if resolveErr == nil && len(datastores) > 0 {
-			backend := datastores[0].Backend
-			for _, datastore := range datastores[1:] {
-				if datastore.Backend != backend {
-					return "mixed"
-				}
-			}
-			switch backend {
-			case "ceph":
-				return "ceph-rbd"
-			default:
-				return backend
+func storageClassBackendSummary(datastores []opennebula.Datastore, driverName string) string {
+	if len(datastores) > 0 {
+		backend := datastores[0].Backend
+		for _, datastore := range datastores[1:] {
+			if datastore.Backend != backend {
+				return "mixed"
 			}
 		}
+		if backend == "ceph" {
+			return "ceph-rbd"
+		}
+		return backend
 	}
-	if storageClassUsesLocalBackend(cfg, pool, storageClass) {
-		return "local"
-	}
-	driverName := strings.ToLower(strings.TrimSpace(storageClass.Parameters["driver"]))
-	switch driverName {
+	switch strings.ToLower(strings.TrimSpace(driverName)) {
 	case "cephfs":
 		return "cephfs"
 	case "ceph", "rbd":
 		return "ceph-rbd"
-	}
-	if strings.Contains(strings.ToLower(storageClass.Provisioner), "cephfs") {
-		return "cephfs"
 	}
 	return "unknown"
 }
@@ -652,27 +798,6 @@ func normalizeLocalImmediateBindingPolicy(cfg config.CSIPluginConfig) string {
 	default:
 		return "warn"
 	}
-}
-
-func storageClassUsesLocalBackend(cfg config.CSIPluginConfig, pool []datastoreSchema.Datastore, storageClass storagev1.StorageClass) bool {
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(storageClass.Parameters)
-	if err != nil {
-		return false
-	}
-
-	datastores, err := opennebula.ResolveDatastores(pool, selection)
-	if err != nil {
-		return false
-	}
-
-	for _, datastore := range datastores {
-		if datastore.Backend == "local" {
-			return true
-		}
-	}
-
-	return false
 }
 
 func volumeBindingMode(storageClass storagev1.StorageClass) storagev1.VolumeBindingMode {

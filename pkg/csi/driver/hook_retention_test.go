@@ -16,6 +16,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const longHookReleaseName = "opennebula-csi-long-release-name-for-hook-revisions"
+
 func renderRevisionHooks(t *testing.T, name string, revision int, mandatory bool, chartVersion ...string) map[string][]byte {
 	t.Helper()
 	chart, err := loader.Load("../../../helm/opennebula-csi")
@@ -24,6 +26,7 @@ func renderRevisionHooks(t *testing.T, name string, revision int, mandatory bool
 		chart.Metadata.Version = chartVersion[0]
 	}
 	values := map[string]interface{}{"credentials": map[string]interface{}{"existingSecret": map[string]interface{}{"name": "fixture"}}, "preflight": map[string]interface{}{"enabled": true, "failReleaseOnError": mandatory}, "storageClassReconcile": map[string]interface{}{"enabled": true}, "storageClasses": []interface{}{map[string]interface{}{"name": "fixture", "parameters": map[string]interface{}{"datastoreIDs": "42"}}}}
+	values["namespaceOverride"] = "fixture-csi"
 	ctx, err := chartutil.ToRenderValues(chart, values, chartutil.ReleaseOptions{Name: name, Namespace: "fixture", Revision: revision, IsUpgrade: true}, chartutil.DefaultCapabilities)
 	require.NoError(t, err)
 	rendered, err := engine.Render(chart, ctx)
@@ -33,11 +36,14 @@ func renderRevisionHooks(t *testing.T, name string, revision int, mandatory bool
 		for _, doc := range strings.Split(raw, "\n---") {
 			var meta struct {
 				Kind     string
-				Metadata struct{ Name string }
+				Metadata struct{ Name, Namespace string }
 			}
 			require.NoError(t, yaml.Unmarshal([]byte(doc), &meta))
 			if meta.Kind != "" {
-				out[meta.Kind+"/"+meta.Metadata.Name] = []byte(doc)
+				key := meta.Kind + "/" + meta.Metadata.Namespace + "/" + meta.Metadata.Name
+				_, duplicate := out[key]
+				require.False(t, duplicate, "duplicate rendered object %s", key)
+				out[key] = []byte(doc)
 			}
 		}
 	}
@@ -45,7 +51,7 @@ func renderRevisionHooks(t *testing.T, name string, revision int, mandatory bool
 }
 
 func TestHookRetentionAcrossReleaseRevisions(t *testing.T) {
-	for _, name := range []string{"fixture", strings.Repeat("long-release-", 6)} {
+	for _, name := range []string{"fixture", longHookReleaseName} {
 		for _, mandatory := range []bool{true, false} {
 			t.Run(fmt.Sprint(name, mandatory), func(t *testing.T) {
 				previous := map[string]string{}
@@ -53,7 +59,6 @@ func TestHookRetentionAcrossReleaseRevisions(t *testing.T) {
 					objects := renderRevisionHooks(t, name, revision, mandatory)
 					jobs := map[string]batchv1.Job{}
 					var config corev1.ConfigMap
-					var account corev1.ServiceAccount
 					var role rbacv1.ClusterRole
 					var binding rbacv1.ClusterRoleBinding
 					for key, raw := range objects {
@@ -69,12 +74,6 @@ func TestHookRetentionAcrossReleaseRevisions(t *testing.T) {
 							require.NoError(t, yaml.Unmarshal(raw, &cm))
 							if cm.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" {
 								config = cm
-							}
-						case "ServiceAccount":
-							var sa corev1.ServiceAccount
-							require.NoError(t, yaml.Unmarshal(raw, &sa))
-							if strings.Contains(sa.Name, "preflight") {
-								account = sa
 							}
 						case "ClusterRole":
 							var r rbacv1.ClusterRole
@@ -92,6 +91,8 @@ func TestHookRetentionAcrossReleaseRevisions(t *testing.T) {
 					}
 					require.Len(t, jobs, 2)
 					for component, job := range jobs {
+						require.Equal(t, "fixture-csi", job.Namespace)
+						require.Contains(t, objects, "ServiceAccount/"+job.Namespace+"/"+job.Spec.Template.Spec.ServiceAccountName)
 						require.LessOrEqual(t, len(job.Name), 63)
 						require.Contains(t, job.Name, fmt.Sprintf("-r%d", revision))
 						require.NotEqual(t, previous[component], job.Name)
@@ -105,16 +106,17 @@ func TestHookRetentionAcrossReleaseRevisions(t *testing.T) {
 							require.Equal(t, "keep", job.Annotations["helm.sh/resource-policy"])
 						}
 					}
-					require.Equal(t, account.Name, jobs["preflight"].Spec.Template.Spec.ServiceAccountName)
+					preflight := jobs["preflight"]
+					accountName := preflight.Spec.Template.Spec.ServiceAccountName
 					require.Equal(t, role.Name, binding.RoleRef.Name)
-					require.Len(t, binding.Subjects, 1)
-					require.Equal(t, account.Name, binding.Subjects[0].Name)
-					for _, resource := range []string{account.Name, role.Name, binding.Name, config.Name} {
+					require.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: accountName, Namespace: preflight.Namespace}}, binding.Subjects)
+					for _, resource := range []string{accountName, role.Name, binding.Name, config.Name} {
 						require.LessOrEqual(t, len(resource), 63)
 						require.Contains(t, resource, fmt.Sprintf("-r%d", revision))
 					}
 					require.NotContains(t, config.Annotations["helm.sh/hook-delete-policy"], "hook-succeeded")
 					require.NotContains(t, role.Annotations["helm.sh/hook-delete-policy"], "hook-succeeded")
+					require.Equal(t, jobs["storageclass-reconcile"].Namespace, config.Namespace)
 					require.Contains(t, jobs["storageclass-reconcile"].Spec.Template.Spec.Containers[0].Args, "--storageclass-reconcile-configmap="+config.Name)
 				}
 			})
@@ -170,5 +172,5 @@ func TestHookObjectsDoNotChangeWhenChartVersionIsPromoted(t *testing.T) {
 			compared++
 		}
 	}
-	require.Equal(t, 6, compared) // two Jobs, three bootstrap objects and the paired input ConfigMap
+	require.Equal(t, 11, compared) // two Jobs, preflight SA/ClusterRole/ClusterRoleBinding, the paired input ConfigMap and the reconcile SA/ClusterRole/ClusterRoleBinding/Role/RoleBinding
 }

@@ -20,7 +20,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
@@ -174,45 +177,11 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 	}
 	for _, mode := range []string{"default", "disabled", "enabled", "no-classes"} {
 		t.Run(mode, func(t *testing.T) {
-			rendered := renderStorageClassReconcileContract(t, helm, chartDir, mode)
-			var jobs []batchv1.Job
-			var inputs []corev1.ConfigMap
-			decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(rendered), 4096)
-			for {
-				var raw json.RawMessage
-				err := decoder.Decode(&raw)
-				if err == io.EOF {
-					break
-				}
-				require.NoError(t, err)
-				if len(bytes.TrimSpace(raw)) == 0 {
-					continue
-				}
-				var meta metav1.TypeMeta
-				require.NoError(t, json.Unmarshal(raw, &meta))
-				switch meta.Kind {
-				case "Job":
-					var job batchv1.Job
-					require.NoError(t, json.Unmarshal(raw, &job))
-					reconcile := job.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" ||
-						job.Spec.Template.Labels["app.kubernetes.io/component"] == "storageclass-reconcile"
-					for _, container := range job.Spec.Template.Spec.Containers {
-						argv := append(append([]string(nil), container.Command...), container.Args...)
-						runMode, _, _ := parseStorageClassJobArgs(argv)
-						reconcile = reconcile || runMode == "storageclass-reconcile"
-					}
-					if reconcile {
-						jobs = append(jobs, job)
-					}
-				case "ConfigMap":
-					var cm corev1.ConfigMap
-					require.NoError(t, json.Unmarshal(raw, &cm))
-					_, hasInput := cm.Data["storageclasses.json"]
-					if hasInput || cm.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" {
-						inputs = append(inputs, cm)
-					}
-				}
+			classValues := `[{"name":"opennebula-local","parameters":{"datastoreIDs":100}},{"name":"opennebula-added","parameters":{"datastoreIDs":101}}]`
+			if mode == "no-classes" {
+				classValues = "[]"
 			}
+			jobs, inputs, classes := renderStorageClassReconcileContract(t, helm, chartDir, mode, classValues)
 			if mode != "enabled" {
 				require.Empty(t, jobs)
 				require.Empty(t, inputs)
@@ -242,31 +211,126 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 			inputWeight, err := strconv.Atoi(input.Annotations["helm.sh/hook-weight"])
 			require.NoError(t, err)
 			require.Less(t, inputWeight, jobWeight)
-			client := fake.NewSimpleClientset(&input)
+			// The hook entry point leaves missing classes to Helm and reconciles
+			// only classes that already exist.
+			require.True(t, opts.DeferMissingToHelm)
+			desired, err := decodeStorageClassReconcileDesired(input.Data["storageclasses.json"])
+			require.NoError(t, err)
+			require.Len(t, desired, 2)
+			expectedDatastores := map[string]string{"opennebula-local": "100", "opennebula-added": "101"}
+			require.Len(t, classes, len(expectedDatastores))
+			chartHashes := make(map[string]string, len(classes))
+			for name, datastore := range expectedDatastores {
+				require.Contains(t, classes, name)
+				class := classes[name]
+				require.NotContains(t, class.Annotations, "helm.sh/hook", name)
+				require.Equal(t, datastore, class.Parameters["datastoreIDs"], name)
+				appliedHash := class.Annotations["storage-provider.opennebula.sparkaiur.io/applied-spec-hash"]
+				require.NotEmpty(t, appliedHash, name)
+				require.Equal(t, appliedHash, storageClassLiveSpecHash(&class), name)
+				chartHashes[name] = appliedHash
+			}
+			payloadHashes := make(map[string]string, len(desired))
+			for _, item := range desired {
+				payloadHashes[item.Name] = item.SpecHash
+				require.Equal(t, "reconcile", item.ReleaseName)
+				require.Equal(t, "default", item.HelmReleaseNamespace)
+				require.Equal(t, chartHashes[item.Name], storageClassDesiredSpecHash(item), item.Name)
+			}
+			require.Equal(t, chartHashes, payloadHashes)
+
+			_, _, previousClasses := renderStorageClassReconcileContract(t, helm, chartDir, "disabled",
+				`[{"name":"opennebula-local","parameters":{"datastoreIDs":99}}]`)
+			require.Len(t, previousClasses, 1)
+			require.Contains(t, previousClasses, "opennebula-local")
+			previous := previousClasses["opennebula-local"]
+			require.NotContains(t, previous.Annotations, "helm.sh/hook")
+			require.Equal(t, "99", previous.Parameters["datastoreIDs"])
+			previousHash := previous.Annotations["storage-provider.opennebula.sparkaiur.io/applied-spec-hash"]
+			require.NotEmpty(t, previousHash)
+			require.NotEqual(t, chartHashes[previous.Name], previousHash)
+			require.Equal(t, previousHash, storageClassLiveSpecHash(&previous))
+			live := previous.DeepCopy()
+			require.Equal(t, "Helm", live.Labels["app.kubernetes.io/managed-by"])
+			live.Annotations["meta.helm.sh/release-name"] = "reconcile"
+			live.Annotations["meta.helm.sh/release-namespace"] = "default"
+			live.UID, live.ResourceVersion = "uid-rendered", "11"
+			client := fake.NewSimpleClientset(&input, live)
+			seen := enforceStorageClassDeletePreconditions(t, client, nil)
 			var result bytes.Buffer
 			require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &result))
+			require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\n", result.String())
+			require.Len(t, *seen, 1)
+			wantUID, wantRV := types.UID("uid-rendered"), "11"
+			require.Equal(t, &metav1.Preconditions{UID: &wantUID, ResourceVersion: &wantRV}, (*seen)[0].Preconditions)
+			require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
 			class, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, DefaultDriverName, class.Provisioner)
 			require.Equal(t, "100", class.Parameters["datastoreIDs"])
+			require.Equal(t, chartHashes[class.Name], class.Annotations["storage-provider.opennebula.sparkaiur.io/applied-spec-hash"])
+			_, err = client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})
+			require.True(t, apierrors.IsNotFound(err))
 		})
 	}
 }
 
-func renderStorageClassReconcileContract(t *testing.T, helm, chartDir, mode string) string {
+func renderStorageClassReconcileContract(t *testing.T, helm, chartDir, mode, classValues string) ([]batchv1.Job, []corev1.ConfigMap, map[string]storagev1.StorageClass) {
 	t.Helper()
 	args := []string{"template", "reconcile", chartDir, "--namespace", "default", "--is-upgrade",
 		"--set", "credentials.existingSecret.name=dummy,credentials.existingSecret.userKey=user,credentials.existingSecret.passwordKey=pass",
-		"--set-string", "image.repository=" + reconcileTestDriverRepository + ",image.tag=" + reconcileTestDriverTag + ",image.digest="}
-	if mode != "no-classes" {
-		args = append(args, "--set", "storageClasses[0].name=opennebula-local,storageClasses[0].parameters.datastoreIDs=100")
-	} else {
-		args = append(args, "--set-json", "storageClasses=[]")
-	}
+		"--set-string", "image.repository=" + reconcileTestDriverRepository + ",image.tag=" + reconcileTestDriverTag + ",image.digest=",
+		"--set-json", "storageClasses=" + classValues}
 	if mode != "default" {
 		args = append(args, "--set", fmt.Sprintf("storageClassReconcile.enabled=%t", mode != "disabled"))
 	}
 	output, err := exec.Command(helm, args...).Output()
 	require.NoError(t, err)
-	return string(output)
+
+	var jobs []batchv1.Job
+	var inputs []corev1.ConfigMap
+	classes := map[string]storagev1.StorageClass{}
+	decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
+	for {
+		var raw json.RawMessage
+		err := decoder.Decode(&raw)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		var meta metav1.TypeMeta
+		require.NoError(t, json.Unmarshal(raw, &meta))
+		switch meta.Kind {
+		case "Job":
+			var job batchv1.Job
+			require.NoError(t, json.Unmarshal(raw, &job))
+			reconcile := job.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" ||
+				job.Spec.Template.Labels["app.kubernetes.io/component"] == "storageclass-reconcile"
+			for _, container := range job.Spec.Template.Spec.Containers {
+				argv := append(append([]string(nil), container.Command...), container.Args...)
+				runMode, _, _ := parseStorageClassJobArgs(argv)
+				reconcile = reconcile || runMode == "storageclass-reconcile"
+			}
+			if reconcile {
+				jobs = append(jobs, job)
+			}
+		case "ConfigMap":
+			var cm corev1.ConfigMap
+			require.NoError(t, json.Unmarshal(raw, &cm))
+			_, hasInput := cm.Data["storageclasses.json"]
+			if hasInput || cm.Labels["app.kubernetes.io/component"] == "storageclass-reconcile" {
+				inputs = append(inputs, cm)
+			}
+		case "StorageClass":
+			require.Equal(t, "storage.k8s.io/v1", meta.APIVersion)
+			var class storagev1.StorageClass
+			require.NoError(t, json.Unmarshal(raw, &class))
+			require.NotContains(t, classes, class.Name, "duplicate StorageClass")
+			classes[class.Name] = class
+		}
+	}
+	return jobs, inputs, classes
 }

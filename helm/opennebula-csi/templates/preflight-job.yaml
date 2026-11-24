@@ -2,6 +2,18 @@
 {{- if and .Values.preflight.failReleaseOnError (not .Values.credentials.existingSecret.name) }}
 {{- fail "mandatory preflight requires credentials.existingSecret.name available before installation" }}
 {{- end }}
+{{- $preflightImage := include "opennebula-csi.preflightImage" . -}}
+{{- if .Values.preflight.failReleaseOnError -}}
+  {{- $controllerImage := include "opennebula-csi.image" .Values.image -}}
+  {{- if ne $preflightImage $controllerImage -}}
+    {{- $controllerRef := splitList "@" $controllerImage -}}
+    {{- $preflightRef := splitList "@" $preflightImage -}}
+    {{- $digest := last $controllerRef -}}
+    {{- if not (and (eq (len $controllerRef) 2) (eq (len $preflightRef) 2) (first $controllerRef) (first $preflightRef) (regexMatch "^sha256:[0-9a-f]{64}$" $digest) (eq $digest (last $preflightRef))) -}}
+      {{- fail "mandatory preflight must use the controller image: leave preflight.image unset to inherit it or use a mirror pinned to the controller image's digest" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $nodeStageRefs := list -}}
 {{- range .Values.preflight.nodeStageSecretRefs }}
 {{- $nodeStageRefs = append $nodeStageRefs (printf "%s/%s" .namespace .name) -}}
@@ -45,11 +57,14 @@ spec:
       {{- end }}
       containers:
         - name: preflight
-          image: "{{ include "opennebula-csi.preflightImage" . }}"
+          image: {{ $preflightImage | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--mode=preflight"
             - "--output=text"
+            {{- if .Values.preflight.failReleaseOnError }}
+            - "--preflight-require-pending-storageclasses"
+            {{- end }}
             {{- if .Values.preflight.datastores }}
             - "--preflight-datastores={{ join "," .Values.preflight.datastores }}"
             {{- end }}
@@ -68,4 +83,43 @@ spec:
             - "--v={{ .Values.driver.logLevel }}"
           env:
 {{ include "opennebula-csi.driverCommonEnv" . | nindent 12 }}
+          {{- if .Values.preflight.failReleaseOnError }}
+            {{- with include "opennebula-csi.preflightCensusEnv" . }}
+              {{- . | nindent 12 }}
+            {{- end }}
+            {{- $pending := list }}
+            {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
+            {{- $presenceParameters := list
+              "csi.storage.k8s.io/provisioner-secret-name" "csi.storage.k8s.io/provisioner-secret-namespace"
+              "csi.storage.k8s.io/node-stage-secret-name" "csi.storage.k8s.io/node-stage-secret-namespace"
+              "csi.storage.k8s.io/controller-expand-secret-name" "csi.storage.k8s.io/controller-expand-secret-namespace" }}
+            {{- range .Values.storageClasses }}
+              {{- $class := include "opennebula-csi.storageClassManifest" (dict "root" $ "class" .) | fromYaml }}
+              {{- $source := $class.parameters | default dict }}
+              {{- $params := dict }}
+              {{- range $valueParameters }}
+                {{- if hasKey $source . }}
+                  {{- $_ := set $params . (get $source .) }}
+                {{- end }}
+              {{- end }}
+              {{- range $presenceParameters }}
+                {{- if (get $source . | trim) }}
+                  {{- $_ := set $params . "present" }}
+                {{- end }}
+              {{- end }}
+              {{- $pending = append $pending (dict
+                "metadata" (dict "name" (dig "metadata" "name" "" $class))
+                "provisioner" $class.provisioner
+                "volumeBindingMode" $class.volumeBindingMode
+                "allowVolumeExpansion" $class.allowVolumeExpansion
+                "parameters" $params) }}
+            {{- end }}
+            {{- $encoded := $pending | toJson | replace "$" "$$" }}
+            {{- $limit := 98304 }}
+            {{- if gt (len $encoded) $limit }}
+              {{- fail (printf "configured storageClasses projection is too large for mandatory preflight: encoded size %d bytes exceeds the 96 KiB (%d bytes) limit; reduce the number of classes or shorten audited parameter values" (len $encoded) $limit) }}
+            {{- end }}
+            - name: ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES
+              value: {{ $encoded | quote }}
+          {{- end }}
 {{- end }}

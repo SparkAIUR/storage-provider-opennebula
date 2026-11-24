@@ -444,6 +444,22 @@ class PromoteCLITest(unittest.TestCase):
             )["version"]
             candidate["sourceCommit"] = git("rev-parse", "HEAD")
             candidate["sourceTree"] = git("rev-parse", "HEAD^{tree}")
+            # Package contract: promotion seals its lookup fixture only for
+            # the render comparison and must ship every template exactly as
+            # committed, so the packaged webhook keeps the source chart's
+            # existing-Secret lookup rather than the injected fixture.
+            source_prefix = "helm/opennebula-csi/templates/"
+            source_commit = candidate["sourceCommit"]
+            source_paths = git(
+                "ls-tree", "-r", "--name-only", "-z", source_commit, "--", source_prefix
+            ).split("\0")
+            expected = {
+                path.removeprefix(source_prefix): subprocess.check_output(
+                    ["git", "-C", str(root), "show", f"{source_commit}:{path}"]
+                )
+                for path in source_paths
+                if path
+            }
             for name in [
                 "opennebula-csi",
                 "csi-provisioner",
@@ -561,15 +577,20 @@ class PromoteCLITest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(root / "out/opennebula-csi-0.6.0.tgz") as archive:
-                template = (
-                    archive.extractfile(
-                        "opennebula-csi/templates/last-node-preference-webhook.yaml"
-                    )
-                    .read()
-                    .decode()
-                )
-                self.assertIn('lookup "v1" "Secret"', template)
-                self.assertNotIn("$existing := fromJson", template)
+                prefix = "opennebula-csi/templates/"
+                members = [
+                    member
+                    for member in archive.getmembers()
+                    if member.name.startswith(prefix)
+                ]
+                names = [member.name.removeprefix(prefix) for member in members]
+                self.assertEqual(len(names), len(set(names)), "duplicate template members")
+                self.assertIn("last-node-preference-webhook.yaml", names)
+                self.assertEqual(set(names), set(expected))
+                for name, member in zip(names, members):
+                    self.assertTrue(member.isfile(), name)
+                    with archive.extractfile(member) as packaged:
+                        self.assertEqual(packaged.read(), expected[name], name)
                 values = yaml.safe_load(
                     archive.extractfile("opennebula-csi/values.yaml")
                 )

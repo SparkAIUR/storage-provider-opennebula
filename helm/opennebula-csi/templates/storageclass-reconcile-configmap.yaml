@@ -11,17 +11,20 @@
 {{- range $key, $value := (default dict .annotations) -}}
 {{- $_ := set $annotations $key (printf "%v" $value) -}}
 {{- end -}}
-{{- $labels := dict "app.kubernetes.io/name" (include "opennebula-csi.name" $) "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/managed-by" $.Release.Service -}}
+{{- $labels := dict "app.kubernetes.io/name" (include "opennebula-csi.name" $) "app.kubernetes.io/instance" $.Release.Name -}}
 {{- range $key, $value := (default dict .labels) -}}
 {{- $_ := set $labels $key (printf "%v" $value) -}}
 {{- end -}}
+{{- $_ := set $labels "app.kubernetes.io/managed-by" $.Release.Service -}}
+{{- $_ := set $annotations "meta.helm.sh/release-name" $.Release.Name -}}
+{{- $_ := set $annotations "meta.helm.sh/release-namespace" $.Release.Namespace -}}
 {{- $specHash := include "opennebula-csi.storageClassSpecHash" . -}}
 {{- $_ := set $annotations "storage-provider.opennebula.sparkaiur.io/chart-managed" "true" -}}
 {{- $_ := set $annotations "storage-provider.opennebula.sparkaiur.io/release-name" $.Release.Name -}}
 {{- $_ := set $annotations "storage-provider.opennebula.sparkaiur.io/release-namespace" (include "opennebula-csi.namespace" $) -}}
 {{- $_ := set $annotations "storage-provider.opennebula.sparkaiur.io/spec-hash" $specHash -}}
 {{- $_ := set $annotations "storage-provider.opennebula.sparkaiur.io/applied-spec-hash" $specHash -}}
-{{- $item := dict "name" .name "releaseName" $.Release.Name "releaseNamespace" (include "opennebula-csi.namespace" $) "specHash" $specHash "annotations" $annotations "labels" $labels "provisioner" "csi.opennebula.io" "reclaimPolicy" (default "Delete" .reclaimPolicy) "allowVolumeExpansion" (default false .allowVolumeExpansion) "allowedTopologies" (default (list) .allowedTopologies) "mountOptions" (default (list) .mountOptions) "volumeBindingMode" (default "Immediate" .volumeBindingMode) "parameters" $params -}}
+{{- $item := dict "name" .name "releaseName" $.Release.Name "releaseNamespace" (include "opennebula-csi.namespace" $) "helmReleaseNamespace" $.Release.Namespace "specHash" $specHash "annotations" $annotations "labels" $labels "provisioner" "csi.opennebula.io" "reclaimPolicy" (default "Delete" .reclaimPolicy) "allowVolumeExpansion" (default false .allowVolumeExpansion) "allowedTopologies" (default (list) .allowedTopologies) "mountOptions" (default (list) .mountOptions) "volumeBindingMode" (default "Immediate" .volumeBindingMode) "parameters" $params -}}
 {{- $desired = append $desired $item -}}
 {{- end }}
 ---

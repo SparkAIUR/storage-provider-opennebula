@@ -24,16 +24,6 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csidrivers"]
     verbs: ["get", "list"]
-{{- $secretNames := list -}}
-{{- range concat (.Values.preflight.nodeStageSecretRefs | default list) (.Values.preflight.provisionerSecretRefs | default list) -}}
-{{- $secretNames = append $secretNames .name -}}
-{{- end -}}
-{{- if $secretNames }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: {{ uniq $secretNames | toJson }}
-    verbs: ["get"]
-{{- end }}
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get", "list"]
@@ -52,4 +42,50 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ include "opennebula-csi.namespace" . }}
+{{- /*
+Secret reads are granted per namespace: each configured namespace/name ref
+grants get on exactly that name in exactly that namespace. Values are trimmed
+the same way the preflight binary parses them; refs missing a namespace or
+name are left ungranted so the Job keeps failing on them as before.
+*/}}
+{{- $secretNamesByNamespace := dict -}}
+{{- range concat (.Values.preflight.nodeStageSecretRefs | default list) (.Values.preflight.provisionerSecretRefs | default list) -}}
+{{- if and (kindIs "string" .namespace) (kindIs "string" .name) -}}
+{{- $secretNamespace := trim .namespace -}}
+{{- $secretName := trim .name -}}
+{{- if and $secretNamespace $secretName -}}
+{{- $_ := set $secretNamesByNamespace $secretNamespace (append (get $secretNamesByNamespace $secretNamespace | default list) $secretName | uniq) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $secretNamespace := keys $secretNamesByNamespace | sortAlpha }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $secretNamespace | quote }}
+  {{- if $.Values.preflight.failReleaseOnError }}
+  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-20", "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded"}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: {{ get $secretNamesByNamespace $secretNamespace | toJson }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $secretNamespace | quote }}
+  {{- if $.Values.preflight.failReleaseOnError }}
+  annotations: {"helm.sh/hook": "pre-install,pre-upgrade", "helm.sh/hook-weight": "-10", "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded"}
+  {{- end }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ include "opennebula-csi.namespace" $ }}
+{{- end }}
 {{- end }}

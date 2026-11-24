@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -28,6 +29,11 @@ const (
 	storageClassAnnotationSpecHash         = "storage-provider.opennebula.sparkaiur.io/spec-hash"
 	storageClassAnnotationAppliedSpecHash  = "storage-provider.opennebula.sparkaiur.io/applied-spec-hash"
 
+	storageClassHelmReleaseNameAnnotation      = "meta.helm.sh/release-name"
+	storageClassHelmReleaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
+	storageClassManagedByLabel                 = "app.kubernetes.io/managed-by"
+	storageClassForeignOwnershipReason         = "foreign or partial ownership"
+
 	storageClassManualMutationPolicyFail = "fail"
 	storageClassManualMutationPolicySkip = "skip"
 )
@@ -37,6 +43,28 @@ type StorageClassReconcileOptions struct {
 	ConfigMapName        string
 	ManualMutationPolicy string
 	AdoptUnannotated     bool
+	DeferMissingToHelm   bool
+}
+
+type storageClassCreateMissingFlag struct {
+	deferToHelm *bool
+}
+
+func (f storageClassCreateMissingFlag) String() string {
+	return strconv.FormatBool(f.deferToHelm != nil && !*f.deferToHelm)
+}
+
+func (f storageClassCreateMissingFlag) Set(value string) error {
+	createMissing, err := strconv.ParseBool(value)
+	if err != nil {
+		return err
+	}
+	*f.deferToHelm = !createMissing
+	return nil
+}
+
+func (storageClassCreateMissingFlag) IsBoolFlag() bool {
+	return true
 }
 
 func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassReconcileOptions) {
@@ -46,23 +74,25 @@ func BindStorageClassReconcileCLI(flags *flag.FlagSet) (*string, *StorageClassRe
 	flags.StringVar(&opts.ConfigMapName, "storageclass-reconcile-configmap", "", "ConfigMap containing desired chart-managed StorageClass fingerprints")
 	flags.StringVar(&opts.ManualMutationPolicy, "storageclass-reconcile-manual-policy", storageClassManualMutationPolicyFail, "Manual StorageClass mutation policy for storageclass-reconcile mode: fail or skip")
 	flags.BoolVar(&opts.AdoptUnannotated, "storageclass-reconcile-adopt-unannotated", true, "Adopt unannotated StorageClasses only when their live spec already matches the desired chart spec")
+	flags.Var(storageClassCreateMissingFlag{deferToHelm: &opts.DeferMissingToHelm}, "storageclass-reconcile-create-missing", "Create desired StorageClasses that do not exist; the Helm pre-upgrade hook sets false so Helm creates them")
 	return mode, opts
 }
 
 type StorageClassReconcileDesired struct {
-	Name              string                        `json:"name"`
-	ReleaseName       string                        `json:"releaseName"`
-	ReleaseNamespace  string                        `json:"releaseNamespace"`
-	SpecHash          string                        `json:"specHash,omitempty"`
-	Annotations       map[string]string             `json:"annotations,omitempty"`
-	Labels            map[string]string             `json:"labels,omitempty"`
-	Provisioner       string                        `json:"provisioner"`
-	ReclaimPolicy     string                        `json:"reclaimPolicy,omitempty"`
-	AllowExpansion    bool                          `json:"allowVolumeExpansion"`
-	AllowedTopologies []corev1.TopologySelectorTerm `json:"allowedTopologies,omitempty"`
-	MountOptions      []string                      `json:"mountOptions,omitempty"`
-	VolumeBindingMode string                        `json:"volumeBindingMode,omitempty"`
-	Parameters        map[string]string             `json:"parameters,omitempty"`
+	Name                 string                        `json:"name"`
+	ReleaseName          string                        `json:"releaseName"`
+	ReleaseNamespace     string                        `json:"releaseNamespace"`
+	HelmReleaseNamespace string                        `json:"helmReleaseNamespace,omitempty"`
+	SpecHash             string                        `json:"specHash,omitempty"`
+	Annotations          map[string]string             `json:"annotations,omitempty"`
+	Labels               map[string]string             `json:"labels,omitempty"`
+	Provisioner          string                        `json:"provisioner"`
+	ReclaimPolicy        string                        `json:"reclaimPolicy,omitempty"`
+	AllowExpansion       bool                          `json:"allowVolumeExpansion"`
+	AllowedTopologies    []corev1.TopologySelectorTerm `json:"allowedTopologies,omitempty"`
+	MountOptions         []string                      `json:"mountOptions,omitempty"`
+	VolumeBindingMode    string                        `json:"volumeBindingMode,omitempty"`
+	Parameters           map[string]string             `json:"parameters,omitempty"`
 }
 
 type storageClassSpecFingerprint struct {
@@ -117,7 +147,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	}
 	results := make([]storageClassReconcileResult, 0, len(desired))
 	for _, item := range desired {
-		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated)
+		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated, opts.DeferMissingToHelm)
 		if result.Name != "" {
 			results = append(results, result)
 		}
@@ -130,7 +160,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	return nil
 }
 
-func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated bool) (storageClassReconcileResult, error) {
+func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated, deferMissingToHelm bool) (storageClassReconcileResult, error) {
 	desired.Name = strings.TrimSpace(desired.Name)
 	if desired.Name == "" {
 		return storageClassReconcileResult{}, fmt.Errorf("desired storageclass name is required")
@@ -145,27 +175,33 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		if !apierrors.IsNotFound(err) {
 			return result, err
 		}
-		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); createErr != nil {
+		if deferMissingToHelm {
+			result.Action = "deferred"
+			result.Reason = "missing; Helm creates it after the hook"
+			return result, nil
+		}
+		replacement, reason := desiredStorageClassObject(desired, desiredHash)
+		if reason != "" {
+			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+		}
+		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, replacement, metav1.CreateOptions{}); createErr != nil {
 			return result, createErr
 		}
 		result.Action = "created"
 		return result, nil
 	}
-
-	liveHash := storageClassLiveSpecHash(live)
-	appliedHash := strings.TrimSpace(live.Annotations[storageClassAnnotationAppliedSpecHash])
 	owned := storageClassOwnedByRelease(live, desired.ReleaseName, desired.ReleaseNamespace)
+	ownershipBlock := storageClassHelmOwnershipBlockReason(live.ObjectMeta, desired)
 	if !owned {
-		if adoptUnannotated && appliedHash == "" && liveHash == desiredHash {
-			updated := live.DeepCopy()
-			ensureStorageClassReconcileAnnotations(updated, desired, desiredHash)
-			if _, err := client.StorageV1().StorageClasses().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-				return result, err
-			}
-			result.Action = "adopted"
-			result.Reason = "live spec matched desired chart spec"
-			return result, nil
+		if ownershipBlock == "" && storageClassHasCSIAnnotations(live) {
+			ownershipBlock = storageClassForeignOwnershipReason
 		}
+		if ownershipBlock != "" {
+			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
+		}
+	}
+	liveHash := storageClassLiveSpecHash(live)
+	if !owned && (!adoptUnannotated || liveHash != desiredHash) {
 		result.Action = "blocked"
 		result.Reason = "not chart-owned"
 		if policy == storageClassManualMutationPolicySkip {
@@ -173,30 +209,100 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		}
 		return result, fmt.Errorf("storageclass %s is not chart-owned by release %s/%s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName)
 	}
-	if appliedHash == "" {
-		result.Action = "blocked"
-		result.Reason = "missing applied spec hash"
-		if policy == storageClassManualMutationPolicySkip {
+	if owned {
+		appliedHash := strings.TrimSpace(live.Annotations[storageClassAnnotationAppliedSpecHash])
+		if appliedHash == "" {
+			result.Action = "blocked"
+			result.Reason = "missing applied spec hash"
+			if policy == storageClassManualMutationPolicySkip {
+				return result, nil
+			}
+			return result, fmt.Errorf("storageclass %s is chart-owned but missing %s", desired.Name, storageClassAnnotationAppliedSpecHash)
+		}
+		if liveHash != appliedHash {
+			result.Action = "blocked"
+			result.Reason = "manual mutation detected"
+			if policy == storageClassManualMutationPolicySkip {
+				return result, nil
+			}
+			return result, fmt.Errorf("storageclass %s was manually modified: live spec hash %s does not match applied chart hash %s", desired.Name, liveHash, appliedHash)
+		}
+		if desiredHash == appliedHash {
+			result.Action = "unchanged"
 			return result, nil
 		}
-		return result, fmt.Errorf("storageclass %s is chart-owned but missing %s", desired.Name, storageClassAnnotationAppliedSpecHash)
-	}
-	if liveHash != appliedHash {
-		result.Action = "blocked"
-		result.Reason = "manual mutation detected"
-		if policy == storageClassManualMutationPolicySkip {
-			return result, nil
+		if ownershipBlock != "" {
+			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
 		}
-		return result, fmt.Errorf("storageclass %s was manually modified: live spec hash %s does not match applied chart hash %s", desired.Name, liveHash, appliedHash)
 	}
-	if desiredHash == appliedHash {
-		result.Action = "unchanged"
+	if live.DeletionTimestamp != nil {
+		result.Action = "blocked"
+		result.Reason = "already terminating"
+		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
+	}
+	if !owned {
+		if reason := desiredStorageClassOwnershipBlockReason(desired); reason != "" {
+			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+		}
+		updated := live.DeepCopy()
+		ensureStorageClassReconcileAnnotations(updated, desired, desiredHash)
+		if _, err := client.StorageV1().StorageClasses().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+			return result, err
+		}
+		result.Action = "adopted"
+		result.Reason = "live spec matched desired chart spec"
 		return result, nil
 	}
-	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return result, err
+	// Delete only the exact object whose ownership and applied hash were just
+	// verified. Any concurrent replacement (new UID) or mutation (new
+	// resourceVersion) makes the API reject the delete, and every delete error,
+	// including NotFound, stops before recreation: the class we verified is no
+	// longer the class we would replace.
+	uid := live.UID
+	resourceVersion := live.ResourceVersion
+	if uid == "" || resourceVersion == "" {
+		result.Action = "blocked"
+		result.Reason = "live identity unavailable"
+		return result, fmt.Errorf("storageclass %s has no uid/resourceVersion; refusing unconditional delete", desired.Name)
 	}
-	if _, err := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); err != nil {
+	replacement, reason := desiredStorageClassObject(desired, desiredHash)
+	if reason != "" {
+		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+	}
+	if storageClassHasHelmClaim(live.ObjectMeta) && !storageClassHasHelmClaim(replacement.ObjectMeta) {
+		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, storageClassDropsHelmOwnershipReason)
+	}
+	deleteOptions := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}}
+	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, deleteOptions); err != nil {
+		result.Action = "blocked"
+		switch {
+		case apierrors.IsConflict(err):
+			result.Reason = "changed after verification"
+			return result, fmt.Errorf("storageclass %s changed after ownership verification (uid %s, resourceVersion %s); not recreating: %w", desired.Name, uid, resourceVersion, err)
+		case apierrors.IsNotFound(err):
+			result.Reason = "deleted concurrently"
+			return result, fmt.Errorf("storageclass %s disappeared after ownership verification (uid %s); not recreating: %w", desired.Name, uid, err)
+		default:
+			result.Reason = "delete failed"
+			return result, fmt.Errorf("storageclass %s delete was not confirmed (uid %s, resourceVersion %s); not recreating: %w", desired.Name, uid, resourceVersion, err)
+		}
+	}
+	remaining, err := client.StorageV1().StorageClasses().Get(ctx, desired.Name, metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		result.Action = "blocked"
+		switch {
+		case err != nil:
+			result.Reason = "deletion unverified"
+			return result, fmt.Errorf("storageclass %s removal could not be verified after delete: %w", desired.Name, err)
+		case remaining.UID != uid:
+			result.Reason = "replaced after delete"
+			return result, fmt.Errorf("storageclass %s was replaced after delete (previous UID %s, current UID %s)", desired.Name, uid, remaining.UID)
+		default:
+			result.Reason = "deletion pending"
+			return result, fmt.Errorf("storageclass %s still exists after delete (UID %s)", desired.Name, uid)
+		}
+	}
+	if _, err := client.StorageV1().StorageClasses().Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
 		return result, err
 	}
 	result.Action = "recreated"
@@ -216,7 +322,10 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 	return desired, nil
 }
 
-func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) *storagev1.StorageClass {
+func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) (*storagev1.StorageClass, string) {
+	if reason := desiredStorageClassOwnershipBlockReason(desired); reason != "" {
+		return nil, reason
+	}
 	annotations := cloneStringMap(desired.Annotations)
 	labels := cloneStringMap(desired.Labels)
 	sc := &storagev1.StorageClass{
@@ -243,7 +352,28 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 		sc.VolumeBindingMode = &value
 	}
 	ensureStorageClassReconcileAnnotations(sc, desired, desiredHash)
-	return sc
+	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
+		delete(sc.Annotations, storageClassHelmReleaseNameAnnotation)
+		delete(sc.Annotations, storageClassHelmReleaseNamespaceAnnotation)
+		if sc.Labels[storageClassManagedByLabel] == "Helm" {
+			delete(sc.Labels, storageClassManagedByLabel)
+		}
+	}
+	return sc, ""
+}
+
+func desiredStorageClassOwnershipBlockReason(desired StorageClassReconcileDesired) string {
+	if strings.TrimSpace(desired.ReleaseName) == "" || strings.TrimSpace(desired.ReleaseNamespace) == "" {
+		return "desired CSI release identity incomplete"
+	}
+	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
+		return ""
+	}
+	metadata := metav1.ObjectMeta{Annotations: desired.Annotations, Labels: desired.Labels}
+	if reason := storageClassHelmOwnershipBlockReason(metadata, desired); reason != "" {
+		return "invalid desired Helm ownership: " + reason
+	}
+	return ""
 }
 
 func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired StorageClassReconcileDesired, desiredHash string) {
@@ -258,12 +388,57 @@ func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired 
 }
 
 func storageClassOwnedByRelease(sc *storagev1.StorageClass, releaseName, releaseNamespace string) bool {
-	if sc == nil || sc.Annotations == nil {
-		return false
+	releaseName = strings.TrimSpace(releaseName)
+	releaseNamespace = strings.TrimSpace(releaseNamespace)
+	return releaseName != "" && releaseNamespace != "" &&
+		strings.EqualFold(strings.TrimSpace(sc.Annotations[storageClassAnnotationChartManaged]), "true") &&
+		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseName]) == releaseName &&
+		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseNamespace]) == releaseNamespace
+}
+
+func storageClassHasCSIAnnotations(sc *storagev1.StorageClass) bool {
+	for _, key := range [...]string{
+		storageClassAnnotationChartManaged, storageClassAnnotationReleaseName, storageClassAnnotationReleaseNamespace,
+		storageClassAnnotationSpecHash, storageClassAnnotationAppliedSpecHash,
+	} {
+		if _, present := sc.Annotations[key]; present {
+			return true
+		}
 	}
-	return strings.EqualFold(strings.TrimSpace(sc.Annotations[storageClassAnnotationChartManaged]), "true") &&
-		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseName]) == strings.TrimSpace(releaseName) &&
-		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseNamespace]) == strings.TrimSpace(releaseNamespace)
+	return false
+}
+
+func storageClassHasHelmClaim(metadata metav1.ObjectMeta) bool {
+	_, hasHelmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
+	_, hasHelmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	return hasHelmName || hasHelmNamespace || metadata.Labels[storageClassManagedByLabel] == "Helm"
+}
+
+func storageClassHelmOwnershipBlockReason(metadata metav1.ObjectMeta, desired StorageClassReconcileDesired) string {
+	if !storageClassHasHelmClaim(metadata) {
+		return ""
+	}
+	desiredHelmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
+	if desiredHelmNamespace == "" {
+		return "Helm owner unverifiable: payload lacks Helm release namespace"
+	}
+	helmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
+	helmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	if metadata.Labels[storageClassManagedByLabel] != "Helm" || helmName == "" || helmName != strings.TrimSpace(desired.ReleaseName) || helmNamespace != desiredHelmNamespace {
+		return storageClassForeignOwnershipReason
+	}
+	return ""
+}
+
+const storageClassDropsHelmOwnershipReason = "replacement would drop Helm ownership"
+
+func blockStorageClassOwnership(result storageClassReconcileResult, desired StorageClassReconcileDesired, policy, reason string) (storageClassReconcileResult, error) {
+	result.Action = "blocked"
+	result.Reason = reason
+	if policy == storageClassManualMutationPolicySkip {
+		return result, nil
+	}
+	return result, fmt.Errorf("storageclass %s blocked for CSI release %s/%s: %s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName, reason)
 }
 
 func storageClassDesiredSpecHash(desired StorageClassReconcileDesired) string {
