@@ -11,7 +11,8 @@ PATCH = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 # whose trailing identifiers name the exact OpenNebula patch the candidate targets.
 # [0-9] keeps the grammar ASCII; the whole tag is valid SemVer after the leading "v".
 TAG = re.compile(
-    rf"v(?P<stable>{PATCH})(?:-rc\.(?P<rc>[1-9][0-9]*)(?:\.one\.(?P<target>{PATCH}))?)?"
+    rf"v(?P<stable>{PATCH})"
+    rf"(?:-rc\.(?P<rc>[1-9][0-9]*)(?:\.one\.(?P<target>{OPENNEBULA_74_PATCH.pattern}))?)?"
 )
 
 

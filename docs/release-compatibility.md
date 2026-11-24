@@ -16,7 +16,7 @@ Use a provider-qualified discovery reference to locate its immutable record. `7.
 
 ## Candidate tags and the OpenNebula target
 
-A new candidate names its exact OpenNebula target in the tag: `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. A legacy tag carries no target, so its record takes the target from the approved readback alone.
+A new candidate names its exact OpenNebula 7.4 patch in the tag `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. A legacy tag carries no target, so its record takes the target from the approved readback alone.
 
 Stable tags, stable chart versions, and the `qualified` chart channel never carry the suffix. `v0.6.0` stays `v0.6.0` whichever candidate it promotes, and its chart `appVersion` keeps the full candidate tag. The discovery reference drops the suffix because it already leads with the provider patch.
 

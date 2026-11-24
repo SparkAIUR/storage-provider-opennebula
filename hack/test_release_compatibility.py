@@ -400,6 +400,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             "v0.6.0+one.7.4.2",
             "v0.6.0-rc.1.one.7.4",
             "v0.6.0-rc.1.one.7.4.2.1",
+            "v0.6.0-rc.1.one.7.5.0",
+            "v0.6.0-rc.1.one.8.0.0",
             "v0.6.0-rc.1.on.7.4.2",
             "v0.6.0-rc.0.one.7.4.2",
             "0.6.0-rc.1.one.7.4.2",
