@@ -22,6 +22,7 @@ attached to a public stable release. Reads local files only.
 
 import datetime as dt
 import hashlib
+import json
 import re
 
 import upgrade_evidence as ue
@@ -551,6 +552,19 @@ def load_public(receipt_bytes, candidate_bytes, *, approval_bytes=None):
     candidate = ue.strict_json_loads(candidate_bytes)
     validate_public(receipt, candidate, restricted_sha256=restricted_sha256)
     return receipt, candidate
+
+
+def checked_dispatch_inputs(ref, candidate_bytes, receipt_bytes, restricted_sha256):
+    inputs = {
+        "candidate_json": candidate_bytes.decode(),
+        "qualification_json": receipt_bytes.decode(),
+        "restricted_evidence_sha256": restricted_sha256,
+        "projection_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+    }
+    payload = json.dumps({"ref": ref, "inputs": inputs}, ensure_ascii=False, separators=(",", ":"))
+    payload = payload.translate({ord(char): f"\\u{ord(char):04x}" for char in "<>&\u2028\u2029"})
+    ue.require(len(payload) <= 65535, "release-workflow blocker: dispatch payload exceeds 65535")
+    return inputs
 
 
 def summary(receipt_bytes, candidate_bytes, qualification_run):

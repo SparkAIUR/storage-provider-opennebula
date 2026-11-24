@@ -200,7 +200,7 @@ python3 hack/upgrade_evidence.py project \
 - Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. Before hashing, restricted validation requires absolute artifact URIs without whitespace. Operators verify artifact immutability. `backendReceiptsSHA256` is kept as is.
 - `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
 
-Use the exact files emitted by `project`. This block copies them to a private temporary directory, validates the copies, and submits those same bytes and reviewed hashes at the qualified ref. Any failed read or validation stops the dispatch.
+Use the exact files emitted by `project`. This block copies them to a private temporary directory and validates the copies. It checks the size of the combined ref and four workflow inputs before submitting the same bytes and reviewed hashes. Any failed read or validation stops the dispatch.
 
 ```bash
 (
@@ -208,14 +208,10 @@ Use the exact files emitted by `project`. This block copies them to a private te
   stage=$(mktemp -d)
   trap 'rm -rf -- "$stage"' EXIT
   cp public/{candidate.json,native-projection.json,reviewed-hashes.json} "$stage/"
-  python3 hack/upgrade_evidence.py qualify --public \
+  inputs=$(python3 hack/upgrade_evidence.py qualify --public \
+    --dispatch-ref "${candidate_ref:?set the qualified ref}" \
     --approval-file "$stage/reviewed-hashes.json" \
-    --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
-  inputs=$(jq -ce \
-    --rawfile candidate "$stage/candidate.json" \
-    --rawfile projection "$stage/native-projection.json" \
-    '{candidate_json: $candidate, qualification_json: $projection, restricted_evidence_sha256, projection_sha256}' \
-    "$stage/reviewed-hashes.json")
+    --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json") || exit
   gh workflow run native-qualification.yaml --ref "${candidate_ref:?set the qualified ref}" --json <<< "$inputs"
 )
 ```
@@ -230,6 +226,7 @@ Stable qualification and chart packaging require the inventory controller pin, w
 
 Stable promotion stays on hold until operators can produce the restricted receipt in custody, dispatch native qualification with its projection, and close these release gates.
 
+- **Open release-workflow blocker.** The complete projection for a three-replica controller in each target cluster exceeds the inline workflow dispatch limit, even with the snapshotter disabled. Keep the full projection in custody. Stable promotion for HA deployments stays on hold until the coordinator approves a transport or projection contract that carries the complete evidence. [GitHub Actions input limits](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs)
 - Reviewers must be independent of the dispatcher for native qualification and stable promotion. The current environment checks require configured reviewers and do not enforce that separation. The coordinator must approve how to enforce independent approval.
 - The chart worker and release integration must align the RC4 chart version, appVersion, and default image tag in the RC1 source with `v0.6.0-rc.1.one.7.4.2` while preserving the published RC4 candidate record.
 - The coordinator must approve a projection contract that binds counted inventory pods to the ReplicaSet for the current Deployment template. Deployment ownership and updated replica counts alone leave the pod-to-template relationship unverified.

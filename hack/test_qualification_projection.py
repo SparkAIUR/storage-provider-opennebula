@@ -370,16 +370,28 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         for pod in nodes + hpldb["controlPods"]["items"]:
             self.assertEqual(pod["status"]["conditions"], [{"type": "Ready", "status": "True"}])
 
-    def test_documented_dispatch_sends_only_validated_projection_bytes(self):
+    def documented_dispatch(self, workspace, ref):
         guide = (ROOT / "docs/release-compatibility.md").read_text()
         blocks = (part.split("```", 1)[0] for part in guide.split("```bash\n")[1:])
         script = next(block for block in blocks if "gh workflow run native-qualification.yaml" in block)
-        (self.root / "hack").symlink_to(HACK, target_is_directory=True)
-        bin_dir = self.root / "bin"
+        (workspace / "hack").symlink_to(HACK, target_is_directory=True)
+        bin_dir = workspace / "bin"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
         gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > dispatch-args\ncat > dispatch-inputs.json\n')
         gh.chmod(0o755)
+
+        def dispatch():
+            return subprocess.run(
+                ["bash", "-c", script], cwd=workspace, stdin=subprocess.DEVNULL,
+                env=dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", candidate_ref=ref),
+                capture_output=True, text=True,
+            )
+
+        return dispatch
+
+    def test_documented_dispatch_sends_only_validated_projection_bytes(self):
+        dispatch = self.documented_dispatch(self.root, "qualified-ref")
         args_path = self.root / "dispatch-args"
         dispatch_path = self.root / "dispatch-inputs.json"
         approval_path = self.public / "reviewed-hashes.json"
@@ -388,13 +400,6 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         projection_path = self.public / "native-projection.json"
         candidate_bytes = candidate_path.read_bytes()
         projection_bytes = projection_path.read_bytes()
-
-        def dispatch():
-            return subprocess.run(
-                ["bash", "-c", script], cwd=self.root, stdin=subprocess.DEVNULL,
-                env=dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", candidate_ref="qualified-ref"),
-                capture_output=True, text=True,
-            )
 
         for path, data in (
             (projection_path, (self.restricted / "native.json").read_bytes()),
@@ -824,17 +829,16 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
-    def test_realistic_stable_projection_fits_workflow_dispatch(self):
-        candidate, receipt = self.restricted_candidate, self.restricted_receipt
+    def realistic_dispatch_fixture(self, replicas):
+        candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
         images = candidate["images"]
         driver = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "7" * 64
         images.update({"opennebula-csi": driver, "inventory-controller": driver})
         candidate["resolvedImageDigests"] = {driver: ["sha256:" + "e" * 64]}
         node_names = ("opennebula-csi", "csi-node-driver-registrar", "liveness-probe")
-        controller_names = (
-            "opennebula-csi", "csi-provisioner", "csi-attacher", "csi-resizer",
-            "csi-snapshotter", "liveness-probe",
-        )
+        controller_names = ("opennebula-csi", "csi-provisioner", "csi-attacher", "csi-resizer", "liveness-probe")
+        if replicas == 1:
+            controller_names += ("csi-snapshotter",)
         for result in receipt["clusters"].values():
             bundle = result["readback"]
             for pod in bundle["nodePods"]["items"]:
@@ -845,13 +849,25 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             ):
                 compat.set_pod_images(pod, images, names)
                 bundle[workload]["spec"]["template"]["spec"]["containers"] = copy.deepcopy(pod["spec"]["containers"])
+            bundle["controller"]["spec"]["replicas"] = replicas
+            bundle["controller"]["status"]["readyReplicas"] = replicas
+            controller = bundle["controlPods"]["items"][0]
+            controller["metadata"]["uid"] = f"{bundle['cluster']}-controller-0"
+            for index in range(1, replicas):
+                extra = copy.deepcopy(controller)
+                extra["metadata"]["name"] += f"-replica-{index}"
+                extra["metadata"]["uid"] = f"{bundle['cluster']}-controller-{index}"
+                bundle["controlPods"]["items"].insert(index, extra)
             for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
                 for status in pod["status"]["containerStatuses"]:
                     if images[status["name"]] == driver:
                         status["imageID"] = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "e" * 64
         self.write_restricted(candidate, receipt)
-        out = self.root / "dispatch"
+        workspace = self.root / f"dispatch-{replicas}"
+        workspace.mkdir()
+        out = workspace / "public"
         approval = self.project_files(out)
+        (out / "reviewed-hashes.json").write_text(json.dumps(approval))
         payload = {
             "ref": "v0.6.0-rc.1.one.7.4.2",
             "inputs": {
@@ -868,10 +884,29 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             self.assertEqual(len(nodes), count)
             for pod in nodes:
                 self.assertEqual(tuple(c["name"] for c in pod["spec"]["containers"]), node_names)
-            controller, inventory = result["readback"]["controlPods"]["items"]
-            self.assertEqual(tuple(c["name"] for c in controller["spec"]["containers"]), controller_names)
+            *controllers, inventory = result["readback"]["controlPods"]["items"]
+            self.assertEqual(len(controllers), replicas)
+            for controller in controllers:
+                self.assertEqual(tuple(c["name"] for c in controller["spec"]["containers"]), controller_names)
             self.assertEqual(tuple(c["name"] for c in inventory["spec"]["containers"]), ("inventory-controller",))
-        self.assertLessEqual(len(json.dumps(payload)), 65535, "release-workflow blocker: dispatch payload exceeds 65535")
+        return workspace, payload
+
+    def test_realistic_stable_projection_dispatch_respects_payload_limit(self):
+        for replicas in (1, 3):
+            with self.subTest(replicas=replicas):
+                workspace, payload = self.realistic_dispatch_fixture(replicas)
+                size = len(json.dumps(payload, separators=(",", ":")))
+                dispatch = self.documented_dispatch(workspace, payload["ref"])
+                result = dispatch()
+                if replicas == 1:
+                    self.assertLessEqual(size, 65535)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads((workspace / "dispatch-inputs.json").read_bytes()), payload["inputs"])
+                else:
+                    self.assertGreater(size, 65535)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr, "release-workflow blocker: dispatch payload exceeds 65535\n")
+                    self.assertFalse((workspace / "dispatch-args").exists())
 
     def test_only_stable_qualification_requires_updated_inventory_replicas(self):
         restricted = copy.deepcopy(self.restricted_receipt)

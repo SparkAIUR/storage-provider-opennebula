@@ -571,8 +571,7 @@ def collect(context, candidate=None):
         return strict_json_loads(output)
 
     ns = get("get", "namespace", "kube-system")
-    return {
-        "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+    bundle = {
         "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
         else None,
@@ -636,6 +635,8 @@ def collect(context, candidate=None):
         "readWriteVerified": False,
         "quarantineExceptions": None,
     }
+    bundle["capturedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    return bundle
 
 
 def write_projection_pair(outputs):
@@ -679,6 +680,7 @@ def main():
                 help="require an allowlisted projection (the only publishable form)",
             )
             c.add_argument("--approval-file", type=Path)
+            c.add_argument("--dispatch-ref", help="emit size-checked workflow inputs for this ref")
         if command == "project":
             c.add_argument("--candidate-output", type=Path, required=True)
             c.add_argument("--evidence-output", type=Path, required=True)
@@ -698,6 +700,7 @@ def main():
             getattr(args, "approval_file", None) is None,
             "qualification approval hashes apply to --public projections",
         )
+        require(getattr(args, "dispatch_ref", None) is None, "qualification dispatch requires --public")
         candidate = strict_json_loads(args.candidate.read_bytes())
         evidence = strict_json_loads(args.evidence.read_bytes())
         if args.command == "check":
@@ -736,12 +739,18 @@ def main():
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
             require(args.approval_file is not None, "public qualification requires --approval-file")
-            qp.load_public(
-                args.evidence.read_bytes(),
-                args.candidate.read_bytes(),
-                approval_bytes=args.approval_file.read_bytes(),
+            receipt_bytes = args.evidence.read_bytes()
+            candidate_bytes = args.candidate.read_bytes()
+            receipt, _ = qp.load_public(
+                receipt_bytes, candidate_bytes, approval_bytes=args.approval_file.read_bytes(),
             )
-            print("true")
+            if args.dispatch_ref is None:
+                print("true")
+            else:
+                inputs = qp.checked_dispatch_inputs(
+                    args.dispatch_ref, candidate_bytes, receipt_bytes, receipt["restrictedEvidenceSHA256"],
+                )
+                print(canonical_json(inputs))
     except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
     except FileExistsError:
