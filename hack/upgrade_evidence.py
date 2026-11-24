@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from ipaddress import IPv6Address
 from pathlib import Path
 
-from evidence_input import EvidenceError, require, strict_json_loads
+from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
@@ -109,7 +109,7 @@ def control_pod_workload_uid(pod, replicasets):
     return owners[0]
 
 
-def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
+def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
@@ -269,10 +269,12 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
         bundle["registrationVerified"] is True and bundle["readWriteVerified"] is True,
         "registration/read-write receipts missing",
     )
-    require(
-        bundle["quarantineExceptions"] == candidate["quarantineExceptions"][cluster],
-        "quarantine exception inventory changed",
-    )
+    observed_inventory = bundle["quarantineExceptions"]
+    expected_inventory = candidate["quarantineExceptions"][cluster]
+    if restricted:
+        observed_inventory = canonical_json(observed_inventory)
+        expected_inventory = canonical_json(expected_inventory)
+    require(observed_inventory == expected_inventory, "quarantine exception inventory changed")
     return {
         "cluster": cluster,
         "nodes": sorted(nodes),
@@ -529,7 +531,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
                 and isinstance(result["readback"].get("quarantineExceptions"), list),
                 "recorded quarantine inventories are required",
             )
-        evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public)
+        evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public, restricted=not public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
             message = "missing or invalid captured native test evidence: " + gate

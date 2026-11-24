@@ -26,6 +26,7 @@ import json
 import re
 
 import upgrade_evidence as ue
+from evidence_input import canonical_json
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
@@ -219,7 +220,7 @@ def _readback(alias, bundle, images, binding, expected_revision):
         "registrationVerified": bundle["registrationVerified"],
         "readWriteVerified": bundle["readWriteVerified"],
         "quarantineExceptions": alias(
-            "quarantine", json.dumps(bundle["quarantineExceptions"], sort_keys=True)
+            "quarantine", canonical_json(bundle["quarantineExceptions"])
         ),
     }
 
@@ -246,7 +247,7 @@ def project_unchecked(receipt_bytes, receipt, candidate):
         "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in CLUSTER_ORDER},
         "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in CLUSTER_ORDER},
         "quarantineExceptions": {
-            c: alias("quarantine", json.dumps(candidate["quarantineExceptions"][c], sort_keys=True))
+            c: alias("quarantine", canonical_json(candidate["quarantineExceptions"][c]))
             for c in CLUSTER_ORDER
         },
         "restrictedCandidateSHA256": restricted_candidate,

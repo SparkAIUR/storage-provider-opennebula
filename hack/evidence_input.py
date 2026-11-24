@@ -11,6 +11,10 @@ def require(ok, message):
         raise EvidenceError(message)
 
 
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def strict_json_loads(data):
     def unique_object(pairs):
         result = {}

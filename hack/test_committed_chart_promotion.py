@@ -1,6 +1,7 @@
 """The promoted package takes its files and appVersion from the qualified commit."""
 
 import copy
+import datetime as dt
 import json
 import shutil
 import subprocess
@@ -203,6 +204,56 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                         self.assertEqual(result.stdout, "")
                 for output in (candidate_output, receipt_output, package_output):
                     self.assertFalse(output.exists())
+
+    def test_restricted_quarantine_inventory_preserves_json_types(self):
+        self.commit_chart()
+        self.candidate["quarantineExceptions"]["hpldb"] = [{"imageID": 1, "volume": "fixture"}]
+        readback = self.receipt["clusters"]["hpldb"]["readback"]
+        candidate_path = self.restricted / "candidate.json"
+        receipt_path = self.restricted / "native.json"
+        readback_path = self.restricted / "readback.json"
+        projected_candidate = self.root / "candidate.json"
+        projected_receipt = self.root / "projection.json"
+        package_output = self.root / "package"
+        candidate_args = ("--candidate", str(candidate_path))
+        receipt_args = ("--evidence", str(receipt_path))
+
+        for image_id in (True, 1.0):
+            with self.subTest(image_id=image_id):
+                readback["quarantineExceptions"] = [{"volume": "fixture", "imageID": image_id}]
+                self.write_restricted(self.candidate, self.receipt)
+                current = dict(readback, capturedAt=dt.datetime.now(dt.timezone.utc).isoformat())
+                readback_path.write_text(json.dumps(current))
+                rollout = self.cli("check", *candidate_args, "--evidence", str(readback_path))
+                self.assertEqual(rollout.returncode, 0, rollout.stderr)
+                self.assertIs(json.loads(rollout.stdout)["ready"], True)
+
+                for command, result in (
+                    ("qualify", self.cli("qualify", *candidate_args, *receipt_args)),
+                    ("qualify --stable", self.cli("qualify", "--stable", *candidate_args, *receipt_args)),
+                    ("project", self.project_command(projected_candidate, projected_receipt)),
+                    ("promote_chart", self.promote(package_output, candidate_path, receipt_path)),
+                ):
+                    with self.subTest(command=command):
+                        self.assertEqual(
+                            (result.returncode, result.stdout, result.stderr),
+                            (1, "", "quarantine exception inventory changed\n"),
+                        )
+                for output in (projected_candidate, projected_receipt, package_output):
+                    self.assertFalse(output.exists())
+
+        readback["quarantineExceptions"] = [{"volume": "fixture", "imageID": 1}]
+        self.write_restricted(self.candidate, self.receipt)
+        result = self.cli("qualify", "--stable", *candidate_args, *receipt_args)
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        result = self.project_command(projected_candidate, projected_receipt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidate = json.loads(projected_candidate.read_bytes())
+        receipt = json.loads(projected_receipt.read_bytes())
+        self.assertEqual(
+            candidate["quarantineExceptions"]["hpldb"],
+            receipt["clusters"]["hpldb"]["readback"]["quarantineExceptions"],
+        )
 
     def test_promoted_chart_must_reproduce_the_qualified_inventory_pin(self):
         self.commit_chart()
