@@ -235,6 +235,31 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.assertEqual(record["publication"]["readbackSHA256"], raw_sha256(readback))
         self.assertEqual(record["evidence"]["sha256"], raw_sha256(evidence.read_bytes()))
 
+    def assert_failed_attached_expansion_is_rejected(self, cluster, record_path):
+        self.receipt["clusters"][cluster]["tests"]["attachedExpandReattach"]["result"] = "failed"
+        self.write_receipt()
+        error = "native receipt failed the complete stable contract"
+        with self.assertRaisesRegex(ValueError, error) as rejected:
+            self.record(self.qualification)
+        self.assertEqual(
+            str(rejected.exception.__cause__),
+            "missing or invalid captured native test evidence: attachedExpandReattach",
+        )
+
+        original = record_path.read_bytes()
+        for mode in ("verify", "author"):
+            with self.subTest(mode=mode):
+                if mode == "author":
+                    record_path.unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as rejected:
+                    self.run_cli(mode, qualification=self.qualification)
+                result = rejected.exception
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", (error + "\n").encode()))
+                if mode == "verify":
+                    self.assertEqual(record_path.read_bytes(), original)
+                else:
+                    self.assertEqual(list(self.records.iterdir()), [])
+
     def test_candidate_cli_and_immutable_retry(self):
         self.candidate_assets()
         data = self.run_cli("author", "author", "verify")
@@ -330,6 +355,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+        self.assert_failed_attached_expansion_is_rejected("bravo", path)
 
     def test_canonical_candidate_names_the_bound_provider_patch(self):
         tag = "v0.6.0-rc.1.one.7.4.2"
@@ -421,11 +447,11 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
         self.assertEqual(self.record(self.qualification), record)
 
-        # A guard rejection still cannot satisfy the positive stable gate.
         self.receipt["clusters"]["hpldb"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+        self.assert_failed_attached_expansion_is_rejected("hpldb", path)
 
     def run_tool(self, script, *arguments):
         return subprocess.run(
