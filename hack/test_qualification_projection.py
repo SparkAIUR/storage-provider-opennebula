@@ -352,7 +352,10 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
 
     def test_ready_condition_is_required_only_for_stable_qualification(self):
         for pod_set, index in (("nodePods", 0), ("controlPods", 0), ("controlPods", 1)):
-            for conditions in ([], [{"type": "Ready", "status": "False"}]):
+            for conditions in (
+                [], [{"type": "Ready", "status": "False"}],
+                [{"type": "Ready", "status": "True"}, {"type": "Ready", "status": "True"}],
+            ):
                 with self.subTest(pod_set=pod_set, index=index, conditions=conditions):
                     restricted = copy.deepcopy(self.restricted_receipt)
                     projected = copy.deepcopy(self.receipt_p)
@@ -999,7 +1002,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
                 self.assertIn("projection bytes differ from approved SHA-256", result.stderr)
                 self.assertFalse((self.checkout / "qualification").exists())
 
-    def promotion_download(self, files):
+    def promotion_download(self, files, *, workflow_path=".github/workflows/native-qualification.yaml"):
         _, step = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
         artifact = self.root / "artifact"
         shutil.rmtree(artifact, ignore_errors=True)
@@ -1014,7 +1017,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             "import json, os, shutil, sys\n"
             "args = sys.argv[1:]\n"
             "if args[0] == 'api':\n"
-            "    print(json.dumps({'path': '.github/workflows/native-qualification.yaml', 'head_sha': os.environ['GITHUB_SHA'], 'conclusion': 'success', 'event': 'workflow_dispatch'}))\n"
+            "    print(json.dumps({'path': os.environ['WORKFLOW_PATH'], 'head_sha': os.environ['GITHUB_SHA'], 'conclusion': 'success', 'event': 'workflow_dispatch'}))\n"
             "elif args[:2] == ['run', 'download']:\n"
             "    target = args[args.index('--dir') + 1]\n"
             "    shutil.copytree(os.environ['ARTIFACT'], target)\n"
@@ -1031,7 +1034,28 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         return self.run_step(step["run"], {
             "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
             "ARTIFACT": str(artifact), "RUN_ID": "4242", "GH_TOKEN": "fixture", "GITHUB_REPOSITORY": "fixture/fixture",
+            "WORKFLOW_PATH": workflow_path,
         })
+
+    def test_promotion_download_accepts_only_the_qualification_workflow_path(self):
+        files = {name: (self.public / name).read_bytes() for name in ("candidate.json", "native-projection.json")}
+        canonical_path = ".github/workflows/native-qualification.yaml"
+        for workflow_path, accepted in (
+            (canonical_path, True),
+            (canonical_path + "@main", True),
+            (canonical_path + "@refs/heads/release@candidate", True),
+            (canonical_path + "@", False),
+            (".github/workflows/other.yaml@main", False),
+            (canonical_path + ".old@main", False),
+        ):
+            with self.subTest(workflow_path=workflow_path):
+                result = self.promotion_download(files, workflow_path=workflow_path)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.checkout / "qualification").exists(), accepted)
+                self.assertEqual((self.checkout / "qualification-summary.json").exists(), accepted)
 
     def test_promotion_requires_exact_artifact_and_publishes_only_the_summary(self):
         result = self.qualification_step(

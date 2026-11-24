@@ -181,5 +181,6 @@ This entry records the scope of the separate Publish path in [Publish after Node
 - AI: RC1 chart identity remains an open stable-promotion gate. The chart worker and release integration must align the RC4 chart version, appVersion, and default image tag in the RC1 source with `v0.6.0-rc.1.one.7.4.2` and preserve the published RC4 record.
 - AI: The implementation and docs owner will decide the publication scope of historical lab evidence. The chart worker owns the foreign Helm StorageClass ownership finding. The provider safety worker owns the inventory datastore authority first-match finding.
 - AI: The chart worker owns the deferred finding that the pre-upgrade hook can create a new StorageClass before the Helm upgrade succeeds.
+- AI: The inventory implementation lane owns the deferred datastore bridge diagnostic access policy and benchmark hostname fallback findings.
 - AI: Residual risk: past dispatch inputs and artifacts cannot be cleaned up from source, and the runner cannot stop an operator from pasting private data into a dispatch input. Local `project` and `qualify --public` are the documented operator entry point. Stable promotion stays on hold until the custody step is in use.
 

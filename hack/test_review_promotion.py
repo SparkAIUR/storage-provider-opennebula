@@ -168,6 +168,46 @@ class StableDigestReadbackTest(unittest.TestCase):
         )
         self.assertEqual(len(released(commands)), 1)
 
+    def test_both_registries_require_the_top_level_index_digest(self):
+        refs = {
+            "ghcr.io": "ghcr.io/sparkaiur/opennebula-csi:v0.6.0",
+            "nudevco": "nudevco/opennebula-csi:v0.6.0",
+        }
+        template = "{{json .Manifest}}"
+        formats = BUILDX["index_formats"]
+        child1 = "sha256:f3ef885033f1bb08e9fb8750309adb2a72dbc2ac79da43892d34c36f5fec9ec4"
+        child2 = "sha256:eef5290f46e60774660d53e1fe92ce3bc8d95b5384523721d6aec2fb18557012"
+        observed_index = "sha256:90543ee632afcb0fd4dee973c0e9bf9410ee9ce82dbfd9247226656b433b6560"
+        descriptor = formats[template].replace("{child2}", child2)
+        good = descriptor.replace("{digest}", QUALIFIED_DIGEST).replace("{child1}", child1)
+        child_only = descriptor.replace("{digest}", observed_index).replace("{child1}", QUALIFIED_DIGEST)
+        expected_inspects = {
+            registry: ["docker", "buildx", "imagetools", "inspect", ref, "--format", template]
+            for registry, ref in refs.items()
+        }
+        good_readbacks = dict.fromkeys(refs, good)
+        result, commands, _ = run_promote_step(readback=good_readbacks)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for inspect in expected_inspects.values():
+            self.assertIn(inspect, commands)
+        self.assertEqual(len(released(commands)), 1)
+
+        for registry, ref in refs.items():
+            text_index = (
+                formats["{{.Manifest.Digest}}"].replace("{name}", ref)
+                .replace("{digest}", QUALIFIED_DIGEST).replace("{child1}", child1).replace("{child2}", child2)
+            )
+            for output, message in (
+                (child_only, "registry manifest digest differs from the qualified image"),
+                (text_index, "registry readback is not a JSON manifest descriptor"),
+            ):
+                with self.subTest(registry=registry, message=message):
+                    result, commands, _ = run_promote_step(readback={**good_readbacks, registry: output})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected_inspects[registry], commands)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(released(commands), [])
+
     def test_bad_registry_readback_blocks_release(self):
         good = json.loads(BUILDX["formats"]["{{json .Manifest}}"].replace("{digest}", QUALIFIED_DIGEST))
         cases = {

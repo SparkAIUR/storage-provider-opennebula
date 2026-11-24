@@ -39,7 +39,8 @@ jobs:
           python3 - <<'PY'
           import json,os
           run=json.load(open('run.json'))
-          assert run['path']=='.github/workflows/native-qualification.yaml'
+          workflow_path, separator, ref = run['path'].partition('@')
+          assert workflow_path=='.github/workflows/native-qualification.yaml' and (not separator or ref)
           assert run['head_sha']==os.environ['GITHUB_SHA'] and run['conclusion']=='success'
           assert run['event']=='workflow_dispatch'
           PY

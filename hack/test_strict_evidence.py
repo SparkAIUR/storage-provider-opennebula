@@ -73,14 +73,14 @@ class StrictEvidenceTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         validate_drain(changed, self.candidate, "hpldb", "0", "0", now)
 
-    def test_supervision_readiness_and_ownership_require_literal_true(self):
+    def test_supervision_accepts_repeated_ready_and_requires_literal_true(self):
         ds = wire(self.bundle["daemonset"])
         ds["spec"]["template"] = {"spec": {"containers": [{"name": "driver", "image": self.candidate["images"]["driver"]}]}}
         pods = wire(self.bundle["nodePods"]["items"])
         for i, pod in enumerate(pods):
             pod["metadata"]["uid"] = str(i)
             pod["metadata"]["labels"]["controller-revision-hash"] = "old"
-            pod["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+            pod["status"]["conditions"] = [{"type": "Ready", "status": "True"} for _ in range(2)]
         node = {"metadata": {"uid": "nodeuid", "name": "0"}, "spec": {"unschedulable": True}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         receipt, _ = self.drain()
         self.assertEqual(validate_live(ds, pods, node, receipt, self.candidate, "hpldb")["metadata"]["uid"], "0")
