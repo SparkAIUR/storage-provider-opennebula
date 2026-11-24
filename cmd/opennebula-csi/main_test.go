@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -43,16 +44,18 @@ func TestMain(m *testing.M) {
 func TestMandatoryPreflightJobRequiresPendingStorageClasses(t *testing.T) {
 	chart, err := loader.Load("../../helm/opennebula-csi")
 	require.NoError(t, err)
+	digest := "sha256:" + strings.Repeat("a", 64)
 	for _, phase := range []string{"install", "upgrade"} {
 		for _, image := range []string{"default", "override"} {
 			t.Run(phase+"/"+image, func(t *testing.T) {
 				preflight := map[string]any{"enabled": true, "failReleaseOnError": true}
-				if image == "override" {
-					preflight["image"] = map[string]any{"repository": "example.invalid/preflight", "tag": "fixture"}
-				}
 				values := map[string]any{
 					"credentials": map[string]any{"existingSecret": map[string]any{"name": "fixture"}},
 					"preflight":   preflight,
+				}
+				if image == "override" {
+					values["image"] = map[string]any{"digest": digest}
+					preflight["image"] = map[string]any{"repository": "example.invalid/preflight", "digest": digest}
 				}
 				release := chartutil.ReleaseOptions{
 					Name: "fixture", Namespace: "fixture", Revision: 1,
@@ -67,7 +70,7 @@ func TestMandatoryPreflightJobRequiresPendingStorageClasses(t *testing.T) {
 				require.Len(t, job.Spec.Template.Spec.Containers, 1)
 				container := job.Spec.Template.Spec.Containers[0]
 				if image == "override" {
-					require.Equal(t, "example.invalid/preflight:fixture", container.Image)
+					require.Equal(t, "example.invalid/preflight@"+digest, container.Image)
 				}
 				var pendingEnv string
 				for _, variable := range container.Env {

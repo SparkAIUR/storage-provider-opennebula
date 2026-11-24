@@ -657,7 +657,7 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | --- | --- | --- | --- |
 | `preflight.enabled` | Create the optional preflight Job. | `false` | No |
 | `preflight.failReleaseOnError` | Add Helm hook annotations so failed preflight blocks the release. | `true` | No |
-| `preflight.image.repository` | Override image repository for the preflight Job. Empty falls back to `image.repository`. | `""` | No |
+| `preflight.image.repository` | Override image repository for the preflight Job. Empty falls back to `image.repository`. A mandatory preflight mirror must use the controller image's digest. | `""` | No |
 | `preflight.image.tag` | Override image tag for the preflight Job. Empty falls back to `image.tag`. | `""` | No |
 | `preflight.image.digest` | Digest for an explicitly overridden repository or tag. Without either override, the hook uses the main `image` configuration, including its digest. | unset | No |
 | `preflight.datastores` | Datastore identifiers checked by preflight. | `[]` | No |
@@ -665,7 +665,9 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |
 | `preflight.provisionerSecretRefs` | `namespace/name` secret refs validated for CephFS provisioning. | `[]` | Conditional |
 
-The image used for mandatory preflight, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or violates the projection contract. The driver reads the pending input only when the flag is set.
+Mandatory preflight inherits the controller driver image by default so the StorageClass audit uses the same image-provided datastore defaults. A `preflight.image` override must render the same image reference or pin the same `sha256:` digest with 64 lowercase hexadecimal characters. Advisory preflight supports independent image overrides.
+
+The image used for mandatory preflight must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or violates the projection contract. The driver reads the pending input only when the flag is set.
 
 `preflight.nodeStageSecretRefs` and `preflight.provisionerSecretRefs` are only needed when validating CephFS secret wiring.
 For local-backed classes, preflight now checks `volumeBindingMode` and warns by default if `Immediate` is used instead of `WaitForFirstConsumer`.

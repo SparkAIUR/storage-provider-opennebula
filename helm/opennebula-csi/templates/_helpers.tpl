@@ -398,8 +398,16 @@ Create chart name and version as used by the chart label.
         {{- $value = "" -}}
       {{- end -}}
       {{- $ref := get $env "valueFrom" -}}
-      {{- $keyRef := and (kindIs "map" $ref) (eq (len $ref) 1) (or (hasKey $ref "configMapKeyRef") (hasKey $ref "secretKeyRef")) -}}
-      {{- $invalidSource := and (hasKey $env "valueFrom") (or (not $keyRef) $value) -}}
+      {{- $sources := dict -}}
+      {{- if kindIs "map" $ref -}}
+        {{- range $name, $source := $ref -}}
+          {{- if not (kindIs "invalid" $source) -}}
+            {{- $_ := set $sources $name $source -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $keyRef := and (eq (len $sources) 1) (or (hasKey $sources "configMapKeyRef") (hasKey $sources "secretKeyRef")) -}}
+      {{- $invalidSource := and (hasKey $env "valueFrom") (not (kindIs "invalid" $ref)) (or (not $keyRef) $value) -}}
       {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) -}}
         {{- fail (printf "mandatory preflight cannot mirror %s %s: use a literal without variable expansion, a ConfigMap or Secret key reference, or the shared %s setting" $source $env.name $setting) -}}
       {{- end -}}

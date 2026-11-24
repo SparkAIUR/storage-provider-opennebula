@@ -2,6 +2,18 @@
 {{- if and .Values.preflight.failReleaseOnError (not .Values.credentials.existingSecret.name) }}
 {{- fail "mandatory preflight requires credentials.existingSecret.name available before installation" }}
 {{- end }}
+{{- $preflightImage := include "opennebula-csi.preflightImage" . -}}
+{{- if .Values.preflight.failReleaseOnError -}}
+  {{- $controllerImage := include "opennebula-csi.image" .Values.image -}}
+  {{- if ne $preflightImage $controllerImage -}}
+    {{- $controllerRef := splitList "@" $controllerImage -}}
+    {{- $preflightRef := splitList "@" $preflightImage -}}
+    {{- $digest := last $controllerRef -}}
+    {{- if not (and (eq (len $controllerRef) 2) (eq (len $preflightRef) 2) (first $controllerRef) (first $preflightRef) (regexMatch "^sha256:[0-9a-f]{64}$" $digest) (eq $digest (last $preflightRef))) -}}
+      {{- fail "mandatory preflight must use the controller image: leave preflight.image unset to inherit it or use a mirror pinned to the controller image's digest" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $nodeStageRefs := list -}}
 {{- range .Values.preflight.nodeStageSecretRefs }}
 {{- $nodeStageRefs = append $nodeStageRefs (printf "%s/%s" .namespace .name) -}}
@@ -45,7 +57,7 @@ spec:
       {{- end }}
       containers:
         - name: preflight
-          image: "{{ include "opennebula-csi.preflightImage" . }}"
+          image: {{ $preflightImage | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--mode=preflight"

@@ -640,11 +640,31 @@ func TestMandatoryPreflightRejectsPodDependentDatastoreInputs(t *testing.T) {
 	}
 }
 
-func TestMandatoryPreflightAcceptsNullDatastoreKeyRefValues(t *testing.T) {
+func TestMandatoryPreflightAcceptsNullDatastoreEnvSources(t *testing.T) {
 	selector := map[string]any{"name": "settings", "key": "datastore-ids", "optional": true}
-	for _, ref := range []string{"configMapKeyRef", "secretKeyRef"} {
-		t.Run(ref, func(t *testing.T) {
-			entry := map[string]any{"name": config.DefaultDatastoresVar, "value": nil, "valueFrom": map[string]any{ref: selector}}
+	objectRef := corev1.LocalObjectReference{Name: "settings"}
+	configMapSource := &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+		LocalObjectReference: objectRef, Key: "datastore-ids", Optional: boolPtrPreflight(true),
+	}}
+	secretSource := &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: objectRef, Key: "datastore-ids", Optional: boolPtrPreflight(true),
+	}}
+	for _, tc := range []struct {
+		name      string
+		value     any
+		valueFrom any
+		want      corev1.EnvVar
+	}{
+		{name: "null literal", valueFrom: map[string]any{"secretKeyRef": selector}, want: corev1.EnvVar{ValueFrom: secretSource}},
+		{name: "null valueFrom", value: "100", want: corev1.EnvVar{Value: "100"}},
+		{name: "null sibling references", valueFrom: map[string]any{
+			"configMapKeyRef": selector, "secretKeyRef": nil, "fieldRef": nil, "resourceFieldRef": nil,
+		}, want: corev1.EnvVar{ValueFrom: configMapSource}},
+		{name: "null ConfigMap reference", valueFrom: map[string]any{"secretKeyRef": selector, "configMapKeyRef": nil},
+			want: corev1.EnvVar{ValueFrom: secretSource}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := map[string]any{"name": config.DefaultDatastoresVar, "value": tc.value, "valueFrom": tc.valueFrom}
 			rendered, err := renderUpgradeChart(t, map[string]any{
 				"preflight":  map[string]any{"enabled": true, "failReleaseOnError": true},
 				"driver":     map[string]any{"env": []any{entry}},
@@ -655,21 +675,73 @@ func TestMandatoryPreflightAcceptsNullDatastoreKeyRefValues(t *testing.T) {
 			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
 			var refs []corev1.EnvVar
 			for _, env := range job.Spec.Template.Spec.Containers[0].Env {
-				if (env.Name == config.DefaultDatastoresVar || env.Name == preflightCensusDefaultDatastores) && env.ValueFrom != nil {
+				if env.Name == config.DefaultDatastoresVar || env.Name == preflightCensusDefaultDatastores {
 					refs = append(refs, env)
 				}
 			}
-			wantSelector := corev1.LocalObjectReference{Name: "settings"}
-			var wantSource corev1.EnvVarSource
-			if ref == "secretKeyRef" {
-				wantSource.SecretKeyRef = &corev1.SecretKeySelector{LocalObjectReference: wantSelector, Key: "datastore-ids", Optional: boolPtrPreflight(true)}
-			} else {
-				wantSource.ConfigMapKeyRef = &corev1.ConfigMapKeySelector{LocalObjectReference: wantSelector, Key: "datastore-ids", Optional: boolPtrPreflight(true)}
+			shared, census := tc.want, tc.want
+			shared.Name, census.Name = config.DefaultDatastoresVar, preflightCensusDefaultDatastores
+			require.Equal(t, []corev1.EnvVar{shared, census}, refs)
+		})
+	}
+}
+
+func TestPreflightImageIdentity(t *testing.T) {
+	const repository, mirror, tag = "registry.example/csi", "mirror.example/csi", "candidate"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	otherDigest := "sha256:" + strings.Repeat("b", 64)
+	uppercaseDigest := "sha256:" + strings.Repeat("A", 64)
+	for _, tc := range []struct {
+		name, controllerDigest, wantImage string
+		override                          map[string]any
+		advisory, disabled, reject        bool
+	}{
+		{name: "default inheritance", wantImage: repository + ":" + tag},
+		{name: "digest inheritance", controllerDigest: digest, wantImage: repository + "@" + digest},
+		{name: "identical explicit reference", override: map[string]any{"repository": repository, "tag": tag}, wantImage: repository + ":" + tag},
+		{name: "pinned mirror", controllerDigest: digest, override: map[string]any{"repository": mirror, "digest": digest}, wantImage: mirror + "@" + digest},
+		{name: "different digest", controllerDigest: digest, override: map[string]any{"repository": repository, "digest": otherDigest}, reject: true},
+		{name: "different tag only", override: map[string]any{"tag": "other"}, reject: true},
+		{name: "same tag different repository", override: map[string]any{"repository": mirror}, reject: true},
+		{name: "unpinned mirror", controllerDigest: digest, override: map[string]any{"repository": mirror}, reject: true},
+		{name: "invalid matching digests", controllerDigest: uppercaseDigest, override: map[string]any{"repository": mirror, "digest": uppercaseDigest}, reject: true},
+		{name: "advisory override", override: map[string]any{"repository": mirror}, advisory: true, wantImage: mirror + ":" + tag},
+		{name: "disabled override", override: map[string]any{"repository": mirror}, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preflight := map[string]any{"enabled": !tc.disabled, "failReleaseOnError": !tc.advisory}
+			if tc.override != nil {
+				preflight["image"] = tc.override
 			}
-			require.Equal(t, []corev1.EnvVar{
-				{Name: config.DefaultDatastoresVar, ValueFrom: &wantSource},
-				{Name: preflightCensusDefaultDatastores, ValueFrom: &wantSource},
-			}, refs)
+			rendered, err := renderUpgradeChart(t, map[string]any{
+				"image":     map[string]any{"repository": repository, "tag": tag, "digest": tc.controllerDigest},
+				"preflight": preflight,
+			})
+			if tc.reject {
+				require.ErrorContains(t, err, "leave preflight.image unset to inherit it or use a mirror pinned to the controller image's digest")
+				return
+			}
+			require.NoError(t, err)
+			var controller appsv1.StatefulSet
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-controller-server.yaml"]), &controller))
+			wantController := repository + ":" + tag
+			if tc.controllerDigest != "" {
+				wantController = repository + "@" + tc.controllerDigest
+			}
+			require.Equal(t, "opennebula-csi", controller.Spec.Template.Spec.Containers[0].Name)
+			require.Equal(t, wantController, controller.Spec.Template.Spec.Containers[0].Image)
+			jobManifest := rendered["opennebula-csi/templates/preflight-job.yaml"]
+			if tc.disabled {
+				require.Empty(t, releaseutil.SplitManifests(jobManifest))
+				return
+			}
+			var job batchv1.Job
+			require.NoError(t, yaml.UnmarshalStrict([]byte(jobManifest), &job))
+			require.Len(t, job.Spec.Template.Spec.Containers, 1)
+			require.Equal(t, tc.wantImage, job.Spec.Template.Spec.Containers[0].Image)
+			if !tc.advisory {
+				require.Contains(t, job.Spec.Template.Spec.Containers[0].Args, "--preflight-require-pending-storageclasses")
+			}
 		})
 	}
 }
