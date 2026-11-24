@@ -61,7 +61,7 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 	if err := p.ctrl.Image(info.ID).UpdateContext(ctx, tpl.String(), parameters.Merge); err != nil {
 		return nil, err
 	}
-	current, err := p.ctrl.Image(info.ID).InfoContext(ctx, true)
+	current, err := p.readImageInfo(ctx, info.ID)
 	if err != nil {
 		return nil, err
 	}

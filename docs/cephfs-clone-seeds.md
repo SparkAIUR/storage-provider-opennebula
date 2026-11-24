@@ -28,6 +28,11 @@ Nothing else changes on disk. Existing volume handles, snapshot handles, user
 snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
+The reserved namespace is private to the clone lifecycle: a CSI snapshot
+handle naming a `one-csi-seed-*` snapshot is refused for restore, deletion and
+listing. Existing snapshot handles, including any that name a legacy seed, keep
+their previous restore and delete behavior.
+
 ### Legacy seeds are retained
 
 Earlier releases named seeds `one-csi-snap-<target>-seed`. That name shares the
@@ -52,8 +57,10 @@ destination the provider:
    before upgrade), or, for a restore, the user snapshot. A pending or
    running clone that reports no source, or another source, stops the request
    with `ErrCloneConflict` and a logged diagnostic.
-3. Otherwise rechecks authority, creates the reserved seed (volume clones),
-   rechecks authority again, then dispatches the clone.
+3. Otherwise, for a volume clone, checks whether the reserved seed already
+   exists, rechecks authority at the seed-create boundary, creates the seed,
+   rechecks authority again and dispatches the clone. A restore rechecks
+   authority after the target read and dispatches.
 4. Rechecks authority before resizing the completed clone.
 
 ### Seed cleanup
@@ -71,8 +78,10 @@ The seed is kept, and the error names it, when the clone may still be pending
 or running, when a seed create was interrupted and its outcome is unknown, or
 when the seed predates this attempt and no clone outcome was observed (an
 earlier interrupted dispatch may still land).
-A command counts as interrupted when the caller's context ended or the Ceph
-command's own deadline expired. Removal uses `--force`, which only tolerates
+A failed Ceph command is settled three ways: it never started, Ceph answered
+with an error (`Error E...`), or its reply was lost (caller cancellation, the
+command deadline, or no Ceph answer). Only the first two prove the request did
+not apply. Removal uses `--force`, which only tolerates
 an absent snapshot. Ceph still refuses to remove a snapshot with pending clones.
 
 ### Known gaps
@@ -87,6 +96,10 @@ already complete accepts it by its deterministic target name, as earlier
 releases did. Proving the source of a completed target would need persisted
 provenance, such as subvolume metadata written at dispatch. That would be a new
 on-disk protocol and is not part of this change.
+
+Clone sources resolve their datastore through the verified pool described
+below. Existing-handle operations (publish, expand, delete, snapshot) keep
+their previous datastore lookup.
 
 ## Datastore authority
 
@@ -109,7 +122,8 @@ observed (`status.opennebula.id`).
 Provider pool reads refuse the pool when a row's raw ID is missing or
 malformed, since such a row could be any datastore. A row listing several IDs
 is refused when any of them is requested, or when it is named `default` and the
-alias is requested; otherwise it is dropped as unverified. When the `default`
+alias is requested. A claim on another row's ID is kept as a duplicate of that
+ID, so the duplicate refusal applies; other claims are dropped as unverified. When the `default`
 alias is requested, a row whose repeated names include `default` is refused.
 Duplicate system datastore IDs are never treated as compatible, so pool row
 order cannot decide topology compatibility. A requested ID or alias matching more than

@@ -246,8 +246,9 @@ func cephFSCloneRequest(t *testing.T, authorize func(context.Context, int) error
 }
 
 // denyFrom allows authority checks before call n and denies from call n.
-// A fresh volume clone checks before reading the target (1), before the
-// first write (2), after seeding (3) and before resizing (4).
+// A fresh volume clone checks before reading the target (1), at the
+// seed-create boundary after the reads (2), after seeding (3) and before
+// resizing (4).
 func denyFrom(n int, denied error, calls *int) func(context.Context, int) error {
 	return func(context.Context, int) error {
 		*calls++
@@ -661,7 +662,7 @@ func TestCephFSCloneHoldAfterTargetReadStopsBeforeSeeding(t *testing.T) {
 	calls := 0
 	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, denyFrom(2, denied, &calls)))
 	require.ErrorIs(t, err, denied)
-	require.Equal(t, []string{cloneState}, model.commands, "only the target read precedes the denial")
+	require.Equal(t, []string{cloneState, seedInfo}, model.commands, "only reads precede the denial at the seed-create boundary")
 }
 
 func TestCephFSRestoreHoldAfterTargetReadStopsDispatch(t *testing.T) {
@@ -691,7 +692,8 @@ func TestCephFSClonePreexistingSeedWithAbsentTargetIsRetained(t *testing.T) {
 	p := cephFSCloneFixture(t, model)
 	denied := errors.New("late denial")
 	calls := 0
-	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, lateDenial(denied, &calls)))
+	// No create is needed, so the second check is the pre-dispatch recheck.
+	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, denyFrom(2, denied, &calls)))
 	require.ErrorIs(t, err, denied)
 	require.Contains(t, err.Error(), "predates this attempt")
 	require.Zero(t, model.count(seedCreate))
@@ -708,4 +710,68 @@ func TestCephFSCloneActiveTargetWithoutSourceStops(t *testing.T) {
 	require.Zero(t, model.count(seedCreate))
 	require.Empty(t, model.mentioning("fs subvolume snapshot clone"))
 	require.Empty(t, model.mentioning("snapshot rm"))
+}
+
+func TestCephFSCloneUndispatchedRequestReleasesOwnedSeed(t *testing.T) {
+	// The seed create was acknowledged, then the caller went away before the
+	// clone command started: nothing can read the seed.
+	model := newCephModel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	model.hook(seedCreate, func(context.Context) ([]byte, error, bool) {
+		model.mu.Lock()
+		model.snapshots[reservedSeed] = true
+		model.mu.Unlock()
+		cancel()
+		return nil, nil, true
+	})
+	p := cephFSCloneFixture(t, model)
+	_, err := p.CloneSharedVolume(ctx, cephFSCloneRequest(t, nil))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, model.mentioning("fs subvolume snapshot clone"), "the clone command never started")
+	require.Equal(t, 1, model.count(seedRemove))
+	require.False(t, model.hasSnapshot(reservedSeed))
+}
+
+func TestCephFSCloneBoundRetryReportsRetainedSeed(t *testing.T) {
+	// A retry binds the running clone to its reserved seed, then the caller
+	// leaves while it still runs: the seed is kept and reported.
+	model := newCephModel()
+	model.snapshots[reservedSeed] = true
+	model.target = &cephTarget{states: []string{"in-progress"}, source: reservedSeed}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	model.hook(cloneState, func(context.Context) ([]byte, error, bool) {
+		if reads++; reads == 2 {
+			cancel()
+		}
+		return nil, nil, false
+	})
+	p := cephFSCloneFixture(t, model)
+	_, err := p.CloneSharedVolume(ctx, cephFSCloneRequest(t, nil))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Contains(t, err.Error(), reservedSeed)
+	require.Contains(t, err.Error(), "retained")
+	require.Zero(t, model.count(seedRemove))
+	require.True(t, model.hasSnapshot(reservedSeed))
+}
+
+func TestCephFSReservedSeedHandleIsNotACSISnapshot(t *testing.T) {
+	model := newCephModel()
+	model.snapshots[reservedSeed] = true
+	p := cephFSCloneFixture(t, model)
+	snapshotID, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+		DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+		SubvolumeName: "src", SnapshotName: reservedSeed, SourceVolumeID: cephFSSourceVolumeID(t),
+	})
+	require.NoError(t, err)
+	req := cephFSCloneRequest(t, nil)
+	req.SourceVolumeID, req.SourceSnapshotID = "", snapshotID
+	_, err = p.CloneSharedVolume(context.Background(), req)
+	require.Error(t, err)
+	require.True(t, IsDatastoreConfigError(err))
+	require.Error(t, p.DeleteSharedSnapshot(context.Background(), snapshotID, req.Secrets))
+	require.Empty(t, model.commands)
+	require.True(t, model.hasSnapshot(reservedSeed))
 }

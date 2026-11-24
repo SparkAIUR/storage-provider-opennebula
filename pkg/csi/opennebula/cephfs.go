@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"k8s.io/klog/v2"
 	utilexec "k8s.io/utils/exec"
 )
@@ -428,19 +429,21 @@ func (p *CephFSVolumeProvider) ValidateSharedVolume(ctx context.Context, volumeI
 }
 
 func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeID string) (SharedVolumeMetadata, Datastore, error) {
+	return p.validateSharedVolumeWith(ctx, volumeID, false)
+}
+
+// validateSharedVolumeWith resolves a volume handle's datastore. Clone
+// sources (strict) use the verified pool and refuse duplicate datastore
+// identity; existing-handle lifecycle operations keep the ordinary lookup.
+func (p *CephFSVolumeProvider) validateSharedVolumeWith(ctx context.Context, volumeID string, strict bool) (SharedVolumeMetadata, Datastore, error) {
 	metadata, err := DecodeSharedVolumeID(volumeID)
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(metadata.DatastoreID)})
+	sourceDatastore, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, strict)
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared volume %q: %w", volumeID, err)
-	}
-
-	sourceDatastore, err := findDatastoreByID(datastores, metadata.DatastoreID)
-	if err != nil {
-		return SharedVolumeMetadata{}, Datastore{}, err
 	}
 
 	datastore := datastoreFromSchema(sourceDatastore)
@@ -452,19 +455,22 @@ func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeI
 }
 
 func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snapshotID string) (SharedVolumeSnapshotMetadata, Datastore, error) {
+	return p.validateSharedSnapshotWith(ctx, snapshotID, false)
+}
+
+func (p *CephFSVolumeProvider) validateSharedSnapshotWith(ctx context.Context, snapshotID string, strict bool) (SharedVolumeSnapshotMetadata, Datastore, error) {
 	metadata, err := DecodeSharedVolumeSnapshotID(snapshotID)
 	if err != nil {
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
 	}
-
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(metadata.DatastoreID)})
-	if err != nil {
-		return SharedVolumeSnapshotMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared snapshot %q: %w", snapshotID, err)
+	if strings.HasPrefix(metadata.SnapshotName, cephFSSeedPrefix) {
+		// The reserved seed namespace is private to the clone lifecycle.
+		return SharedVolumeSnapshotMetadata{}, Datastore{}, &datastoreConfigError{message: fmt.Sprintf("snapshot %q is a driver-owned clone seed, not a CSI snapshot", metadata.SnapshotName)}
 	}
 
-	sourceDatastore, err := findDatastoreByID(datastores, metadata.DatastoreID)
+	sourceDatastore, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, strict)
 	if err != nil {
-		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
+		return SharedVolumeSnapshotMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared snapshot %q: %w", snapshotID, err)
 	}
 
 	datastore := datastoreFromSchema(sourceDatastore)
@@ -473,6 +479,26 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 	}
 
 	return metadata, datastore, nil
+}
+
+func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datastoreID int, strict bool) (datastoreSchema.Datastore, error) {
+	if strict {
+		pool, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(datastoreID)})
+		if err != nil {
+			return datastoreSchema.Datastore{}, err
+		}
+		return findDatastoreByID(pool, datastoreID)
+	}
+	pool, err := p.ctrl.Datastores().InfoContext(ctx)
+	if err != nil {
+		return datastoreSchema.Datastore{}, err
+	}
+	for _, ds := range pool.Datastores {
+		if ds.ID == datastoreID {
+			return ds, nil
+		}
+	}
+	return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", datastoreID)}
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
@@ -668,9 +694,12 @@ func (p *CephFSVolumeProvider) getCloneStatus(ctx context.Context, datastore Dat
 	}, nil
 }
 
+// errCephCommandNotDispatched marks a Ceph command that never started.
+var errCephCommandNotDispatched = errors.New("ceph command was not dispatched")
+
 func (p *CephFSVolumeProvider) runCephCommand(ctx context.Context, datastore Datastore, secrets map[string]string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errCephCommandNotDispatched, err)
 	}
 	if datastore.CephFS == nil {
 		return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d does not expose CephFS metadata", datastore.ID)}

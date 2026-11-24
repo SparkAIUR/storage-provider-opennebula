@@ -501,6 +501,9 @@ func TestProviderGrowthCompletionRejectsContradictoryReadback(t *testing.T) {
 		"different VM": func(vm string) string {
 			return strings.Replace(vm, "<ID>11</ID>", "<ID>12</ID>", 1)
 		},
+		"repeated VM identity": func(vm string) string {
+			return strings.Replace(vm, "<ID>11</ID>", "<ID>12</ID><ID>11</ID>", 1)
+		},
 		"duplicate slot": func(vm string) string {
 			return strings.Replace(vm, "</TEMPLATE>", "<DISK><IMAGE_ID>9</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdc</TARGET><SIZE>256</SIZE></DISK></TEMPLATE>", 1)
 		},

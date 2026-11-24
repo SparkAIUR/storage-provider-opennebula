@@ -370,9 +370,13 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("source volume %q was not found", sourceVolume)
 	}
 
-	sourceImage, err := p.ctrl.Image(sourceVolumeID).InfoContext(ctx, true)
+	sourceImage, err := p.readImageInfo(ctx, sourceVolumeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect source volume %q: %w", sourceVolume, err)
+	}
+	// Normalization later writes to the returned ID; bind it to the request.
+	if sourceImage.ID != sourceVolumeID || sourceImage.Name != sourceVolume {
+		return nil, fmt.Errorf("%w: clone source identity differs from request", ErrCloneConflict)
 	}
 
 	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
@@ -384,7 +388,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
 	if existing, lookupErr := p.lookupImageID(ctx, name); lookupErr == nil {
-		target, e := p.ctrl.Image(existing).InfoContext(ctx, true)
+		target, e := p.readImageInfo(ctx, existing)
 		if e != nil {
 			return nil, e
 		}
@@ -410,7 +414,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 					return nil, err
 				}
-				target, e = p.ctrl.Image(existing).InfoContext(ctx, true)
+				target, e = p.readImageInfo(ctx, existing)
 				if e != nil {
 					return nil, e
 				}
@@ -478,7 +482,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			}
 			return nil, fmt.Errorf("failed to clone volume %q into datastore %d: %w", sourceVolume, datastore.ID, err)
 		}
-		target, e := p.ctrl.Image(cloneID).InfoContext(ctx, true)
+		target, e := p.readImageInfo(ctx, cloneID)
 		if e != nil {
 			return nil, fmt.Errorf("clone outcome unresolved for image %d: %w", cloneID, e)
 		}
@@ -506,7 +510,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err := p.waitForResourceStatusContext(ctx, cloneID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 			return nil, fmt.Errorf("failed waiting for clone %d to become ready: %w", cloneID, err)
 		}
-		target, e = p.ctrl.Image(cloneID).InfoContext(ctx, true)
+		target, e = p.readImageInfo(ctx, cloneID)
 		if e != nil {
 			return nil, e
 		}

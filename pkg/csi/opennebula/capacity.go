@@ -59,11 +59,11 @@ func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vm
 	return completedSelectedDiskSize(info, *disk)
 }
 
-func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int, restoring bool) (*vm.VM, error) {
-	if restoring {
-		return p.readVMInfo(ctx, vmID, vmDisks|vmState)
-	}
-	return p.ctrl.VM(vmID).InfoContext(ctx, true)
+// readResizeVM reads resize evidence through the strict raw VM reader for
+// explicit growth and restoration alike, so repeated or conflicting identity,
+// state or disk elements cannot be hidden by scalar decoding.
+func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int, _ bool) (*vm.VM, error) {
+	return p.readVMInfo(ctx, vmID, vmDisks|vmState)
 }
 
 func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imageID int, restoring bool) (*img.Image, error) {

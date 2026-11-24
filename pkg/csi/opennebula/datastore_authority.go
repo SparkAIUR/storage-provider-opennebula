@@ -128,8 +128,8 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 //   - A row with a missing or unparseable ID could be any datastore, so the
 //     whole pool is refused.
 //   - A row listing several IDs is refused when one of them, or the requested
-//     "default" alias by its name, is requested; otherwise it is dropped as
-//     unverified so it cannot stand in for another datastore.
+//     "default" alias by its name, is requested. A claim on another row's ID is
+//     kept as a duplicate of that ID; other claims are dropped as unverified.
 //   - When "default" is requested, a row with repeated NAME elements that
 //     include "default" is refused because it could decide the alias.
 //
@@ -165,6 +165,7 @@ func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, ident
 		return nil, err
 	}
 	keep := make([]bool, len(raw.Rows))
+	multi := make(map[int][]int)
 	for i, row := range raw.Rows {
 		if len(row.IDs) == 0 {
 			return nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
@@ -186,6 +187,7 @@ func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, ident
 					return nil, fmt.Errorf("%w: datastore %d shares a pool row with IDs %v", ErrConflictingAttachmentEvidence, id, ids)
 				}
 			}
+			multi[i] = ids
 			continue
 		}
 		keep[i] = true
@@ -198,9 +200,24 @@ func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, ident
 		return nil, fmt.Errorf("%w: datastore pool rows could not be aligned", ErrConflictingAttachmentEvidence)
 	}
 	verified := make([]datastoreSchema.Datastore, 0, len(pool.Datastores))
+	present := make(map[int]struct{}, len(pool.Datastores))
 	for i, datastore := range pool.Datastores {
 		if keep[i] {
 			verified = append(verified, datastore)
+			present[datastore.ID] = struct{}{}
+		}
+	}
+	// A multi-ID row that also claims a real datastore's ID is kept as an
+	// explicit duplicate of that ID, so the shared duplicate refusal for
+	// requested IDs, the default alias and system-datastore compatibility
+	// applies instead of the claim being silently dropped.
+	for i, ids := range multi {
+		for _, id := range ids {
+			if _, ok := present[id]; ok {
+				claim := pool.Datastores[i]
+				claim.ID = id
+				verified = append(verified, claim)
+			}
 		}
 	}
 	return verified, nil

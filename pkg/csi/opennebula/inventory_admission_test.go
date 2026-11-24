@@ -3,6 +3,7 @@ package opennebula
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
@@ -276,36 +277,64 @@ func TestInventoryAdmissionUnrelatedRepeatedIDRowDoesNotBlockHealthyTarget(t *te
 	require.Zero(t, mutations)
 }
 
-func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
+func TestInventoryAdmissionMultiIDClaimOnDefaultIsRefused(t *testing.T) {
+	healthy := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	claim := `<DATASTORE><ID>100</ID><ID>101</ID><NAME>other</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE>`
+	mutations, err := createThroughAdmission(t, healthy+claim, DatastoreSelectionConfig{
+		Authorize:    inventoryAuthority(t, inventorycache.AuthorityModeStrict, inventoryRecord("ds-100", 100, true, false)),
+		Identifiers:  []string{"default"},
+		Policy:       DatastoreSelectionPolicyOrdered,
+		AllowedTypes: []string{"local"},
+	})
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+	require.Zero(t, mutations)
+}
+
+// diskCloneProvenanceFixture acknowledges a clone of image 7 into target 8.
+// The target inherits the source's CSI_IMAGE_ID and needs provenance.
+func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) (*PersistentDiskVolumeProvider, *int, *bool) {
 	source := `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
-	target := `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
 	var args []fixtureParam
-	held, cloned, updates := false, false, 0
+	cloned, updates := false, 0
+	normalized := false
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		switch method {
 		case "one.imagepool.info":
 			body := source
 			if cloned {
-				body += target
+				body += targetXML
 			}
 			return true, "<IMAGE_POOL>" + body + "</IMAGE_POOL>", 0
 		case "one.image.info":
 			if args[1].number() == 8 {
-				return true, target, 0
+				if normalized {
+					return true, strings.Replace(targetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID>", 1), 0
+				}
+				return true, targetXML, 0
 			}
 			return true, source, 0
 		case "one.datastorepool.info":
 			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
 		case "one.image.clone":
-			cloned, held = true, true // the hold lands while the clone is acknowledged
+			cloned = true
+			onClone()
 			return true, "8", 0
 		case "one.image.update":
 			updates++
+			normalized = true
 			return true, "8", 0
 		default:
 			return false, "unexpected " + method, 0x800
 		}
 	}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+	return p, &updates, &cloned
+}
+
+const diskCloneTargetXML = `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+
+func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
+	held := false
+	p, updates, cloned := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() { held = true })
 	denied := fmt.Errorf("datastore 100 entered maintenance")
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize: func(context.Context, int) error {
@@ -318,7 +347,35 @@ func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 		AllowedTypes:       []string{"local"},
 		CloneRequiredBytes: 128 * sizeConversion,
 	})
-	require.True(t, cloned)
+	require.True(t, *cloned)
 	require.ErrorIs(t, err, denied)
-	require.Zero(t, updates, "the new target's provenance is not written under a hold")
+	require.Zero(t, *updates, "the new target's provenance is not written under a hold")
+}
+
+func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
+	p, updates, cloned := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() {})
+	result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Authorize:          func(context.Context, int) error { return nil },
+		Identifiers:        []string{"100"},
+		AllowedTypes:       []string{"local"},
+		CloneRequiredBytes: 128 * sizeConversion,
+	})
+	require.NoError(t, err)
+	require.True(t, *cloned)
+	require.Equal(t, 1, *updates, "an admitted target receives provenance")
+	require.Equal(t, 100, result.Datastore.ID)
+}
+
+func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
+	repeated := strings.Replace(diskCloneTargetXML, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID><DATASTORE_ID>100</DATASTORE_ID>", 1)
+	p, updates, cloned := diskCloneProvenanceFixture(t, repeated, func() {})
+	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Authorize:          func(context.Context, int) error { return nil },
+		Identifiers:        []string{"100"},
+		AllowedTypes:       []string{"local"},
+		CloneRequiredBytes: 128 * sizeConversion,
+	})
+	require.True(t, *cloned)
+	require.Error(t, err)
+	require.Zero(t, *updates, "an image with ambiguous datastore identity is not written")
 }
