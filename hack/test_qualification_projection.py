@@ -210,6 +210,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             ("fixture:NOT-NATIVE", True),
             ("fixture:/receipts/42", True),
             ("https://artifacts.example.invalid", True),
+            ("HtTp://artifacts.example.invalid/receipts/42", True),
             ("https://192.0.2.42:0/receipts/42", True),
             ("https://[2001:db8::42]:65535/receipts/42", True),
             ("s3://bucket/key", True),
@@ -231,6 +232,9 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             ("https://artifacts.example.invalid:65536/receipts/42", False),
             ("https://user:pw@host/x", False),
             ("https:///receipts/42", False),
+            ("https:/artifacts.example.invalid/receipts/42", False),
+            ("HTTP:/artifacts.example.invalid/receipts/42", False),
+            ("HtTpS:artifacts.example.invalid/receipts/42", False),
             ("https://artifacts.example.invalid/receipts/[42]", False),
             ("https://artifacts.example.invalid/receipts/42#one#two", False),
             ("s3://artifacts.example.invalid/receipts/run%ZZ", False),
@@ -347,16 +351,65 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         for pod in nodes + hpldb["controlPods"]["items"]:
             self.assertEqual(pod["status"]["conditions"], [{"type": "Ready", "status": "True"}])
 
-    def test_shell_dispatch_fields_preserve_projected_bytes(self):
-        for name in ("candidate.json", "native-projection.json"):
-            with self.subTest(name=name):
-                path = self.public / name
-                field = subprocess.check_output(
-                    ["bash", "-c", 'printf "%s" "$(cat "$1")"', "dispatch", str(path)],
-                )
-                self.assertEqual(field, path.read_bytes())
-                if name == "native-projection.json":
-                    self.assertEqual(hashlib.sha256(field).hexdigest(), self.approval["projection_sha256"])
+    def test_documented_dispatch_sends_only_validated_projection_bytes(self):
+        guide = (ROOT / "docs/release-compatibility.md").read_text()
+        blocks = (part.split("```", 1)[0] for part in guide.split("```bash\n")[1:])
+        script = next(block for block in blocks if "gh workflow run native-qualification.yaml" in block)
+        (self.root / "hack").symlink_to(HACK, target_is_directory=True)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > dispatch-args\ncat > dispatch-inputs.json\n')
+        gh.chmod(0o755)
+        args_path = self.root / "dispatch-args"
+        dispatch_path = self.root / "dispatch-inputs.json"
+        approval_path = self.public / "reviewed-hashes.json"
+        approval_path.write_text(json.dumps(self.approval))
+        candidate_path = self.public / "candidate.json"
+        projection_path = self.public / "native-projection.json"
+        candidate_bytes = candidate_path.read_bytes()
+        projection_bytes = projection_path.read_bytes()
+
+        def dispatch():
+            return subprocess.run(
+                ["bash", "-c", script], cwd=self.root, stdin=subprocess.DEVNULL,
+                env=dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", candidate_ref="qualified-ref"),
+                capture_output=True, text=True,
+            )
+
+        for path, data in (
+            (projection_path, (self.restricted / "native.json").read_bytes()),
+            (projection_path, projection_bytes + b"\n"),
+            (approval_path, b"{}"),
+            (candidate_path, None),
+            (projection_path, None),
+            (approval_path, None),
+        ):
+            with self.subTest(path=path.name, missing=data is None):
+                original = path.read_bytes()
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                result = dispatch()
+                path.write_bytes(original)
+                self.assertFalse(args_path.exists())
+                self.assertFalse(dispatch_path.exists())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(leaks(result.stdout + result.stderr))
+
+        result = dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            args_path.read_text().splitlines(),
+            ["workflow", "run", "native-qualification.yaml", "--ref", "qualified-ref", "--json"],
+        )
+        self.assertEqual(json.loads(dispatch_path.read_text()), {
+            "candidate_json": candidate_bytes.decode(),
+            "qualification_json": projection_bytes.decode(),
+            **self.approval,
+        })
+        self.assertFalse(leaks(dispatch_path.read_bytes()))
 
     def test_projection_keeps_only_the_candidate_revision_and_referenced_replica_set(self):
         receipt = copy.deepcopy(self.restricted_receipt)

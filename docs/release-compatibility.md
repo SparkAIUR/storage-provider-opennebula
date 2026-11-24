@@ -200,17 +200,24 @@ python3 hack/upgrade_evidence.py project \
 - Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. Before hashing, restricted validation requires absolute artifact URIs without whitespace. Operators verify artifact immutability. `backendReceiptsSHA256` is kept as is.
 - `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
 
-Before dispatch, run the local check and submit the four values to the workflow at the qualified ref. Because the projected files have no trailing newline, the quoted shell substitutions preserve their exact bytes.
+Use the exact files emitted by `project`. This block copies them to a private temporary directory, validates the copies, and submits those same bytes and reviewed hashes at the qualified ref. Any failed read or validation stops the dispatch.
 
 ```bash
-python3 hack/upgrade_evidence.py qualify --public \
-  --approval-file public/reviewed-hashes.json \
-  --candidate public/candidate.json --evidence public/native-projection.json
-gh workflow run native-qualification.yaml --ref "$candidate_ref" \
-  -f candidate_json="$(cat public/candidate.json)" \
-  -f qualification_json="$(cat public/native-projection.json)" \
-  -f restricted_evidence_sha256="$(jq -er .restricted_evidence_sha256 public/reviewed-hashes.json)" \
-  -f projection_sha256="$(jq -er .projection_sha256 public/reviewed-hashes.json)"
+(
+  set -euo pipefail
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "$stage"' EXIT
+  cp public/{candidate.json,native-projection.json,reviewed-hashes.json} "$stage/"
+  python3 hack/upgrade_evidence.py qualify --public \
+    --approval-file "$stage/reviewed-hashes.json" \
+    --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
+  inputs=$(jq -ce \
+    --rawfile candidate "$stage/candidate.json" \
+    --rawfile projection "$stage/native-projection.json" \
+    '{candidate_json: $candidate, qualification_json: $projection, restricted_evidence_sha256, projection_sha256}' \
+    "$stage/reviewed-hashes.json")
+  gh workflow run native-qualification.yaml --ref "${candidate_ref:?set the qualified ref}" --json <<< "$inputs"
+)
 ```
 
 Before approving the protected run, rerun `project` independently from the restricted originals in custody, using the qualified source and new output paths. Compare both locally reproduced hashes with the exact inputs of that run. Hashes computed only from the submitted payload do not establish custody. If either input cannot be independently checked, withhold approval. The runner cannot stop an operator from pasting private data at dispatch time.
