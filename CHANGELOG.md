@@ -1,18 +1,15 @@
 # Changelog
 
-The current candidate admits OpenNebula 7.4.2 as an exact provider patch and keeps the OpenNebula 7.4.0 behavior, with no direct OpenNebula host actions. Admission is a runtime gate based on a source audit; 7.4.2 is not natively qualified. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach, 7.4.2 native qualification and the 24-hour observation remain open.
-
 ## v0.6.0-rc.1.one.7.4.2, unreleased
 
-First candidate for OpenNebula 7.4.2, built on the RC4 source. See the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for upstream evidence, behavior by provider patch and unresolved paths.
+First candidate for OpenNebula 7.4.2, built on the published RC4 source. Native qualification remains open. See the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for provider evidence, activation requirements and open gates.
 
-- Admit Ceph Publish after Node replacement, marker readback and release verification on OpenNebula 7.4.2 as well as 7.4.0. The gate is an exact allowlist and the existing proof checks are unchanged: 7.4.1, later patches, vendor suffixes, padded replies and failed version lookups stay denied before any attach is sent. RC4 denies these paths on a 7.4.2 provider, so rolling the controller back to RC4 there removes these repair paths.
-- Keep the persistent growth prerequisite unchanged. `SYSTEM`/`SELF` growth and restoration growth are admitted on 7.4.2 by the existing 7.4.1+ rule and stay denied on 7.4.0. Add explicit 7.4.2 growth and denial regressions.
-- Skip unchanged datastore and node observation status writes. Conditions keep their `lastTransitionTime` until their status changes. Recurring writes remain for node hotplug diagnosis, the observation ConfigMap, datastore validation age, running manual validation, missing benchmark datastores, steady running benchmarks and invalid auto benchmarks. The measured hplsvc etcd stalls remain a control-plane issue.
-- Align chart version `0.6.0-rc.1.one.7.4.2`, appVersion and the default driver image tag `v0.6.0-rc.1.one.7.4.2`. Helm orders this version below rc.2 through rc.4, so activation must pin it exactly. The Go SDK pin and all other dependencies are unchanged.
-- RC1 through RC4 artifacts and receipts remain frozen. Publication, native 7.4.2 verification and the repeated hplsvc observation remain separate gates. The Ceph-only hplzdev lab can verify single-writer recovery and persistent `NONE`-target growth and reattach. Positive persistent `SYSTEM`/`SELF` LVM growth and reattach needs an LVM-backed lab and stays open.
+- Admit Ceph Publish after Node replacement, marker readback and release verification on OpenNebula 7.4.2. See the [provider version matrix and RC4 rollback behavior](docs/opennebula-742-candidate.md#driver-behavior-by-provider-version).
+- Add 7.4.2 regressions for the existing persistent growth prerequisite.
+- Skip unchanged datastore and node observation status writes. See [which writes still recur](docs/opennebula-742-candidate.md#inventory-status-writes).
+- Align the chart version, appVersion and default driver image tag with this candidate.
 
-## v0.6.0-rc.4, unreleased
+## v0.6.0-rc.4
 
 - Require observed Ceph publish or stage history for same-node logical retention, reject unknown backend and repair evidence, and preserve explicit manual recovery behavior.
 - Restrict attachment cleanup to owned resources, condition stale-VA deletion on fresh identity and provider absence, and block physical detach until current consumers, node use and protection controls permit it. Report cleanup only after provider readback.

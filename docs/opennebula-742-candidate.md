@@ -10,9 +10,7 @@ Qualification is per exact provider patch. A 7.4.0 receipt does not qualify 7.4.
 
 | Field | Value |
 |---|---|
-| Release tag and image tag | `v0.6.0-rc.1.one.7.4.2` |
-| Chart `version` | `0.6.0-rc.1.one.7.4.2` |
-| Chart `appVersion` | `v0.6.0-rc.1.one.7.4.2` |
+| Intended release tag | `v0.6.0-rc.1.one.7.4.2` |
 | Base source | RC4, commit `600b8621818fec0c0f812a7e006ac70c86db7858` (tag `v0.6.0-rc.4`) |
 | Future stable line | `v0.6.0` |
 
@@ -21,7 +19,7 @@ The chart fields are in [Chart.yaml](../helm/opennebula-csi/Chart.yaml) and the 
 Two points need attention before publication and activation:
 
 - Semantic-version ordering places this candidate above the old `0.6.0-rc.1` and below `0.6.0-rc.2` through `0.6.0-rc.4`, because the second prerelease identifier is `1`. A Helm or Flux range that admits release candidates would still select RC4. Activation must pin this exact chart version and image digest.
-- The release workflow trigger `v*.*.*-rc.*` matches the tag. At this base commit, `hack/guard_candidate_publication.py` accepts only `vN.N.N-rc.N` and rejects it. The tag guard and the native receipt target check in `hack/upgrade_evidence.py` are owned by the release-custody change and are not modified here. Publication needs that change integrated first.
+- The release workflow trigger `v*.*.*-rc.*` matches the tag. The [publication guard](../hack/guard_candidate_publication.py) accepts only `vN.N.N-rc.N` and rejects this candidate tag. The [native receipt checker](../hack/upgrade_evidence.py) checks the `7.4.` prefix. Publication and exact-patch receipt enforcement depend on the separate release-custody change.
 
 ## Upstream evidence
 
@@ -133,12 +131,12 @@ The hplsvc RC4 observation recorded restarts of the attacher, provisioner, resiz
 
 Reviewing the inventory controller for unnecessary writes found one reproducible defect. Every resync rebuilt each status condition with the current time as `lastTransitionTime`. The status therefore always differed, and the controller wrote every datastore and every node on each resync whether or not anything had changed. The default resync intervals are 60 seconds for datastores and 30 seconds for nodes.
 
-The datastore and node observation syncs keep the recorded `lastTransitionTime` when a condition's status is unchanged and skip the observation status write when the resulting status is unchanged. A changed observation is still written, and a real transition still gets a new time.
+The datastore and node observation syncs keep a condition's existing `lastTransitionTime` when its status is unchanged and the timestamp is set. They skip the observation status write when the resulting status is unchanged. A changed observation is still written, and a real transition still gets a new time.
 
 Recurring writes remain in these paths.
 
-- A node whose VM is found still gets one status write per resync, because its hotplug diagnosis carries the observation time and age.
-- The hotplug observation ConfigMap is still read and updated once per node per resync.
+- A successful VM lookup refreshes the node's hotplug diagnosis. Changes to its observation time or age still cause a status write.
+- The sync reads the hotplug observation ConfigMap once at the start. For each successful VM lookup, it reads the ConfigMap again and attempts to persist the refreshed observation.
 - The last validation age display can change on resync for both discovered and missing datastores, even when provider data is unchanged. It uses the last completion time or, if none is recorded, the last run time.
 - A running manual validation still sends a status update when the validation Job and status are unchanged.
 - Benchmark reconciliation still sends status patches for a missing datastore, a steady running Job and an invalid auto benchmark, even when the resulting status is unchanged.
@@ -183,5 +181,6 @@ The fixtures revised after the recorded candidate commit still need validation o
 - `TestReplacementAttachAdmittedVersionStillRequiresProof` expects a settled Ceph disk to prove the pending attempt when its marker matches the attempt ID. Missing and mismatched markers must be denied on both admitted patches. The XML-RPC fixture rejects any provider mutation. Restoring the RC4 gate would still let the 7.4.0 cases reach the marker check and would deny the matching-marker case on 7.4.2 at the version gate.
 - `TestCephReplacementPathsOnOpenNebula742` runs the five driver scenarios with cases selected for version-gated replacement. The static PV scenario runs rebind followed by Node replacement in both queue modes. The recreated-Node scenario omits the fresh VolumeAttachment refusal and the provider version lookup fault. The retry subset exercises the admitted reply. The full standalone matrices keep their 7.4.0 coverage, including the four denied replies in both retry queue modes.
 - `TestProviderGrowthCompatibility742AdmitsAffectedTargets` covers explicit expansion and restoration on 7.4.2 for `SYSTEM`, `SELF`, and `NONE`. Both operations must see `RESIZE` and `SIZE_PREV` clear, record the verified capacity, and read it back from the image. `TestProviderGrowthCompatibility742KeepsIdentityDenials` covers persistent-disk identity refusals. `TestProviderGrowthCompatibilityVersions` covers malformed replies, and `TestProviderGrowthCompatibilityFreshVersionAndFailures` covers lookup faults.
+- `TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus` expects no status write for an unchanged missing node. For a node with a successful VM lookup, it checks that the status and ConfigMap record a new observation time and keep the first observation and last change times. It also checks that only conditions whose status changes get a new transition time.
 
 Local fixtures are not native receipts and must not be submitted as such.
