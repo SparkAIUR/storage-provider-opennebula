@@ -3,7 +3,7 @@
 Oracles: the OCI digest grammar (`sha256:` + 64 lowercase hex, compared whole)
 and the Kubernetes CRI `imageID` forms (`repo@sha256:...` from containerd and
 CRI-O, `docker-pullable://repo@sha256:...` from dockershim). A substring match,
-a partial or blank alias, or a digest belonging to another image is wrong.
+a partial or blank alias, or any candidate pin used as an alias is wrong.
 """
 
 import copy
@@ -152,8 +152,8 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         self.assert_qualifies()
         cases = (
             ({self.driver: [self.platform], mirror: [self.platform]}, "claimed by more than one candidate image"),
-            ({self.driver: [self.digest]}, "another candidate image's digest"),
-            ({mirror: [self.digest]}, "another candidate image's digest"),
+            ({self.driver: [self.digest]}, "candidate image's pinned digest"),
+            ({mirror: [self.digest]}, "candidate image's pinned digest"),
         )
         for aliases, message in cases:
             with self.subTest(aliases=aliases):
@@ -205,7 +205,8 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
             ({self.driver: []}, "non-empty digest lists"),
             ({self.driver: [self.platform, self.platform]}, "duplicate resolved digest"),
             ({"nudevco/opennebula-csi@" + H + "0" * 64: [self.platform]}, "non-candidate image"),
-            ({self.driver: [provisioner_digest]}, "another candidate image's digest"),
+            ({self.driver: [self.digest]}, "candidate image's pinned digest"),
+            ({self.driver: [provisioner_digest]}, "candidate image's pinned digest"),
             (
                 {self.driver: [self.platform], provisioner: [self.platform]},
                 "claimed by more than one candidate image",
@@ -220,7 +221,7 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         provisioner = self.candidate_images_after_prepare()["csi-provisioner"]
         self.prepare({self.driver: [provisioner.rsplit("@", 1)[1]]})
         self.set_driver_image_id(provisioner)
-        self.assert_refused("another candidate image's digest")
+        self.assert_refused("candidate image's pinned digest")
 
     def candidate_images_after_prepare(self):
         self.prepare()
@@ -277,10 +278,14 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
                 "supervise_rollout.py", "--context", "hpldb", "--node", "0",
                 "--candidate", str(candidate_file), "--drain", str(drain),
             )
+            driver = self.candidate["images"]["driver"]
             invalid_candidates = (
                 (dict(self.candidate, resolvedImageDigests={
-                    self.candidate["images"]["driver"]: [H + "a" * 8],
+                    driver: [H + "a" * 8],
                 }), "resolved digest is not a complete sha256 digest"),
+                (dict(self.candidate, resolvedImageDigests={
+                    driver: [driver.rsplit("@", 1)[1]],
+                }), "candidate image's pinned digest"),
                 (dict(self.candidate, images={"driver": "registry/driver:latest"}), "candidate image is not pinned"),
             )
             for candidate, message in invalid_candidates:

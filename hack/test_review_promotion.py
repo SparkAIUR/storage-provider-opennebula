@@ -202,16 +202,26 @@ class StableDigestReadbackTest(unittest.TestCase):
     def test_previous_text_template_never_matched_real_buildx_output(self):
         """Red evidence for the inherited finding: the old comparison against the recorded output."""
         script = promote_script()
+        template = "{{.Manifest.Digest}}"
+        rejection = "legacy digest comparison rejected readback"
         old = []
         for registry in ("ghcr.io/sparkaiur/opennebula-csi", "nudevco/opennebula-csi"):
-            old.append(
-                'test "$(docker buildx imagetools inspect "%s:$STABLE_TAG" --format \'{{.Manifest.Digest}}\')" = "${IMAGE##*@}"' % registry
-            )
+            old.extend((
+                f'readback="$(docker buildx imagetools inspect "{registry}:$STABLE_TAG" --format \'{template}\')"',
+                'printf "%s\\n" "$readback"',
+                f'test "$readback" = "${{IMAGE##*@}}" || {{ echo "{rejection}" >&2; exit 1; }}',
+            ))
         lines = [l for l in script.splitlines() if "verify_registry_digest" not in l and "--format '{{json .Manifest}}'" not in l]
         index = next(i for i, l in enumerate(lines) if "gh release create" in l)
         legacy = "\n".join(lines[:index] + old + lines[index:])
         result, commands, _ = run_promote_step(script=legacy)
-        self.assertNotEqual(result.returncode, 0)
+        first_ref = "ghcr.io/sparkaiur/opennebula-csi:v0.6.0"
+        inspected = [c for c in commands if c[:4] == ["docker", "buildx", "imagetools", "inspect"]]
+        self.assertEqual(inspected, [["docker", "buildx", "imagetools", "inspect", first_ref, "--format", template]], result.stderr)
+        expected_output = BUILDX["formats"][template].replace("{name}", first_ref).replace("{digest}", QUALIFIED_DIGEST)
+        self.assertIn(expected_output, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(rejection, result.stderr)
         self.assertEqual(released(commands), [])
 
     def test_verifier_cli_rejects_unqualified_expected_digest(self):

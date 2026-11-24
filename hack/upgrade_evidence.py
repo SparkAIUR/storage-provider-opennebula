@@ -158,6 +158,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
     )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
+        require(not pod["metadata"].get("deletionTimestamp"), "node pod terminating")
         require(
             any(
                 o.get("uid") == ds["metadata"]["uid"] and o.get("controller") is True
@@ -171,7 +172,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
             "old node revision",
         )
         require(pod["spec"]["nodeName"] not in nodes, "duplicate node pod")
-        check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     workloads = {}
@@ -211,7 +212,9 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False):
             )
         elif public:
             require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
-        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        if stable:
+            require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
         _, expected_images = workloads[uid]
         require(actual_images == expected_images, "control pod template differs")
         counts[uid] += 1
@@ -267,13 +270,14 @@ def resolved_aliases(images, resolved):
 
     An alias is a complete sha256 digest that one candidate image legitimately
     resolves to (for example the platform manifest of a pinned index). Blank,
-    partial, duplicate, foreign or cross-image aliases are rejected.
+    partial, duplicate, foreign or pinned digests are rejected as aliases.
     """
     require(isinstance(images, dict) and images, "candidate images missing")
     pinned = {}
     for reference in images.values():
         digest = pinned_digest(reference)
         pinned[reference] = digest
+    pinned_digests = set(pinned.values())
     require(isinstance(resolved, dict), "resolvedImageDigests must map images to digests")
     owner = {}
     for reference, aliases in resolved.items():
@@ -291,13 +295,7 @@ def resolved_aliases(images, resolved):
         )
         require(len(set(aliases)) == len(aliases), "duplicate resolved digest")
         for alias in aliases:
-            require(
-                all(
-                    digest != alias or other == reference
-                    for other, digest in pinned.items()
-                ),
-                "resolved digest is another candidate image's digest",
-            )
+            require(alias not in pinned_digests, "resolved digest is a candidate image's pinned digest")
             require(
                 owner.setdefault(alias, reference) == reference,
                 "resolved digest is claimed by more than one candidate image",
@@ -335,10 +333,10 @@ def pod_condition_ready(pod):
     return [condition.get("status") for condition in pod_ready_conditions(pod)] == ["True"]
 
 
-def check_pod(pod, images, resolved):
-    require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
+def check_pod(pod, images, resolved, *, stable=False):
     require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
-    require(pod_condition_ready(pod), "pod Ready condition is not True")
+    if stable:
+        require(pod_condition_ready(pod), "pod Ready condition is not True")
     containers, statuses = pod_containers(pod)
     accepted = resolved_aliases(images, resolved)
     pod_images = {name: container["image"] for name, container in containers.items()}

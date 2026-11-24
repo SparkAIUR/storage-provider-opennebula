@@ -331,26 +331,47 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertNotEqual(self.qualify_public(candidate, projected).returncode, 0)
                 items.pop()
 
-    def test_pods_with_false_ready_condition_fail_both_receipt_forms(self):
+    def assert_ordinary_pod_checks(self, bundle, error=None):
+        readback = self.restricted / "readback.json"
+        captured_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        readback.write_text(json.dumps(dict(bundle, capturedAt=captured_at)))
+        candidate = str(self.restricted / "candidate.json")
+        ordinary = self.cli("check", "--candidate", candidate, "--evidence", str(readback))
+        native = self.cli(
+            "qualify", "--candidate", candidate,
+            "--evidence", str(self.restricted / "native.json"),
+        )
+        if error is None:
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            self.assertIs(json.loads(ordinary.stdout)["ready"], True)
+            self.assertEqual((native.returncode, native.stdout), (0, "true\n"), native.stderr)
+        else:
+            for result in (ordinary, native):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
+    def test_ready_condition_is_required_only_for_stable_qualification(self):
         for pod_set, index in (("nodePods", 0), ("controlPods", 0), ("controlPods", 1)):
-            with self.subTest(pod_set=pod_set, index=index):
-                restricted = copy.deepcopy(self.restricted_receipt)
-                projected = copy.deepcopy(self.receipt_p)
-                for receipt in (restricted, projected):
-                    pod = receipt["clusters"]["hpldb"]["readback"][pod_set]["items"][index]
-                    pod["status"]["conditions"][0]["status"] = "False"
-                self.write_restricted(self.restricted_candidate, restricted)
-                results = (
-                    self.cli(
-                        "qualify", "--stable",
-                        "--candidate", str(self.restricted / "candidate.json"),
-                        "--evidence", str(self.restricted / "native.json"),
-                    ),
-                    self.qualify_public(receipt=projected),
-                )
-                for result in results:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("pod Ready condition is not True", result.stderr)
+            for conditions in ([], [{"type": "Ready", "status": "False"}]):
+                with self.subTest(pod_set=pod_set, index=index, conditions=conditions):
+                    restricted = copy.deepcopy(self.restricted_receipt)
+                    projected = copy.deepcopy(self.receipt_p)
+                    raw_bundle = restricted["clusters"]["hpldb"]["readback"]
+                    for bundle in (raw_bundle, projected["clusters"]["hpldb"]["readback"]):
+                        bundle[pod_set]["items"][index]["status"]["conditions"] = conditions
+                    self.write_restricted(self.restricted_candidate, restricted)
+                    self.assert_ordinary_pod_checks(raw_bundle)
+                    results = (
+                        self.cli(
+                            "qualify", "--stable",
+                            "--candidate", str(self.restricted / "candidate.json"),
+                            "--evidence", str(self.restricted / "native.json"),
+                        ),
+                        self.qualify_public(receipt=projected),
+                    )
+                    for result in results:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("pod Ready condition is not True", result.stderr)
 
     def test_public_pod_metadata_policy_and_canonical_flux_revision(self):
         readback = self.receipt_p["clusters"]["hpldb"]["readback"]
@@ -374,7 +395,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 if original is not None:
                     target[key] = original
 
-    def test_termination_fails_restricted_validation_and_is_unapproved_in_public(self):
+    def test_termination_policy_depends_on_pod_type_and_qualification_scope(self):
         for workload, pod_list, pod_index in (
             ("node", "nodePods", 0),
             ("controller", "controlPods", 0),
@@ -387,6 +408,10 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     bundle = receipt["clusters"]["hpldb"]["readback"]
                     bundle[pod_list]["items"][pod_index]["metadata"]["deletionTimestamp"] = "2026-01-02T00:00:00Z"
                 self.write_restricted(self.restricted_candidate, restricted)
+                self.assert_ordinary_pod_checks(
+                    restricted["clusters"]["hpldb"]["readback"],
+                    error="node pod terminating" if workload == "node" else None,
+                )
                 candidate_output = self.root / "rejected-candidate.json"
                 evidence_output = self.root / "rejected-projection.json"
                 results = (
