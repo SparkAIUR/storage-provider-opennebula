@@ -157,6 +157,7 @@ This entry records the scope of the separate Publish path in [Publish after Node
 - AI: Treat every delete error as stopping recreation, including NotFound. When the verified object vanishes concurrently, its new state is unknown, so the hook fails and leaves the next upgrade to observe a missing class that Helm creates. A live object without a UID or resourceVersion is refused rather than deleted unconditionally.
 - AI blocks already terminating StorageClasses at the shared read boundary for both reconcile entry points, including under the skip policy.
 - AI requires a fresh `NotFound` after an accepted StorageClass delete before recreation. A pending deletion, replacement UID, or readback error blocks both reconcile entry points.
+- HUMAN approved blocking StorageClass adoption for foreign or partial ownership. An exact-match legacy class is eligible when CSI ownership and hash annotations are absent and Helm ownership is absent or matches this release. The `skip` policy leaves ineligible classes untouched.
 - AI uses the ordinary Helm StorageClass manifests and their applied hashes as the oracle for the hook payload and Go hashing. The prior-state fixture comes from its own Helm render. The unit fixtures use fixed hashes captured from the chart.
 
 AI recorded the following findings inherited from RC4 `600b8621818fec0c0f812a7e006ac70c86db7858`. They are deferred to root for triage, with chart packaging and qualification digest work assigned to the release worker. Their source changes are outside this chart patch.

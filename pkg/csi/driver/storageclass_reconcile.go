@@ -186,11 +186,18 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
 	}
 
-	liveHash := storageClassLiveSpecHash(live)
-	appliedHash := strings.TrimSpace(live.Annotations[storageClassAnnotationAppliedSpecHash])
 	owned := storageClassOwnedByRelease(live, desired.ReleaseName, desired.ReleaseNamespace)
+	if !owned && storageClassHasConflictingOwnership(live, desired.ReleaseName, desired.ReleaseNamespace) {
+		result.Action = "blocked"
+		result.Reason = "foreign or partial ownership"
+		if policy == storageClassManualMutationPolicySkip {
+			return result, nil
+		}
+		return result, fmt.Errorf("storageclass %s has foreign or partial ownership for release %s/%s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName)
+	}
+	liveHash := storageClassLiveSpecHash(live)
 	if !owned {
-		if adoptUnannotated && appliedHash == "" && liveHash == desiredHash {
+		if adoptUnannotated && liveHash == desiredHash {
 			updated := live.DeepCopy()
 			ensureStorageClassReconcileAnnotations(updated, desired, desiredHash)
 			if _, err := client.StorageV1().StorageClasses().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
@@ -207,6 +214,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		}
 		return result, fmt.Errorf("storageclass %s is not chart-owned by release %s/%s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName)
 	}
+	appliedHash := strings.TrimSpace(live.Annotations[storageClassAnnotationAppliedSpecHash])
 	if appliedHash == "" {
 		result.Action = "blocked"
 		result.Reason = "missing applied spec hash"
@@ -331,12 +339,36 @@ func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired 
 }
 
 func storageClassOwnedByRelease(sc *storagev1.StorageClass, releaseName, releaseNamespace string) bool {
-	if sc == nil || sc.Annotations == nil {
-		return false
+	releaseName = strings.TrimSpace(releaseName)
+	releaseNamespace = strings.TrimSpace(releaseNamespace)
+	return releaseName != "" && releaseNamespace != "" &&
+		strings.EqualFold(strings.TrimSpace(sc.Annotations[storageClassAnnotationChartManaged]), "true") &&
+		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseName]) == releaseName &&
+		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseNamespace]) == releaseNamespace
+}
+
+func storageClassHasConflictingOwnership(sc *storagev1.StorageClass, releaseName, releaseNamespace string) bool {
+	for _, key := range [...]string{
+		storageClassAnnotationChartManaged, storageClassAnnotationReleaseName, storageClassAnnotationReleaseNamespace,
+		storageClassAnnotationSpecHash, storageClassAnnotationAppliedSpecHash,
+	} {
+		if _, present := sc.Annotations[key]; present {
+			return true
+		}
 	}
-	return strings.EqualFold(strings.TrimSpace(sc.Annotations[storageClassAnnotationChartManaged]), "true") &&
-		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseName]) == strings.TrimSpace(releaseName) &&
-		strings.TrimSpace(sc.Annotations[storageClassAnnotationReleaseNamespace]) == strings.TrimSpace(releaseNamespace)
+	releaseName = strings.TrimSpace(releaseName)
+	releaseNamespace = strings.TrimSpace(releaseNamespace)
+	instance, hasInstance := sc.Labels["app.kubernetes.io/instance"]
+	if hasInstance && instance != releaseName {
+		return true
+	}
+	helmName, hasHelmName := sc.Annotations["meta.helm.sh/release-name"]
+	helmNamespace, hasHelmNamespace := sc.Annotations["meta.helm.sh/release-namespace"]
+	if hasHelmName || hasHelmNamespace {
+		return !hasHelmName || !hasHelmNamespace || helmName == "" || helmNamespace == "" ||
+			helmName != releaseName || helmNamespace != releaseNamespace
+	}
+	return hasInstance || sc.Labels["app.kubernetes.io/managed-by"] == "Helm"
 }
 
 func storageClassDesiredSpecHash(desired StorageClassReconcileDesired) string {

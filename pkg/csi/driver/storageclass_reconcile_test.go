@@ -9,6 +9,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"helm.sh/helm/v3/pkg/chart/loader"
+	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/engine"
+	"helm.sh/helm/v3/pkg/releaseutil"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,56 +21,63 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/yaml"
 )
 
 const (
-	chartStorageClassFixedHash      = "bd485083439dc95e036bae5c8e7d0f1a425bb912e0d276e89904925b4e40b4fe"
-	chartStorageClassExpandableHash = "0dbf49f5c04eb481020b5a89c97a825a1c51aa08b64ea44be3ce22dd36fc2171"
-	chartStorageClassTopologyHash   = "61219f3ecfc045807332bf715a7c3f8fc8bce25d984bd170329e0c3f71e1a857"
+	chartStorageClassFixedHash       = "bd485083439dc95e036bae5c8e7d0f1a425bb912e0d276e89904925b4e40b4fe"
+	chartStorageClassExpandableHash  = "0dbf49f5c04eb481020b5a89c97a825a1c51aa08b64ea44be3ce22dd36fc2171"
+	chartStorageClassTopologyHash    = "61219f3ecfc045807332bf715a7c3f8fc8bce25d984bd170329e0c3f71e1a857"
+	storageClassFixtureHelmNamespace = "helm-system"
 )
 
 func TestStorageClassReconcileRecreatesUnmodifiedChartManagedClass(t *testing.T) {
-	oldDesired := testDesiredStorageClass("opennebula-local", false)
-	live := desiredStorageClassObject(oldDesired, oldDesired.SpecHash)
+	const name = "opennebula-local"
+	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+	target, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	live := prior[name].DeepCopy()
 	live.UID, live.ResourceVersion = "uid-live", "7"
+	wantHash := target[name].Annotations[storageClassAnnotationAppliedSpecHash]
+	require.Equal(t, chartStorageClassExpandableHash, wantHash)
 
-	newDesired := testDesiredStorageClass("opennebula-local", true)
-	newDesired.SpecHash = ""
-	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{newDesired})
-	client := fake.NewSimpleClientset(
-		live,
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: "sc-reconcile", Namespace: "default"},
-			Data:       map[string]string{storageClassReconcileDataKey: payload},
-		},
-	)
-
-	var out bytes.Buffer
-	err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{
-		Namespace:     "default",
-		ConfigMapName: "sc-reconcile",
-	}, &out)
+	withoutHash := input.DeepCopy()
+	desired, err := decodeStorageClassReconcileDesired(withoutHash.Data[storageClassReconcileDataKey])
 	require.NoError(t, err)
-	require.Contains(t, out.String(), "recreated")
+	require.Len(t, desired, 1)
+	desired[0].SpecHash = ""
+	withoutHash.Data[storageClassReconcileDataKey] = storageClassReconcilePayload(t, desired)
+	for _, tc := range []struct {
+		name  string
+		input *corev1.ConfigMap
+	}{{"rendered input", input}, {"desired hash omitted", withoutHash}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(live.DeepCopy(), tc.input)
+			var out bytes.Buffer
+			opts := StorageClassReconcileOptions{Namespace: tc.input.Namespace, ConfigMapName: tc.input.Name}
+			require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
+			require.Contains(t, out.String(), "recreated")
 
-	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
-	require.NoError(t, err)
-	require.NotNil(t, updated.AllowVolumeExpansion)
-	require.True(t, *updated.AllowVolumeExpansion)
-	require.Equal(t, chartStorageClassExpandableHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
-	require.Equal(t, chartStorageClassExpandableHash, storageClassLiveSpecHash(updated))
+			updated, err := client.StorageV1().StorageClasses().Get(context.Background(), name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotNil(t, updated.AllowVolumeExpansion)
+			require.True(t, *updated.AllowVolumeExpansion)
+			require.Equal(t, wantHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+			require.Equal(t, wantHash, storageClassLiveSpecHash(updated))
+		})
+	}
 }
 
 func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T) {
-	oldDesired := testDesiredStorageClass("opennebula-local", false)
-	live := desiredStorageClassObject(oldDesired, chartStorageClassFixedHash)
+	const name = "opennebula-local"
+	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+	live := prior[name].DeepCopy()
 	live.UID, live.ResourceVersion = "uid-live", "7"
 	require.Empty(t, live.AllowedTopologies)
-	require.Equal(t, chartStorageClassFixedHash, storageClassLiveSpecHash(live))
+	priorHash := live.Annotations[storageClassAnnotationAppliedSpecHash]
+	require.Equal(t, chartStorageClassFixedHash, priorHash)
+	require.Equal(t, priorHash, storageClassLiveSpecHash(live))
 
-	newDesired := oldDesired
-	newDesired.SpecHash = chartStorageClassTopologyHash
-	newDesired.AllowedTopologies = []corev1.TopologySelectorTerm{
+	topologies := []corev1.TopologySelectorTerm{
 		{
 			MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
 				{
@@ -76,27 +87,25 @@ func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T
 			},
 		},
 	}
-	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{newDesired})
-	client := fake.NewSimpleClientset(
-		live,
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: "sc-reconcile", Namespace: "default"},
-			Data:       map[string]string{storageClassReconcileDataKey: payload},
-		},
-	)
+	values := storageClassReconcileValues(name, false)
+	values["allowedTopologies"] = topologies
+	target, input := renderStorageClassReconcileFixture(t, values)
+	wantHash := target[name].Annotations[storageClassAnnotationAppliedSpecHash]
+	require.Equal(t, chartStorageClassTopologyHash, wantHash)
+	client := fake.NewSimpleClientset(live, input)
 
 	var out bytes.Buffer
 	err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{
-		Namespace:     "default",
-		ConfigMapName: "sc-reconcile",
+		Namespace:     input.Namespace,
+		ConfigMapName: input.Name,
 	}, &out)
 	require.NoError(t, err)
 	require.Contains(t, out.String(), "recreated")
-	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
+	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), name, metav1.GetOptions{})
 	require.NoError(t, err)
-	require.Equal(t, newDesired.AllowedTopologies, updated.AllowedTopologies)
-	require.Equal(t, chartStorageClassTopologyHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
-	require.Equal(t, chartStorageClassTopologyHash, storageClassLiveSpecHash(updated))
+	require.Equal(t, topologies, updated.AllowedTopologies)
+	require.Equal(t, wantHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, wantHash, storageClassLiveSpecHash(updated))
 }
 
 func TestStorageClassReconcileRejectsManualMutationByDefault(t *testing.T) {
@@ -123,27 +132,154 @@ func TestStorageClassReconcileRejectsManualMutationByDefault(t *testing.T) {
 
 func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 	desired := testDesiredStorageClass("opennebula-local", true)
-	live := desiredStorageClassObject(desired, desired.SpecHash)
-	live.Annotations = nil
-
-	payload := storageClassReconcilePayload(t, []StorageClassReconcileDesired{desired})
-	client := fake.NewSimpleClientset(
-		live,
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: "sc-reconcile", Namespace: "default"},
-			Data:       map[string]string{storageClassReconcileDataKey: payload},
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		labels      map[string]string
+	}{
+		{name: "unannotated"},
+		{
+			name: "same-release Helm metadata",
+			annotations: map[string]string{
+				"meta.helm.sh/release-name":      "rel",
+				"meta.helm.sh/release-namespace": "default",
+			},
+			labels: map[string]string{"app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/instance": "rel"},
 		},
-	)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := desiredStorageClassObject(desired, desired.SpecHash)
+			live.Annotations, live.Labels = tc.annotations, tc.labels
+			client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, live)
+			var out bytes.Buffer
+			opts := StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", AdoptUnannotated: true}
+			require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
+			require.Equal(t, "storageclass opennebula-local: adopted (live spec matched desired chart spec)\n", out.String())
+			updated, err := client.StorageV1().StorageClasses().Get(context.Background(), desired.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, "true", updated.Annotations[storageClassAnnotationChartManaged])
+			require.Equal(t, desired.ReleaseName, updated.Annotations[storageClassAnnotationReleaseName])
+			require.Equal(t, desired.ReleaseNamespace, updated.Annotations[storageClassAnnotationReleaseNamespace])
+			require.Equal(t, chartStorageClassExpandableHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+			require.Equal(t, tc.labels, updated.Labels)
+			for key, value := range tc.annotations {
+				require.Equal(t, value, updated.Annotations[key], key)
+			}
+		})
+	}
+}
 
-	err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{
-		Namespace:        "default",
-		ConfigMapName:    "sc-reconcile",
-		AdoptUnannotated: true,
-	}, nil)
+func TestStorageClassReconcileBlocksForeignOrPartialOwnership(t *testing.T) {
+	const name = "opennebula-local"
+	desired := testDesiredStorageClass(name, true)
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		labels      map[string]string
+	}{
+		{
+			name: "other CSI release",
+			annotations: map[string]string{
+				"storage-provider.opennebula.sparkaiur.io/chart-managed":     "true",
+				"storage-provider.opennebula.sparkaiur.io/release-name":      "other",
+				"storage-provider.opennebula.sparkaiur.io/release-namespace": "default",
+			},
+		},
+		{
+			name: "other CSI release namespace",
+			annotations: map[string]string{
+				"storage-provider.opennebula.sparkaiur.io/chart-managed":     "true",
+				"storage-provider.opennebula.sparkaiur.io/release-name":      "rel",
+				"storage-provider.opennebula.sparkaiur.io/release-namespace": "other",
+			},
+		},
+		{name: "CSI managed marker alone", annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/chart-managed": "true"}},
+		{name: "CSI release name alone", annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/release-name": "rel"}},
+		{name: "CSI release namespace alone", annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/release-namespace": "default"}},
+		{name: "CSI desired hash alone", annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/spec-hash": chartStorageClassExpandableHash}},
+		{name: "empty CSI applied hash", annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/applied-spec-hash": ""}},
+		{name: "other Helm release", annotations: map[string]string{"meta.helm.sh/release-name": "other", "meta.helm.sh/release-namespace": "default"}},
+		{name: "other Helm release namespace", annotations: map[string]string{"meta.helm.sh/release-name": "rel", "meta.helm.sh/release-namespace": "other"}},
+		{name: "Helm name alone", annotations: map[string]string{"meta.helm.sh/release-name": "rel"}},
+		{name: "Helm namespace alone", annotations: map[string]string{"meta.helm.sh/release-namespace": "default"}},
+		{name: "Helm manager alone", labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"}},
+		{name: "other instance alone", labels: map[string]string{"app.kubernetes.io/instance": "other"}},
+		{name: "same instance alone", labels: map[string]string{"app.kubernetes.io/instance": "rel"}},
+		{name: "Helm manager with other instance", labels: map[string]string{"app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/instance": "other"}},
+		{
+			name:        "matching Helm annotations with other instance",
+			annotations: map[string]string{"meta.helm.sh/release-name": "rel", "meta.helm.sh/release-namespace": "default"},
+			labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/instance": "other"},
+		},
+	} {
+		for _, policy := range []string{"fail", "skip"} {
+			t.Run(tc.name+"/"+policy, func(t *testing.T) {
+				live := desiredStorageClassObject(desired, desired.SpecHash)
+				live.Annotations, live.Labels = tc.annotations, tc.labels
+				live.UID, live.ResourceVersion = "uid-live", "7"
+				before := live.DeepCopy()
+				client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, live)
+				var out bytes.Buffer
+				opts := StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", AdoptUnannotated: true, ManualMutationPolicy: policy}
+				err := RunStorageClassReconcile(context.Background(), client, opts, &out)
+				if policy == "fail" {
+					require.ErrorContains(t, err, "foreign or partial ownership")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, "storageclass opennebula-local: blocked (foreign or partial ownership)\n", out.String())
+				for _, action := range client.Actions() {
+					if action.GetResource() == storageClassGVR {
+						require.Equal(t, "get", action.GetVerb())
+					}
+				}
+				after, err := client.StorageV1().StorageClasses().Get(context.Background(), name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			})
+		}
+	}
+}
+
+func storageClassReconcileValues(name string, allowExpansion bool) map[string]any {
+	return map[string]any{
+		"name":                 name,
+		"allowVolumeExpansion": allowExpansion,
+		"volumeBindingMode":    "WaitForFirstConsumer",
+		"parameters":           map[string]any{"datastoreIDs": "101"},
+	}
+}
+
+func renderStorageClassReconcileFixture(t *testing.T, classes ...any) (map[string]*storagev1.StorageClass, *corev1.ConfigMap) {
+	t.Helper()
+	chart, err := loader.Load("../../../helm/opennebula-csi")
 	require.NoError(t, err)
-	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
+	values, err := chartutil.ToRenderValues(chart, map[string]any{
+		"credentials":           map[string]any{"existingSecret": map[string]any{"name": "fixture"}},
+		"namespaceOverride":     "default",
+		"storageClassReconcile": map[string]any{"enabled": true},
+		"storageClasses":        classes,
+	}, chartutil.ReleaseOptions{Name: "rel", Namespace: storageClassFixtureHelmNamespace, Revision: 2, IsUpgrade: true}, chartutil.DefaultCapabilities)
 	require.NoError(t, err)
-	require.Equal(t, "true", updated.Annotations[storageClassAnnotationChartManaged])
+	rendered, err := engine.Render(chart, values)
+	require.NoError(t, err)
+	prefix := chart.Metadata.Name + "/templates/"
+	objects := make(map[string]*storagev1.StorageClass, len(classes))
+	for _, doc := range releaseutil.SplitManifests(rendered[prefix+"csi-storageclass.yaml"]) {
+		var class storagev1.StorageClass
+		require.NoError(t, yaml.UnmarshalStrict([]byte(doc), &class))
+		require.Equal(t, "StorageClass", class.Kind)
+		require.NotContains(t, class.Annotations, "helm.sh/hook", class.Name)
+		require.NotEmpty(t, class.Annotations[storageClassAnnotationAppliedSpecHash], class.Name)
+		require.NotContains(t, objects, class.Name)
+		objects[class.Name] = &class
+	}
+	require.Len(t, objects, len(classes))
+	var input corev1.ConfigMap
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"storageclass-reconcile-configmap.yaml"]), &input))
+	require.Equal(t, "ConfigMap", input.Kind)
+	require.NotEmpty(t, input.Data[storageClassReconcileDataKey])
+	return objects, &input
 }
 
 func testDesiredStorageClass(name string, allowExpansion bool) StorageClassReconcileDesired {
@@ -295,12 +431,20 @@ func TestStorageClassReconcileDeletePreconditionsStopRecreationOnRace(t *testing
 }
 
 func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testing.T) {
-	newDesired := testDesiredStorageClass("opennebula-local", true)
-	client := reconcileFixture(t, []StorageClassReconcileDesired{newDesired}, ownedOutdatedStorageClass("opennebula-local"))
+	const name = "opennebula-local"
+	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+	target, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	live := prior[name].DeepCopy()
+	live.UID, live.ResourceVersion = "uid-verified", "7"
+	live.Annotations["meta.helm.sh/release-name"] = "rel"
+	live.Annotations["meta.helm.sh/release-namespace"] = storageClassFixtureHelmNamespace
+	require.Equal(t, "default", live.Annotations[storageClassAnnotationReleaseNamespace])
+	client := fake.NewSimpleClientset(live, input)
 	seen := enforceStorageClassDeletePreconditions(t, client, nil)
 
 	var out bytes.Buffer
-	require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}, &out))
+	opts := StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name}
+	require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
 	require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\n", out.String())
 	require.Len(t, *seen, 1)
 	wantUID, wantRV := types.UID("uid-verified"), "7"
@@ -311,11 +455,13 @@ func TestStorageClassReconcileOwnedRecreationSendsVerifiedPreconditions(t *testi
 	require.True(t, actions[2].Matches("delete", "storageclasses"))
 	require.True(t, actions[3].Matches("get", "storageclasses"))
 	require.True(t, actions[4].Matches("create", "storageclasses"))
-	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-local", metav1.GetOptions{})
+	updated, err := client.StorageV1().StorageClasses().Get(context.Background(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.True(t, *updated.AllowVolumeExpansion)
-	require.Equal(t, chartStorageClassExpandableHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
-	require.Equal(t, chartStorageClassExpandableHash, storageClassLiveSpecHash(updated))
+	wantHash := target[name].Annotations[storageClassAnnotationAppliedSpecHash]
+	require.Equal(t, chartStorageClassExpandableHash, wantHash)
+	require.Equal(t, wantHash, updated.Annotations[storageClassAnnotationAppliedSpecHash])
+	require.Equal(t, wantHash, storageClassLiveSpecHash(updated))
 }
 
 func TestStorageClassReconcileStopsOnUnconfirmedDelete(t *testing.T) {
@@ -524,13 +670,18 @@ func TestStorageClassReconcileCreateMissingFlag(t *testing.T) {
 }
 
 func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing.T) {
-	added := testDesiredStorageClass("opennebula-added", true)
-	unchanged := testDesiredStorageClass("opennebula-unchanged", false)
-	unchangedLive := desiredStorageClassObject(unchanged, unchanged.SpecHash)
+	const localName, addedName, unchangedName = "opennebula-local", "opennebula-added", "opennebula-unchanged"
+	prior, _ := renderStorageClassReconcileFixture(t,
+		storageClassReconcileValues(localName, false), storageClassReconcileValues(unchangedName, false))
+	_, input := renderStorageClassReconcileFixture(t,
+		storageClassReconcileValues(localName, true), storageClassReconcileValues(addedName, true), storageClassReconcileValues(unchangedName, false))
+	localLive := prior[localName].DeepCopy()
+	localLive.UID, localLive.ResourceVersion = "uid-verified", "7"
+	unchangedLive := prior[unchangedName].DeepCopy()
 	unchangedLive.UID, unchangedLive.ResourceVersion = "uid-unchanged", "3"
 
 	t.Run("direct Go defaults create missing classes", func(t *testing.T) {
-		client := reconcileFixture(t, []StorageClassReconcileDesired{added})
+		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass(addedName, true)})
 		var out bytes.Buffer
 		opts := StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}
 		require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
@@ -543,10 +694,10 @@ func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing
 	t.Run("manual CLI default creates missing classes", func(t *testing.T) {
 		flags := flag.NewFlagSet("manual", flag.ContinueOnError)
 		_, opts := BindStorageClassReconcileCLI(flags)
-		require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
+		require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=" + input.Namespace, "--storageclass-reconcile-configmap=" + input.Name}))
 		require.False(t, opts.DeferMissingToHelm)
 
-		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
+		client := fake.NewSimpleClientset(localLive.DeepCopy(), unchangedLive.DeepCopy(), input)
 		var out bytes.Buffer
 		require.NoError(t, RunStorageClassReconcile(context.Background(), client, *opts, &out))
 		require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: created\nstorageclass opennebula-unchanged: unchanged\n", out.String())
@@ -554,9 +705,10 @@ func TestStorageClassReconcileMissingClassCreationDependsOnEntryPoint(t *testing
 	})
 
 	t.Run("pre-upgrade hook leaves missing classes to Helm", func(t *testing.T) {
-		client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("opennebula-local", true), added, unchanged}, ownedOutdatedStorageClass("opennebula-local"), unchangedLive.DeepCopy())
+		client := fake.NewSimpleClientset(localLive.DeepCopy(), unchangedLive.DeepCopy(), input)
 		var out bytes.Buffer
-		require.NoError(t, RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile", DeferMissingToHelm: true}, &out))
+		opts := StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name, DeferMissingToHelm: true}
+		require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
 		require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\nstorageclass opennebula-unchanged: unchanged\n", out.String())
 		require.Equal(t, []string{"opennebula-local"}, storageClassCreates(client))
 		_, err := client.StorageV1().StorageClasses().Get(context.Background(), "opennebula-added", metav1.GetOptions{})

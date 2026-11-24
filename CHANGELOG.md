@@ -10,6 +10,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook. The hook image, including any `storageClassReconcile.image` override, must support `--storageclass-reconcile-create-missing=false`. Older builds exit during flag parsing. Direct Go calls and the manual reconcile CLI create missing classes by default.
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
 - Block reconciliation of an already terminating StorageClass before adoption, deletion, or recreation in both the manual CLI and Helm hook.
+- Block StorageClass adoption when CSI or Helm ownership is foreign or partial, even when the live spec matches the chart.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4, unreleased
