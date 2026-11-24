@@ -53,6 +53,12 @@ def main():
             qualification_projection.validate_public(receipt, candidate)
         else:
             validate_receipt(receipt, candidate, stable=True)
+        images = candidate["images"]
+        driver_pin = images["opennebula-csi"]
+        require(
+            images.get("inventory-controller", driver_pin) == driver_pin,
+            "chart requires the qualified inventory and CSI driver image references to match",
+        )
         require(
             a.version == candidate["chartVersion"].split("-rc.")[0],
             "stable version does not match qualified candidate",
@@ -96,7 +102,7 @@ def main():
         )
         values = yaml.safe_load((frozen / "values.yaml").read_text())
         values["snapshotter"]["image"] = ""
-        repo, digest = candidate["images"]["opennebula-csi"].split("@")
+        repo, digest = driver_pin.split("@")
         values["image"]["repository"] = repo
         values["image"]["digest"] = digest
         mapping = {

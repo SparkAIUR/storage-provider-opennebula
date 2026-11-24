@@ -173,6 +173,8 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             ((*gate, "backendReceiptsSHA256"), "A" * 64, gate_error),
             ((*gate, "artifactURI"), True, gate_error),
             ((*gate, "artifactURI"), "", gate_error),
+            ((*gate, "artifactURI"), "awaiting upload", gate_error),
+            ((*gate, "artifactURI"), "pending", gate_error),
             ((*gate, "artifactURI"), " s3://DUMMY-SECRET-artifact ", gate_error),
         )
         candidate_path = self.restricted / "candidate.json"
@@ -200,12 +202,18 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                 for output in (candidate_output, receipt_output, package_output):
                     self.assertFalse(output.exists())
 
-    def test_promotion_requires_inventory_to_share_the_driver_digest(self):
+    def test_promoted_chart_must_reproduce_the_qualified_inventory_pin(self):
         self.commit_chart()
-        driver_digest = self.candidate["images"]["opennebula-csi"].split("@", 1)[1]
-        for name, digest, accepted in (("mirror", driver_digest, True), ("different", "sha256:" + "f" * 64, False)):
+        driver_pin = self.candidate["images"]["opennebula-csi"]
+        driver_digest = driver_pin.split("@", 1)[1]
+        for name, inventory_pin, packaging_error in (
+            ("identical", driver_pin, None),
+            ("mirror", "registry.example/inventory@" + driver_digest,
+             "chart requires the qualified inventory and CSI driver image references to match"),
+            ("different", "registry.example/inventory@sha256:" + "f" * 64,
+             "inventory controller must share the exact CSI driver image digest"),
+        ):
             with self.subTest(inventory=name):
-                inventory_pin = "registry.example/inventory@" + digest
                 self.candidate["images"]["inventory-controller"] = inventory_pin
                 self.receipt["images"]["inventory-controller"] = inventory_pin
                 for cluster in self.receipt["clusters"].values():
@@ -217,7 +225,12 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                     ]
                 self.write_restricted(self.candidate, self.receipt)
                 projected = self.root / name
-                if accepted:
+                if name != "different":
+                    qualification = self.cli(
+                        "qualify", "--stable", "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    )
+                    self.assertEqual((qualification.returncode, qualification.stdout), (0, "true\n"), qualification.stderr)
                     self.project_files(projected)
                 else:
                     candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
@@ -231,13 +244,25 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                     with self.subTest(receipt=receipt_path.name):
                         output = self.root / f"package-{name}-{receipt_path.stem}"
                         result = self.promote(output, candidate_path, receipt_path)
-                        if accepted:
-                            self.assertEqual(result.returncode, 0, result.stderr)
-                            self.assertTrue((output / "opennebula-csi-0.6.0.tgz").is_file())
-                        else:
+                        if packaging_error is not None:
                             self.assertNotEqual(result.returncode, 0)
-                            self.assertIn("inventory controller must share the exact CSI driver image digest", result.stderr)
+                            self.assertIn(packaging_error, result.stderr)
                             self.assertFalse(output.exists())
+                            continue
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        archive = output / "opennebula-csi-0.6.0.tgz"
+                        rendered = subprocess.check_output([
+                            "helm", "template", "fixture", str(archive),
+                            "--set", "inventoryController.enabled=true",
+                            "--set", "credentials.existingSecret.name=fixture",
+                        ], text=True)
+                        inventory_images = [
+                            container["image"]
+                            for obj in yaml.safe_load_all(rendered) if obj and obj["kind"] == "Deployment"
+                            for container in obj["spec"]["template"]["spec"]["containers"]
+                            if container["name"] == "inventory-controller"
+                        ]
+                        self.assertEqual(inventory_images, [inventory_pin])
 
 
 if __name__ == "__main__":

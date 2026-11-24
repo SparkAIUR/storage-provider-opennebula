@@ -192,6 +192,32 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(leaks(self.receipt_bytes))
 
+    def test_restricted_qualify_requires_absolute_artifact_locators(self):
+        candidate = self.restricted / "candidate.json"
+        receipt_path = self.restricted / "native.json"
+        for uri, accepted in (
+            ("fixture:NOT-NATIVE", True),
+            ("https://artifacts.example.invalid", True),
+            ("s3://artifacts.example.invalid/receipts/run%2042", True),
+            ("pending", False),
+            ("awaiting upload", False),
+            ("fixture:?receipt=123", False),
+            ("1fixture:receipt", False),
+            ("https://artifacts.example.invalid/run 42", False),
+            ("https://[invalid]/DUMMY-SECRET-artifact", False),
+        ):
+            with self.subTest(uri=uri):
+                receipt = copy.deepcopy(self.restricted_receipt)
+                receipt["clusters"]["hpldb"]["tests"]["createDelete"]["artifactURI"] = uri
+                self.write_restricted(self.restricted_candidate, receipt)
+                result = self.cli("qualify", "--stable", "--candidate", str(candidate), "--evidence", str(receipt_path))
+                if accepted:
+                    self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, "missing or invalid captured native test evidence: createDelete\n")
+
     def test_projection_is_deterministic_bound_and_free_of_restricted_values(self):
         self.assertEqual(self.restricted_hash, hashlib.sha256(self.receipt_bytes).hexdigest())
         self.assertEqual(self.receipt_p["restrictedEvidenceSHA256"], self.restricted_hash)

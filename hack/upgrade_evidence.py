@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
@@ -31,6 +32,7 @@ NATIVE_GATES = (
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
+URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
 _VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 KUBERNETES_GIT_VERSION = re.compile(
@@ -392,6 +394,19 @@ def nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def is_absolute_uri(value):
+    if (
+        not isinstance(value, str) or not URI_SCHEME.match(value)
+        or any(character.isspace() for character in value)
+    ):
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    return bool(parsed.netloc or parsed.path)
+
+
 def validate_receipt(receipt, candidate, stable=False, public=False):
     """Validate a restricted receipt, or (public=True) an allowlisted projection.
 
@@ -493,7 +508,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             require(
                 isinstance(commands, list) and commands and all(nonempty_text(command) for command in commands)
                 and isinstance(backend_hash, str) and SHA256_HEX.fullmatch(backend_hash)
-                and isinstance(uri, str) and uri and uri == uri.strip(),
+                and is_absolute_uri(uri),
                 message,
             )
     return True
