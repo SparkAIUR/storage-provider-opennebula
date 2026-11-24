@@ -1,14 +1,21 @@
 # Changelog
 
-Current source target is OpenNebula 7.4.0, with no direct OpenNebula host actions. This integration grants no native acceptance or feature waiver; affected persistent growth/reattach and the 24-hour observation remain open.
+## v0.6.0-rc.1.one.7.4.2, unreleased
 
-## Unreleased release compatibility records
+First candidate for OpenNebula 7.4.2, built on the published RC4 source. Native qualification remains open. See the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for provider evidence, activation requirements and open gates.
 
+- Admit Ceph Publish after Node replacement, marker readback and release verification on OpenNebula 7.4.2. See the [provider version matrix and RC4 rollback behavior](docs/opennebula-742-candidate.md#driver-behavior-by-provider-version).
+- Add 7.4.2 regressions for the existing persistent growth prerequisite.
+- Skip unchanged datastore and node observation status writes. See [which writes still recur](docs/opennebula-742-candidate.md#inventory-status-writes).
+- Align the chart version, appVersion and default driver image tag with this candidate.
+- Refuse conflicting datastore inventory identities and verify the VM and disk again before recording completed expansion.
+- Reserve a separate name for new internal CephFS clone seeds. Keep ambiguous legacy snapshots and clean up only owned seeds with verified terminal outcomes.
+- Keep observed Ceph attachment identity during static PV rebind until the provider proves release.
 - Add [exact OpenNebula patch records](docs/release-compatibility.md) that bind candidate intent or native-verified stable scope to approved release readback and immutable artifacts.
 - Accept candidate tags that name their OpenNebula target, such as `v0.6.0-rc.1.one.7.4.2`, in the publication guard and the record helper. Legacy `-rc.N` candidates and the `v0.6.0` stable name are unchanged. A record is rejected when its tag and its approved provider patch differ.
 - Reject a native receipt whose provider patch differs from the target named by its candidate. Native qualification, stable promotion, and stable chart packaging enforce this directly.
 
-## v0.6.0-rc.4, unreleased
+## v0.6.0-rc.4
 
 - Require observed Ceph publish or stage history for same-node logical retention, reject unknown backend and repair evidence, and preserve explicit manual recovery behavior.
 - Restrict attachment cleanup to owned resources, condition stale-VA deletion on fresh identity and provider absence, and block physical detach until current consumers, node use and protection controls permit it. Report cleanup only after provider readback.

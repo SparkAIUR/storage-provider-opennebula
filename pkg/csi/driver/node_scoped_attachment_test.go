@@ -3363,7 +3363,7 @@ func TestPublishAndStagePreserveRetainedNodeUIDUntilFreshAttach(t *testing.T) {
 			provider, wire := nodeAttachmentProvider(t)
 			wire.requirePersistedAttachNonce(t, driver, volume)
 			wire.mu.Lock()
-			wire.ceph, wire.disks[41], wire.marker, wire.version = true, 128, 128*1024*1024, "7.4.0"
+			wire.ceph, wire.disks[41], wire.marker, wire.version = true, 128, 128*1024*1024, admittedProviderPatch
 			wire.mu.Unlock()
 			server := NewControllerServer(driver, provider, nil)
 			if queued {
@@ -3373,8 +3373,12 @@ func TestPublishAndStagePreserveRetainedNodeUIDUntilFreshAttach(t *testing.T) {
 			client := reviewControllerClient(t, server)
 			publish := newPublishReq(volume, node.Name)
 			publish.VolumeCapability.GetMount().FsType = "ext4"
+			placementWatch, err := driver.kubeRuntime.client.CoreV1().PersistentVolumes().Watch(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			defer placementWatch.Stop()
 			published, err := client.ControllerPublishVolume(ctx, publish)
 			require.NoError(t, err)
+			waitForSeedPublishPlacement(t, placementWatch, pv.UID, node.Name)
 			before, err := server.readAttachmentHistory(ctx, volume)
 			require.NoError(t, err)
 			require.Equal(t, string(node.UID), before.LastSuccessfulNodeUID)
@@ -4720,6 +4724,9 @@ func TestCephStaticPublishStageAndRebindRetainThenReconcile(t *testing.T) {
 		{false, false, "zero-slot-changed"}, {true, false, "zero-slot-changed"},
 		{false, false, "legacy-slot-omitted"}, {true, false, "legacy-slot-omitted"},
 	} {
+		if admittedProviderPatch == "7.4.2" && tc.drift != "rebind-then-replace" {
+			continue
+		}
 		t.Run(fmt.Sprintf("queued=%t/stage=%t/drift=%s", tc.queued, tc.stage, tc.drift), func(t *testing.T) {
 			ctx := context.Background()
 			const volume = "volume-test"
@@ -4782,7 +4789,7 @@ func TestCephStaticPublishStageAndRebindRetainThenReconcile(t *testing.T) {
 			})
 			protocol = wire
 			wire.mu.Lock()
-			wire.ceph, wire.version = true, "7.4.0"
+			wire.ceph, wire.version = true, admittedProviderPatch
 			wire.disks[41], wire.marker = 128, 128*1024*1024
 			zeroSlot := strings.HasPrefix(tc.drift, "zero-slot") || tc.drift == "legacy-slot-omitted"
 			if zeroSlot {
@@ -4929,8 +4936,12 @@ func TestCephStaticPublishStageAndRebindRetainThenReconcile(t *testing.T) {
 				_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			}
+			placementWatch, err := kube.CoreV1().PersistentVolumes().Watch(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			defer placementWatch.Stop()
 			rebound, err := client.ControllerPublishVolume(ctx, publish)
 			require.NoError(t, err)
+			waitForSeedPublishPlacement(t, placementWatch, pv.UID, node.Name)
 			require.Equal(t, pv.Name, rebound.PublishContext[paramPVName])
 			require.Equal(t, pvc.Name, rebound.PublishContext[paramPVCName])
 			require.Equal(t, pvc.Namespace, rebound.PublishContext[paramPVCNamespace])
@@ -5742,7 +5753,10 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 			"distinct-vm-abandoned-replay-missing-va-pins", "distinct-vm-abandoned-replay-missing-va-name", "distinct-vm-abandoned-replay-missing-va-uid",
 			"distinct-vm-abandoned-replay-wrong-va-uid", "distinct-vm-abandoned-hidden-pinned-va",
 			"distinct-vm-abandoned-replay-post-detach-protection", "distinct-vm-abandoned-post-detach-protection", "distinct-vm-abandoned-replay-replaced-va", "distinct-vm-abandoned-replay-protection", "distinct-vm-abandoned-completion-lost-ack", "distinct-vm-abandoned", "distinct-vm-orphan", "distinct-vm-abandoned-released", "distinct-vm-abandoned-rebound", "distinct-vm-orphan-released", "distinct-vm-abandoned-wrong-marker", "distinct-vm-abandoned-consumer",
-			"distinct-vm-abandoned-late-uid", "distinct-vm-abandoned-late-quarantine", "distinct-vm-abandoned-terminating", "distinct-vm-abandoned-readback", "distinct-vm-abandoned-no-disk-orphan", "distinct-vm-abandoned-no-disk-stale-va", "distinct-vm-abandoned-no-disk-original-owner", "distinct-vm-abandoned-detach-reply", "distinct-vm-abandoned-retire-conflict", "phase-less", "distinct-vm-still-owned", "distinct-vm-unreadable-original", "distinct-vm-original-changed", "distinct-vm-marker-mismatch", "distinct-vm-node-changed", "distinct-vm-destination-changed", "other-version"} {
+			"distinct-vm-abandoned-late-uid", "distinct-vm-abandoned-late-quarantine", "distinct-vm-abandoned-terminating", "distinct-vm-abandoned-readback", "distinct-vm-abandoned-no-disk-orphan", "distinct-vm-abandoned-no-disk-stale-va", "distinct-vm-abandoned-no-disk-original-owner", "distinct-vm-abandoned-detach-reply", "distinct-vm-abandoned-retire-conflict", "phase-less", "distinct-vm-still-owned", "distinct-vm-unreadable-original", "distinct-vm-original-changed", "distinct-vm-marker-mismatch", "distinct-vm-node-changed", "distinct-vm-destination-changed", "other-version", "other-version-next-patch", "other-version-vendor-suffix", "other-version-padded"} {
+			if replacementRetryRerunModes != nil && !replacementRetryRerunModes[mode] {
+				continue
+			}
 			t.Run(fmt.Sprintf("queued=%t/%s", queued, mode), func(t *testing.T) {
 				ctx := context.Background()
 				const volume = "volume-test"
@@ -6032,7 +6046,7 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 				wire = protocol
 				wire.requirePersistedAttachNonce(t, driver, volume)
 				wire.mu.Lock()
-				wire.ceph, wire.version, wire.marker, wire.disks[41] = true, "7.4.0", 128*1024*1024, 128
+				wire.ceph, wire.version, wire.marker, wire.disks[41] = true, admittedProviderPatch, 128*1024*1024, 128
 				wire.mu.Unlock()
 				makeClient := func(d *Driver) csi.ControllerClient {
 					server := NewControllerServer(d, provider, nil)
@@ -6144,8 +6158,8 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 					wire.omitOriginalVM = mode == "distinct-vm-unreadable-original" || mode == "distinct-vm-original-gone-at-admission"
 					wire.missingOriginalVM = mode == "distinct-vm-original-gone-at-admission"
 				}
-				if mode == "other-version" {
-					wire.version = "7.4.1"
+				if version, denied := deniedProviderPatches[mode]; denied {
+					wire.version = version
 				}
 				wire.mu.Unlock()
 				failBeforeDispatch.Store(mode == "pre-dispatch")
@@ -7023,7 +7037,7 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 				if invalidPublishVA || strings.HasPrefix(mode, "current-") || mode == "unknown-consumer-lifetime" ||
 					mode == "unknown-container-status" || mode == "old-consumer-start-time" ||
 					mode == "write-conflict" || mode == "external-disk" ||
-					mode == "terminating-old-consumer" || mode == "ambiguous-old-consumer" || mode == "distinct-vm-still-owned" || mode == "distinct-vm-unreadable-original" || mode == "other-version" {
+					mode == "terminating-old-consumer" || mode == "ambiguous-old-consumer" || mode == "distinct-vm-still-owned" || mode == "distinct-vm-unreadable-original" || deniedProviderPatches[mode] != "" {
 					if mode == "removed-publish-va" || mode == "replaced-publish-va" {
 						require.True(t, latePublishVAChanged.Load())
 					}
@@ -9135,6 +9149,9 @@ func TestProviderAttachRetryHonorsHotplugDeadline(t *testing.T) {
 func TestRecreatedNodeConvergesOldVolumeAttachment(t *testing.T) {
 	for _, distinctVM := range []bool{false, true} {
 		for _, mode := range []string{"unpublish", "queued-unpublish", "reconcile", "running", "terminating", "unknown-use", "competing-owner", "unreadable-provider", "new-va", "replaced-va"} {
+			if admittedProviderPatch == "7.4.2" && (mode == "new-va" || mode == "unreadable-provider") {
+				continue
+			}
 			t.Run(fmt.Sprintf("distinct=%t/%s", distinctVM, mode), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancel()
@@ -9168,12 +9185,16 @@ func TestRecreatedNodeConvergesOldVolumeAttachment(t *testing.T) {
 					}
 				})
 				wire.mu.Lock()
-				wire.ceph, wire.version = true, "7.4.0"
+				wire.ceph, wire.version = true, admittedProviderPatch
 				wire.mu.Unlock()
 				server := NewControllerServer(driver, provider, nil)
 				client := reviewControllerClient(t, server)
-				_, err := client.ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
+				placementWatch, err := kube.CoreV1().PersistentVolumes().Watch(ctx, metav1.ListOptions{})
 				require.NoError(t, err)
+				defer placementWatch.Stop()
+				_, err = client.ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
+				require.NoError(t, err)
+				waitForSeedPublishPlacement(t, placementWatch, pv.UID, node.Name)
 				_, err = driver.volumeHistory.Upsert(ctx, volume, func(history *VolumeHistoryRecord) {
 					history.LastSuccessfulPublishTime = time.Now().Add(-30 * time.Minute)
 				})

@@ -1,0 +1,262 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+type statusWriteProvider struct {
+	mu             sync.Mutex
+	datastoreState int
+	freeMB         int
+	vmLCMState     int
+}
+
+// statusWriteFixture runs the real datastore and node sync against an XML-RPC
+// provider and counts every status subresource write the controller sends.
+func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ctrlclient.Client, *statusWriteProvider, *int) {
+	t.Helper()
+	provider := &statusWriteProvider{freeMB: 10000, vmLCMState: 3}
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			Method string `xml:"methodName"`
+		}
+		require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		ok, body, code := 1, "", 0
+		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/></VM>`, provider.vmLCMState)
+		switch call.Method {
+		case "one.datastorepool.info":
+			body = fmt.Sprintf(`<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><BRIDGE_LIST>bridge</BRIDGE_LIST></TEMPLATE></DATASTORE></DATASTORE_POOL>`, provider.datastoreState, provider.freeMB)
+		case "one.hostpool.info":
+			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
+		case "one.vmpool.info":
+			body = "<VM_POOL>" + vm + "</VM_POOL>"
+		case "one.vm.info":
+			body = vm
+		default:
+			t.Errorf("unexpected XML-RPC method %s", call.Method)
+			ok, body, code = 0, "unexpected", 0x800
+		}
+		var escaped strings.Builder
+		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
+		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>%d</boolean></value><value><string>%s</string></value><value><int>%d</int></value></data></array></value></param></params></methodResponse>`, ok, escaped.String(), code)
+		require.NoError(t, err)
+	}))
+	t.Cleanup(endpoint.Close)
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	statusWrites := 0
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&inventoryv1alpha1.OpenNebulaDatastore{}, &inventoryv1alpha1.OpenNebulaNode{}).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
+				statusWrites++
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
+				statusWrites++
+				return c.SubResource(subResource).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	identities, err := opennebula.ParseCephBridgeIdentities("")
+	require.NoError(t, err)
+	kube := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-test", UID: "node-uid"}})
+	syncer := &Syncer{bridgeIdentities: identities, client: client, apiReader: client, kube: kube, namespace: "kube-system",
+		ctrl: goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client)}
+	return syncer, client, provider, &statusWrites
+}
+
+func conditionsByType(conditions []metav1.Condition) map[string]metav1.Condition {
+	result := make(map[string]metav1.Condition, len(conditions))
+	for _, condition := range conditions {
+		result[condition.Type] = condition
+	}
+	return result
+}
+
+func backdateConditions(conditions []metav1.Condition, past metav1.Time) {
+	for i := range conditions {
+		conditions[i].LastTransitionTime = past
+	}
+}
+
+func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
+	ctx := context.Background()
+	item := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 100, ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	missing := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(404), Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 404, ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	syncer, client, provider, statusWrites := statusWriteFixture(t, item, missing)
+	read := func(name string) *inventoryv1alpha1.OpenNebulaDatastore {
+		current := &inventoryv1alpha1.OpenNebulaDatastore{}
+		require.NoError(t, client.Get(ctx, types.NamespacedName{Name: name}, current))
+		return current
+	}
+
+	require.NoError(t, syncer.syncDatastores(ctx))
+	require.Equal(t, 2, *statusWrites, "the first observation of each datastore is recorded")
+	past := metav1.NewTime(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
+	for _, name := range []string{item.Name, missing.Name} {
+		current := read(name)
+		require.NotEmpty(t, current.Status.Conditions)
+		backdateConditions(current.Status.Conditions, past)
+		require.NoError(t, client.Status().Update(ctx, current))
+	}
+	recorded, recordedMissing := read(item.Name), read(missing.Name)
+
+	*statusWrites = 0
+	for range 3 {
+		require.NoError(t, syncer.syncDatastores(ctx))
+	}
+	require.Zero(t, *statusWrites, "an unchanged provider observation sends no status write")
+	require.Equal(t, recorded.ResourceVersion, read(item.Name).ResourceVersion)
+	require.Equal(t, recordedMissing.ResourceVersion, read(missing.Name).ResourceVersion)
+	require.Equal(t, recorded.Status, read(item.Name).Status)
+
+	provider.mu.Lock()
+	provider.freeMB = 9000
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	require.Equal(t, 1, *statusWrites, "a capacity change is still recorded")
+	afterCapacity := read(item.Name)
+	require.EqualValues(t, 9000*1024*1024, afterCapacity.Status.Capacity.FreeBytes)
+	for _, condition := range afterCapacity.Status.Conditions {
+		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", condition.Type)
+	}
+
+	*statusWrites = 0
+	provider.mu.Lock()
+	provider.datastoreState = 1
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	require.Equal(t, 1, *statusWrites, "a provider-disabled transition is recorded")
+	before, after := conditionsByType(afterCapacity.Status.Conditions), conditionsByType(read(item.Name).Status.Conditions)
+	require.Equal(t, metav1.ConditionTrue, before["ProvisioningEnabled"].Status)
+	require.Equal(t, metav1.ConditionFalse, after["ProvisioningEnabled"].Status)
+	require.Equal(t, "ProviderDisabled", after["ProvisioningEnabled"].Reason)
+	transitioned := 0
+	for conditionType, condition := range after {
+		if condition.Status != before[conditionType].Status {
+			transitioned++
+			require.True(t, condition.LastTransitionTime.After(past.Time), "%s transitioned", conditionType)
+			continue
+		}
+		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", conditionType)
+	}
+	require.Positive(t, transitioned)
+}
+
+func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing.T) {
+	ctx := context.Background()
+	gone := &inventoryv1alpha1.OpenNebulaNode{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-gone", Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaNodeSpec{OpenNebulaVMName: "node-gone", Enabled: true},
+	}
+	syncer, client, provider, statusWrites := statusWriteFixture(t, gone)
+	read := func(name string) *inventoryv1alpha1.OpenNebulaNode {
+		current := &inventoryv1alpha1.OpenNebulaNode{}
+		require.NoError(t, client.Get(ctx, types.NamespacedName{Name: name}, current))
+		return current
+	}
+
+	require.NoError(t, syncer.syncNodes(ctx))
+	require.Equal(t, 2, *statusWrites, "the first observation of each node is recorded")
+	past := metav1.NewTime(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
+	configMaps := syncer.kube.CoreV1().ConfigMaps(syncer.namespace)
+	configMap, err := configMaps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var observation opennebula.HotplugObservation
+	require.NoError(t, json.Unmarshal([]byte(configMap.Data["node-test"]), &observation))
+	observation.FirstObservedAt = past.Time
+	observation.LastObservedAt = past.Time
+	observation.LastChangedAt = past.Time
+	payload, err := json.Marshal(observation)
+	require.NoError(t, err)
+	configMap.Data["node-test"] = string(payload)
+	_, err = configMaps.Update(ctx, configMap, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	for _, name := range []string{"node-test", gone.Name} {
+		current := read(name)
+		require.NotEmpty(t, current.Status.Conditions)
+		backdateConditions(current.Status.Conditions, past)
+		if name == "node-test" {
+			diagnosis := &current.Status.Hotplug.Diagnosis
+			diagnosis.FirstObservedAt = &past
+			diagnosis.LastObservedAt = &past
+			diagnosis.LastChangedAt = &past
+		}
+		require.NoError(t, client.Status().Update(ctx, current))
+	}
+	recordedGone := read(gone.Name)
+	require.Equal(t, inventoryv1alpha1.NodePhaseNotFound, recordedGone.Status.Phase)
+
+	*statusWrites = 0
+	require.NoError(t, syncer.syncNodes(ctx))
+	// A found node still carries the hotplug diagnosis observation time, so its
+	// status legitimately changes every sync; the missing node has no such field.
+	require.Equal(t, 1, *statusWrites, "only the observed node is refreshed")
+	require.Equal(t, recordedGone.ResourceVersion, read(gone.Name).ResourceVersion, "an unchanged missing node is not rewritten")
+	ready := read("node-test")
+	require.Equal(t, inventoryv1alpha1.NodePhaseReady, ready.Status.Phase)
+	diagnosis := ready.Status.Hotplug.Diagnosis
+	require.NotNil(t, diagnosis.LastObservedAt)
+	require.True(t, diagnosis.LastObservedAt.After(past.Time), "hotplug observation time advances")
+	require.True(t, diagnosis.FirstObservedAt.Equal(&past), "first observation time is preserved")
+	require.True(t, diagnosis.LastChangedAt.Equal(&past), "last change time is preserved")
+
+	refreshedConfigMap, err := configMaps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	var persisted opennebula.HotplugObservation
+	require.NoError(t, json.Unmarshal([]byte(refreshedConfigMap.Data["node-test"]), &persisted))
+	require.True(t, persisted.LastObservedAt.After(past.Time), "persisted observation time advances")
+	require.True(t, persisted.FirstObservedAt.Equal(past.Time), "persisted first observation time is preserved")
+	require.True(t, persisted.LastChangedAt.Equal(past.Time), "persisted last change time is preserved")
+
+	for _, condition := range ready.Status.Conditions {
+		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", condition.Type)
+	}
+
+	provider.mu.Lock()
+	provider.vmLCMState = 17 // HOTPLUG
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncNodes(ctx))
+	before, after := conditionsByType(ready.Status.Conditions), conditionsByType(read("node-test").Status.Conditions)
+	require.Equal(t, metav1.ConditionTrue, before["VMReady"].Status)
+	require.Equal(t, metav1.ConditionFalse, after["VMReady"].Status)
+	for conditionType, condition := range after {
+		if condition.Status != before[conditionType].Status {
+			require.True(t, condition.LastTransitionTime.After(past.Time), "%s transitioned", conditionType)
+			continue
+		}
+		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", conditionType)
+	}
+}

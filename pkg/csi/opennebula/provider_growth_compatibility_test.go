@@ -21,7 +21,7 @@ const persistentSystemDiskFacts = `<PERSISTENT>YES</PERSISTENT><CLONE>NO</CLONE>
 const persistentNoneDiskFacts = `<PERSISTENT>YES</PERSISTENT><CLONE>NO</CLONE><LN_TARGET>NONE</LN_TARGET><TM_MAD>ceph</TM_MAD><TM_MAD_SYSTEM>ceph</TM_MAD_SYSTEM><DISK_TYPE>RBD</DISK_TYPE>`
 
 type growthProtocolState struct {
-	completedReads                                            atomic.Int32
+	completedReads, postWriteImageReads                       atomic.Int32
 	resizeCalls, metadataWrites, otherMutations, versionCalls atomic.Int32
 	sizeMB, marker                                            atomic.Int64
 	vmInfoReads                                               atomic.Int32
@@ -36,8 +36,9 @@ type growthFixtureConfig struct {
 	// postResize rewrites the VM observed after the resize was dispatched.
 	postResize func(string) string
 	// fromVMInfoRead rewrites one.vm.info replies from that read onward.
-	fromVMInfoRead int32
-	rewriteVMInfo  func(string) string
+	fromVMInfoRead      int32
+	rewriteVMInfo       func(string) string
+	alterPostWriteImage func(string) string
 }
 
 func growthCompatibilityFixture(t *testing.T, version string, restoring bool, options ...func(*growthFixtureConfig)) (*PersistentDiskVolumeProvider, *growthProtocolState) {
@@ -61,10 +62,8 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 	}
 	vmXML := func() string {
 		markers := ""
-		if st.resizeCalls.Load() > 0 {
-			if st.completedReads.Add(1) <= cfg.pendingReads {
-				markers = "<RESIZE>YES</RESIZE><SIZE_PREV>128</SIZE_PREV>"
-			}
+		if st.resizeCalls.Load() > 0 && st.completedReads.Load() <= cfg.pendingReads {
+			markers = "<RESIZE>YES</RESIZE><SIZE_PREV>128</SIZE_PREV>"
 		}
 		observed := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>%d</SIZE><ORIGINAL_SIZE>128</ORIGINAL_SIZE>%s%s</DISK>%s</TEMPLATE></VM>`, st.sizeMB.Load(), cfg.diskFacts, markers, cfg.extraDisk)
 		if cfg.postResize != nil && st.resizeCalls.Load() > 0 {
@@ -80,10 +79,20 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 		case "one.imagepool.info":
 			return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
 		case "one.image.info":
-			return true, image(), 0
+			reply := image()
+			if st.metadataWrites.Load() > 0 {
+				st.postWriteImageReads.Add(1)
+				if cfg.alterPostWriteImage != nil {
+					reply = cfg.alterPostWriteImage(reply)
+				}
+			}
+			return true, reply, 0
 		case "one.vmpool.info", "one.vmpool.infoextended":
 			return true, "<VM_POOL>" + vmXML() + "</VM_POOL>", 0
 		case "one.vm.info":
+			if st.resizeCalls.Load() > 0 {
+				st.completedReads.Add(1)
+			}
 			if cfg.rewriteVMInfo != nil && st.vmInfoReads.Add(1) >= cfg.fromVMInfoRead {
 				return true, cfg.rewriteVMInfo(vmXML()), 0
 			}
@@ -175,7 +184,7 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 		version string
 		allowed bool
 	}{
-		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
+		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false)
@@ -194,6 +203,104 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 				require.Zero(t, st.metadataWrites.Load())
 			}
 			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+// OpenNebula 7.4.2 keeps the 7.4.1 detach-time persistent image size update, so
+// affected SYSTEM/SELF growth and restoration are admitted there exactly as on
+// 7.4.1. Each attempt still reads a fresh version, waits for completed provider
+// metadata and persists the verified capacity only after readback.
+func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
+	const pendingReads int32 = 2
+	for _, target := range []string{"SYSTEM", "SELF", "NONE"} {
+		for _, restoring := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restoration=%t", target, restoring), func(t *testing.T) {
+				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(c *growthFixtureConfig) {
+					c.pendingReads = pendingReads
+					c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>"+target+"</LN_TARGET>")
+					if target == "NONE" {
+						c.diskFacts = persistentNoneDiskFacts
+					}
+				})
+				ctx := context.Background()
+				if restoring {
+					require.NoError(t, p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7))
+				} else {
+					size, err := p.ExpandVolume(ctx, "volume-test", 256*sizeConversion, false)
+					require.NoError(t, err)
+					require.EqualValues(t, 256*sizeConversion, size)
+				}
+				require.EqualValues(t, 1, st.versionCalls.Load(), "one fresh version read per growth attempt")
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.Greater(t, st.completedReads.Load(), pendingReads, "direct VM read after RESIZE and SIZE_PREV clear")
+				require.EqualValues(t, 256, st.sizeMB.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+				require.EqualValues(t, 256*sizeConversion, st.marker.Load())
+				require.Positive(t, st.postWriteImageReads.Load(), "image readback after recording verified capacity")
+				require.Zero(t, st.otherMutations.Load())
+			})
+		}
+	}
+}
+
+func TestProviderGrowthCompatibility742RejectsUnverifiedImageReadback(t *testing.T) {
+	const verifiedMarker = "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES>"
+	for _, tc := range []struct {
+		name, field, replacement string
+	}{
+		{"wrong image ID", "<ID>7</ID>", "<ID>8</ID>"},
+		{"missing marker", verifiedMarker, ""},
+		{"duplicate marker", verifiedMarker, verifiedMarker + verifiedMarker},
+		{"stale marker", verifiedMarker, "<CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"},
+	} {
+		for _, restoring := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restoration=%t", tc.name, restoring), func(t *testing.T) {
+				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(c *growthFixtureConfig) {
+					c.alterPostWriteImage = func(reply string) string {
+						return strings.Replace(reply, tc.field, tc.replacement, 1)
+					}
+				})
+				ctx := context.Background()
+				var err error
+				if restoring {
+					err = p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7)
+				} else {
+					_, err = p.ExpandVolume(ctx, "volume-test", 268_435_456, false)
+				}
+				require.Error(t, err, "an unverified image readback must fail the operation")
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+				require.Positive(t, st.postWriteImageReads.Load())
+				require.Zero(t, st.otherMutations.Load())
+			})
+		}
+	}
+}
+
+// A 7.4.2 reply does not relax any other growth precondition.
+func TestProviderGrowthCompatibility742KeepsIdentityDenials(t *testing.T) {
+	cases := map[string]func(*growthFixtureConfig){
+		"nonpersistent image":       func(c *growthFixtureConfig) { c.imagePersistent = "0" },
+		"unknown image persistence": func(c *growthFixtureConfig) { c.imagePersistent = "" },
+		"unknown transfer target": func(c *growthFixtureConfig) {
+			c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>OTHER</LN_TARGET>")
+		},
+		"cloned disk": func(c *growthFixtureConfig) {
+			c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<CLONE>NO</CLONE>", "<CLONE>YES</CLONE>")
+		},
+	}
+	for name, modify := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, st := growthCompatibilityFixture(t, "7.4.2", false, modify)
+			_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.Error(t, err)
+			require.True(t, IsDatastoreConfigError(err), "denial stays an actionable prerequisite: %v", err)
+			require.Zero(t, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+			require.EqualValues(t, 128, st.sizeMB.Load())
+			require.EqualValues(t, 128*sizeConversion, st.marker.Load())
 		})
 	}
 }

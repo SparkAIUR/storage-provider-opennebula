@@ -23,6 +23,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -301,6 +302,10 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 					newCondition("Discovered", metav1.ConditionFalse, "DatastoreMissing", "Datastore was not found in OpenNebula"),
 				},
 			}
+			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
+			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
+				continue
+			}
 			log.Info("patching datastore status",
 				"datastoreObject", item.Name,
 				"datastoreID", item.Spec.Discovery.OpenNebulaDatastoreID,
@@ -335,25 +340,28 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				}
 			}
 		}
+		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
 		status.Status = nextStatus
-		log.Info("patching datastore status",
-			"datastoreObject", item.Name,
-			"datastoreID", nextStatus.ID,
-			"phase", nextStatus.Phase,
-			"health", nextStatus.Health,
-		)
-		if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
-			log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", nextStatus.ID)
-			return err
+		if !apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
+			log.Info("patching datastore status",
+				"datastoreObject", item.Name,
+				"datastoreID", nextStatus.ID,
+				"phase", nextStatus.Phase,
+				"health", nextStatus.Health,
+			)
+			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
+				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", nextStatus.ID)
+				return err
+			}
+			log.Info("patched datastore status",
+				"datastoreObject", item.Name,
+				"datastoreID", nextStatus.ID,
+				"phase", nextStatus.Phase,
+				"name", nextStatus.Name,
+				"backend", nextStatus.Backend,
+				"capacityDisplay", nextStatus.CapacityDisplay,
+			)
 		}
-		log.Info("patched datastore status",
-			"datastoreObject", item.Name,
-			"datastoreID", nextStatus.ID,
-			"phase", nextStatus.Phase,
-			"name", nextStatus.Name,
-			"backend", nextStatus.Backend,
-			"capacityDisplay", nextStatus.CapacityDisplay,
-		)
 		if s.validationEnabled {
 			if err := s.reconcileValidation(ctx, status); err != nil {
 				ctrl.Log.Error(err, "failed reconciling datastore validation", "datastore", status.Name)
@@ -421,13 +429,21 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 					newCondition("KubernetesNodeFound", metav1.ConditionFalse, "NodeMissing", "Kubernetes node was not found"),
 				},
 			}
+			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
+			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
+				continue
+			}
 			if err := s.client.Status().Update(ctx, status); err != nil {
 				return err
 			}
 			continue
 		}
 		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, dsNames, hotplugStates, hotplugObservations)
+		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
 		status.Status = nextStatus
+		if apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
+			continue
+		}
 		if err := s.client.Status().Update(ctx, status); err != nil {
 			return err
 		}
@@ -2463,6 +2479,23 @@ func newCondition(conditionType string, status metav1.ConditionStatus, reason, m
 		Reason:             reason,
 		Message:            message,
 		LastTransitionTime: metav1.Now(),
+	}
+}
+
+// carryConditionTransitions keeps the recorded lastTransitionTime of every
+// condition whose status did not change. newCondition stamps the current time,
+// so without this an unchanged observation would report a transition and force
+// a status write on every resync.
+func carryConditionTransitions(previous, next []metav1.Condition) {
+	for i := range next {
+		for _, recorded := range previous {
+			if recorded.Type == next[i].Type {
+				if recorded.Status == next[i].Status && !recorded.LastTransitionTime.IsZero() {
+					next[i].LastTransitionTime = recorded.LastTransitionTime
+				}
+				break
+			}
+		}
 	}
 }
 

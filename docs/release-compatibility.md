@@ -1,12 +1,12 @@
 # OpenNebula release compatibility
 
-The installed validation target is OpenNebula **7.4.0**. A compatibility record applies to one exact provider patch, the recorded artifacts and the named profile. Qualifying **7.4.2** requires new native evidence for that patch.
+The current validation target is OpenNebula **7.4.2**. A compatibility record applies to one exact provider patch, the recorded artifacts and the named profile. RC4 remains archived for **7.4.0**. Qualifying 7.4.2 requires native evidence on that patch.
 
 | Publication | Canonical CSI tag | Helm chart version | Immutable discovery reference | Record status |
 | --- | --- | --- | --- | --- |
 | RC4 on the 7.4.0 target | `v0.6.0-rc.4` | `0.6.0-rc.4` | `7.4.0-csi.0.6.0-rc.4` | `target-only` |
 | Candidate built for the 7.4.2 target | `v0.6.0-rc.1.one.7.4.2` | `0.6.0-rc.1.one.7.4.2` | `7.4.2-csi.0.6.0-rc.1` | `target-only` |
-| Stable after native qualification on 7.4.0 | `v0.6.0` | `0.6.0` | `7.4.0-csi.0.6.0` | `native-verified` |
+| Stable after native qualification on 7.4.2 | `v0.6.0` | `0.6.0` | `7.4.2-csi.0.6.0` | `native-verified` |
 
 A candidate record identifies the intended OpenNebula patch for the published artifacts. GitOps pins the exact Helm chart version and the OCI image digests for the driver and sidecars. Before approving those pins, operators separately verify the served chart package and its index entry against the recorded SHA-256 during release readback.
 

@@ -61,9 +61,9 @@ func (p *PersistentDiskVolumeProvider) VerifyAcceptedReplacementDetach(ctx conte
 }
 
 func (p *PersistentDiskVolumeProvider) inspectReplacementAttach(ctx context.Context, volume, node string, imageID, vmID int, attempt, expectedVMName string) (*VolumeDiskRecord, error) {
-	version, err := p.ctrl.SystemVersionContext(ctx)
-	if err != nil || version != "7.4.0" {
-		return nil, fmt.Errorf("%w: replacement Ceph attach requires OpenNebula 7.4.0", ErrConflictingAttachmentEvidence)
+	if !p.replacementAttachProviderAdmitted(ctx) {
+		return nil, fmt.Errorf("%w: replacement Ceph attach requires an admitted OpenNebula patch (%s)",
+			ErrConflictingAttachmentEvidence, strings.Join(replacementAttachAdmittedVersions, " or "))
 	}
 	deny := func() (*VolumeDiskRecord, error) {
 		return nil, fmt.Errorf("%w: replacement Ceph attachment is unverified", ErrConflictingAttachmentEvidence)
@@ -225,8 +225,7 @@ func (p *PersistentDiskVolumeProvider) VerifyRetiredReplacementSource(ctx contex
 	if imageID <= 0 || vmID <= 0 || node == "" || volume == "" {
 		return denied
 	}
-	version, err := p.ctrl.SystemVersionContext(ctx)
-	if err != nil || version != "7.4.0" {
+	if !p.replacementAttachProviderAdmitted(ctx) {
 		return denied
 	}
 	if originalVMID != 0 {
@@ -297,8 +296,7 @@ func (p *PersistentDiskVolumeProvider) VerifyReplacementDestinationAbsent(ctx co
 	if imageID <= 0 || vmID <= 0 || vmID == sourceVMID || node == "" {
 		return deny()
 	}
-	version, err := p.ctrl.SystemVersionContext(ctx)
-	if err != nil || version != "7.4.0" {
+	if !p.replacementAttachProviderAdmitted(ctx) {
 		return deny()
 	}
 	datastore, err := p.InspectVolumeDatastore(ctx, volume, imageID)

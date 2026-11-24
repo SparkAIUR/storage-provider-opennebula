@@ -44,7 +44,9 @@ that pin cannot establish same-VM continuity.
 ## Publish after Node replacement
 
 A Publish to a replacement Kubernetes Node with the same name is a separate
-Ceph operation. On OpenNebula 7.4.0, the controller may record one pending
+Ceph operation. The controller checks the
+[Ceph replacement provider version gate](opennebula-742-candidate.md#driver-behavior-by-provider-version)
+before attachment. It may record one pending
 attach attempt in the existing volume history after verifying the binding,
 demand, prior release, and settled provider absence. The replacement Node
 may use the original VM or a different verified VM. For a different VM,
@@ -200,4 +202,4 @@ after its grace period. Neither path changes provider state.
 
 Public CSI regressions cover both queue modes, positive retained ownership, history preservation, unknown and conflicting evidence, late identity/control changes, cancellation, explicit manual behavior, delayed old RPCs, and restart/orphan cleanup without another Unpublish request. Provider protocol tests exercise actual XML-RPC parsing and assert zero mutations for positive and denied observations.
 
-These local tests are separate from publication and hplzdev runtime acceptance. Validate a new immutable candidate on disposable hplzdev Ceph volumes, including checksum reads during deletion/republication, ordinary cleanup and preservation of existing resources. Do not reuse earlier RC3 receipts as proof for the new candidate. This correction does not qualify OpenNebula 7.4.0 persistent SYSTEM-target LVM expansion or waive the existing production rollout/observation gates. No direct OpenNebula host action is part of this procedure.
+These local tests are separate from publication and hplzdev runtime acceptance. Validate a new immutable candidate on disposable hplzdev Ceph volumes, including checksum reads during deletion/republication, ordinary cleanup and preservation of existing resources. Do not reuse earlier RC3 receipts as proof for the new candidate. See the [open native qualification gates](opennebula-742-candidate.md#unresolved-paths) for LVM expansion and production rollout. No direct OpenNebula host action is part of this procedure.
