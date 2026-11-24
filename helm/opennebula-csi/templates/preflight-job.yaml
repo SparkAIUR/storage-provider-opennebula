@@ -72,6 +72,22 @@ spec:
           env:
 {{ include "opennebula-csi.driverCommonEnv" . | nindent 12 }}
           {{- if .Values.preflight.failReleaseOnError }}
+            {{- $datastoreSettings := dict
+              "ONE_CSI_DEFAULT_DATASTORES" "driver.defaultDatastores"
+              "ONE_CSI_ALLOWED_DATASTORE_TYPES" "driver.allowedDatastoreTypes"
+              "ONE_CSI_DATASTORE_SELECTION_POLICY" "driver.datastoreSelectionPolicy" }}
+            {{- range $env := .Values.controller.extraEnv }}
+              {{- with $setting := get $datastoreSettings $env.name }}
+                {{- $value := get $env "value" }}
+                {{- $source := get $env "valueFrom" }}
+                {{- $keyRef := and (kindIs "map" $source) (eq (len $source) 1) (or (hasKey $source "configMapKeyRef") (hasKey $source "secretKeyRef")) }}
+                {{- $invalidSource := and (hasKey $env "valueFrom") (or (not $keyRef) $value) }}
+                {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) }}
+                  {{- fail (printf "mandatory preflight cannot mirror controller.extraEnv %s: use a literal without variable expansion, a ConfigMap or Secret key reference, or the shared %s setting" $env.name $setting) }}
+                {{- end }}
+{{ toYaml (list $env) | nindent 12 }}
+              {{- end }}
+            {{- end }}
             {{- $pending := list }}
             {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
             {{- $presenceParameters := list

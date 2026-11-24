@@ -65,7 +65,9 @@ A clearly named Helm lifecycle fixture parses real rendered hooks through Helm's
 Helm can start a hook Job as soon as it creates the ordered bindings, before the API server authorizing the Job's requests observes them. With `backoffLimit: 0`, a transient `Forbidden` can fail an otherwise valid attempt.
 
 - Reconcile reads its revision's input ConfigMap before reading any StorageClass. A denial on that first GET stops the hook before any StorageClass write.
-- Mandatory preflight fails and blocks the release if it cannot read a configured Secret. When both hooks are enabled on upgrade, reconcile runs first and may already have written StorageClass changes.
+- Mandatory preflight fails and blocks the release if it cannot read a configured Secret.
+
+When both hooks are enabled on upgrade, reconcile runs first. Any later mandatory preflight failure can leave a recreated StorageClass in place. The hooks provide no rollback for that write. Before retrying, inspect the hook Job results and the current StorageClass UID and spec, then correct the failed inputs.
 
 Inspect the failed Job or Pod logs for the exact denied request before retrying. Check the ServiceAccount namespace and name, the resource reference, and the grant in the failed revision's manifest. Correct any missing grant or incorrect reference. If the configuration is valid and the first read appears to have failed during RBAC propagation, follow the existing Helm procedure for a new attempt with a new revision. Preserve the failed revision's evidence.
 

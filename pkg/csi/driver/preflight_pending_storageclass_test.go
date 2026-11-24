@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/releaseutil"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -350,6 +351,184 @@ func TestPreflightFeasibilitySelectionPreservesStorageClassDefaults(t *testing.T
 			})
 		}
 	}
+}
+
+func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
+	pool := []datastoreSchema.Datastore{
+		newPreflightDatastore(100, "local", "fs", "local", "IMAGE", nil),
+		newPreflightDatastore(200, "rbd", "ceph", "ceph", "IMAGE", map[string]string{
+			"DISK_TYPE": "RBD", "POOL_NAME": "fixture-pool", "CEPH_HOST": "fixture-monitor",
+			"CEPH_USER": "fixture-user", "CEPH_SECRET": "fixture-reference", "BRIDGE_LIST": "192.0.2.10",
+		}),
+	}
+	for _, tc := range []struct {
+		name, backend, outcome string
+		extraEnv               []corev1.EnvVar
+	}{
+		{name: "shared defaults", backend: "ceph-rbd", outcome: "pass"},
+		{name: "controller overrides", backend: "local", outcome: "fail", extraEnv: []corev1.EnvVar{
+			{Name: config.DefaultDatastoresVar, Value: "100"},
+			{Name: config.AllowedDatastoreTypesVar, Value: "local,ceph"},
+			{Name: config.DatastorePolicyVar, Value: "ordered"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]any{
+				"driver": map[string]any{"defaultDatastores": []string{"200"}, "allowedDatastoreTypes": []string{"ceph"}},
+				"preflight": map[string]any{"enabled": true, "failReleaseOnError": true,
+					"datastores": []string{"200"}, "localImmediateBindingPolicy": "fail"},
+				"controller":     preflightControllerEnvValues(t, tc.extraEnv...),
+				"storageClasses": []any{map[string]any{"name": "fixture", "volumeBindingMode": "Immediate"}},
+			}
+			rendered, err := renderUpgradeChart(t, values)
+			require.NoError(t, err)
+			var job batchv1.Job
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+			for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+				switch env.Name {
+				case config.DefaultDatastoresVar, config.AllowedDatastoreTypesVar, config.DatastorePolicyVar, config.PreflightLocalImmediateBindingPolicyVar:
+					t.Setenv(env.Name, env.Value)
+				}
+			}
+			classes, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
+			require.NoError(t, err)
+			runner := NewPreflightRunner(config.LoadConfiguration(), nil, PreflightOptions{
+				RequirePendingStorageClasses: true, PendingStorageClasses: classes,
+			})
+			summaries, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(), pool)
+			require.Len(t, summaries, 1)
+			require.Equal(t, tc.backend, summaries[0].Backend)
+			require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
+			require.Equal(t, tc.outcome, checks["local_immediate_binding"].Outcome)
+		})
+	}
+}
+
+func TestMandatoryPreflightMirrorsControllerDatastoreKeyRefs(t *testing.T) {
+	want := []corev1.EnvVar{
+		{Name: config.DefaultDatastoresVar, Value: "200"},
+		{Name: config.DatastorePolicyVar, Value: "least-used"},
+		{Name: config.DefaultDatastoresVar, ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "default", Optional: boolPtrPreflight(true)},
+		}},
+		{Name: config.DatastorePolicyVar, ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "preferences"}, Key: "policy", Optional: boolPtrPreflight(false)},
+		}},
+	}
+	const unrelated = "CONTROLLER_ONLY"
+	values := map[string]any{
+		"driver":     map[string]any{"defaultDatastores": []string{"200"}},
+		"preflight":  map[string]any{"enabled": true, "failReleaseOnError": true},
+		"controller": preflightControllerEnvValues(t, want[2], corev1.EnvVar{Name: unrelated, Value: "$(POD_NAME)"}, want[3]),
+	}
+	const prefix = "opennebula-csi/templates/"
+	const preflight = prefix + "preflight-job.yaml"
+	rendered, err := renderUpgradeChart(t, values)
+	require.NoError(t, err)
+	var job batchv1.Job
+	var controller appsv1.StatefulSet
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[preflight]), &job))
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[prefix+"csi-controller-server.yaml"]), &controller))
+	require.Equal(t, controller.Namespace, job.Namespace)
+	assertOrderedOverrides := func(env []corev1.EnvVar, isController bool) {
+		t.Helper()
+		var matching []corev1.EnvVar
+		var hasUnrelated bool
+		for _, item := range env {
+			switch item.Name {
+			case config.DefaultDatastoresVar, config.DatastorePolicyVar:
+				matching = append(matching, item)
+			case unrelated:
+				hasUnrelated = true
+			}
+		}
+		require.Equal(t, want, matching)
+		require.Equal(t, isController, hasUnrelated)
+	}
+	assertOrderedOverrides(job.Spec.Template.Spec.Containers[0].Env, false)
+	require.Equal(t, "opennebula-csi", controller.Spec.Template.Spec.Containers[0].Name)
+	assertOrderedOverrides(controller.Spec.Template.Spec.Containers[0].Env, true)
+
+	values["preflight"] = map[string]any{"enabled": true, "failReleaseOnError": false}
+	advisory, err := renderUpgradeChart(t, values)
+	require.NoError(t, err)
+	delete(values, "controller")
+	baseline, err := renderUpgradeChart(t, values)
+	require.NoError(t, err)
+	require.NotEmpty(t, baseline[preflight])
+	require.Equal(t, baseline[preflight], advisory[preflight])
+}
+
+func TestMandatoryPreflightRejectsControllerOnlyDatastoreInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		env           corev1.EnvVar
+	}{
+		{name: "fieldRef", setting: "driver.defaultDatastores", env: corev1.EnvVar{
+			Name: config.DefaultDatastoresVar, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+		}},
+		{name: "resourceFieldRef", setting: "driver.allowedDatastoreTypes", env: corev1.EnvVar{
+			Name: config.AllowedDatastoreTypesVar, ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.cpu"}},
+		}},
+		{name: "dependent literal", setting: "driver.datastoreSelectionPolicy", env: corev1.EnvVar{
+			Name: config.DatastorePolicyVar, Value: "$(FIXTURE_VALUE)",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]any{
+				"preflight":  map[string]any{"enabled": true, "failReleaseOnError": true},
+				"controller": preflightControllerEnvValues(t, tc.env),
+			}
+			_, err := renderUpgradeChart(t, values)
+			require.ErrorContains(t, err, "mandatory preflight cannot mirror controller.extraEnv "+tc.env.Name)
+			require.ErrorContains(t, err, "shared "+tc.setting+" setting")
+			require.NotContains(t, err.Error(), "FIXTURE_VALUE")
+			values["preflight"] = map[string]any{"enabled": true, "failReleaseOnError": false}
+			_, err = renderUpgradeChart(t, values)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestMandatoryPreflightFailsUnresolvedStorageClassDatastores(t *testing.T) {
+	const invalidSelector = "unresolvable-fixture-datastore"
+	class := storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "fixture"}, Provisioner: DefaultDriverName,
+		Parameters: map[string]string{storageClassParamDatastoreIDs: invalidSelector},
+	}
+	for _, source := range []string{"live", "pending", "advisory"} {
+		t.Run(source, func(t *testing.T) {
+			cfg := config.LoadConfiguration()
+			cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, "fail")
+			opts := PreflightOptions{RequirePendingStorageClasses: source != "advisory"}
+			var objects []runtime.Object
+			if source == "pending" {
+				opts.PendingStorageClasses = []storagev1.StorageClass{class}
+			} else {
+				objects = append(objects, &class)
+			}
+			runner := NewPreflightRunner(cfg, nil, opts)
+			_, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(objects...), nil)
+			require.Equal(t, "pass", checks["local_immediate_binding"].Outcome)
+			const check = "storageclass_datastore_resolution"
+			if source == "advisory" {
+				require.NotContains(t, checks, check)
+				return
+			}
+			require.Equal(t, "fail", checks[check].Outcome)
+			require.Contains(t, checks[check].Message, "StorageClasses: fixture")
+			require.NotContains(t, checks[check].Message, invalidSelector)
+		})
+	}
+}
+
+func preflightControllerEnvValues(t *testing.T, env ...corev1.EnvVar) map[string]any {
+	t.Helper()
+	encoded, err := yaml.Marshal(map[string]any{"extraEnv": env})
+	require.NoError(t, err)
+	values, err := chartutil.ReadValues(encoded)
+	require.NoError(t, err)
+	return values.AsMap()
 }
 
 func TestPendingStorageClassProjectionOmitsUnusedData(t *testing.T) {

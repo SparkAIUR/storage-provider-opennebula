@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,7 +165,11 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 	} else {
 		resolvedDatastores, err = opennebula.ResolveDatastores(datastorePool.Datastores, selection)
 		if err != nil {
-			appendResult("datastore_resolution", "fail", err.Error())
+			message := err.Error()
+			if r.Options.RequirePendingStorageClasses {
+				message = "unable to resolve datastores for the feasibility check; verify the preflight selector and driver datastore settings"
+			}
+			appendResult("datastore_resolution", "fail", message)
 			return PreflightReport{Passed: false, Results: results}
 		}
 		names := make([]string, 0, len(resolvedDatastores))
@@ -554,8 +559,9 @@ func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface,
 }
 
 type preflightStorageClass struct {
-	class   storagev1.StorageClass
-	pending bool
+	class      storagev1.StorageClass
+	pending    bool
+	datastores []opennebula.Datastore
 }
 
 func preflightStorageClassName(name string, pending bool) string {
@@ -581,14 +587,34 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	liveNames := make(map[string]struct{}, len(live.Items))
 	for _, class := range live.Items {
 		liveNames[class.Name] = struct{}{}
-		census = append(census, preflightStorageClass{class: class})
+		if class.Provisioner == DefaultDriverName {
+			census = append(census, preflightStorageClass{class: class})
+		}
 	}
 	for _, class := range pending {
-		if _, exists := liveNames[class.Name]; !exists {
+		if _, exists := liveNames[class.Name]; !exists && class.Provisioner == DefaultDriverName {
 			census = append(census, preflightStorageClass{class: class, pending: true})
 		}
 	}
-	summaries := r.inspectStorageClasses(census, pool)
+	driver := &Driver{PluginConfig: r.Config}
+	var unresolved []string
+	for i := range census {
+		entry := &census[i]
+		if selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters); err == nil {
+			entry.datastores, _ = opennebula.ResolveDatastores(pool, selection)
+		}
+		if len(entry.datastores) == 0 {
+			unresolved = append(unresolved, preflightStorageClassName(entry.class.Name, entry.pending))
+		}
+	}
+	if r.Options.RequirePendingStorageClasses {
+		if len(unresolved) > 0 {
+			appendResult("storageclass_datastore_resolution", "fail", "unable to resolve provisioning datastores for StorageClasses: "+strings.Join(unresolved, ", "))
+		} else {
+			appendResult("storageclass_datastore_resolution", "pass", "resolved provisioning datastores for all CSI StorageClasses")
+		}
+	}
+	summaries := r.inspectStorageClasses(census)
 	if anyCephFSKernelMounter(summaries) {
 		if err := r.validateCephFSKernelMounterRuntime(); err != nil {
 			appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
@@ -598,24 +624,20 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	} else {
 		appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
 	}
-	outcome, message := r.checkLocalImmediateBinding(census, pool)
+	outcome, message := r.checkLocalImmediateBinding(census)
 	appendResult("local_immediate_binding", outcome, message)
 	appendResult("storageclass_audit", "pass", fmt.Sprintf("inspected %d CSI StorageClasses", len(summaries)))
 	return summaries
 }
 
-func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass, pool []datastoreSchema.Datastore) (string, string) {
+func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass) (string, string) {
 	policy := normalizeLocalImmediateBindingPolicy(r.Config)
 	warnings := make([]string, 0)
 	for _, entry := range census {
 		storageClass := entry.class
-		if storageClass.Provisioner != DefaultDriverName {
-			continue
-		}
-		if !storageClassUsesLocalBackend(r.Config, pool, storageClass) {
-			continue
-		}
-		if volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {
+		if volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer && slices.ContainsFunc(entry.datastores, func(ds opennebula.Datastore) bool {
+			return ds.Backend == "local"
+		}) {
 			warnings = append(warnings, fmt.Sprintf("%s uses Immediate binding for local-backed provisioning", preflightStorageClassName(storageClass.Name, entry.pending)))
 		}
 	}
@@ -629,14 +651,11 @@ func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageCl
 	return "warn", strings.Join(warnings, "; ")
 }
 
-func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass, pool []datastoreSchema.Datastore) []PreflightStorageClassSummary {
+func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) []PreflightStorageClassSummary {
 	summaries := make([]PreflightStorageClassSummary, 0)
 	for _, entry := range census {
 		storageClass := entry.class
-		if storageClass.Provisioner != DefaultDriverName {
-			continue
-		}
-		backend := storageClassBackendSummary(r.Config, pool, storageClass)
+		backend := storageClassBackendSummary(entry.datastores, storageClass.Parameters[preflightBackendDriverParameter])
 		mounter := ""
 		if backend == "cephfs" {
 			normalized, err := normalizeSharedFilesystemMounter(storageClass.Parameters[storageClassParamCephFSMounter])
@@ -721,38 +740,24 @@ func validationSupportForBackend(_ string) string {
 	return "manual"
 }
 
-func storageClassBackendSummary(cfg config.CSIPluginConfig, pool []datastoreSchema.Datastore, storageClass storagev1.StorageClass) string {
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(storageClass.Parameters)
-	if err == nil {
-		datastores, resolveErr := opennebula.ResolveDatastores(pool, selection)
-		if resolveErr == nil && len(datastores) > 0 {
-			backend := datastores[0].Backend
-			for _, datastore := range datastores[1:] {
-				if datastore.Backend != backend {
-					return "mixed"
-				}
-			}
-			switch backend {
-			case "ceph":
-				return "ceph-rbd"
-			default:
-				return backend
+func storageClassBackendSummary(datastores []opennebula.Datastore, driverName string) string {
+	if len(datastores) > 0 {
+		backend := datastores[0].Backend
+		for _, datastore := range datastores[1:] {
+			if datastore.Backend != backend {
+				return "mixed"
 			}
 		}
+		if backend == "ceph" {
+			return "ceph-rbd"
+		}
+		return backend
 	}
-	if storageClassUsesLocalBackend(cfg, pool, storageClass) {
-		return "local"
-	}
-	driverName := strings.ToLower(strings.TrimSpace(storageClass.Parameters[preflightBackendDriverParameter]))
-	switch driverName {
+	switch strings.ToLower(strings.TrimSpace(driverName)) {
 	case "cephfs":
 		return "cephfs"
 	case "ceph", "rbd":
 		return "ceph-rbd"
-	}
-	if strings.Contains(strings.ToLower(storageClass.Provisioner), "cephfs") {
-		return "cephfs"
 	}
 	return "unknown"
 }
@@ -773,27 +778,6 @@ func normalizeLocalImmediateBindingPolicy(cfg config.CSIPluginConfig) string {
 	default:
 		return "warn"
 	}
-}
-
-func storageClassUsesLocalBackend(cfg config.CSIPluginConfig, pool []datastoreSchema.Datastore, storageClass storagev1.StorageClass) bool {
-	driver := &Driver{PluginConfig: cfg}
-	selection, err := driver.GetDatastoreSelectionConfig(storageClass.Parameters)
-	if err != nil {
-		return false
-	}
-
-	datastores, err := opennebula.ResolveDatastores(pool, selection)
-	if err != nil {
-		return false
-	}
-
-	for _, datastore := range datastores {
-		if datastore.Backend == "local" {
-			return true
-		}
-	}
-
-	return false
 }
 
 func volumeBindingMode(storageClass storagev1.StorageClass) storagev1.VolumeBindingMode {
