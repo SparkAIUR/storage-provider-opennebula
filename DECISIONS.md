@@ -174,6 +174,8 @@ This entry records the scope of the separate Publish path in [Publish after Node
 - AI: Add the inventory Deployment's typed `updatedReplicas` observation under the approved projection contract. Qualification requires the updated and ready counts to equal the desired count at the current generation.
 - AI: Provider safety and implementation own the PVC recovery authority policy. The implementation lane owns the node replacement race in topology label updates. The rollout and GitOps tooling follow-up owns HelmRelease selection in the validator.
 - AI: Stable promotion remains on hold pending coordinator approval of a projection contract that binds counted inventory pods to the ReplicaSet for the current Deployment template, and a release-policy decision on serializing concurrent chart Pages publications.
+- AI: Deployed chart package identity remains an open stable-promotion gate. The current evidence carries the Flux HelmRelease version. A reviewed evidence contract must independently bind the deployed chart bytes to the published candidate chart SHA-256.
+- AI: The lab tooling owner tracks aborting a run when namespace creation fails. The provider safety worker tracks cleanup of acknowledged CephFS clone seeds on cancellation.
 - AI: The implementation and docs owner will decide the publication scope of historical lab evidence. RC1 chart metadata and image-tag alignment remain with the chart worker and integration.
 - AI: Residual risk: past dispatch inputs and artifacts cannot be cleaned up from source, and the runner cannot stop an operator from pasting private data into a dispatch input. Local `project` and `qualify --public` are the documented operator entry point. Stable promotion stays on hold until the custody step is in use.
 

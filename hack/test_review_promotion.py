@@ -115,7 +115,10 @@ def run_promote_step(tag_state="absent", readback=None, script=None, summary=b"{
         (checkout / "qualification-summary.json").write_bytes(summary)
         (checkout / "hack").mkdir()
         (checkout / "hack/guard_candidate_publication.py").write_text("pass\n")
-        for name in ("verify_registry_digest.py", "evidence_input.py"):
+        for name in (
+            "verify_registry_digest.py", "evidence_input.py",
+            "upgrade_evidence.py", "release_version.py",
+        ):
             shutil.copy(HACK / name, checkout / "hack" / name)
         binaries = root / "bin"
         binaries.mkdir()
@@ -187,6 +190,14 @@ class StableDigestReadbackTest(unittest.TestCase):
                     result, commands, _ = run_promote_step(readback={registry: output})
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(released(commands), [])
+
+    def test_both_registries_accept_a_matching_digest_without_media_type(self):
+        descriptor = json.dumps({"digest": QUALIFIED_DIGEST})
+        result, commands, _ = run_promote_step(
+            readback={"ghcr.io": descriptor, "nudevco": descriptor},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(released(commands)), 1)
 
     def test_previous_text_template_never_matched_real_buildx_output(self):
         """Red evidence for the inherited finding: the old comparison against the recorded output."""

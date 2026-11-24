@@ -94,6 +94,45 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                 self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_promotion_refuses_rc1_and_rc4_chart_identity_swaps(self):
+        rc1, rc4 = "0.6.0-rc.1.one.7.4.2", "0.6.0-rc.4"
+        for committed, deployed in ((rc1, rc4), (rc4, rc1)):
+            with self.subTest(committed=committed, deployed=deployed):
+                values_path = self.chart / "values.yaml"
+                values = yaml.safe_load(values_path.read_text())
+                values["image"]["tag"] = "v" + committed
+                values_path.write_text(yaml.safe_dump(values, sort_keys=False))
+                self.commit_chart(version=committed, appVersion="v" + committed)
+                self.candidate["chartVersion"] = deployed
+                for cluster in self.receipt["clusters"].values():
+                    cluster["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = deployed
+                self.write_restricted(self.candidate, self.receipt)
+                projected = self.root / f"projected-{committed}"
+                self.project_files(projected)
+                output = self.root / "package"
+                for candidate_path, receipt_path in (
+                    (self.restricted / "candidate.json", self.restricted / "native.json"),
+                    (projected / "candidate.json", projected / "native-projection.json"),
+                ):
+                    with self.subTest(receipt=receipt_path.name):
+                        result = self.promote(output, candidate_path, receipt_path)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
+                        self.assertFalse(output.exists())
+
+    def test_promotion_requires_flux_chart_version_to_match_the_candidate(self):
+        self.commit_chart()
+        readback = self.receipt["clusters"]["bravo"]["readback"]
+        readback["helmRelease"]["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+        self.write_restricted(self.candidate, self.receipt)
+        output = self.root / "package"
+        result = self.promote(
+            output, self.restricted / "candidate.json", self.restricted / "native.json",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Flux chart version differs", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_promotion_respects_the_checkout_committed_chart_identity(self):
         chart_bytes = subprocess.check_output(
             ["git", "-C", str(ROOT), "show", "HEAD:helm/opennebula-csi/Chart.yaml"],

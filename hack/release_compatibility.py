@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import tarfile
 import tempfile
 from pathlib import Path
@@ -15,14 +14,13 @@ import yaml
 
 from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import OPENNEBULA_74_PATCH, parse_release_tag
-from upgrade_evidence import SHA
+from upgrade_evidence import OCI_DIGEST, SHA
 from qualification_projection import PROJECTION_KIND, validate_public
 
 
 REPO = "https://github.com/SparkAIUR/storage-provider-opennebula"
 CHARTS = "https://sparkaiur.github.io/storage-provider-opennebula/charts"
 IMAGE_REPOS = ("ghcr.io/sparkaiur/opennebula-csi", "docker.io/nudevco/opennebula-csi")
-HEX256 = r"[0-9a-f]{64}"
 PROFILE = "opennebula-74-upgrade/v1"
 
 
@@ -77,7 +75,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     commit, tree = readback["sourceCommit"], readback["sourceTree"]
     require(SHA.fullmatch(commit) and SHA.fullmatch(tree), "invalid source identity")
     image_digest = readback["imageDigest"]
-    require(re.fullmatch(f"sha256:{HEX256}", image_digest), "invalid OCI index digest")
+    require(OCI_DIGEST.fullmatch(image_digest), "invalid OCI index digest")
     images = [f"{repo}@{image_digest}" for repo in IMAGE_REPOS]
 
     chart_name = f"opennebula-csi-{version}.tgz"

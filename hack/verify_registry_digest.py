@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """Verify a Buildx `imagetools inspect --format '{{json .Manifest}}'` readback.
 
-The input is the structured manifest descriptor Buildx prints for that format:
-a JSON object with `mediaType`, `digest` and `size`. Only the exact `digest`
-field is compared. Anything else - text output, a missing or malformed digest,
-or a different digest - fails closed. Reads only local files; never contacts a
-registry and never writes tags.
+The input is a JSON manifest descriptor with a unique, complete digest.
+Text output, duplicate JSON members, or a missing, malformed, or different
+digest fail closed. Reads only local files; never contacts a registry and never
+writes tags.
 """
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
 from evidence_input import strict_json_loads
-
-OCI_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+from upgrade_evidence import OCI_DIGEST
 
 
 def manifest_digest(data, expected):
@@ -27,9 +24,6 @@ def manifest_digest(data, expected):
         raise ValueError("registry readback is not a JSON manifest descriptor") from None
     if not isinstance(descriptor, dict):
         raise ValueError("registry readback is not a JSON manifest descriptor")
-    media_type = descriptor.get("mediaType")
-    if not isinstance(media_type, str) or not media_type:
-        raise ValueError("registry readback has no manifest media type")
     digest = descriptor.get("digest")
     if not isinstance(digest, str) or not OCI_DIGEST.fullmatch(digest):
         raise ValueError("registry readback has no complete sha256 manifest digest")
