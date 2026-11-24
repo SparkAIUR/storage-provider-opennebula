@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	gocaerrors "github.com/OpenNebula/one/src/oca/go/src/goca/errors"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 )
@@ -86,6 +88,9 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		DSDrivers []string `xml:"DS_MAD"`
 		TMDrivers []string `xml:"TM_MAD"`
 		DiskTypes []string `xml:"DISK_TYPE"`
+		States    []string `xml:"STATE"`
+		FreeMB    []string `xml:"FREE_MB"`
+		TotalMB   []string `xml:"TOTAL_MB"`
 		Templates []struct {
 			Fields []struct{ XMLName xml.Name } `xml:",any"`
 		} `xml:"TEMPLATE"`
@@ -94,7 +99,8 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		return datastore, err
 	}
 	if len(fields.Names) > 1 || len(fields.Types) > 1 || len(fields.DSDrivers) > 1 ||
-		len(fields.TMDrivers) > 1 || len(fields.DiskTypes) > 1 || len(fields.Templates) > 1 {
+		len(fields.TMDrivers) > 1 || len(fields.DiskTypes) > 1 || len(fields.Templates) > 1 ||
+		len(fields.States) > 1 || len(fields.FreeMB) > 1 || len(fields.TotalMB) > 1 {
 		return datastore, fmt.Errorf("%w: datastore %d has repeated authority fields", ErrConflictingAttachmentEvidence, datastoreID)
 	}
 	if len(fields.Templates) == 1 {
@@ -104,7 +110,8 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 			switch name {
 			case "TYPE", cephAttrDiskType, compatibleSysDSAttr, sharedBackendAttr, cephAttrPoolName,
 				cephAttrHost, cephAttrUser, cephAttrSecret, cephAttrConf, cephAttrKey, cephAttrBridgeList,
-				cephAttrRBDFormat, cephAttrECPoolName:
+				cephAttrRBDFormat, cephAttrECPoolName, cephFSAttrFSName, cephFSAttrRootPath,
+				cephFSAttrSubvolumeGroup, cephFSAttrMountOptions:
 				if seen[name] {
 					return datastore, fmt.Errorf("%w: datastore %d has repeated template authority field %s", ErrConflictingAttachmentEvidence, datastoreID, name)
 				}
@@ -116,4 +123,124 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		return datastore, fmt.Errorf("%w: datastore %d contains invalid authority metadata", ErrConflictingAttachmentEvidence, datastoreID)
 	}
 	return datastore, nil
+}
+
+// readVerifiedDatastorePool reads the datastore pool once and checks each
+// row's raw identity, since GoCA decodes ID and NAME as scalars and would
+// silently keep one of several values. identifiers are the numeric IDs and
+// aliases the caller will resolve.
+//
+//   - A row with a missing or unparseable ID could be any datastore, so the
+//     whole pool is refused.
+//   - A row listing several IDs is refused when one of them, or the requested
+//     "default" alias by its name, is requested. A claim on another row's ID is
+//     kept as a duplicate of that ID; other claims are dropped as unverified.
+//   - When "default" is requested, a row with repeated NAME elements that
+//     include "default" is refused because it could decide the alias.
+//
+// The decoded pool comes from the same response that was verified.
+func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, identifiers []string) ([]datastoreSchema.Datastore, []datastoreAuthorityXML, error) {
+	aliasRequested := false
+	requested := make(map[int]struct{}, len(identifiers))
+	for _, identifier := range identifiers {
+		trimmed := strings.TrimSpace(identifier)
+		if strings.EqualFold(trimmed, "default") {
+			aliasRequested = true
+			continue
+		}
+		if id, err := strconv.Atoi(trimmed); err == nil {
+			requested[id] = struct{}{}
+		}
+	}
+	response, err := ctrl.Client.DatastorePoolInfo(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	body := []byte(response.Body())
+	var raw struct {
+		Rows []struct {
+			IDs   []string `xml:"ID"`
+			Names []string `xml:"NAME"`
+			Body  string   `xml:",innerxml"`
+		} `xml:"DATASTORE"`
+	}
+	if err := xml.Unmarshal(body, &raw); err != nil {
+		return nil, nil, err
+	}
+	authority := make([]datastoreAuthorityXML, 0, len(raw.Rows))
+	for _, row := range raw.Rows {
+		authority = append(authority, datastoreAuthorityXML{IDs: row.IDs, Body: row.Body})
+	}
+	keep := make([]bool, len(raw.Rows))
+	multi := make(map[int][]int)
+	for i, row := range raw.Rows {
+		if len(row.IDs) == 0 {
+			return nil, nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
+		}
+		ids := make([]int, 0, len(row.IDs))
+		for _, rawID := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(rawID))
+			if err != nil || id < 0 {
+				return nil, nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, rawID)
+			}
+			ids = append(ids, id)
+		}
+		if aliasRequested && slices.Contains(row.Names, "default") && (len(row.Names) > 1 || len(ids) > 1) {
+			return nil, nil, fmt.Errorf("%w: datastore %v has repeated identity and may claim the default alias", ErrConflictingAttachmentEvidence, ids)
+		}
+		if len(ids) > 1 {
+			for _, id := range ids {
+				if _, ok := requested[id]; ok {
+					return nil, nil, fmt.Errorf("%w: datastore %d shares a pool row with IDs %v", ErrConflictingAttachmentEvidence, id, ids)
+				}
+			}
+			multi[i] = ids
+			continue
+		}
+		keep[i] = true
+	}
+	var pool datastoreSchema.Pool
+	if err := xml.Unmarshal(body, &pool); err != nil {
+		return nil, nil, err
+	}
+	if len(pool.Datastores) != len(raw.Rows) {
+		return nil, nil, fmt.Errorf("%w: datastore pool rows could not be aligned", ErrConflictingAttachmentEvidence)
+	}
+	verified := make([]datastoreSchema.Datastore, 0, len(pool.Datastores))
+	present := make(map[int]struct{}, len(pool.Datastores))
+	for i, datastore := range pool.Datastores {
+		if keep[i] {
+			verified = append(verified, datastore)
+			present[datastore.ID] = struct{}{}
+		}
+	}
+	// A multi-ID row that also claims a real datastore's ID is kept as an
+	// explicit duplicate of that ID, so the shared duplicate refusal for
+	// requested IDs, the default alias and system-datastore compatibility
+	// applies instead of the claim being silently dropped.
+	for i, ids := range multi {
+		for _, id := range ids {
+			if _, ok := present[id]; ok {
+				claim := pool.Datastores[i]
+				claim.ID = id
+				verified = append(verified, claim)
+			}
+		}
+	}
+	return verified, authority, nil
+}
+
+// verifyProvisioningCandidates checks each selected candidate's raw pool row
+// for repeated authority fields, so a scalar decoder cannot pick one of
+// several backend addresses for a create, clone or cleanup.
+func verifyProvisioningCandidates(rows []datastoreAuthorityXML, candidates []Datastore) error {
+	for _, candidate := range candidates {
+		if _, err := selectDatastoreAuthority(rows, candidate.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }

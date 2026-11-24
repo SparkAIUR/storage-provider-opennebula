@@ -146,7 +146,7 @@ func TestLifecycleResizeOptimisticMetadataIsPending(t *testing.T) {
 	for _, marker := range []string{`<RESIZE>YES</RESIZE>`, `<SIZE_PREV>128</SIZE_PREV>`} {
 		t.Run(marker, func(t *testing.T) {
 			p := lifecycleFixture(t, func(string) (bool, string, int) {
-				return true, `<VM><ID>11</ID><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><SIZE>256</SIZE>` + marker + `</DISK></TEMPLATE></VM>`, 0
+				return true, `<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><SIZE>256</SIZE>` + marker + `</DISK></TEMPLATE></VM>`, 0
 			})
 			size, err := p.completedDiskSize(context.Background(), 11, 2, 7, "")
 			require.NoError(t, err)

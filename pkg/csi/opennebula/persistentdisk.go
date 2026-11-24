@@ -370,9 +370,13 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("source volume %q was not found", sourceVolume)
 	}
 
-	sourceImage, err := p.ctrl.Image(sourceVolumeID).InfoContext(ctx, true)
+	sourceImage, err := p.readImageInfo(ctx, sourceVolumeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect source volume %q: %w", sourceVolume, err)
+	}
+	// Normalization later writes to the returned ID; bind it to the request.
+	if sourceImage.ID != sourceVolumeID || sourceImage.Name != sourceVolume {
+		return nil, fmt.Errorf("%w: clone source identity differs from request", ErrCloneConflict)
 	}
 
 	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
@@ -384,7 +388,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
 	if existing, lookupErr := p.lookupImageID(ctx, name); lookupErr == nil {
-		target, e := p.ctrl.Image(existing).InfoContext(ctx, true)
+		target, e := p.readImageInfo(ctx, existing)
 		if e != nil {
 			return nil, e
 		}
@@ -401,14 +405,20 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
+				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
+					return nil, e
+				}
 				if _, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID); e != nil {
 					return nil, e
 				}
 				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 					return nil, err
 				}
-				target, e = p.ctrl.Image(existing).InfoContext(ctx, true)
+				target, e = p.readImageInfo(ctx, existing)
 				if e != nil {
+					return nil, e
+				}
+				if e := readyCloneTarget(target, existing, name, candidate.ID, sourceVolumeID); e != nil {
 					return nil, e
 				}
 				targetSize, e := effectiveImageSize(target)
@@ -454,6 +464,13 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
+		// Source normalization can take provider round trips; recheck
+		// destination authority at the dispatch boundary.
+		if selection.Authorize != nil {
+			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				return nil, err
+			}
+		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
 		finishAttempt()
@@ -465,12 +482,24 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			}
 			return nil, fmt.Errorf("failed to clone volume %q into datastore %d: %w", sourceVolume, datastore.ID, err)
 		}
-		target, e := p.ctrl.Image(cloneID).InfoContext(ctx, true)
+		target, e := p.readImageInfo(ctx, cloneID)
 		if e != nil {
 			return nil, fmt.Errorf("clone outcome unresolved for image %d: %w", cloneID, e)
 		}
 		if target.ID == sourceVolumeID || target.Name != name {
 			return nil, fmt.Errorf("clone target identity differs from request")
+		}
+		// Provenance is written only to the exact image on the datastore
+		// that admission authorized.
+		if e := cloneTargetBoundTo(target, cloneID, name, datastore.ID); e != nil {
+			return nil, e
+		}
+		// Normalizing the new target's provenance is a further write; recheck
+		// destination authority after the clone round trips.
+		if selection.Authorize != nil {
+			if e := selection.Authorize(ctx, datastore.ID); e != nil {
+				return nil, e
+			}
 		}
 		_, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID)
 		if e != nil {
@@ -481,8 +510,11 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err := p.waitForResourceStatusContext(ctx, cloneID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 			return nil, fmt.Errorf("failed waiting for clone %d to become ready: %w", cloneID, err)
 		}
-		target, e = p.ctrl.Image(cloneID).InfoContext(ctx, true)
+		target, e = p.readImageInfo(ctx, cloneID)
 		if e != nil {
+			return nil, e
+		}
+		if e := readyCloneTarget(target, cloneID, name, datastore.ID, sourceVolumeID); e != nil {
 			return nil, e
 		}
 		targetSize, e := effectiveImageSize(target)
@@ -1421,8 +1453,18 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 	return volumeIDs, nil
 }
 
+// GetCapacity is advisory and read-only; it keeps the established datastore
+// resolution rather than the strict provisioning checks.
 func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selection DatastoreSelectionConfig) (int64, error) {
-	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get datastores info: %w", err)
+	}
+	resolved, err := ResolveDatastores(datastores.Datastores, selection)
+	if err != nil {
+		return 0, err
+	}
+	candidates, err := OrderDatastores(resolved, selection.Policy)
 	if err != nil {
 		return 0, err
 	}
@@ -1435,13 +1477,16 @@ func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	datastores, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}
 
-	resolved, err := ResolveDatastores(datastores.Datastores, selection)
+	resolved, err := resolveDatastores(datastores, selection, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := verifyProvisioningCandidates(rows, resolved); err != nil {
 		return nil, err
 	}
 
@@ -2983,14 +3028,56 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 	}
 }
 
-func findDatastoreByID(pool []datastoreSchema.Datastore, id int) (datastoreSchema.Datastore, error) {
-	for _, ds := range pool {
-		if ds.ID == id {
-			return ds, nil
-		}
+// cloneTargetBoundTo reports whether an observed clone target is the exact
+// image, name and destination datastore that admission authorized.
+func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID int) error {
+	if target == nil || target.ID != imageID || target.Name != name || target.DatastoreID == nil || *target.DatastoreID != datastoreID {
+		return fmt.Errorf("%w: clone target identity or datastore differs from the authorized target", ErrCloneConflict)
 	}
+	return nil
+}
 
-	return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", id)}
+// readyCloneTarget checks, on one observation, that the clone target is the
+// authorized image, is READY, and carries this source's lineage.
+func readyCloneTarget(target *img.Image, imageID int, name string, datastoreID, sourceID int) error {
+	if err := cloneTargetBoundTo(target, imageID, name, datastoreID); err != nil {
+		return err
+	}
+	if target.StateRaw != int(img.Ready) {
+		return fmt.Errorf("clone target %d is not ready on the final observation", imageID)
+	}
+	self, err := imageIdentityNumber(target, imageSelfTag)
+	if err != nil {
+		return err
+	}
+	parent, err := imageIdentityNumber(target, cloneParentTag)
+	if err != nil {
+		return err
+	}
+	if err := singleTemplateValue(target, ownerTag); err != nil {
+		return err
+	}
+	if self != imageID || parent != sourceID {
+		return fmt.Errorf("%w: clone target lineage differs from the request", ErrCloneConflict)
+	}
+	return nil
+}
+
+func findDatastoreByID(pool []datastoreSchema.Datastore, id int) (datastoreSchema.Datastore, error) {
+	var found *datastoreSchema.Datastore
+	for i := range pool {
+		if pool[i].ID != id {
+			continue
+		}
+		if found != nil {
+			return datastoreSchema.Datastore{}, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, id)
+		}
+		found = &pool[i]
+	}
+	if found == nil {
+		return datastoreSchema.Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d was not found", id)}
+	}
+	return *found, nil
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

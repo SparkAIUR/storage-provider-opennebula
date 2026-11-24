@@ -497,7 +497,13 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 				require.Equal(t, 8, self[8])
 				require.Equal(t, 7, parent[8])
 				require.EqualValues(t, 1, hostReads.Load())
-				require.EqualValues(t, 1, authorizations.Load())
+				// A fresh clone rechecks destination authority at dispatch and
+				// before normalizing the new target's provenance.
+				expectedAuthorizations := int32(3)
+				if retry {
+					expectedAuthorizations = 1
+				}
+				require.EqualValues(t, expectedAuthorizations, authorizations.Load())
 				if retry {
 					require.Zero(t, clones.Load())
 					expectedUpdates := int32(1)

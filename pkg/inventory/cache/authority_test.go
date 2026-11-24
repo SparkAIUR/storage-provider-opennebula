@@ -59,3 +59,154 @@ func TestFreshAuthorityRejectsMaintenanceAndMissing(t *testing.T) {
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 100))
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 101))
 }
+
+func authorityRecord(name string, id int, maintenance bool) *inventory.OpenNebulaDatastore {
+	item := &inventory.OpenNebulaDatastore{}
+	item.Name = name
+	item.Spec.Enabled = true
+	item.Spec.MaintenanceMode = maintenance
+	item.Spec.Discovery.Allowed = true
+	item.Spec.Discovery.OpenNebulaDatastoreID = id
+	return item
+}
+
+func authorityProvider(t *testing.T, mode string, records ...*inventory.OpenNebulaDatastore) *Provider {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventory.AddToScheme(scheme))
+	builder := fake.NewClientBuilder().WithScheme(scheme)
+	for _, record := range records {
+		builder = builder.WithObjects(record)
+	}
+	return NewProviderForClient(builder.Build(), mode)
+}
+
+func TestDuplicateRecordCannotOverrideMaintenanceHold(t *testing.T) {
+	for _, duplicate := range []string{"aaa-legacy", "zzz-legacy"} {
+		t.Run(duplicate, func(t *testing.T) {
+			p := authorityProvider(t, AuthorityModeStrict, authorityRecord("ds-100", 100, true), authorityRecord(duplicate, 100, false))
+			err := p.AuthorizeDatastore(context.Background(), 100)
+			require.ErrorIs(t, err, ErrAmbiguousDatastoreAuthority)
+
+			// The cached eligibility filter must agree with fresh authority.
+			require.NoError(t, p.refresh(context.Background()))
+			_, err = p.FilterIdentifiers([]string{"100"})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestStaleAssociationIsAmbiguous(t *testing.T) {
+	stale := authorityRecord("ds-100", 101, false)
+	stale.Status.ID = 100
+	p := authorityProvider(t, AuthorityModeStrict, stale, authorityRecord("ds-101-new", 101, false))
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 100), ErrAmbiguousDatastoreAuthority)
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 101), ErrAmbiguousDatastoreAuthority)
+	require.NoError(t, p.refresh(context.Background()))
+	_, err := p.FilterIdentifiers([]string{"100"})
+	require.Error(t, err)
+	_, err = p.FilterIdentifiers([]string{"101"})
+	require.Error(t, err)
+}
+
+func TestHealthyCanonicalAndMissingRecordSemantics(t *testing.T) {
+	healthy := authorityRecord("ds-100", 100, false)
+	healthy.Status.ID = 100
+	healthy.Status.Phase = inventory.DatastorePhaseEnabled
+	inactive := authorityRecord("ds-102", 102, false)
+	inactive.Status.ID = 102
+	inactive.Status.Phase = inventory.DatastorePhaseUnavailable
+	records := []*inventory.OpenNebulaDatastore{healthy, inactive}
+
+	strict := authorityProvider(t, AuthorityModeStrict, records...)
+	require.NoError(t, strict.AuthorizeDatastore(context.Background(), 100))
+	require.Error(t, strict.AuthorizeDatastore(context.Background(), 101))
+	require.Error(t, strict.AuthorizeDatastore(context.Background(), 102))
+	require.NoError(t, strict.refresh(context.Background()))
+	filtered, err := strict.FilterIdentifiers([]string{"100", "default"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"100", "default"}, filtered)
+
+	permissive := authorityProvider(t, AuthorityModePermissive, records...)
+	require.NoError(t, permissive.AuthorizeDatastore(context.Background(), 101))
+	require.Error(t, permissive.AuthorizeDatastore(context.Background(), 102))
+}
+
+func TestResolveDatastoreRecordUsesSingleAuthoritativeRecord(t *testing.T) {
+	healthy := authorityRecord("ds-100", 100, false)
+	healthy.Status.ID = 100
+	other := authorityRecord("ds-0", 0, false)
+	items := []inventory.OpenNebulaDatastore{*other, *healthy}
+	record, found, err := ResolveDatastoreRecord(items, 100)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "ds-100", record.Name)
+	record, found, err = ResolveDatastoreRecord(items, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "ds-0", record.Name)
+	_, found, err = ResolveDatastoreRecord(items, 7)
+	require.NoError(t, err)
+	require.False(t, found)
+}
+
+func TestLegacyStatusOnlyRecordHoldsButNeverGrants(t *testing.T) {
+	legacy := func(name string, statusID int, maintenance bool) *inventory.OpenNebulaDatastore {
+		item := authorityRecord(name, 0, maintenance)
+		item.Status.ID = statusID
+		return item
+	}
+	healthy, held := legacy("legacy-1", 1, false), legacy("legacy-2", 2, true)
+
+	record, found, err := ResolveDatastoreRecord([]inventory.OpenNebulaDatastore{*healthy, *held}, 1)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "legacy-1", record.Name)
+
+	strict := authorityProvider(t, AuthorityModeStrict, healthy, held)
+	require.Error(t, strict.AuthorizeDatastore(context.Background(), 1), "status-only record must not grant in strict mode")
+	require.Error(t, strict.AuthorizeDatastore(context.Background(), 2))
+	require.NoError(t, strict.refresh(context.Background()))
+	_, err = strict.FilterIdentifiers([]string{"1"})
+	require.Error(t, err)
+
+	permissive := authorityProvider(t, AuthorityModePermissive, healthy, held)
+	require.NoError(t, permissive.AuthorizeDatastore(context.Background(), 1))
+	require.Error(t, permissive.AuthorizeDatastore(context.Background(), 2), "status-only maintenance hold must be honoured")
+	require.NoError(t, permissive.refresh(context.Background()))
+	_, err = permissive.FilterIdentifiers([]string{"1"})
+	require.NoError(t, err)
+	_, err = permissive.FilterIdentifiers([]string{"2"})
+	require.Error(t, err)
+}
+
+func TestRepointedCanonicalRecordKeepsHold(t *testing.T) {
+	// ds-100 was held, then its discovery spec was re-pointed to 101 and the
+	// controller reconciled status to 101. The canonical name still claims 100.
+	repointed := authorityRecord("ds-100", 101, true)
+	repointed.Status.ID = 101
+	for _, mode := range []string{AuthorityModeStrict, AuthorityModePermissive} {
+		t.Run(mode, func(t *testing.T) {
+			p := authorityProvider(t, mode, repointed)
+			for _, id := range []int{100, 101} {
+				err := p.AuthorizeDatastore(context.Background(), id)
+				require.ErrorIs(t, err, ErrAmbiguousDatastoreAuthority)
+				require.NotContains(t, err.Error(), "ds-100", "workload-facing errors omit inventory object names")
+			}
+			require.NoError(t, p.refresh(context.Background()))
+			_, err := p.FilterIdentifiers([]string{"100"})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestNestedProviderIdentityConflictIsAmbiguous(t *testing.T) {
+	// A held record whose topology projection observed provider datastore 100
+	// while its discovery and status name 201.
+	held := authorityRecord("ds-201", 201, true)
+	held.Status.ID = 201
+	held.Status.OpenNebula.ID = 100
+	p := authorityProvider(t, AuthorityModeStrict, held, authorityRecord("ds-100", 100, false))
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 100), ErrAmbiguousDatastoreAuthority)
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 201), ErrAmbiguousDatastoreAuthority)
+}

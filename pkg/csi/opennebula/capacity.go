@@ -29,8 +29,13 @@ func effectiveImageSize(info *img.Image) (int64, error) {
 }
 
 // A disk's requested SIZE is optimistic while RESIZE/SIZE_PREV or resize LCM state remains.
+// Every completion read, for explicit growth and restoration alike, must
+// observe exactly the dispatched VM, a single attachment of the image and a
+// unique slot equal to the dispatched one; contrary evidence never yields a
+// size that could be persisted as verified capacity.
 func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vmID, diskID, imageID int, vmName string) (int64, error) {
-	info, err := p.readResizeVM(ctx, vmID, vmName != "")
+	// The strict reader refuses a response for any other VM.
+	info, err := p.readResizeVM(ctx, vmID)
 	if err != nil {
 		return 0, err
 	}
@@ -38,23 +43,25 @@ func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vm
 		if err := verifyVMName(info, vmName); err != nil {
 			return 0, err
 		}
-		selectedID, disk, err := publishDiskFromVM(info, imageID, vmID)
-		if err != nil {
-			return 0, err
-		}
-		if selectedID != diskID {
+	}
+	selectedID, disk, err := publishDiskFromVM(info, imageID, vmID)
+	if err != nil {
+		return 0, err
+	}
+	if selectedID != diskID {
+		if vmName != "" {
 			return 0, fmt.Errorf("restoration disk slot changed from %d to %d", diskID, selectedID)
 		}
-		return completedSelectedDiskSize(info, *disk)
+		return 0, fmt.Errorf("%w: resize identity changed: image %d vm %d disk %d now in slot %d", ErrConflictingAttachmentEvidence, imageID, vmID, diskID, selectedID)
 	}
-	return completedDiskSizeFromVM(info, diskID, imageID)
+	return completedSelectedDiskSize(info, *disk)
 }
 
-func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int, restoring bool) (*vm.VM, error) {
-	if restoring {
-		return p.readVMInfo(ctx, vmID, vmDisks|vmState)
-	}
-	return p.ctrl.VM(vmID).InfoContext(ctx, true)
+// readResizeVM reads resize evidence through the strict raw VM reader for
+// explicit growth and restoration alike, so repeated or conflicting identity,
+// state or disk elements cannot be hidden by scalar decoding.
+func (p *PersistentDiskVolumeProvider) readResizeVM(ctx context.Context, vmID int) (*vm.VM, error) {
+	return p.readVMInfo(ctx, vmID, vmDisks|vmState)
 }
 
 func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imageID int, restoring bool) (*img.Image, error) {
@@ -62,21 +69,6 @@ func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imag
 		return p.readImageInfo(ctx, imageID)
 	}
 	return p.readOrdinaryImageInfo(ctx, imageID)
-}
-
-func completedDiskSizeFromVM(info *vm.VM, diskID, imageID int) (int64, error) {
-	for _, disk := range info.Template.GetDisks() {
-		iid, err := disk.GetI(shared.ImageID)
-		if err != nil || iid != imageID {
-			continue
-		}
-		did, e := disk.GetI(shared.DiskID)
-		if e != nil || did != diskID {
-			continue
-		}
-		return completedSelectedDiskSize(info, disk)
-	}
-	return 0, fmt.Errorf("resize identity changed: image %d vm %d disk %d", imageID, info.ID, diskID)
 }
 
 func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
