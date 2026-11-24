@@ -39,12 +39,18 @@ jobs:
           python3 - <<'PY'
           import json,os
           run=json.load(open('run.json'))
-          assert run['path']=='.github/workflows/native-qualification.yaml'
+          workflow_path, separator, ref = run['path'].partition('@')
+          assert workflow_path=='.github/workflows/native-qualification.yaml' and (not separator or ref)
           assert run['head_sha']==os.environ['GITHUB_SHA'] and run['conclusion']=='success'
           assert run['event']=='workflow_dispatch'
           PY
           gh run download "$RUN_ID" --name native-qualification --dir qualification
-          python3 hack/upgrade_evidence.py qualify --stable --candidate qualification/candidate.json --evidence qualification/native.json
+          test "$(cd qualification && ls -A | LC_ALL=C sort | tr '\n' ' ')" = "candidate.json native-projection.json "
+          for name in candidate.json native-projection.json; do
+            test -f "qualification/$name"
+            test ! -L "qualification/$name"
+          done
+          python3 hack/upgrade_evidence.py summary --candidate qualification/candidate.json --evidence qualification/native-projection.json --qualification-run "$RUN_ID" > qualification-summary.json
       - uses: azure/setup-helm@v4
         with:
           version: v3.21.4
@@ -71,14 +77,18 @@ jobs:
             tag_status=$?
             test "$tag_status" -eq 2
           fi
-          uv run --no-project --with PyYAML==6.0.3 python hack/promote_chart.py --candidate qualification/candidate.json --receipt qualification/native.json --version "${STABLE_TAG#v}" --output _stable
+          uv run --no-project --with PyYAML==6.0.3 python hack/promote_chart.py --candidate qualification/candidate.json --receipt qualification/native-projection.json --version "${STABLE_TAG#v}" --output _stable
           python3 hack/guard_candidate_publication.py --stable --tag "$STABLE_TAG"
           IMAGE="$(python3 -c 'import json;print(json.load(open("qualification/candidate.json"))["images"]["opennebula-csi"])')"
+          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx imagetools create --prefer-index=false --tag "ghcr.io/sparkaiur/opennebula-csi:$STABLE_TAG" --tag "nudevco/opennebula-csi:$STABLE_TAG" "$IMAGE"
-          test "$(docker buildx imagetools inspect "ghcr.io/sparkaiur/opennebula-csi:$STABLE_TAG" --format '{{.Manifest.Digest}}')" = "${IMAGE##*@}"
-          test "$(docker buildx imagetools inspect "nudevco/opennebula-csi:$STABLE_TAG" --format '{{.Manifest.Digest}}')" = "${IMAGE##*@}"
-          gh release create "$STABLE_TAG" --target "$GITHUB_SHA" --title "$STABLE_TAG" --notes 'Promoted qualified image without rebuilding; binary VendorVersion retains the qualified RC identity. Stable chart rendering was compared with the frozen candidate; only chart metadata differs.' qualification/candidate.json qualification/native.json _stable/*.tgz
+          # Structured descriptor readback; '{{.Manifest.Digest}}' prints a multi-line text block.
+          docker buildx imagetools inspect "ghcr.io/sparkaiur/opennebula-csi:$STABLE_TAG" --format '{{json .Manifest}}' > ghcr-manifest.json
+          python3 hack/verify_registry_digest.py --expected "${IMAGE##*@}" ghcr-manifest.json
+          docker buildx imagetools inspect "nudevco/opennebula-csi:$STABLE_TAG" --format '{{json .Manifest}}' > dockerhub-manifest.json
+          python3 hack/verify_registry_digest.py --expected "${IMAGE##*@}" dockerhub-manifest.json
+          gh release create "$STABLE_TAG" --target "$GITHUB_SHA" --title "$STABLE_TAG" --notes 'Promoted qualified image without rebuilding; binary VendorVersion retains the qualified RC identity. Stable chart rendering was compared with the frozen candidate; only chart metadata differs. Detailed native receipts stay in restricted operator custody; qualification-summary.json binds them by hash.' qualification-summary.json _stable/*.tgz
       - name: Checkout isolated qualified stable chart channel
         uses: actions/checkout@v4
         with:

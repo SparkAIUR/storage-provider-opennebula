@@ -5,12 +5,14 @@ import re
 from typing import NamedTuple, Optional
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
+OPENNEBULA_74_PATCH = re.compile(rf"7\.4\.{NUMBER}")
 PATCH = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 # Stable: v0.6.0. Legacy candidate: v0.6.0-rc.4. Canonical candidate: v0.6.0-rc.1.one.7.4.2,
 # whose trailing identifiers name the exact OpenNebula patch the candidate targets.
 # [0-9] keeps the grammar ASCII; the whole tag is valid SemVer after the leading "v".
 TAG = re.compile(
-    rf"v(?P<stable>{PATCH})(?:-rc\.(?P<rc>[1-9][0-9]*)(?:\.one\.(?P<target>{PATCH}))?)?"
+    rf"v(?P<stable>{PATCH})"
+    rf"(?:-rc\.(?P<rc>[1-9][0-9]*)(?:\.one\.(?P<target>{OPENNEBULA_74_PATCH.pattern}))?)?"
 )
 
 

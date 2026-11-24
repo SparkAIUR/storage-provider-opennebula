@@ -5,20 +5,73 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import subprocess
+import tempfile
+from contextlib import ExitStack
+from ipaddress import IPv6Address
 from pathlib import Path
 
-from release_version import parse_release_tag
+from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
+from release_version import OPENNEBULA_74_PATCH, parse_release_tag
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
+NATIVE_GATES = (
+    "createDelete",
+    "attachDetach",
+    "attachedExpandReattach",
+    "cloneResponseLoss",
+    "cephfsRecovery",
+    "lookupFaults",
+    "quarantinePreserved",
+    "fuseDrain",
+    "detachedGrowthRejected",
+    "diskSnapshotsRejected",
+)
 SHA = re.compile(r"[0-9a-f]{40}")
-DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
+_URI_REG_NAME_CHAR = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
+_URI_PCHAR = rf"(?:{_URI_REG_NAME_CHAR}|[:@])"
+_URI_PATH_CHAR = rf"(?:{_URI_PCHAR}|/)"
+FILE_ARTIFACT_URI = re.compile(
+    rf"file:(?://(?:localhost)?)?/{_URI_PCHAR}{_URI_PATH_CHAR}*", re.IGNORECASE | re.ASCII
+)
+ARTIFACT_URI = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*):"
+    rf"(?://(?P<host>{_URI_REG_NAME_CHAR}+|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])"
+    rf"(?::(?P<port>[0-9]+))?(?:/{_URI_PATH_CHAR}*)?"
+    rf"|(?:/(?!/)|{_URI_PCHAR}){_URI_PATH_CHAR}*)"
+    rf"(?:\?(?:{_URI_PCHAR}|[/?])*)?(?:#(?:{_URI_PCHAR}|[/?])*)?"
+)
+PACKAGED_SIDECARS = {
+    "provisioner": "csi-provisioner",
+    "attacher": "csi-attacher",
+    "resizer": "csi-resizer",
+    "registrar": "csi-node-driver-registrar",
+    "liveness": "liveness-probe",
+    "snapshotter": "csi-snapshotter",
+}
+KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
+_VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+KUBERNETES_GIT_VERSION = re.compile(
+    rf"(?P<minor>{KUBERNETES_MINOR.pattern})\.[0-9]+"
+    rf"(?:-{_VERSION_SUFFIX})?(?:\+{_VERSION_SUFFIX})?"
+)
+# CRI imageID forms that name a registry manifest: containerd/CRI-O report
+# `repo@sha256:...`, dockershim reports `docker-pullable://repo@sha256:...`.
+# A bare `sha256:...` or `docker://sha256:...` is a local image (config) ID,
+# not a registry manifest digest, so it is treated as unknown.
+# Repository names follow the distribution reference grammar.
+_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_DOMAIN_COMPONENT = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?"
+_DOMAIN = rf"(?:{_DOMAIN_COMPONENT}(?:\.{_DOMAIN_COMPONENT})*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?"
+_REPOSITORY = rf"(?:{_DOMAIN}/)?{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*"
+IMAGE_REFERENCE = re.compile(rf"{_REPOSITORY}@{OCI_DIGEST.pattern}")
+RUNTIME_IMAGE_ID = re.compile(
+    rf"(?:docker-pullable://)?{_REPOSITORY}@({OCI_DIGEST.pattern})"
+)
 
 
 def ready(obj):
@@ -30,7 +83,33 @@ def ready(obj):
     )
 
 
-def evaluate(bundle, candidate, max_age=300):
+def kubernetes_minor(version, *, public=False):
+    pattern = KUBERNETES_MINOR if public else KUBERNETES_GIT_VERSION
+    match = pattern.fullmatch(version) if isinstance(version, str) else None
+    require(match is not None, "invalid Kubernetes version")
+    return version if public else match["minor"]
+
+
+def control_pod_workload_uid(pod, replicasets):
+    owners = [
+        o["uid"]
+        for o in pod["metadata"].get("ownerReferences", [])
+        if o.get("controller") is True
+    ]
+    require(len(owners) == 1, "control pod owner ambiguous")
+    uid = owners[0]
+    if uid not in replicasets:
+        return uid
+    owners = [
+        o["uid"]
+        for o in replicasets[uid]["metadata"].get("ownerReferences", [])
+        if o.get("controller") is True
+    ]
+    require(len(owners) == 1, "replicaset owner ambiguous")
+    return owners[0]
+
+
+def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
@@ -45,14 +124,14 @@ def evaluate(bundle, candidate, max_age=300):
         )
     require(
         bundle["candidateSHA256"]
-        == hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
+        == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "readback candidate binding differs",
     )
     count, minor = TARGETS[cluster]
+    version = bundle["kubernetesVersion"]
     require(
-        bundle["kubernetesVersion"].lstrip("v").startswith(minor + "."),
+        kubernetes_minor(version, public=public) == f"v{minor}"
+        if stable else version.lstrip("v").startswith(minor + "."),
         "unexpected Kubernetes minor",
     )
     require(
@@ -62,10 +141,7 @@ def evaluate(bundle, candidate, max_age=300):
         SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit"
     )
     images = candidate["images"]
-    require(
-        images and all(DIGEST.fullmatch(v) for v in images.values()),
-        "all candidate containers require immutable digests",
-    )
+    resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
         ds["spec"]["updateStrategy"]["type"] == "OnDelete",
@@ -103,10 +179,18 @@ def evaluate(bundle, candidate, max_age=300):
         ),
         "revision not owned by daemonset",
     )
+    if stable:
+        uids = [
+            pod.get("metadata", {}).get("uid")
+            for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
+        ]
+        require(
+            all(nonempty_text(uid) for uid in uids) and len(set(uids)) == len(uids),
+            "stable qualification requires distinct, non-empty pod UIDs",
+        )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
-        if pod["metadata"].get("deletionTimestamp"):
-            raise ValueError("node pod terminating")
+        require(not pod["metadata"].get("deletionTimestamp"), "node pod terminating")
         require(
             any(
                 o.get("uid") == ds["metadata"]["uid"] and o.get("controller") is True
@@ -120,64 +204,62 @@ def evaluate(bundle, candidate, max_age=300):
             "old node revision",
         )
         require(pod["spec"]["nodeName"] not in nodes, "duplicate node pod")
+        check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
         nodes.add(pod["spec"]["nodeName"])
-        check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
     require(len(nodes) == count, "eligible node coverage differs")
-    for workload in (bundle["controller"], bundle["inventory"]):
+    workloads = {}
+    for key in ("controller", "inventory"):
+        workload = bundle[key]
+        replicas = workload["spec"].get("replicas", 1)
+        if stable:
+            require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
         require(
             workload["status"].get("observedGeneration")
             == workload["metadata"]["generation"],
             "stale workload",
         )
+        ready_replicas = workload["status"].get("readyReplicas", 0)
         require(
-            workload["status"].get("readyReplicas", 0)
-            == workload["spec"].get("replicas", 1),
+            ready_replicas == replicas and (not stable or type(ready_replicas) is int),
             "workload unready",
         )
+        if stable and key == "inventory":
+            updated_replicas = workload["status"].get("updatedReplicas")
+            require(
+                type(updated_replicas) is int and updated_replicas == replicas,
+                "inventory rollout incomplete",
+            )
+        uid = workload["metadata"]["uid"]
+        if stable:
+            require(uid not in workloads, "controller/inventory workload identity is ambiguous")
+        workloads[uid] = workload
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
-    workload_uids = {
-        w["metadata"]["uid"]: w for w in (bundle["controller"], bundle["inventory"])
-    }
-    counts = {uid: 0 for uid in workload_uids}
+    counts = dict.fromkeys(workloads, 0)
     replicasets = {r["metadata"]["uid"]: r for r in bundle["replicaSets"]["items"]}
     for pod in bundle["controlPods"]["items"]:
-        owners = [
-            o["uid"]
-            for o in pod["metadata"].get("ownerReferences", [])
-            if o.get("controller") is True
-        ]
-        require(len(owners) == 1, "control pod owner ambiguous")
-        uid = owners[0]
-        if uid in replicasets:
-            owners = [
-                o["uid"]
-                for o in replicasets[uid]["metadata"].get("ownerReferences", [])
-                if o.get("controller") is True
-            ]
-            require(len(owners) == 1, "replicaset owner ambiguous")
-            uid = owners[0]
-        require(uid in workload_uids, "unowned control pod")
-        counts[uid] += 1
-        expected_images = {
-            c["name"]: c["image"]
-            for c in workload_uids[uid]["spec"]["template"]["spec"]["containers"]
-        }
-        require(
-            {c["name"]: c["image"] for c in pod["spec"]["containers"]}
-            == expected_images,
-            "control pod template differs",
-        )
+        uid = control_pod_workload_uid(pod, replicasets)
+        require(uid in workloads, "unowned control pod")
         if uid == bundle["controller"]["metadata"]["uid"]:
             require(
                 pod["metadata"]["labels"].get("controller-revision-hash")
                 == bundle["controller"]["status"]["updateRevision"],
                 "old controller revision",
             )
-        check_pod(pod, images, candidate.get("resolvedImageDigests", {}))
+        elif public:
+            require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
+        if stable:
+            require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
+        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=stable)
+        containers = containers_by_name(
+            workloads[uid]["spec"]["template"]["spec"]["containers"], strict=stable,
+        )
+        expected_images = {name: container["image"] for name, container in containers.items()}
+        require(actual_images == expected_images, "control pod template differs")
+        counts[uid] += 1
     require(
         all(
-            counts[uid] == w["spec"].get("replicas", 1)
-            for uid, w in workload_uids.items()
+            counts[uid] == workload["spec"].get("replicas", 1)
+            for uid, workload in workloads.items()
         ),
         "controller/inventory pod coverage differs",
     )
@@ -194,10 +276,12 @@ def evaluate(bundle, candidate, max_age=300):
         bundle["registrationVerified"] is True and bundle["readWriteVerified"] is True,
         "registration/read-write receipts missing",
     )
-    require(
-        bundle["quarantineExceptions"] == candidate["quarantineExceptions"][cluster],
-        "quarantine exception inventory changed",
-    )
+    observed_inventory = bundle["quarantineExceptions"]
+    expected_inventory = candidate["quarantineExceptions"][cluster]
+    if restricted:
+        observed_inventory = canonical_json(observed_inventory)
+        expected_inventory = canonical_json(expected_inventory)
+    require(observed_inventory == expected_inventory, "quarantine exception inventory changed")
     return {
         "cluster": cluster,
         "nodes": sorted(nodes),
@@ -206,25 +290,120 @@ def evaluate(bundle, candidate, max_age=300):
     }
 
 
-def check_pod(pod, images, resolved):
-    require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
-    statuses = {c["name"]: c for c in pod["status"].get("containerStatuses", [])}
-    for container in pod["spec"]["containers"]:
-        name = container["name"]
+def pinned_digest(reference):
+    """The complete terminal OCI digest of a candidate `repo@sha256:...` reference."""
+    require(
+        isinstance(reference, str) and IMAGE_REFERENCE.fullmatch(reference) is not None,
+        "candidate image is not pinned to a complete digest",
+    )
+    return reference.rsplit("@", 1)[1]
+
+
+def runtime_digest(image_id):
+    """The complete terminal digest of a runtime imageID; unknown forms fail closed."""
+    match = (
+        RUNTIME_IMAGE_ID.fullmatch(image_id) if isinstance(image_id, str) else None
+    )
+    require(match is not None, "unknown or ambiguous runtime image ID")
+    return match.group(1)
+
+
+def resolved_aliases(images, resolved):
+    """Validate `resolvedImageDigests`: candidate image -> platform manifest digests.
+
+    An alias is a complete sha256 digest that one candidate image legitimately
+    resolves to (for example the platform manifest of a pinned index). Blank,
+    partial, duplicate, foreign or pinned digests are rejected as aliases.
+    """
+    require(isinstance(images, dict) and images, "candidate images missing")
+    pinned = {}
+    for reference in images.values():
+        digest = pinned_digest(reference)
+        pinned[reference] = digest
+    pinned_digests = set(pinned.values())
+    require(isinstance(resolved, dict), "resolvedImageDigests must map images to digests")
+    owner = {}
+    for reference, aliases in resolved.items():
+        require(reference in pinned, "resolvedImageDigests names a non-candidate image")
         require(
-            name in images and container["image"] == images[name],
-            "pod image reference differs: " + name,
+            isinstance(aliases, list) and aliases,
+            "resolvedImageDigests entries must be non-empty digest lists",
         )
-        actual = statuses.get(name, {})
         require(
-            actual.get("ready") is True
-            and any(
-                d in actual.get("imageID", "")
-                for d in [images[name].split("@", 1)[1]]
-                + resolved.get(images[name], [])
+            all(
+                isinstance(alias, str) and OCI_DIGEST.fullmatch(alias)
+                for alias in aliases
             ),
-            "container not ready at candidate digest: " + name,
+            "resolved digest is not a complete sha256 digest",
         )
+        require(len(set(aliases)) == len(aliases), "duplicate resolved digest")
+        for alias in aliases:
+            require(alias not in pinned_digests, "resolved digest is a candidate image's pinned digest")
+            require(
+                owner.setdefault(alias, reference) == reference,
+                "resolved digest is claimed by more than one candidate image",
+            )
+    return {ref: {digest, *resolved.get(ref, [])} for ref, digest in pinned.items()}
+
+
+def containers_by_name(containers, *, strict=True):
+    if strict:
+        require(isinstance(containers, list) and containers, "container list missing")
+    named = {}
+    for container in containers:
+        if strict:
+            require(
+                isinstance(container, dict) and isinstance(container.get("name"), str) and container["name"],
+                "container name missing",
+            )
+        name = container["name"]
+        require(name not in named, "duplicate container name")
+        named[name] = container
+    return named
+
+
+def pod_containers(pod, *, strict=True):
+    declared = containers_by_name(pod.get("spec", {}).get("containers"), strict=strict)
+    observed = containers_by_name(pod.get("status", {}).get("containerStatuses", []), strict=strict)
+    require(
+        declared.keys() == observed.keys() if strict else declared.keys() <= observed.keys(),
+        "pod container status coverage differs",
+    )
+    return declared, observed
+
+
+def pod_ready_conditions(pod):
+    return [
+        condition
+        for condition in pod.get("status", {}).get("conditions", [])
+        if condition.get("type") == "Ready"
+    ]
+
+
+def pod_condition_ready(pod):
+    return [condition.get("status") for condition in pod_ready_conditions(pod)] == ["True"]
+
+
+def check_pod(pod, images, resolved, *, stable=False):
+    require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
+    if stable:
+        require(pod_condition_ready(pod), "pod Ready condition is not True")
+    containers, statuses = pod_containers(pod, strict=stable)
+    accepted = resolved_aliases(images, resolved)
+    pod_images = {name: container["image"] for name, container in containers.items()}
+    for name, image in pod_images.items():
+        require(
+            name in images and image == images[name],
+            "pod image reference differs",
+        )
+        actual = statuses[name]
+        require(actual.get("ready") is True, "container not ready")
+        digest = runtime_digest(actual.get("imageID"))
+        require(
+            digest in accepted[images[name]],
+            "container not ready at candidate digest",
+        )
+    return pod_images
 
 
 def require_candidate_target(candidate, provider):
@@ -232,7 +411,7 @@ def require_candidate_target(candidate, provider):
     try:
         target = parse_release_tag("v" + candidate["chartVersion"]).target
     except (TypeError, ValueError):
-        raise ValueError("candidate chart version is not a release version") from None
+        raise EvidenceError("candidate chart version is not a release version") from None
     # Legacy -rc.N candidates name no target and keep the 7.4.x rule alone.
     require(
         target in (None, provider),
@@ -240,34 +419,100 @@ def require_candidate_target(candidate, provider):
     )
 
 
-def validate_receipt(receipt, candidate, stable=False):
+def nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def is_absolute_uri(value):
+    if not isinstance(value, str):
+        return False
+    if value[:5].lower() == "file:":
+        return FILE_ARTIFACT_URI.fullmatch(value) is not None
+    match = ARTIFACT_URI.fullmatch(value)
+    if match is None:
+        return False
+    if match["scheme"].lower() in ("http", "https") and match["host"] is None:
+        return False
+    if match["ipv6"] is not None:
+        try:
+            IPv6Address(match["ipv6"])
+        except ValueError:
+            return False
+    port = (match["port"] or "0").lstrip("0") or "0"
+    return len(port) <= 5 and int(port) <= 65535
+
+
+def validate_receipt(receipt, candidate, stable=False, public=False):
+    """Validate a restricted receipt, or (public=True) an allowlisted projection.
+
+    Callers of the public form must first run qualification_projection.check.
+    """
     require(
-        receipt["kind"] == "OpenNebulaNativeQualification/v1",
-        "not native qualification evidence",
+        receipt["kind"]
+        == (
+            "OpenNebulaNativeQualificationProjection/v1"
+            if public
+            else "OpenNebulaNativeQualification/v1"
+        ),
+        "not native qualification evidence"
+        if not public
+        else "not a public native qualification projection",
     )
     require(
         receipt["sourceCommit"] == candidate["sourceCommit"], "source custody differs"
     )
-    require(receipt["images"] == candidate["images"], "image custody differs")
+    images = candidate["images"]
+    require(receipt["images"] == images, "image custody differs")
+    stable = stable or public
+    if stable:
+        require(
+            {"opennebula-csi", *PACKAGED_SIDECARS.values()} <= images.keys(),
+            "candidate is missing packaged image pins",
+        )
+        driver_pin = images["opennebula-csi"]
+        require(
+            images.get("inventory-controller", driver_pin) == driver_pin,
+            "inventory controller must share the exact CSI driver image reference",
+        )
     require(
         SHA.fullmatch(candidate["sourceTree"]) is not None
         and receipt["sourceTree"] == candidate["sourceTree"],
         "tree custody differs",
     )
-    require(
-        receipt["approval"]["operator"] and receipt["approval"]["changeReference"],
-        "trusted operator approval missing",
-    )
+    if public:
+        # Approval and every restricted detail are bound through these hashes.
+        require(
+            all(
+                re.fullmatch(r"[0-9a-f]{64}", str(receipt.get(key, "")))
+                for key in ("restrictedEvidenceSHA256", "restrictedCandidateSHA256")
+            ),
+            "restricted evidence binding missing",
+        )
+    else:
+        approval = receipt.get("approval")
+        require(
+            isinstance(approval, dict)
+            and all(nonempty_text(approval.get(key)) for key in ("operator", "changeReference")),
+            "trusted operator approval is missing or invalid",
+        )
     require(
         receipt["candidateSHA256"]
-        == hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
+        == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "candidate digest differs",
     )
-    require(receipt["providerVersion"].startswith("7.4."), "unsupported provider")
-    require_candidate_target(candidate, receipt["providerVersion"])
-    clusters = ["hpldb", "hplsvc", "bravo"] if stable else ["hpldb"]
+    provider = receipt["providerVersion"]
+    require(
+        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        "unsupported provider: expected exact OpenNebula 7.4 patch",
+    )
+    require_candidate_target(candidate, provider)
+    clusters = TARGETS if stable else ("hpldb",)
+    if stable:
+        cluster_uids = candidate.get("clusterUIDs")
+        message = "stable qualification requires distinct, non-empty cluster UIDs"
+        require(isinstance(cluster_uids, dict), message)
+        uids = [cluster_uids.get(cluster) for cluster in clusters]
+        require(all(nonempty_text(uid) for uid in uids) and len(set(uids)) == len(uids), message)
     previous_end = None
     for cluster in clusters:
         result = receipt["clusters"][cluster]
@@ -290,26 +535,32 @@ def validate_receipt(receipt, candidate, stable=False):
             "final readback is outside observation end",
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
-        evaluate(result["readback"], candidate, max_age=None)
-        for gate in (
-            "createDelete",
-            "attachDetach",
-            "attachedExpandReattach",
-            "cloneResponseLoss",
-            "cephfsRecovery",
-            "lookupFaults",
-            "quarantinePreserved",
-            "fuseDrain",
-            "detachedGrowthRejected",
-            "diskSnapshotsRejected",
-        ):
-            evidence = result["tests"].get(gate, {})
+        if not public:
+            inventories = candidate.get("quarantineExceptions")
             require(
-                evidence.get("result") == "passed"
-                and evidence.get("commands")
-                and evidence.get("backendReceiptsSHA256")
-                and evidence.get("artifactURI"),
-                "missing captured native test evidence: " + gate,
+                isinstance(inventories, dict) and isinstance(inventories.get(cluster), list)
+                and isinstance(result["readback"].get("quarantineExceptions"), list),
+                "recorded quarantine inventories are required",
+            )
+        evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public, restricted=not public)
+        for gate in NATIVE_GATES:
+            evidence = result["tests"].get(gate, {})
+            message = "missing or invalid captured native test evidence: " + gate
+            require(isinstance(evidence, dict) and evidence.get("result") == "passed", message)
+            if public:
+                require(
+                    all(evidence.get(field) for field in ("commandsSHA256", "backendReceiptsSHA256", "artifactURISHA256")),
+                    message,
+                )
+                continue
+            commands = evidence.get("commands")
+            backend_hash = evidence.get("backendReceiptsSHA256")
+            uri = evidence.get("artifactURI")
+            require(
+                isinstance(commands, list) and commands and all(nonempty_text(command) for command in commands)
+                and isinstance(backend_hash, str) and SHA256_HEX.fullmatch(backend_hash)
+                and is_absolute_uri(uri),
+                message,
             )
     return True
 
@@ -332,19 +583,17 @@ def collect(context, candidate=None):
             text=True,
             timeout=20,
         )
-        return json.loads(output)
+        return strict_json_loads(output)
 
     ns = get("get", "namespace", "kube-system")
     return {
         "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "candidateSHA256": hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
         else None,
         "cluster": context,
         "clusterUID": ns["metadata"]["uid"],
-        "kubernetesVersion": json.loads(
+        "kubernetesVersion": strict_json_loads(
             subprocess.check_output(
                 [
                     "rtk",
@@ -404,34 +653,127 @@ def collect(context, candidate=None):
     }
 
 
+def write_projection_pair(outputs):
+    with ExitStack() as stack:
+        staged = []
+        for destination, data in outputs:
+            directory = stack.enter_context(
+                tempfile.TemporaryDirectory(dir=destination.parent)
+            )
+            temporary = Path(directory) / "projection.json"
+            temporary.write_bytes(data)
+            staged.append((temporary, destination))
+        if any(os.path.lexists(destination) for _, destination in staged):
+            raise FileExistsError
+        created = []
+        try:
+            for temporary, destination in staged:
+                os.link(temporary, destination)
+                created.append(destination)
+        except BaseException:
+            for destination in reversed(created):
+                destination.unlink()
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
     c.add_argument("--context", choices=TARGETS, required=True)
     c.add_argument("--candidate", type=Path, required=True)
-    for command in ("check", "qualify"):
+    for command in ("check", "qualify", "project", "summary"):
         c = sub.add_parser(command)
         c.add_argument("--candidate", type=Path, required=True)
         c.add_argument("--evidence", type=Path, required=True)
         if command == "qualify":
             c.add_argument("--stable", action="store_true")
+            c.add_argument(
+                "--public",
+                action="store_true",
+                help="require an allowlisted projection (the only publishable form)",
+            )
+            c.add_argument("--approval-file", type=Path)
+            c.add_argument("--dispatch-ref", help="emit size-checked workflow inputs for this ref")
+        if command == "project":
+            c.add_argument("--candidate-output", type=Path, required=True)
+            c.add_argument("--evidence-output", type=Path, required=True)
+        if command == "summary":
+            c.add_argument("--qualification-run", required=True)
     args = parser.parse_args()
     if args.command == "collect":
         print(
             json.dumps(
-                collect(args.context, json.loads(args.candidate.read_text())), indent=2
+                collect(args.context, strict_json_loads(args.candidate.read_bytes())), indent=2
             )
         )
         return
-    candidate = json.loads(args.candidate.read_text())
-    evidence = json.loads(args.evidence.read_text())
-    result = (
-        evaluate(evidence, candidate)
-        if args.command == "check"
-        else validate_receipt(evidence, candidate, args.stable)
-    )
-    print(json.dumps(result))
+    public = args.command in ("project", "summary") or getattr(args, "public", False)
+    if not public:
+        require(
+            getattr(args, "approval_file", None) is None,
+            "qualification approval hashes apply to --public projections",
+        )
+        require(getattr(args, "dispatch_ref", None) is None, "qualification dispatch requires --public")
+        candidate = strict_json_loads(args.candidate.read_bytes())
+        evidence = strict_json_loads(args.evidence.read_bytes())
+        if args.command == "check":
+            result = evaluate(evidence, candidate)
+        else:
+            try:
+                result = validate_receipt(evidence, candidate, args.stable)
+            except EvidenceError as exc:
+                parser.exit(1, f"{exc}\n")
+        print(json.dumps(result))
+        return
+    import qualification_projection as qp
+
+    # Publishable path: report only validator messages, never input values.
+    try:
+        if args.command == "project":
+            projected_candidate, projected = qp.project(
+                args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes())
+            )
+            candidate_bytes = canonical_json(projected_candidate).encode()
+            projection_bytes = canonical_json(projected).encode()
+            write_projection_pair(
+                (
+                    (args.candidate_output, candidate_bytes),
+                    (args.evidence_output, projection_bytes),
+                )
+            )
+            print(json.dumps({
+                "restricted_evidence_sha256": projected["restrictedEvidenceSHA256"],
+                "projection_sha256": hashlib.sha256(projection_bytes).hexdigest(),
+            }))
+        elif args.command == "summary":
+            result = qp.summary(
+                args.evidence.read_bytes(), args.candidate.read_bytes(), args.qualification_run
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            require(args.approval_file is not None, "public qualification requires --approval-file")
+            receipt_bytes = args.evidence.read_bytes()
+            candidate_bytes = args.candidate.read_bytes()
+            receipt, _ = qp.load_public(
+                receipt_bytes, candidate_bytes, approval_bytes=args.approval_file.read_bytes(),
+            )
+            if args.dispatch_ref is None:
+                print("true")
+            else:
+                inputs = qp.checked_dispatch_inputs(
+                    args.dispatch_ref, candidate_bytes, receipt_bytes, receipt["restrictedEvidenceSHA256"],
+                )
+                print(canonical_json(inputs))
+    except EvidenceError as exc:
+        parser.exit(1, f"{exc}\n")
+    except FileExistsError:
+        parser.exit(1, "refusing to replace existing projection output\n")
+    except (
+        ValueError, KeyError, TypeError, AttributeError, IndexError,
+        OSError, RecursionError, OverflowError,
+    ):
+        parser.exit(1, "malformed qualification evidence\n")
 
 
 if __name__ == "__main__":

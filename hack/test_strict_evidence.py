@@ -6,6 +6,7 @@ import unittest
 
 import yaml
 import test_upgrade_evidence as fixtures
+from evidence_input import canonical_json
 from upgrade_evidence import evaluate
 from supervise_rollout import pod_ready, replacement_ready, validate_drain, validate_live
 
@@ -25,6 +26,13 @@ def assign(value, path, replacement):
 
 class StrictEvidenceTest(unittest.TestCase):
     setUp = fixtures.EvidenceTest.setUp
+
+    def test_canonical_json_preserves_evidence_wire_format(self):
+        value = {"z": [1, 1.0, True, None], "a": {"name": "café", "key": "a b"}}
+        self.assertEqual(
+            canonical_json(value).encode(),
+            br'{"a":{"key":"a b","name":"caf\u00e9"},"z":[1,1.0,true,null]}',
+        )
 
     def test_evaluate_requires_literal_true_at_every_boolean_boundary(self):
         baseline = wire(self.bundle)
@@ -73,17 +81,22 @@ class StrictEvidenceTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         validate_drain(changed, self.candidate, "hpldb", "0", "0", now)
 
-    def test_supervision_readiness_and_ownership_require_literal_true(self):
+    def test_supervision_accepts_repeated_ready_and_requires_literal_true(self):
         ds = wire(self.bundle["daemonset"])
         ds["spec"]["template"] = {"spec": {"containers": [{"name": "driver", "image": self.candidate["images"]["driver"]}]}}
         pods = wire(self.bundle["nodePods"]["items"])
         for i, pod in enumerate(pods):
             pod["metadata"]["uid"] = str(i)
             pod["metadata"]["labels"]["controller-revision-hash"] = "old"
-            pod["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+            pod["status"]["conditions"] = [{"type": "Ready", "status": "True"} for _ in range(2)]
         node = {"metadata": {"uid": "nodeuid", "name": "0"}, "spec": {"unschedulable": True}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         receipt, _ = self.drain()
         self.assertEqual(validate_live(ds, pods, node, receipt, self.candidate, "hpldb")["metadata"]["uid"], "0")
+        ambiguous_ds = wire(ds)
+        template = ambiguous_ds["spec"]["template"]["spec"]["containers"]
+        template.append(template[0].copy())
+        with self.assertRaisesRegex(ValueError, "duplicate container name"):
+            validate_live(ambiguous_ds, pods, node, receipt, self.candidate, "hpldb")
         replacement = wire(pods[0])
         replacement["metadata"]["uid"] = "replacement"
         replacement["metadata"]["labels"]["controller-revision-hash"] = "ds-new"

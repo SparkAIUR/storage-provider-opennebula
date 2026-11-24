@@ -19,6 +19,10 @@ First candidate for OpenNebula 7.4.2, built on the published RC4 source. Native 
 - Defer missing StorageClasses to Helm and verify identity, deletion and ownership before recreating an existing class. Give the reconcile hook a dedicated identity and reduce controller StorageClass and node PVC permissions. [StorageClass reconciliation](helm/opennebula-csi/README.md#storageclasses)
 - See [hook failure and retry guidance](docs/ceph-bridge-identities.md#hook-authorization-failures) and [reconcile identity cleanup](docs/ceph-bridge-identities.md#reconcile-identity-cleanup) before retrying a failed upgrade.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
+- Verify stable image tags through structured [registry readback](docs/release-compatibility.md#read-back-the-published-release) and package the chart from the qualified Git tree.
+- Validate complete [runtime image digests](docs/opennebula-74-upgrade.md#runtime-image-evidence) in native qualification and rollout supervision.
+- Keep native receipts in [operator custody](docs/release-compatibility.md#native-qualification-evidence-custody). Add reviewed hashes for public qualification, tighten stable workload evidence, and publish a summary with the promoted chart.
+- Keep stable promotion on hold where the complete qualification projection exceeds the workflow dispatch limit. See the [open release workflow gate](docs/release-compatibility.md#native-qualification-evidence-custody).
 
 ## v0.6.0-rc.4
 

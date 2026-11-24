@@ -16,7 +16,7 @@ Use a provider-qualified discovery reference to locate its immutable record. `7.
 
 ## Candidate tags and the OpenNebula target
 
-A new candidate names its exact OpenNebula target in the tag: `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. A legacy tag carries no target, so its record takes the target from the approved readback alone.
+A new candidate names its exact OpenNebula 7.4 patch in the tag `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. A legacy tag carries no target, so its record takes the target from the approved readback alone.
 
 Stable tags, stable chart versions, and the `qualified` chart channel never carry the suffix. `v0.6.0` stays `v0.6.0` whichever candidate it promotes, and its chart `appVersion` keeps the full candidate tag. The discovery reference drops the suffix because it already leads with the provider patch.
 
@@ -25,13 +25,13 @@ The [tag parser](../hack/release_version.py) is shared by the publication guard,
 - The [candidate guard](../hack/guard_candidate_publication.py) accepts both candidate forms and rejects a stable tag. With `--stable` it accepts `vX.Y.Z` only.
 - [Native receipt validation](../hack/upgrade_evidence.py) rejects a receipt whose `providerVersion` differs from the target in the candidate `chartVersion`. This check runs in `qualify`, so the native qualification workflow, stable promotion, and stable chart packaging all enforce it without the record helper. A legacy candidate names no target and still accepts any 7.4 patch here. A `chartVersion` that is not a release version is rejected.
 - The [record helper](../hack/release_compatibility.py) rejects a readback whose `openNebulaVersion` differs from the target in the tag. For stable, it also rejects a qualified candidate whose tag names a different patch than the readback and the native receipt.
-- The existing workflows need no change. The candidate trigger `v*.*.*-rc.*`, [chart alignment](../hack/validate-chart-version-alignment.sh), and [stable chart packaging](../hack/promote_chart.py) already handle the longer candidate version, and stable promotion still strips everything from `-rc.` onward.
+- The candidate trigger `v*.*.*-rc.*`, [chart alignment](../hack/validate-chart-version-alignment.sh), and [stable chart packaging](../hack/promote_chart.py) accept the longer candidate version. Stable chart packaging takes the version prefix before `-rc.`.
 
 SemVer orders `0.6.0-rc.1.one.7.4.2` above `0.6.0-rc.1` and below `0.6.0-rc.2` through `0.6.0-rc.4`. A version range or "latest candidate" lookup can therefore select an older 7.4.0 candidate. Pin the exact chart version.
 
 ## Read back the published release
 
-Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact `candidate.json` and `native.json` used by that promotion. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
+Run these checks after the appropriate [candidate publication](../.github/workflows/release-csi.yaml) or [stable promotion](../.github/workflows/promote-csi.yaml) finishes. Record the exact workflow run and attempt, and confirm success, the expected workflow and event, the source commit, the release identity, and the required-reviewer environment approval. For stable, also verify the successful exact-head [native qualification](../.github/workflows/native-qualification.yaml) run and attempt referenced by the promotion. In the controlled workspace, retrieve the exact projected `candidate.json` and `native-projection.json` used by the promotion. If run, attempt, and artifact bytes cannot be tied to the protected execution, stop.
 
 Define these functions in the Bash session used for readback and publication. They use authenticated `gh` and `jq`.
 
@@ -63,7 +63,7 @@ download_release_asset() {
 }
 ```
 
-Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from that readback. Use `candidates` for an RC or `qualified` for stable. Use a fresh local `assets` directory. The readback also needs `git`, `curl`, `cmp`, Docker Buildx, `helm`, and `shasum`. Use the readback values only after the entire block succeeds. The tag fetch updates local `FETCH_HEAD` only.
+Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from that readback. Use `candidates` for an RC or `qualified` for stable. Set `expected_image_digest` to the full OCI digest recorded for the reviewed candidate. Use a fresh local `assets` directory and run from a checkout with the verifier. The readback also needs `git`, `curl`, `cmp`, Docker Buildx, `python3`, `helm`, and `shasum`. The verifier rejects duplicate JSON members in both registry descriptors. Use the readback values only after the entire block succeeds. The tag fetch updates local `FETCH_HEAD` only.
 
 ```bash
 (
@@ -81,6 +81,8 @@ Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from th
   required_assets=("$chart")
   if [ "$channel" = candidates ]; then
     required_assets+=(image.txt source-commit.txt source-tree.txt SHA256SUMS)
+  else
+    required_assets+=(qualification-summary.json)
   fi
   for asset in "${required_assets[@]}"; do
     asset_id=$(find_release_asset_id "$asset" <<< "$asset_list") || exit
@@ -91,11 +93,11 @@ Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from th
   cmp "$assets/$chart" "$assets/served-chart.tgz" || exit
   curl -fsSL "$pages/index.yaml" -o "$assets/index.yaml" || exit
   registry_digest() {
-    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' |
-      jq -er '.digest | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))'
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' > "$2" || return
+    python3 hack/verify_registry_digest.py --expected "$expected_image_digest" "$2"
   }
-  ghcr_digest=$(registry_digest "ghcr.io/sparkaiur/opennebula-csi:$csi_tag") || exit
-  dockerhub_digest=$(registry_digest "docker.io/nudevco/opennebula-csi:$csi_tag") || exit
+  ghcr_digest=$(registry_digest "ghcr.io/sparkaiur/opennebula-csi:$csi_tag" "$assets/ghcr-manifest.json") || exit
+  dockerhub_digest=$(registry_digest "docker.io/nudevco/opennebula-csi:$csi_tag" "$assets/dockerhub-manifest.json") || exit
   test "$ghcr_digest" = "$dockerhub_digest" || exit 1
   helm show chart "$assets/$chart" || exit
   shasum -a 256 "$assets/$chart" || exit
@@ -103,7 +105,7 @@ Set `csi_tag`, `release_run`, `release_attempt`, `assets`, and `channel` from th
 )
 ```
 
-Match the publication attempt's head commit to the fetched tag commit. Confirm the matching `opennebula-csi` index entry has the exact version, served archive URL and digest. For stable, require the promoted digest to match the qualified image and retain the successful promotion chart-equivalence result. Use the native receipt's exact OpenNebula version and confirm it against approved provider readback.
+Match the publication attempt's head commit to the fetched tag commit. Confirm the matching `opennebula-csi` index entry has the exact version, served archive URL and digest. For stable, require the promoted digest to match the qualified image and retain the successful promotion chart-equivalence result. Confirm that the raw SHA-256 of `native-projection.json` and `provenance.projectedEvidenceSHA256` in the downloaded `qualification-summary.json` both match the `projection_sha256` approved for the qualification run. Confirm the projection's exact OpenNebula version against approved provider readback.
 
 ## Author and verify the record
 
@@ -124,11 +126,11 @@ Save `release-readback.json` in controlled storage with these fields. Replace th
 }
 ```
 
-For a candidate, the helper derives the evidence URL from `publication`. Set `evidence.sha256` to the SHA-256 of the downloaded `SHA256SUMS` bytes. Include the affected SYSTEM/SELF exclusion only for a 7.4.0 candidate. For stable, change `csiTag` to `v0.6.0`, use only the first two exclusions, add the protected qualification `runId` and `runAttempt` to `evidence`, and set `evidence.sha256` to the raw-byte SHA-256 of `native.json`. An authenticated reviewer approves the exact readback file hash in the protected release record after verifying the scope, authenticity, and publication checks. Retrieve `approved_readback_sha256` from that approval.
+For a candidate, the helper derives the evidence URL from `publication`. Set `evidence.sha256` to the SHA-256 of the downloaded `SHA256SUMS` bytes. Include the affected SYSTEM/SELF exclusion only for a 7.4.0 candidate. For stable, change `csiTag` to `v0.6.0`, use only the first two exclusions, add the protected qualification `runId` and `runAttempt` to `evidence`, and set `evidence.sha256` to the raw-byte SHA-256 of `native-projection.json`. An authenticated reviewer approves the exact readback file hash in the protected release record after verifying the scope, authenticity, and publication checks. Retrieve `approved_readback_sha256` from that approval.
 
 The authoritative discovery location is the asset named `release-compatibility-<discovery-reference>.json` on the canonical GitHub Release identified by the approved `publication.releaseId`. For every retry, recover the original approval and exact readback bytes from controlled storage. Use the original release ID and discovery reference for lookup even when retrying from a fresh directory. Stop if the release identity, scope, or evidence has changed.
 
-After protected approval, run the following Bash block from a checkout containing the helper. It uses the functions above, authenticated `gh`, `jq`, and `uv` with Python 3.9 or newer. Set `readback` to the path of the approved `release-readback.json` in controlled storage. Set `records` and `published_records` to separate existing local directories and use an empty `published_records` for each readback. For stable, set `qualification` to the controlled directory holding the two qualification inputs.
+After protected approval, run the following Bash block from a checkout containing the helper. It uses the functions above, authenticated `gh`, `jq`, and `uv` with Python 3.9 or newer. Set `readback` to the path of the approved `release-readback.json` in controlled storage. Set `records` and `published_records` to separate existing local directories and use an empty `published_records` for each readback. For stable, set `qualification` to the controlled directory containing the verified qualification artifact.
 
 ```bash
 (
@@ -176,4 +178,65 @@ After protected approval, run the following Bash block from a checkout containin
 
 A failed or ambiguous lookup stops publication. If the exact asset already exists, the block verifies its bytes against the approved readback and skips the upload. A confirmed absence permits a create-only upload to the approved release ID after confirming its published state and tag. GitHub CLI takes the request body and its length from the generated file. Readback after the upload attempt also covers a concurrent publisher winning the race for the same asset name. Retries succeed only when the downloaded bytes match. Keep earlier assets in place and send changed release identity, scope, source, digests, run attempt or evidence back for review. A changed artifact needs fresh custody and native qualification before any stable claim. See the [GitHub release asset API](https://docs.github.com/en/rest/releases/assets) and [`gh api` file input](https://cli.github.com/manual/gh_api).
 
-The helper checks local bytes, exact identity and version, and the complete native receipt contract for stable. Protected operators and workflows authenticate approvals, workflow runs, artifact origin, runtime version, and the actual native test results. Local fixtures cannot provide those facts. Keep credentials, operational receipts, and controlled qualification inputs in their approved storage. The existing promotion workflow attaches its qualification inputs to the GitHub release. Before promotion, verify whether those inputs are cleared for that release's audience and contain only approved material. If the workflow would expose controlled material, hold promotion until its publication step is addressed under separate review.
+The helper checks local bytes, exact identity and version, and the complete native contract for stable through the allowlisted projection. Protected operators and workflows authenticate approvals, workflow runs, artifact origin, runtime version, and the actual native test results. Local fixtures cannot provide those facts. Keep credentials, restricted native receipts and restricted candidates in their approved storage. Only the projection described below enters GitHub.
+
+## Native qualification evidence custody
+
+The detailed `OpenNebulaNativeQualification/v1` receipt and its candidate are restricted. They hold raw cluster readback, HelmRelease values, ControllerRevisions, workload configuration, node names, UIDs, commands, private artifact URIs and operator identity. They stay in operator custody and are never workflow inputs, workflow artifacts or release assets.
+
+Run the local projection in the controlled workspace before dispatch. Use a fresh output directory for each run.
+
+```bash
+python3 hack/upgrade_evidence.py project \
+  --candidate restricted/candidate.json --evidence restricted/native.json \
+  --candidate-output public/candidate.json --evidence-output public/native-projection.json \
+  > public/reviewed-hashes.json
+```
+
+`project` first validates the restricted receipt against the complete stable contract, including the exact provider patch. It writes two compact JSON files without trailing newlines. If either output cannot be created, the command leaves existing files intact and removes any output it created. On success it prints a JSON object with the raw-byte `restricted_evidence_sha256` and `projection_sha256`. The [projection](../hack/qualification_projection.py) keeps only what stable validation consumes:
+
+- Exact source commit and tree, exact OCI image pins, the release version, the provider patch, fixed cluster labels, typed status counters, readiness and observation timestamps. Kubernetes versions are reduced to `v<major>.<minor>`. The full `gitVersion`, including its patch and any prerelease or build identifiers, stays in restricted custody. The public allowlist excludes pod deletion timestamps.
+- Opaque per-receipt aliases such as `uid-3`, `node-2` and `revision-1` in place of cluster, workload and pod UIDs, daemonset pod node names, revision hashes and the quarantine inventory. The projection omits controller and inventory pod placement. Aliases are assigned in a fixed order, so projecting the same receipt twice gives identical bytes. Ownership, equality, uniqueness and coverage checks keep their meaning.
+- The candidate node revision, pod revision labels for the node DaemonSet and controller StatefulSet, the ReplicaSets needed to verify captured control-pod ownership, and controller owner references. Inventory pods use ownership and readiness evidence.
+- Runtime image IDs normalized to `<candidate repository>@<runtime digest>` after the [runtime image evidence check](opennebula-74-upgrade.md#runtime-image-evidence).
+- Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. Before hashing, restricted validation requires absolute artifact URIs without whitespace. Operators verify artifact immutability. `backendReceiptsSHA256` is kept as is.
+- `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
+
+Use the exact files emitted by `project`. This block copies them to a private temporary directory and validates the copies. It checks the size of the combined ref and four workflow inputs before submitting the same bytes and reviewed hashes. Any failed read or validation stops the dispatch.
+
+```bash
+(
+  set -euo pipefail
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "$stage"' EXIT
+  cp public/{candidate.json,native-projection.json,reviewed-hashes.json} "$stage/"
+  inputs=$(python3 hack/upgrade_evidence.py qualify --public \
+    --dispatch-ref "${candidate_ref:?set the qualified ref}" \
+    --approval-file "$stage/reviewed-hashes.json" \
+    --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json") || exit
+  gh workflow run native-qualification.yaml --ref "${candidate_ref:?set the qualified ref}" --json <<< "$inputs"
+)
+```
+
+Before approving the protected run, rerun `project` independently from the restricted originals in custody, using the qualified source and new output paths. Compare both locally reproduced hashes with the exact inputs of that run. Hashes computed only from the submitted payload do not establish custody. If either input cannot be independently checked, withhold approval. The runner cannot stop an operator from pasting private data at dispatch time.
+
+Stable qualification and chart packaging require the inventory controller pin, when present, to match the CSI driver pin exactly, including repository and digest. The chart uses that single reference for both components. The controller and inventory workloads must each have a positive replica count that matches both the ready replicas and the observed pods. The inventory Deployment must also report that many updated replicas at the observed generation. Stable validation requires distinct, nonempty cluster UIDs across the three reports and distinct, nonempty pod UIDs across the node, controller and inventory pods in each report. Each counted pod must be running, report Kubernetes `Ready=True`, and have no deletion timestamp. Each declared container must have exactly one ready runtime status. The Flux HelmRelease must report the candidate's canonical chart version.
+
+[Native qualification](../.github/workflows/native-qualification.yaml) reads all four values from the dispatch event without altering the projected bytes. `qualify --public` rechecks the reviewed projection hash, the restricted receipt binding, and the projected candidate binding. It rejects duplicate JSON members, enforces an exact-key allowlist with typed values at every level and requires all three ordered cluster observations. Rejection messages omit submitted values. After validation, the workflow uploads only `candidate.json` and `native-projection.json`. Reviewer access to the exact hosted run inputs remains unverified.
+
+[Stable promotion](../.github/workflows/promote-csi.yaml) requires exactly those two regular files from the trusted qualification run. It revalidates the projection and candidate binding before writing `qualification-summary.json` (`OpenNebulaNativeQualificationSummary/v1`). The summary holds source identity, the provider patch, image pins, per-cluster observation windows and gate results, the qualification run ID and four provenance hashes. Promotion computes `projectedEvidenceSHA256` from the workflow artifact bytes for [release readback](#read-back-the-published-release). Before copying the image, the publication guard requires the release and both registry tags to be absent. Promotion verifies the exact `.digest` from each registry's structured Buildx manifest descriptor. The stable GitHub release initially attaches only the summary and the stable chart. A stable compatibility record cites the projection with evidence kind `OpenNebulaNativeQualificationProjection/v1`.
+
+The [chart packaging helper](../hack/promote_chart.py) accepts the projected pair or the restricted pair for local use in custody. It requires the exact qualified commit and tree with a clean tracked worktree. It reads the chart files from the qualified Git tree and checks the committed chart version and `appVersion` before rendering.
+
+Stable promotion stays on hold until operators can produce the restricted receipt in custody, dispatch native qualification with its projection, and close these release gates.
+
+- **Open release-workflow blocker.** In the full three-cluster fixture, both the single-controller configuration with the snapshotter enabled and the three-replica configuration with the snapshotter disabled exceed the inline workflow dispatch limit. Keep the full projection in custody. Stable promotion for oversized projections stays on hold until the qualification workflow can carry the complete evidence. Prerelease publication does not dispatch native qualification. The current stable workflows bind qualification to the exact candidate source, so a later workflow correction needs an explicit, reviewed source-binding decision. [GitHub Actions input limits](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs)
+- **Open evidence schema decision.** `capturedAt` marks the start of workload collection for rollout freshness. Operators must complete the final readback well inside the observation window. Enforcing completion within the window requires coordinator approval to record both collection start and completion times.
+- Reviewers must be independent of the dispatcher for native qualification and stable promotion. The current environment checks require configured reviewers and do not enforce that separation. The coordinator must approve how to enforce independent approval.
+- The coordinator must approve a projection contract that binds counted inventory pods to the ReplicaSet for the current Deployment template. Deployment ownership and updated replica counts alone leave the pod-to-template relationship unverified.
+- The coordinator must approve an evidence contract that independently binds the deployed chart bytes to the published candidate chart SHA-256, for example using the Flux HelmChart `status.artifact.digest`. The current HelmRelease `status.lastAttemptedRevision` carries only the version.
+- Release owners must decide how to serialize chart Pages publication so concurrent runs cannot leave an immutable release without its chart index entry.
+- Earlier refs still define the previous native qualification and promotion workflows, which accepted raw receipts and attached them to releases. Until the protected environments limit which refs they accept, dispatch only from the corrected ref, and have reviewers refuse runs from legacy refs. The coordinator must approve the deployment ref policy.
+- If stable promotion writes a registry tag and then fails before it creates the GitHub release, a rerun stops at the no-overwrite guard. A continuation path would verify existing tags, write only missing ones and keep the guard, and needs coordinator approval of the continuation policy.
+
+The implementation and docs owner will decide the publication scope of historical lab evidence. Earlier dispatch inputs and artifacts are outside what source changes can clean up.

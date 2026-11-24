@@ -6,21 +6,21 @@ import hashlib
 import io
 import json
 import os
-import re
 import tarfile
 import tempfile
 from pathlib import Path
 
 import yaml
 
-from release_version import NUMBER, parse_release_tag
-from upgrade_evidence import SHA, require, validate_receipt
+from evidence_input import EvidenceError, require, strict_json_loads
+from release_version import OPENNEBULA_74_PATCH, parse_release_tag
+from upgrade_evidence import OCI_DIGEST, SHA
+from qualification_projection import PROJECTION_KIND, validate_public
 
 
 REPO = "https://github.com/SparkAIUR/storage-provider-opennebula"
 CHARTS = "https://sparkaiur.github.io/storage-provider-opennebula/charts"
 IMAGE_REPOS = ("ghcr.io/sparkaiur/opennebula-csi", "docker.io/nudevco/opennebula-csi")
-HEX256 = r"[0-9a-f]{64}"
 PROFILE = "opennebula-74-upgrade/v1"
 
 
@@ -46,12 +46,18 @@ def chart_metadata(data):
 
 def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     require(sha256(readback_bytes) == readback_sha256, "approved readback hash differs")
-    readback = json.loads(readback_bytes)
-    release = parse_release_tag(readback["csiTag"])
+    readback = strict_json_loads(readback_bytes)
+    try:
+        release = parse_release_tag(readback["csiTag"])
+    except ValueError:
+        raise EvidenceError("expected a canonical CSI release tag") from None
     tag, stable = release.tag, release.stable
     version = tag[1:]
     provider = readback["openNebulaVersion"]
-    require(re.fullmatch(rf"7\.4\.{NUMBER}", provider), "expected exact OpenNebula patch")
+    require(
+        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        "expected exact OpenNebula patch",
+    )
     # A canonical candidate names its own target. Legacy -rc.N tags carry none and
     # take the target from the approved readback alone.
     require(
@@ -69,7 +75,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     commit, tree = readback["sourceCommit"], readback["sourceTree"]
     require(SHA.fullmatch(commit) and SHA.fullmatch(tree), "invalid source identity")
     image_digest = readback["imageDigest"]
-    require(re.fullmatch(f"sha256:{HEX256}", image_digest), "invalid OCI index digest")
+    require(OCI_DIGEST.fullmatch(image_digest), "invalid OCI index digest")
     images = [f"{repo}@{image_digest}" for repo in IMAGE_REPOS]
 
     chart_name = f"opennebula-csi-{version}.tgz"
@@ -90,10 +96,11 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     evidence_url = run_url(evidence) if stable else publication_url
     if stable:
         require(qualification is not None, "stable requires protected native evidence")
-        candidate = json.loads((qualification / "candidate.json").read_bytes())
-        evidence_bytes = (qualification / "native.json").read_bytes()
+        candidate = strict_json_loads((qualification / "candidate.json").read_bytes())
+        # The protected qualification artifact holds only the allowlisted projection.
+        evidence_bytes = (qualification / "native-projection.json").read_bytes()
         require(sha256(evidence_bytes) == evidence["sha256"], "native receipt hash differs")
-        receipt = json.loads(evidence_bytes)
+        receipt = strict_json_loads(evidence_bytes)
         require(receipt["providerVersion"] == provider, "native provider patch differs")
         require(
             candidate["sourceCommit"] == commit and candidate["sourceTree"] == tree,
@@ -120,10 +127,10 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         )
         require(metadata["appVersion"] == qualified.tag, "promoted appVersion differs")
         try:
-            validate_receipt(receipt, candidate, stable=True)
+            validate_public(receipt, candidate)
         except (ValueError, TypeError, KeyError) as exc:
-            raise ValueError("native receipt failed the complete stable contract") from exc
-        evidence_kind = "OpenNebulaNativeQualification/v1"
+            raise EvidenceError("native receipt failed the complete stable contract") from exc
+        evidence_kind = PROJECTION_KIND
     else:
         require(qualification is None, "candidate records describe an intended target")
         require(metadata["appVersion"] == tag, "candidate appVersion differs")
@@ -210,11 +217,10 @@ def main():
             args.qualification,
         )
         print(store_record(args.record_dir, record, verify=args.command == "verify"))
-    except ValueError as exc:
-        # Avoid printing parser errors that could include values from controlled inputs.
-        if type(exc) is not ValueError:
-            parser.exit(1, "invalid compatibility inputs\n")
+    except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
+    except (ValueError, RecursionError, OverflowError):
+        parser.exit(1, "invalid compatibility inputs\n")
     except (KeyError, TypeError, OSError, tarfile.TarError, yaml.YAMLError):
         parser.exit(1, "missing or malformed compatibility inputs or record\n")
 

@@ -4,14 +4,18 @@ Requires PyYAML. Does not push or publish; binary VendorVersion remains its RC i
 """
 
 import argparse
+import io
 import json
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 import yaml
-from upgrade_evidence import require, validate_receipt
+from evidence_input import EvidenceError, require, strict_json_loads
+from upgrade_evidence import PACKAGED_SIDECARS, validate_receipt
+import qualification_projection
 
 
 def normalized(documents):
@@ -42,22 +46,33 @@ def main():
         re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", a.version),
         "stable semantic version required",
     )
-    candidate = json.loads(a.candidate.read_text())
-    require(
-        a.version == candidate["chartVersion"].split("-rc.")[0],
-        "stable version does not match qualified candidate",
-    )
-    validate_receipt(json.loads(a.receipt.read_text()), candidate, True)
+    try:
+        candidate = strict_json_loads(a.candidate.read_bytes())
+        receipt = strict_json_loads(a.receipt.read_bytes())
+        if receipt.get("kind") == qualification_projection.PROJECTION_KIND:
+            qualification_projection.validate_public(receipt, candidate)
+        else:
+            validate_receipt(receipt, candidate, stable=True)
+        images = candidate["images"]
+        driver_pin = images["opennebula-csi"]
+        require(
+            a.version == candidate["chartVersion"].split("-rc.")[0],
+            "stable version does not match qualified candidate",
+        )
+    except EvidenceError as exc:
+        p.exit(1, f"{exc}\n")
+    except (
+        ValueError, KeyError, TypeError, AttributeError, IndexError,
+        OSError, RecursionError, OverflowError,
+    ):
+        p.exit(1, "malformed qualification evidence\n")
     require(
         subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         == candidate["sourceCommit"],
         "source commit differs",
     )
-    require(
-        subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
-        == candidate["sourceTree"],
-        "source tree differs",
-    )
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    require(tree == candidate["sourceTree"], "source tree differs")
     require(
         not subprocess.check_output(
             ["git", "status", "--porcelain", "--untracked-files=no"], text=True
@@ -66,31 +81,31 @@ def main():
     )
     with tempfile.TemporaryDirectory() as tmp:
         source = Path("helm/opennebula-csi")
-        frozen = Path(tmp) / "frozen"
+        frozen = Path(tmp) / source
         stable = Path(tmp) / "stable"
-        shutil.copytree(source, frozen)
+        archive = subprocess.check_output(["git", "archive", tree, "--", str(source)])
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
+            require(
+                all(member.isfile() or member.isdir() for member in files.getmembers()),
+                "committed chart must contain only regular files and directories",
+            )
+            files.extractall(tmp, filter="data")
+        chart = yaml.safe_load((frozen / "Chart.yaml").read_text())
+        require(
+            chart["version"] == candidate["chartVersion"]
+            and chart["appVersion"] == "v" + candidate["chartVersion"],
+            "committed chart metadata differs from the qualified candidate",
+        )
         values = yaml.safe_load((frozen / "values.yaml").read_text())
         values["snapshotter"]["image"] = ""
-        repo, digest = candidate["images"]["opennebula-csi"].split("@")
+        repo, digest = driver_pin.split("@")
         values["image"]["repository"] = repo
         values["image"]["digest"] = digest
-        mapping = {
-            "provisioner": "csi-provisioner",
-            "attacher": "csi-attacher",
-            "resizer": "csi-resizer",
-            "registrar": "csi-node-driver-registrar",
-            "liveness": "liveness-probe",
-            "snapshotter": "csi-snapshotter",
-        }
-        for key, name in mapping.items():
-            require(
-                name in candidate["images"], "missing frozen sidecar image: " + name
-            )
-            repo, digest = candidate["images"][name].split("@")
+        for key, name in PACKAGED_SIDECARS.items():
+            repo, digest = images[name].split("@")
             values["sidecarImages"][key].update(repository=repo, digest=digest)
         (frozen / "values.yaml").write_text(yaml.safe_dump(values, sort_keys=False))
         shutil.copytree(frozen, stable)
-        chart = yaml.safe_load((stable / "Chart.yaml").read_text())
         chart["version"] = a.version
         (stable / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
 

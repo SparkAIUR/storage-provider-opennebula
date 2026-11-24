@@ -32,6 +32,7 @@ class EvidenceTest(unittest.TestCase):
         def pod(n):
             return {
                 "metadata": {
+                    "uid": f"pod-{n}",
                     "labels": {"controller-revision-hash": "ds-new"},
                     "ownerReferences": [owner],
                 },
@@ -41,6 +42,7 @@ class EvidenceTest(unittest.TestCase):
                 },
                 "status": {
                     "phase": "Running",
+                    "conditions": [{"type": "Ready", "status": "True"}],
                     "containerStatuses": [
                         {"name": "driver", "ready": True, "imageID": digest}
                     ],
@@ -68,6 +70,7 @@ class EvidenceTest(unittest.TestCase):
         controller["status"]["updateRevision"] = "ds-new"
         inventory = copy.deepcopy(controller)
         inventory["metadata"]["uid"] = "inventory"
+        inventory["status"]["updatedReplicas"] = 1
         controls = [pod("controller"), pod("inventory")]
         for idx, uid in enumerate(("controller", "inventory")):
             controls[idx]["metadata"]["ownerReferences"] = [
@@ -122,7 +125,8 @@ class EvidenceTest(unittest.TestCase):
             )
 
         with patch("upgrade_evidence.subprocess.check_output", side_effect=output):
-            collect("hpldb")
+            readback = collect("hpldb", self.candidate)
+        self.assertEqual(readback["candidateSHA256"], self.bundle["candidateSHA256"])
         self.assertTrue(all(c[:4] == ["rtk", "proxy", "kc", "hpldb"] for c in calls))
         self.assertTrue(any("opennebula-csi-inventory" in c for c in calls))
         self.assertTrue(any("infra-opennebula-csi" in c for c in calls))
@@ -516,6 +520,7 @@ class PromoteCLITest(unittest.TestCase):
                     copy.deepcopy(prototype) for _ in range(count)
                 ]
                 for n, pod in enumerate(bundle["nodePods"]["items"]):
+                    pod["metadata"]["uid"] = f"pod-{n}"
                     pod["spec"]["nodeName"] = str(n)
                 gates = [
                     "createDelete",

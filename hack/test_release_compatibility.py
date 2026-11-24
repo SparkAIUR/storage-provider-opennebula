@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import test_upgrade_evidence as fixtures
+from qualification_projection import project_unchecked
 from release_compatibility import build_record, store_record
 
 
@@ -35,6 +36,7 @@ def set_node_count(bundle, count):
     template = bundle["nodePods"]["items"][0]
     pods = [copy.deepcopy(template) for _ in range(count)]
     for index, pod in enumerate(pods):
+        pod["metadata"]["uid"] = f"pod-{index}"
         pod["spec"]["nodeName"] = str(index)
     bundle["nodePods"]["items"] = pods
 
@@ -55,8 +57,11 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.assets = self.root / "assets"
         self.assets.mkdir()
+        # The protected workflow artifact (projection) and restricted operator custody.
         self.qualification = self.root / "qualification"
         self.qualification.mkdir()
+        self.restricted = self.root / "restricted"
+        self.restricted.mkdir()
         self.records = self.root / "records"
         self.records.mkdir()
         self.readback = {
@@ -139,7 +144,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["publication"]["releaseId"] = 315
         self.readback["evidence"] = {"runId": 222, "runAttempt": 3}
         self.write_chart("0.6.0", "v" + candidate_version)
-        (self.qualification / "candidate.json").write_text(json.dumps(self.candidate))
+        (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
         candidate_sha = raw_sha256(json.dumps(
             self.candidate, sort_keys=True, separators=(",", ":")
         ).encode())
@@ -184,8 +189,21 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
 
     def write_receipt(self):
+        """Write restricted custody, then its projection as the qualification artifact.
+
+        Projection mechanics run unchecked so invalid restricted evidence reaches the
+        stable record validator as the corresponding invalid projection.
+        """
         data = (json.dumps(self.receipt) + "\n").encode()
-        (self.qualification / "native.json").write_bytes(data)
+        (self.restricted / "native.json").write_bytes(data)
+        (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
+        candidate, projection = project_unchecked(data, self.receipt, self.candidate)
+        (self.qualification / "candidate.json").write_text(json.dumps(candidate))
+        self.write_projection(projection)
+
+    def write_projection(self, projection):
+        data = (json.dumps(projection) + "\n").encode()
+        (self.qualification / "native-projection.json").write_bytes(data)
         self.readback["evidence"]["sha256"] = raw_sha256(data)
 
     def readback_bytes(self):
@@ -217,6 +235,31 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.assertEqual(record["chart"]["sha256"], raw_sha256(chart.read_bytes()))
         self.assertEqual(record["publication"]["readbackSHA256"], raw_sha256(readback))
         self.assertEqual(record["evidence"]["sha256"], raw_sha256(evidence.read_bytes()))
+
+    def assert_failed_attached_expansion_is_rejected(self, cluster, record_path):
+        self.receipt["clusters"][cluster]["tests"]["attachedExpandReattach"]["result"] = "failed"
+        self.write_receipt()
+        error = "native receipt failed the complete stable contract"
+        with self.assertRaisesRegex(ValueError, error) as rejected:
+            self.record(self.qualification)
+        self.assertEqual(
+            str(rejected.exception.__cause__),
+            "missing or invalid captured native test evidence: attachedExpandReattach",
+        )
+
+        original = record_path.read_bytes()
+        for mode in ("verify", "author"):
+            with self.subTest(mode=mode):
+                if mode == "author":
+                    record_path.unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as rejected:
+                    self.run_cli(mode, qualification=self.qualification)
+                result = rejected.exception
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", (error + "\n").encode()))
+                if mode == "verify":
+                    self.assertEqual(record_path.read_bytes(), original)
+                else:
+                    self.assertEqual(list(self.records.iterdir()), [])
 
     def test_candidate_cli_and_immutable_retry(self):
         self.candidate_assets()
@@ -284,7 +327,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             f"docker.io/nudevco/opennebula-csi@{observed_digest}",
         ])
         self.assert_hash_bindings(
-            record, self.assets / "opennebula-csi-0.6.0.tgz", data, self.qualification / "native.json",
+            record, self.assets / "opennebula-csi-0.6.0.tgz", data,
+            self.qualification / "native-projection.json",
         )
         self.assertNotIn("OFFLINE FIXTURE", json.dumps(record))
         self.assertNotIn("fixture:NOT-NATIVE", json.dumps(record))
@@ -306,11 +350,13 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["openNebulaVersion"] = "7.4.0"
         self.receipt["clusters"]["bravo"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         with self.assertRaisesRegex(ValueError, "native receipt hash differs"):
-            (self.qualification / "native.json").write_text(json.dumps(self.receipt))
+            _, changed = project_unchecked(json.dumps(self.receipt).encode(), self.receipt, self.candidate)
+            (self.qualification / "native-projection.json").write_text(json.dumps(changed))
             self.record(self.qualification)
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+        self.assert_failed_attached_expansion_is_rejected("bravo", path)
 
     def test_canonical_candidate_names_the_bound_provider_patch(self):
         tag = "v0.6.0-rc.1.one.7.4.2"
@@ -355,6 +401,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             "v0.6.0+one.7.4.2",
             "v0.6.0-rc.1.one.7.4",
             "v0.6.0-rc.1.one.7.4.2.1",
+            "v0.6.0-rc.1.one.7.5.0",
+            "v0.6.0-rc.1.one.8.0.0",
             "v0.6.0-rc.1.on.7.4.2",
             "v0.6.0-rc.0.one.7.4.2",
             "0.6.0-rc.1.one.7.4.2",
@@ -402,11 +450,11 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
         self.assertEqual(self.record(self.qualification), record)
 
-        # A guard rejection still cannot satisfy the positive stable gate.
         self.receipt["clusters"]["hpldb"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+        self.assert_failed_attached_expansion_is_rejected("hpldb", path)
 
     def run_tool(self, script, *arguments):
         return subprocess.run(
@@ -419,8 +467,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         """Run the receipt check exactly as the qualification and promotion workflows do."""
         return self.run_tool(
             "upgrade_evidence.py", "qualify", *flags,
-            "--candidate", str(self.qualification / "candidate.json"),
-            "--evidence", str(self.qualification / "native.json"),
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--evidence", str(self.restricted / "native.json"),
         )
 
     def set_receipt_provider(self, provider):
@@ -447,8 +495,8 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             with self.subTest(tool="promote_chart.py", provider=provider):
                 result = self.run_tool(
                     "promote_chart.py",
-                    "--candidate", str(self.qualification / "candidate.json"),
-                    "--receipt", str(self.qualification / "native.json"),
+                    "--candidate", str(self.restricted / "candidate.json"),
+                    "--receipt", str(self.restricted / "native.json"),
                     "--version", "0.6.0", "--output", str(self.root / "stable"),
                 )
                 self.assertNotEqual(result.returncode, 0)
@@ -471,10 +519,12 @@ class ReleaseCompatibilityTest(unittest.TestCase):
                 with self.subTest(flags=flags, provider=provider):
                     result = self.qualify(*flags)
                     self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
-        self.set_receipt_provider("7.5.0")
-        result = self.qualify("--stable")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsupported provider", result.stderr)
+        for provider in ("7.5.0", "7.4.", "7.4.01"):
+            with self.subTest(provider=provider):
+                self.set_receipt_provider(provider)
+                result = self.qualify("--stable")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported provider", result.stderr)
         self.set_receipt_provider("7.4.0")
         hplsvc = self.receipt["clusters"]["hplsvc"]
         hplsvc["observationStartedAt"] = self.receipt["clusters"]["hpldb"]["observationStartedAt"]
@@ -504,3 +554,76 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+
+    def test_stable_record_rejects_reused_cluster_identity(self):
+        self.stable_assets()
+        uid = self.candidate["clusterUIDs"]["hplsvc"]
+        self.candidate["clusterUIDs"]["bravo"] = uid
+        self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
+        self.write_receipt()
+        with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
+            self.record(self.qualification)
+        self.assertEqual(
+            str(rejected.exception.__cause__),
+            "stable qualification requires distinct, non-empty cluster UIDs",
+        )
+
+    def test_stable_entrypoints_reject_duplicate_controller_pod(self):
+        self.stable_assets()
+        bundle = self.receipt["clusters"]["hpldb"]["readback"]
+        bundle["controller"]["spec"]["replicas"] = 2
+        bundle["controller"]["status"]["readyReplicas"] = 2
+        pods = bundle["controlPods"]["items"]
+        second = copy.deepcopy(pods[0])
+        second["metadata"]["uid"] = "pod-controller-second"
+        pods.insert(1, second)
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        self.assertEqual(self.record(self.qualification)["status"], "native-verified")
+
+        second["metadata"]["labels"]["controller-revision-hash"] = "old-revision"
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stderr), (1, "old controller revision\n"))
+
+        pods[1] = copy.deepcopy(pods[0])
+        self.write_receipt()
+        candidate = str(self.restricted / "candidate.json")
+        evidence = str(self.restricted / "native.json")
+        projected_candidate = self.root / "candidate.json"
+        projected_receipt = self.root / "native-projection.json"
+        package = self.root / "stable"
+        approval = self.root / "reviewed-hashes.json"
+        public_candidate = str(self.qualification / "candidate.json")
+        public_receipt = self.qualification / "native-projection.json"
+        approval.write_text(json.dumps({
+            "restricted_evidence_sha256": raw_sha256(Path(evidence).read_bytes()),
+            "projection_sha256": raw_sha256(public_receipt.read_bytes()),
+        }))
+        error = "stable qualification requires distinct, non-empty pod UIDs"
+        for result in (
+            self.qualify("--stable"),
+            self.run_tool(
+                "upgrade_evidence.py", "project", "--candidate", candidate, "--evidence", evidence,
+                "--candidate-output", str(projected_candidate), "--evidence-output", str(projected_receipt),
+            ),
+            self.run_tool(
+                "upgrade_evidence.py", "qualify", "--public", "--approval-file", str(approval),
+                "--candidate", public_candidate, "--evidence", str(public_receipt),
+            ),
+            self.run_tool(
+                "promote_chart.py", "--version", "0.6.0", "--output", str(package),
+                "--candidate", candidate, "--receipt", evidence,
+            ),
+            self.run_tool(
+                "promote_chart.py", "--version", "0.6.0", "--output", str(package),
+                "--candidate", public_candidate, "--receipt", str(public_receipt),
+            ),
+        ):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", error + "\n"))
+        for output in (projected_candidate, projected_receipt, package):
+            self.assertFalse(output.exists())
+        with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
+            self.record(self.qualification)
+        self.assertEqual(str(rejected.exception.__cause__), error)
