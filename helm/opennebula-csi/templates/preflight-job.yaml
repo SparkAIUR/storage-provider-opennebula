@@ -50,6 +50,9 @@ spec:
           args:
             - "--mode=preflight"
             - "--output=text"
+            {{- if .Values.preflight.failReleaseOnError }}
+            - "--preflight-require-pending-storageclasses"
+            {{- end }}
             {{- if .Values.preflight.datastores }}
             - "--preflight-datastores={{ join "," .Values.preflight.datastores }}"
             {{- end }}
@@ -74,6 +77,6 @@ spec:
             {{- $pending = append $pending (include "opennebula-csi.storageClassManifest" (dict "root" $ "class" .) | fromYaml) }}
             {{- end }}
             - name: ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES
-              value: {{ $pending | toJson | quote }}
+              value: {{ $pending | toJson | replace "$" "$$" | quote }}
           {{- end }}
 {{- end }}

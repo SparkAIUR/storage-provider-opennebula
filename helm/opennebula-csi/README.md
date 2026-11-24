@@ -665,6 +665,8 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |
 | `preflight.provisionerSecretRefs` | `namespace/name` secret refs validated for CephFS provisioning. | `[]` | Conditional |
 
+The image used for mandatory preflight, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. An older image exits during flag parsing and blocks the release. A supported image fails the check if the pending StorageClass input is missing or malformed.
+
 `preflight.nodeStageSecretRefs` and `preflight.provisionerSecretRefs` are only needed when validating CephFS secret wiring.
 For local-backed classes, preflight now checks `volumeBindingMode` and warns by default if `Immediate` is used instead of `WaitForFirstConsumer`.
 
@@ -672,7 +674,7 @@ When `preflight.enabled=true`, the ClusterRole provides cluster discovery reads,
 
 With `preflight.failReleaseOnError=true`, the hook requires `credentials.existingSecret.name` and the referenced CephFS Secrets to exist before installation. Helm creates the hook RBAC before the Job and attempts to remove the namespaced grants after success or when a Job fails while Helm watches for completion. Use the scoped cleanup procedure for any grants left behind.
 
-On install and upgrade, mandatory preflight also audits the chart's pending StorageClasses for the local `Immediate` policy and CephFS kernel prerequisites. The Job includes the rendered classes as read-only input. A live class with the same name takes precedence. Preflight identifies pending classes in its report and fails if the input is malformed. Helm creates any missing classes after the hook completes.
+On install and upgrade, mandatory preflight also audits the chart's pending StorageClasses for the local `Immediate` policy and CephFS kernel prerequisites. The Job includes the rendered classes as read-only input. A live class with the same name takes precedence. Preflight identifies pending classes in its report. Helm creates any missing classes after the hook completes.
 
 A mandatory preflight Secret GET can receive a transient `Forbidden` if the API server has yet to observe the new binding. The Job fails and blocks the release. On upgrade, StorageClass reconcile runs first when both hooks are enabled and may already have written changes. Inspect the failed Job or Pod logs and verify the Secret reference and grant before retrying. [Hook authorization failures](../../docs/ceph-bridge-identities.md#hook-authorization-failures)
 

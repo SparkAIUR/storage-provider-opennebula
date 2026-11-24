@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
@@ -178,8 +179,59 @@ func TestAdvisoryPreflightOmitsPendingStorageClasses(t *testing.T) {
 	var job batchv1.Job
 	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
 	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	require.NotContains(t, job.Spec.Template.Spec.Containers[0].Args, "--preflight-require-pending-storageclasses")
 	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
 		require.NotEqual(t, PreflightPendingStorageClassesEnv, variable.Name)
+	}
+}
+
+func TestPendingStorageClassEnvironmentPreservesLiteralDollars(t *testing.T) {
+	const fixtureCredential = "fixture-only-credential"
+	const literalMounter = "$(ONE_AUTH)"
+	rendered, err := renderUpgradeChart(t, map[string]any{
+		"preflight": map[string]any{"enabled": true, "failReleaseOnError": true},
+		"storageClasses": []any{map[string]any{
+			"name": "literal-ceph",
+			"parameters": map[string]any{
+				"driver":                       "cephfs",
+				storageClassParamCephFSMounter: literalMounter,
+				"literalDollars":               "$ $$ $(ONE_AUTH)",
+			},
+		}},
+	})
+	require.NoError(t, err)
+	var ordinary storagev1.StorageClass
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-storageclass.yaml"]), &ordinary))
+	require.Equal(t, literalMounter, ordinary.Parameters[storageClassParamCephFSMounter])
+	var job batchv1.Job
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	var encoded string
+	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
+		if variable.Name == PreflightPendingStorageClassesEnv {
+			encoded = variable.Value
+		}
+	}
+	require.Contains(t, encoded, "$$(ONE_AUTH)")
+	delivered := strings.NewReplacer("$$", "$", literalMounter, fixtureCredential).Replace(encoded)
+	pending, err := ParsePendingStorageClasses(delivered)
+	require.NoError(t, err)
+	require.Equal(t, []storagev1.StorageClass{ordinary}, pending)
+
+	runner := NewPreflightRunner(config.LoadConfiguration(), nil, PreflightOptions{
+		PendingStorageClasses: pending, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
+	})
+	summaries, _ := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(), nil)
+	require.Len(t, summaries, 1)
+	require.Equal(t, "cephfs", summaries[0].Backend)
+	require.Equal(t, literalMounter, summaries[0].Mounter)
+	for _, format := range []string{"text", "json"} {
+		var out bytes.Buffer
+		require.NoError(t, writePreflightReport(PreflightReport{Passed: true, StorageClasses: summaries}, format, &out))
+		require.Contains(t, out.String(), literalMounter)
+		require.NotContains(t, out.String(), fixtureCredential)
+		require.NotContains(t, out.String(), delivered)
+		require.NotContains(t, out.String(), "literalDollars")
 	}
 }
 

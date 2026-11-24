@@ -39,6 +39,7 @@ type PreflightOptions struct {
 	RequireServiceMonitorCRD        bool
 	PendingStorageClasses           []storagev1.StorageClass
 	PendingStorageClassesConfigured bool
+	RequirePendingStorageClasses    bool
 }
 
 const PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
@@ -99,6 +100,10 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		}
 	}
 
+	if r.Options.RequirePendingStorageClasses && !r.Options.PendingStorageClassesConfigured {
+		appendResult("pending_storageclasses", "fail", PreflightPendingStorageClassesEnv+" is required")
+		return PreflightReport{Passed: false, Results: results}
+	}
 	if r.Options.PendingStorageClassesConfigured {
 		if r.Options.PendingStorageClasses == nil {
 			appendResult("pending_storageclasses", "fail", "expected a JSON array of StorageClasses with nonempty names")
@@ -248,8 +253,10 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 }
 
 func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec utilexec.Interface, opts PreflightOptions, output string, w io.Writer) error {
-	report := NewPreflightRunner(cfg, exec, opts).Run(ctx)
+	return writePreflightReport(NewPreflightRunner(cfg, exec, opts).Run(ctx), output, w)
+}
 
+func writePreflightReport(report PreflightReport, output string, w io.Writer) error {
 	switch strings.ToLower(strings.TrimSpace(output)) {
 	case "", "text":
 		for _, result := range report.Results {
