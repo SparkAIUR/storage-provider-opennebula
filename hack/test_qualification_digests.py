@@ -135,9 +135,12 @@ class QualifyRuntimeDigestTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(projected_candidate.read_text())["images"]["opennebula-csi"], candidate_pin)
+        approval = self.root / "reviewed-hashes.json"
+        approval.write_text(result.stdout)
         result = self.run_tool(
             "upgrade_evidence.py", "qualify", "--public",
             "--candidate", str(projected_candidate), "--evidence", str(projection),
+            "--approval-file", str(approval),
         )
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
 

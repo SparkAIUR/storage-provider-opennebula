@@ -32,7 +32,17 @@ NATIVE_GATES = (
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OCI_DIGEST = re.compile(rf"sha256:{SHA256_HEX.pattern}")
-URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+ARTIFACT_URI = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*:(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+"
+)
+PACKAGED_SIDECARS = {
+    "provisioner": "csi-provisioner",
+    "attacher": "csi-attacher",
+    "resizer": "csi-resizer",
+    "registrar": "csi-node-driver-registrar",
+    "liveness": "liveness-probe",
+    "snapshotter": "csi-snapshotter",
+}
 KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
 _VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 KUBERNETES_GIT_VERSION = re.compile(
@@ -395,10 +405,7 @@ def nonempty_text(value):
 
 
 def is_absolute_uri(value):
-    if (
-        not isinstance(value, str) or not URI_SCHEME.match(value)
-        or any(character.isspace() for character in value)
-    ):
+    if not isinstance(value, str) or not ARTIFACT_URI.fullmatch(value):
         return False
     try:
         parsed = urlsplit(value)
@@ -429,9 +436,14 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     images = candidate["images"]
     require(receipt["images"] == images, "image custody differs")
     stable = stable or public
+    if stable:
+        require(
+            {"opennebula-csi", *PACKAGED_SIDECARS.values()} <= images.keys(),
+            "candidate is missing packaged image pins",
+        )
     if stable and "inventory-controller" in images:
         require(
-            pinned_digest(images["inventory-controller"]) == pinned_digest(images.get("opennebula-csi")),
+            pinned_digest(images["inventory-controller"]) == pinned_digest(images["opennebula-csi"]),
             "inventory controller must share the exact CSI driver image digest",
         )
     require(
@@ -491,6 +503,13 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             "final readback is outside observation end",
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
+        if not public:
+            inventories = candidate.get("quarantineExceptions")
+            require(
+                isinstance(inventories, dict) and isinstance(inventories.get(cluster), list)
+                and isinstance(result["readback"].get("quarantineExceptions"), list),
+                "recorded quarantine inventories are required",
+            )
         evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
@@ -705,10 +724,11 @@ def main():
             )
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
+            require(args.approval_file is not None, "public qualification requires --approval-file")
             qp.load_public(
                 args.evidence.read_bytes(),
                 args.candidate.read_bytes(),
-                approval_bytes=args.approval_file.read_bytes() if args.approval_file is not None else None,
+                approval_bytes=args.approval_file.read_bytes(),
             )
             print("true")
     except EvidenceError as exc:

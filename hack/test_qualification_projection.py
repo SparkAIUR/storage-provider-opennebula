@@ -177,11 +177,22 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.candidate_p = json.loads((self.public / "candidate.json").read_text())
         self.receipt_p = json.loads((self.public / "native-projection.json").read_text())
 
-    def qualify_public(self, candidate=None, receipt=None, *extra):
+    def write_test_approval(self, receipt):
+        path = self.root / "reviewed-hashes.json"
+        path.write_text(json.dumps({
+            "restricted_evidence_sha256": self.restricted_hash,
+            "projection_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        }))
+        return path
+
+    def qualify_public(self, candidate=None, receipt=None):
         c, r = self.root / "c.json", self.root / "r.json"
         c.write_text(json.dumps(self.candidate_p if candidate is None else candidate))
         r.write_text(json.dumps(self.receipt_p if receipt is None else receipt))
-        return self.cli("qualify", "--stable", "--public", *extra, "--candidate", str(c), "--evidence", str(r))
+        return self.cli(
+            "qualify", "--public", "--candidate", str(c), "--evidence", str(r),
+            "--approval-file", str(self.write_test_approval(r)),
+        )
 
     def test_restricted_fixture_is_valid_and_contains_markers(self):
         result = self.cli(
@@ -199,12 +210,18 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             ("fixture:NOT-NATIVE", True),
             ("https://artifacts.example.invalid", True),
             ("s3://artifacts.example.invalid/receipts/run%2042", True),
+            ("https://artifacts.example.invalid/%C3%a9?proof=a%2fb#part%20one", True),
             ("pending", False),
             ("awaiting upload", False),
             ("fixture:?receipt=123", False),
             ("1fixture:receipt", False),
             ("https://artifacts.example.invalid/run 42", False),
             ("https://[invalid]/DUMMY-SECRET-artifact", False),
+            ("s3://artifacts.example.invalid/receipts/run%ZZ", False),
+            ("fixture:receipt%2", False),
+            ("fixture:receipt?proof=%#part", False),
+            ("fixture:receipt^42", False),
+            ("fixture:reçu", False),
         ):
             with self.subTest(uri=uri):
                 receipt = copy.deepcopy(self.restricted_receipt)
@@ -217,6 +234,72 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr, "missing or invalid captured native test evidence: createDelete\n")
+
+    def test_restricted_qualification_requires_recorded_quarantine_lists(self):
+        missing = object()
+        inventory = ["dummy-secret-volume-hpldb"]
+        refused = (1, "", "recorded quarantine inventories are required\n")
+        c_out, r_out = self.root / "new-candidate.json", self.root / "new-projection.json"
+        for recorded, readback in (
+            (None, None), (missing, inventory), (inventory, missing),
+            (inventory, None), (None, inventory), ({}, {}), ("pending", "pending"), ([], []),
+        ):
+            with self.subTest(recorded=recorded, readback=readback):
+                candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
+                for record, key, value in (
+                    (candidate["quarantineExceptions"], "hpldb", recorded),
+                    (receipt["clusters"]["hpldb"]["readback"], "quarantineExceptions", readback),
+                ):
+                    if value is missing:
+                        del record[key]
+                    else:
+                        record[key] = value
+                self.write_restricted(candidate, receipt)
+                for scope in ((), ("--stable",)):
+                    result = self.cli(
+                        "qualify", *scope, "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    )
+                    if recorded == readback == []:
+                        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+                    else:
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), refused)
+                result = self.project_command(c_out, r_out)
+                if recorded == readback == []:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(c_out.is_file() and r_out.is_file())
+                else:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), refused)
+                    self.assertFalse(c_out.exists() or r_out.exists())
+
+    def test_stable_admission_requires_a_pin_for_the_disabled_snapshotter(self):
+        candidate = copy.deepcopy(self.restricted_candidate)
+        receipt = copy.deepcopy(self.restricted_receipt)
+        for record in (candidate, receipt):
+            del record["images"]["csi-snapshotter"]
+        self.write_restricted(candidate, receipt)
+        flags = ("--candidate", str(self.restricted / "candidate.json"),
+                 "--evidence", str(self.restricted / "native.json"))
+        result = self.cli("qualify", *flags)
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+        c_out, r_out = self.root / "new-candidate.json", self.root / "new-projection.json"
+        candidate, receipt = copy.deepcopy((self.candidate_p, self.receipt_p))
+        for record in (candidate, receipt):
+            del record["images"]["csi-snapshotter"]
+        receipt["candidateSHA256"] = canonical_sha256(candidate)
+        for cluster in receipt["clusters"].values():
+            cluster["readback"]["candidateSHA256"] = receipt["candidateSHA256"]
+        for result in (
+            self.cli("qualify", "--stable", *flags),
+            self.project_command(c_out, r_out),
+            self.qualify_public(candidate, receipt),
+            self.cli("summary", "--candidate", str(self.root / "c.json"),
+                     "--evidence", str(self.root / "r.json"), "--qualification-run", "4242"),
+        ):
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (1, "", "candidate is missing packaged image pins\n"))
+        self.assertFalse(c_out.exists() or r_out.exists())
 
     def test_projection_is_deterministic_bound_and_free_of_restricted_values(self):
         self.assertEqual(self.restricted_hash, hashlib.sha256(self.receipt_bytes).hexdigest())
@@ -287,7 +370,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             ))
         self.write_restricted(self.restricted_candidate, receipt)
         out = self.root / "current"
-        self.project_files(out)
+        self.restricted_hash = self.project_files(out)["restricted_evidence_sha256"]
         candidate = json.loads((out / "candidate.json").read_bytes())
         projected = json.loads((out / "native-projection.json").read_bytes())
         readback = projected["clusters"]["hpldb"]["readback"]
@@ -549,14 +632,10 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertFalse(unused.exists())
 
     def test_public_qualification_requires_stable_scope_without_stable_flag(self):
-        candidate, receipt = self.public / "candidate.json", self.root / "receipt.json"
-        flags = ("--candidate", str(candidate), "--evidence", str(receipt))
-        receipt.write_text(json.dumps(self.receipt_p))
-        result = self.cli("qualify", "--public", *flags)
+        result = self.qualify_public()
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
         partial = dict(self.receipt_p, clusters={"hpldb": self.receipt_p["clusters"]["hpldb"]})
-        receipt.write_text(json.dumps(partial))
-        result = self.cli("qualify", "--public", *flags)
+        result = self.qualify_public(receipt=partial)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires all target clusters", result.stderr)
 
@@ -571,6 +650,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 receipt.write_text(r)
                 result = self.cli(
                     "qualify", "--public", "--candidate", str(candidate), "--evidence", str(receipt),
+                    "--approval-file", str(self.write_test_approval(receipt)),
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
@@ -608,7 +688,8 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         receipt["clusters"]["bravo"]["readback"]["kubernetesVersion"] = "v1.35.0-rc.1+build.2"
         self.write_restricted(candidate, receipt)
         out = self.root / "supported"
-        self.project_files(out)
+        approval_file = self.root / "reviewed-hashes.json"
+        approval_file.write_text(json.dumps(self.project_files(out)))
         projected_bytes = (out / "native-projection.json").read_bytes()
         self.assertNotIn(b"k3s1-private", projected_bytes)
         self.assertNotIn(b"build.2", projected_bytes)
@@ -619,6 +700,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         result = self.cli(
             "qualify", "--public", "--candidate", str(out / "candidate.json"),
             "--evidence", str(out / "native-projection.json"),
+            "--approval-file", str(approval_file),
         )
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
 
@@ -719,7 +801,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         ]
         self.write_restricted(self.restricted_candidate, restricted)
         out = self.root / "inventory-rollout"
-        self.project_files(out)
+        self.restricted_hash = self.project_files(out)["restricted_evidence_sha256"]
         projected_candidate = json.loads((out / "candidate.json").read_bytes())
         projected = json.loads((out / "native-projection.json").read_bytes())
         projected_inventory = projected["clusters"]["hpldb"]["readback"]["inventory"]
@@ -772,6 +854,9 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         approval_file.write_text(json.dumps(self.approval))
         result = self.cli(*flags)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        result = self.cli(*flags[:-2])
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", "public qualification requires --approval-file\n"))
 
         for field, error in (
             ("restricted_evidence_sha256", "different restricted evidence"),
@@ -1017,6 +1102,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         changed_window = json.loads(receipt)
         changed_window["clusters"]["hpldb"]["observationStartedAt"] = "2025-12-31T00:00:00+00:00"
         for changed_receipt, approved_hash in (
+            (receipt, ""),
             (receipt, "0" * 64),
             (receipt + "\n", source_hash),
             (json.dumps(changed_gate, sort_keys=True, separators=(",", ":")), source_hash),
@@ -1025,7 +1111,9 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             with self.subTest(approved_hash=approved_hash, changed=changed_receipt != receipt):
                 result = self.qualification_step(candidate, changed_receipt, self.restricted_hash, approved_hash)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("projection bytes differ from approved SHA-256", result.stderr)
+                if approved_hash:
+                    self.assertIn("projection bytes differ from approved SHA-256", result.stderr)
+                self.assertFalse(leaks(result.stdout + result.stderr))
                 self.assertFalse((self.checkout / "qualification").exists())
 
     def promotion_download(self, files, *, workflow_path=".github/workflows/native-qualification.yaml"):

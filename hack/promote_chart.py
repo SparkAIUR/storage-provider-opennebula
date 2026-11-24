@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 import yaml
 from evidence_input import EvidenceError, require, strict_json_loads
-from upgrade_evidence import validate_receipt
+from upgrade_evidence import PACKAGED_SIDECARS, validate_receipt
 import qualification_projection
 
 
@@ -105,19 +105,8 @@ def main():
         repo, digest = driver_pin.split("@")
         values["image"]["repository"] = repo
         values["image"]["digest"] = digest
-        mapping = {
-            "provisioner": "csi-provisioner",
-            "attacher": "csi-attacher",
-            "resizer": "csi-resizer",
-            "registrar": "csi-node-driver-registrar",
-            "liveness": "liveness-probe",
-            "snapshotter": "csi-snapshotter",
-        }
-        for key, name in mapping.items():
-            require(
-                name in candidate["images"], "missing frozen sidecar image: " + name
-            )
-            repo, digest = candidate["images"][name].split("@")
+        for key, name in PACKAGED_SIDECARS.items():
+            repo, digest = images[name].split("@")
             values["sidecarImages"][key].update(repository=repo, digest=digest)
         (frozen / "values.yaml").write_text(yaml.safe_dump(values, sort_keys=False))
         shutil.copytree(frozen, stable)

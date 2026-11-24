@@ -176,6 +176,7 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             ((*gate, "artifactURI"), "awaiting upload", gate_error),
             ((*gate, "artifactURI"), "pending", gate_error),
             ((*gate, "artifactURI"), " s3://DUMMY-SECRET-artifact ", gate_error),
+            ((*gate, "artifactURI"), "s3://DUMMY-SECRET-artifact/receipts/run%ZZ", gate_error),
         )
         candidate_path = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"
