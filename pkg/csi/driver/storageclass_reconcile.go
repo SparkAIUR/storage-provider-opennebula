@@ -180,7 +180,11 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 			result.Reason = "missing; Helm creates it after the hook"
 			return result, nil
 		}
-		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); createErr != nil {
+		replacement, reason := desiredStorageClassObject(desired, desiredHash)
+		if reason != "" {
+			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+		}
+		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, replacement, metav1.CreateOptions{}); createErr != nil {
 			return result, createErr
 		}
 		result.Action = "created"
@@ -258,6 +262,10 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		result.Reason = "live identity unavailable"
 		return result, fmt.Errorf("storageclass %s has no uid/resourceVersion; refusing unconditional delete", desired.Name)
 	}
+	replacement, reason := desiredStorageClassObject(desired, desiredHash)
+	if reason != "" {
+		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+	}
 	deleteOptions := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}}
 	if err := client.StorageV1().StorageClasses().Delete(ctx, desired.Name, deleteOptions); err != nil {
 		result.Action = "blocked"
@@ -288,7 +296,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 			return result, fmt.Errorf("storageclass %s still exists after delete (UID %s)", desired.Name, uid)
 		}
 	}
-	if _, err := client.StorageV1().StorageClasses().Create(ctx, desiredStorageClassObject(desired, desiredHash), metav1.CreateOptions{}); err != nil {
+	if _, err := client.StorageV1().StorageClasses().Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
 		return result, err
 	}
 	result.Action = "recreated"
@@ -308,7 +316,7 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 	return desired, nil
 }
 
-func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) *storagev1.StorageClass {
+func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) (*storagev1.StorageClass, string) {
 	annotations := cloneStringMap(desired.Annotations)
 	labels := cloneStringMap(desired.Labels)
 	sc := &storagev1.StorageClass{
@@ -337,17 +345,24 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 	ensureStorageClassReconcileAnnotations(sc, desired, desiredHash)
 	helmName := strings.TrimSpace(desired.ReleaseName)
 	helmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
-	if helmName == "" || helmNamespace == "" {
+	if helmNamespace == "" {
 		delete(sc.Annotations, storageClassHelmReleaseNameAnnotation)
 		delete(sc.Annotations, storageClassHelmReleaseNamespaceAnnotation)
 		if sc.Labels[storageClassManagedByLabel] == "Helm" {
 			delete(sc.Labels, storageClassManagedByLabel)
 		}
 	} else if sc.Labels[storageClassManagedByLabel] == "Helm" {
-		sc.Annotations[storageClassHelmReleaseNameAnnotation] = helmName
-		sc.Annotations[storageClassHelmReleaseNamespaceAnnotation] = helmNamespace
+		if _, ok := sc.Annotations[storageClassHelmReleaseNameAnnotation]; !ok {
+			sc.Annotations[storageClassHelmReleaseNameAnnotation] = helmName
+		}
+		if _, ok := sc.Annotations[storageClassHelmReleaseNamespaceAnnotation]; !ok {
+			sc.Annotations[storageClassHelmReleaseNamespaceAnnotation] = helmNamespace
+		}
 	}
-	return sc
+	if reason := storageClassHelmOwnershipBlockReason(sc, desired); reason != "" {
+		return nil, "invalid desired Helm ownership: " + reason
+	}
+	return sc, ""
 }
 
 func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired StorageClassReconcileDesired, desiredHash string) {
