@@ -124,7 +124,8 @@ class EvidenceTest(unittest.TestCase):
             )
 
         with patch("upgrade_evidence.subprocess.check_output", side_effect=output):
-            collect("hpldb")
+            readback = collect("hpldb", self.candidate)
+        self.assertEqual(readback["candidateSHA256"], self.bundle["candidateSHA256"])
         self.assertTrue(all(c[:4] == ["rtk", "proxy", "kc", "hpldb"] for c in calls))
         self.assertTrue(any("opennebula-csi-inventory" in c for c in calls))
         self.assertTrue(any("infra-opennebula-csi" in c for c in calls))

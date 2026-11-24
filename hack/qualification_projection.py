@@ -22,7 +22,6 @@ attached to a public stable release. Reads local files only.
 
 import datetime as dt
 import hashlib
-import json
 import re
 
 import upgrade_evidence as ue
@@ -37,9 +36,7 @@ DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 
 
 def canonical_sha256(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
 class Aliases:

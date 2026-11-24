@@ -124,9 +124,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         )
     require(
         bundle["candidateSHA256"]
-        == hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
+        == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "readback candidate binding differs",
     )
     count, minor = TARGETS[cluster]
@@ -490,9 +488,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
         )
     require(
         receipt["candidateSHA256"]
-        == hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
+        == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "candidate digest differs",
     )
     provider = receipt["providerVersion"]
@@ -577,9 +573,7 @@ def collect(context, candidate=None):
     ns = get("get", "namespace", "kube-system")
     return {
         "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "candidateSHA256": hashlib.sha256(
-            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
         else None,
         "cluster": context,
@@ -723,12 +717,8 @@ def main():
             projected_candidate, projected = qp.project(
                 args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes())
             )
-            candidate_bytes = json.dumps(
-                projected_candidate, sort_keys=True, separators=(",", ":")
-            ).encode()
-            projection_bytes = json.dumps(
-                projected, sort_keys=True, separators=(",", ":")
-            ).encode()
+            candidate_bytes = canonical_json(projected_candidate).encode()
+            projection_bytes = canonical_json(projected).encode()
             write_projection_pair(
                 (
                     (args.candidate_output, candidate_bytes),

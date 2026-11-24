@@ -10,7 +10,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from evidence_input import EvidenceError, require, strict_json_loads
+from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from upgrade_evidence import (
     IMAGE_REFERENCE, TARGETS, check_pod, containers_by_name, pod_containers, resolved_aliases,
 )
@@ -27,9 +27,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         receipt["node"] == node and receipt["nodePodUID"] == uid,
         "node/pod identity differs",
     )
-    digest = hashlib.sha256(
-        json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    digest = hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
     require(receipt["candidateSHA256"] == digest, "candidate changed since approval")
     stamp = dt.datetime.fromisoformat(receipt["verifiedAt"])
     require(

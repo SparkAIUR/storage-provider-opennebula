@@ -6,6 +6,7 @@ import unittest
 
 import yaml
 import test_upgrade_evidence as fixtures
+from evidence_input import canonical_json
 from upgrade_evidence import evaluate
 from supervise_rollout import pod_ready, replacement_ready, validate_drain, validate_live
 
@@ -25,6 +26,13 @@ def assign(value, path, replacement):
 
 class StrictEvidenceTest(unittest.TestCase):
     setUp = fixtures.EvidenceTest.setUp
+
+    def test_canonical_json_preserves_evidence_wire_format(self):
+        value = {"z": [1, 1.0, True, None], "a": {"name": "café", "key": "a b"}}
+        self.assertEqual(
+            canonical_json(value).encode(),
+            br'{"a":{"key":"a b","name":"caf\u00e9"},"z":[1,1.0,true,null]}',
+        )
 
     def test_evaluate_requires_literal_true_at_every_boolean_boundary(self):
         baseline = wire(self.bundle)
