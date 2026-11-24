@@ -303,12 +303,16 @@ class LoopbackBuildxReadbackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             descriptor = Path(tmp) / "descriptor.json"
             descriptor.write_bytes(subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{json .Manifest}}"]))
-            text = subprocess.check_output(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}"], text=True)
-            self.assertIn("Digest:    " + digest, text)
-            self.assertNotEqual(text.strip(), digest)
+            legacy = Path(tmp) / "legacy.txt"
+            legacy.write_bytes(subprocess.check_output([
+                "docker", "buildx", "imagetools", "inspect", ref, "--format", "{{.Manifest.Digest}}",
+            ]))
             command = [sys.executable, str(HACK / "verify_registry_digest.py"), "--expected"]
             self.assertEqual(subprocess.run(command + [digest, str(descriptor)]).returncode, 0)
             self.assertNotEqual(subprocess.run(command + ["sha256:" + "0" * 64, str(descriptor)], capture_output=True).returncode, 0)
+            rejected = subprocess.run(command + [digest, str(legacy)], capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("registry readback is not a JSON manifest descriptor", rejected.stderr)
 
 
 if __name__ == "__main__":

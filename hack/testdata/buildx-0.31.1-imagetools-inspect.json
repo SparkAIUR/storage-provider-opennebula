@@ -7,6 +7,6 @@
   },
   "index_formats": {
     "{{json .Manifest}}": "{\n\"schemaVersion\": 2,\n\"mediaType\": \"application/vnd.docker.distribution.manifest.list.v2+json\",\n\"digest\": \"{digest}\",\n\"size\": 685,\n\"manifests\": [\n{\n\"mediaType\": \"application/vnd.docker.distribution.manifest.v2+json\",\n\"digest\": \"{child1}\",\n\"size\": 3233,\n\"platform\": {\n\"architecture\": \"arm64\",\n\"os\": \"linux\"\n}\n},\n{\n\"mediaType\": \"application/vnd.docker.distribution.manifest.v2+json\",\n\"digest\": \"{child2}\",\n\"size\": 3233,\n\"platform\": {\n\"architecture\": \"arm64\",\n\"os\": \"linux\"\n}\n}\n]\n}",
-    "{{.Manifest.Digest}}": "Name: {name}\nMediaType: application/vnd.docker.distribution.manifest.list.v2+json\nDigest: {digest}\n\nManifests:\nName: {name}@{child1}\nMediaType: application/vnd.docker.distribution.manifest.v2+json\nPlatform: linux/arm64\n\nName: {name}@{child2}\nMediaType: application/vnd.docker.distribution.manifest.v2+json\nPlatform: linux/arm64\n"
+    "{{.Manifest.Digest}}": "Name: {name}\nMediaType: application/vnd.docker.distribution.manifest.list.v2+json\nDigest: {digest}\n \nManifests: \n Name: {name}@{child1}\n MediaType: application/vnd.docker.distribution.manifest.v2+json\n Platform: linux/arm64\n \n Name: {name}@{child2}\n MediaType: application/vnd.docker.distribution.manifest.v2+json\n Platform: linux/arm64\n"
   }
 }
