@@ -141,7 +141,6 @@ func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 		name        string
 		annotations map[string]string
 		labels      map[string]string
-		oldPayload  bool
 	}{
 		{name: "unannotated"},
 		{name: "instance label only", labels: map[string]string{"app.kubernetes.io/instance": "other"}},
@@ -153,25 +152,12 @@ func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 			},
 			labels: map[string]string{"app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/instance": "other"},
 		},
-		{
-			name:       "same-release Helm metadata on older payload",
-			oldPayload: true,
-			annotations: map[string]string{
-				"meta.helm.sh/release-name":      "rel",
-				"meta.helm.sh/release-namespace": "default",
-			},
-			labels: map[string]string{"app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/instance": "rel"},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			live := desiredStorageClassObject(desired, desired.SpecHash)
 			live.Annotations, live.Labels = tc.annotations, tc.labels
 			client := fake.NewSimpleClientset(live, renderedInput)
 			opts := StorageClassReconcileOptions{Namespace: renderedInput.Namespace, ConfigMapName: renderedInput.Name, AdoptUnannotated: true}
-			if tc.oldPayload {
-				client = reconcileFixture(t, []StorageClassReconcileDesired{desired}, live)
-				opts.Namespace, opts.ConfigMapName = "default", "sc-reconcile"
-			}
 			var out bytes.Buffer
 			require.NoError(t, RunStorageClassReconcile(context.Background(), client, opts, &out))
 			require.Equal(t, "storageclass opennebula-local: adopted (live spec matched desired chart spec)\n", out.String())
@@ -185,6 +171,108 @@ func TestStorageClassReconcileAdoptsUnannotatedExactMatch(t *testing.T) {
 			for key, value := range tc.annotations {
 				require.Equal(t, value, updated.Annotations[key], key)
 			}
+		})
+	}
+}
+
+func TestStorageClassReconcileLegacyPayloadDoesNotInferHelmOwner(t *testing.T) {
+	const name = "opennebula-local"
+	const blocked = "Helm owner unverifiable: payload lacks Helm release namespace"
+	ctx := context.Background()
+	target, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
+	desired, err := decodeStorageClassReconcileDesired(input.Data[storageClassReconcileDataKey])
+	require.NoError(t, err)
+	require.Len(t, desired, 1)
+	require.Equal(t, "default", desired[0].ReleaseNamespace)
+	require.Equal(t, storageClassFixtureHelmNamespace, desired[0].HelmReleaseNamespace)
+	desired[0].HelmReleaseNamespace = ""
+	desired[0].Annotations["meta.helm.sh/release-name"] = "rel"
+	desired[0].Annotations["meta.helm.sh/release-namespace"] = "default"
+	input.Data[storageClassReconcileDataKey] = storageClassReconcilePayload(t, desired)
+	opts := StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name, AdoptUnannotated: true}
+
+	adoptable := target[name].DeepCopy()
+	adoptable.Annotations, adoptable.Labels = nil, nil
+	recreatable := prior[name].DeepCopy()
+	delete(recreatable.Annotations, "meta.helm.sh/release-name")
+	delete(recreatable.Annotations, "meta.helm.sh/release-namespace")
+	delete(recreatable.Labels, "app.kubernetes.io/managed-by")
+	recreatable.UID, recreatable.ResourceVersion = "uid-verified", "7"
+
+	for _, operation := range []struct {
+		name string
+		live *storagev1.StorageClass
+	}{{"adopt", adoptable}, {"recreate", recreatable}} {
+		for _, claim := range []struct {
+			name          string
+			helmName      string
+			helmNamespace string
+			managedByHelm bool
+		}{
+			{name: "matches CSI namespace", helmName: "rel", helmNamespace: "default", managedByHelm: true},
+			{name: "matches original Helm namespace", helmName: "rel", helmNamespace: storageClassFixtureHelmNamespace, managedByHelm: true},
+			{name: "name only", helmName: "rel"},
+			{name: "namespace only", helmNamespace: "default"},
+			{name: "manager only", managedByHelm: true},
+		} {
+			t.Run(operation.name+"/"+claim.name, func(t *testing.T) {
+				live := operation.live.DeepCopy()
+				if live.Annotations == nil {
+					live.Annotations = map[string]string{}
+				}
+				if claim.helmName != "" {
+					live.Annotations["meta.helm.sh/release-name"] = claim.helmName
+				}
+				if claim.helmNamespace != "" {
+					live.Annotations["meta.helm.sh/release-namespace"] = claim.helmNamespace
+				}
+				if claim.managedByHelm {
+					if live.Labels == nil {
+						live.Labels = map[string]string{}
+					}
+					live.Labels["app.kubernetes.io/managed-by"] = "Helm"
+				}
+				client := fake.NewSimpleClientset(input, live)
+				var out bytes.Buffer
+				require.ErrorContains(t, RunStorageClassReconcile(ctx, client, opts, &out), blocked)
+				require.Equal(t, "storageclass opennebula-local: blocked ("+blocked+")\n", out.String())
+				for _, action := range client.Actions() {
+					if action.GetResource() == storageClassGVR {
+						require.Equal(t, "get", action.GetVerb())
+					}
+				}
+				after, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, live, after)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		live       *storagev1.StorageClass
+		wantResult string
+	}{
+		{name: "create", wantResult: "created"},
+		{name: "adopt", live: adoptable, wantResult: "adopted (live spec matched desired chart spec)"},
+		{name: "recreate", live: recreatable, wantResult: "recreated (chart spec hash changed)"},
+	} {
+		t.Run(tc.name+" without a live Helm claim", func(t *testing.T) {
+			client := fake.NewSimpleClientset(input)
+			if tc.live != nil {
+				client = fake.NewSimpleClientset(input, tc.live.DeepCopy())
+			}
+			var out bytes.Buffer
+			require.NoError(t, RunStorageClassReconcile(ctx, client, opts, &out))
+			require.Equal(t, "storageclass opennebula-local: "+tc.wantResult+"\n", out.String())
+			after, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, "default", after.Annotations[storageClassAnnotationReleaseNamespace])
+			require.Equal(t, chartStorageClassExpandableHash, after.Annotations[storageClassAnnotationAppliedSpecHash])
+			require.NotContains(t, after.Annotations, "meta.helm.sh/release-name")
+			require.NotContains(t, after.Annotations, "meta.helm.sh/release-namespace")
+			require.NotEqual(t, "Helm", after.Labels["app.kubernetes.io/managed-by"])
 		})
 	}
 }

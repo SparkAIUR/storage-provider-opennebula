@@ -32,6 +32,7 @@ const (
 	storageClassHelmReleaseNameAnnotation      = "meta.helm.sh/release-name"
 	storageClassHelmReleaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
 	storageClassManagedByLabel                 = "app.kubernetes.io/managed-by"
+	storageClassForeignOwnershipReason         = "foreign or partial ownership"
 
 	storageClassManualMutationPolicyFail = "fail"
 	storageClassManualMutationPolicySkip = "skip"
@@ -186,9 +187,14 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, nil
 	}
 	owned := storageClassOwnedByRelease(live, desired.ReleaseName, desired.ReleaseNamespace)
-	helmOwnershipConflicts := storageClassHelmOwnershipConflicts(live, desired)
-	if !owned && (storageClassHasCSIAnnotations(live) || helmOwnershipConflicts) {
-		return blockStorageClassOwnership(result, desired, policy)
+	ownershipBlock := storageClassHelmOwnershipBlockReason(live, desired)
+	if !owned {
+		if ownershipBlock == "" && storageClassHasCSIAnnotations(live) {
+			ownershipBlock = storageClassForeignOwnershipReason
+		}
+		if ownershipBlock != "" {
+			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
+		}
 	}
 	liveHash := storageClassLiveSpecHash(live)
 	if !owned && (!adoptUnannotated || liveHash != desiredHash) {
@@ -221,8 +227,8 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 			result.Action = "unchanged"
 			return result, nil
 		}
-		if helmOwnershipConflicts {
-			return blockStorageClassOwnership(result, desired, policy)
+		if ownershipBlock != "" {
+			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
 		}
 	}
 	if live.DeletionTimestamp != nil {
@@ -329,9 +335,17 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 		sc.VolumeBindingMode = &value
 	}
 	ensureStorageClassReconcileAnnotations(sc, desired, desiredHash)
-	if sc.Labels[storageClassManagedByLabel] == "Helm" {
-		sc.Annotations[storageClassHelmReleaseNameAnnotation] = strings.TrimSpace(desired.ReleaseName)
-		sc.Annotations[storageClassHelmReleaseNamespaceAnnotation] = storageClassHelmReleaseNamespace(desired)
+	helmName := strings.TrimSpace(desired.ReleaseName)
+	helmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
+	if helmName == "" || helmNamespace == "" {
+		delete(sc.Annotations, storageClassHelmReleaseNameAnnotation)
+		delete(sc.Annotations, storageClassHelmReleaseNamespaceAnnotation)
+		if sc.Labels[storageClassManagedByLabel] == "Helm" {
+			delete(sc.Labels, storageClassManagedByLabel)
+		}
+	} else if sc.Labels[storageClassManagedByLabel] == "Helm" {
+		sc.Annotations[storageClassHelmReleaseNameAnnotation] = helmName
+		sc.Annotations[storageClassHelmReleaseNamespaceAnnotation] = helmNamespace
 	}
 	return sc
 }
@@ -368,28 +382,30 @@ func storageClassHasCSIAnnotations(sc *storagev1.StorageClass) bool {
 	return false
 }
 
-func storageClassHelmReleaseNamespace(desired StorageClassReconcileDesired) string {
-	return firstNonEmpty(strings.TrimSpace(desired.HelmReleaseNamespace), strings.TrimSpace(desired.ReleaseNamespace))
-}
-
-func storageClassHelmOwnershipConflicts(sc *storagev1.StorageClass, desired StorageClassReconcileDesired) bool {
+func storageClassHelmOwnershipBlockReason(sc *storagev1.StorageClass, desired StorageClassReconcileDesired) string {
 	helmName, hasHelmName := sc.Annotations[storageClassHelmReleaseNameAnnotation]
 	helmNamespace, hasHelmNamespace := sc.Annotations[storageClassHelmReleaseNamespaceAnnotation]
 	managedByHelm := sc.Labels[storageClassManagedByLabel] == "Helm"
 	if !managedByHelm && !hasHelmName && !hasHelmNamespace {
-		return false
+		return ""
 	}
-	return !managedByHelm || helmName == "" || helmNamespace == "" ||
-		helmName != strings.TrimSpace(desired.ReleaseName) || helmNamespace != storageClassHelmReleaseNamespace(desired)
+	desiredHelmNamespace := strings.TrimSpace(desired.HelmReleaseNamespace)
+	if desiredHelmNamespace == "" {
+		return "Helm owner unverifiable: payload lacks Helm release namespace"
+	}
+	if !managedByHelm || helmName == "" || helmName != strings.TrimSpace(desired.ReleaseName) || helmNamespace != desiredHelmNamespace {
+		return storageClassForeignOwnershipReason
+	}
+	return ""
 }
 
-func blockStorageClassOwnership(result storageClassReconcileResult, desired StorageClassReconcileDesired, policy string) (storageClassReconcileResult, error) {
+func blockStorageClassOwnership(result storageClassReconcileResult, desired StorageClassReconcileDesired, policy, reason string) (storageClassReconcileResult, error) {
 	result.Action = "blocked"
-	result.Reason = "foreign or partial ownership"
+	result.Reason = reason
 	if policy == storageClassManualMutationPolicySkip {
 		return result, nil
 	}
-	return result, fmt.Errorf("storageclass %s has foreign or partial ownership for release %s/%s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName)
+	return result, fmt.Errorf("storageclass %s blocked for CSI release %s/%s: %s", desired.Name, desired.ReleaseNamespace, desired.ReleaseName, reason)
 }
 
 func storageClassDesiredSpecHash(desired StorageClassReconcileDesired) string {
