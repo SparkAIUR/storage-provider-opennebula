@@ -255,6 +255,55 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             receipt["clusters"]["hpldb"]["readback"]["quarantineExceptions"],
         )
 
+    def test_stable_entrypoints_reject_reused_cluster_identity(self):
+        self.commit_chart()
+        uid = self.candidate["clusterUIDs"]["hplsvc"]
+        self.candidate["clusterUIDs"]["bravo"] = uid
+        self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
+        self.write_restricted(self.candidate, self.receipt)
+        candidate_path = self.restricted / "candidate.json"
+        receipt_path = self.restricted / "native.json"
+        projection_candidate = self.root / "candidate.json"
+        projection_receipt = self.root / "native-projection.json"
+        package = self.root / "package"
+        flags = ("--candidate", str(candidate_path), "--evidence", str(receipt_path))
+        error = "stable qualification requires distinct, non-empty cluster UIDs\n"
+
+        result = self.cli("qualify", *flags)
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        for result in (
+            self.cli("qualify", "--stable", *flags),
+            self.project_command(projection_candidate, projection_receipt),
+            self.promote(package, candidate_path, receipt_path),
+        ):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", error))
+        for output in (projection_candidate, projection_receipt, package):
+            self.assertFalse(output.exists())
+
+        candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
+        projection_candidate.write_text(json.dumps(candidate))
+        projection_receipt.write_text(json.dumps(receipt))
+        approval = self.root / "reviewed-hashes.json"
+        approval.write_text(json.dumps({
+            "restricted_evidence_sha256": compat.raw_sha256(self.receipt_bytes),
+            "projection_sha256": compat.raw_sha256(projection_receipt.read_bytes()),
+        }))
+        for result in (
+            self.cli(
+                "qualify", "--public", "--approval-file", str(approval),
+                "--candidate", str(projection_candidate), "--evidence", str(projection_receipt),
+            ),
+            self.promote(package, projection_candidate, projection_receipt),
+        ):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", error))
+        self.assertFalse(package.exists())
+
+        self.candidate["clusterUIDs"]["bravo"] = " "
+        self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = " "
+        self.write_restricted(self.candidate, self.receipt)
+        result = self.cli("qualify", "--stable", *flags)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", error))
+
     def test_promoted_chart_must_reproduce_the_qualified_inventory_pin(self):
         self.commit_chart()
         driver_pin = self.candidate["images"]["opennebula-csi"]

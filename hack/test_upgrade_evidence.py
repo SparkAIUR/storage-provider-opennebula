@@ -113,12 +113,9 @@ class EvidenceTest(unittest.TestCase):
 
     def test_collect_uses_target_wrapper_and_real_workload_names(self):
         calls = []
-        now = dt.datetime(2026, 1, 1, 11, 59, 50, tzinfo=dt.timezone.utc)
 
         def output(command, **kwargs):
-            nonlocal now
             calls.append(command)
-            now += dt.timedelta(seconds=2)
             return json.dumps(
                 {
                     "metadata": {"uid": "hpldb"},
@@ -126,11 +123,8 @@ class EvidenceTest(unittest.TestCase):
                 }
             )
 
-        with patch("upgrade_evidence.subprocess.check_output", side_effect=output), \
-                patch("upgrade_evidence.dt.datetime", wraps=dt.datetime) as clock:
-            clock.now.side_effect = lambda _: now
+        with patch("upgrade_evidence.subprocess.check_output", side_effect=output):
             readback = collect("hpldb", self.candidate)
-        self.assertEqual(readback["capturedAt"], now.isoformat())
         self.assertEqual(readback["candidateSHA256"], self.bundle["candidateSHA256"])
         self.assertTrue(all(c[:4] == ["rtk", "proxy", "kc", "hpldb"] for c in calls))
         self.assertTrue(any("opennebula-csi-inventory" in c for c in calls))

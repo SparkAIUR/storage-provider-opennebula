@@ -553,3 +553,16 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.write_receipt()
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
+
+    def test_stable_record_rejects_reused_cluster_identity(self):
+        self.stable_assets()
+        uid = self.candidate["clusterUIDs"]["hplsvc"]
+        self.candidate["clusterUIDs"]["bravo"] = uid
+        self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
+        self.write_receipt()
+        with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
+            self.record(self.qualification)
+        self.assertEqual(
+            str(rejected.exception.__cause__),
+            "stable qualification requires distinct, non-empty cluster UIDs",
+        )

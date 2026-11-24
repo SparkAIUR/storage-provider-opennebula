@@ -498,6 +498,12 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     )
     require_candidate_target(candidate, provider)
     clusters = TARGETS if stable else ("hpldb",)
+    if stable:
+        cluster_uids = candidate.get("clusterUIDs")
+        message = "stable qualification requires distinct, non-empty cluster UIDs"
+        require(isinstance(cluster_uids, dict), message)
+        uids = [cluster_uids.get(cluster) for cluster in clusters]
+        require(all(nonempty_text(uid) for uid in uids) and len(set(uids)) == len(uids), message)
     previous_end = None
     for cluster in clusters:
         result = receipt["clusters"][cluster]
@@ -571,7 +577,8 @@ def collect(context, candidate=None):
         return strict_json_loads(output)
 
     ns = get("get", "namespace", "kube-system")
-    bundle = {
+    return {
+        "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
         else None,
@@ -635,8 +642,6 @@ def collect(context, candidate=None):
         "readWriteVerified": False,
         "quarantineExceptions": None,
     }
-    bundle["capturedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    return bundle
 
 
 def write_projection_pair(outputs):
