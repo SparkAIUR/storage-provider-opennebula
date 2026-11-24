@@ -68,4 +68,12 @@ spec:
             - "--v={{ .Values.driver.logLevel }}"
           env:
 {{ include "opennebula-csi.driverCommonEnv" . | nindent 12 }}
+          {{- if .Values.preflight.failReleaseOnError }}
+            {{- $pending := list }}
+            {{- range .Values.storageClasses }}
+            {{- $pending = append $pending (include "opennebula-csi.storageClassManifest" (dict "root" $ "class" .) | fromYaml) }}
+            {{- end }}
+            - name: ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES
+              value: {{ $pending | toJson | quote }}
+          {{- end }}
 {{- end }}

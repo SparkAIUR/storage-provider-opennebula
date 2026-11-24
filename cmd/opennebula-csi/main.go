@@ -120,6 +120,12 @@ func handle(cfg config.CSIPluginConfig) int {
 			RequireSnapshotCRDs:      *requireSnapshotCRDs,
 			RequireServiceMonitorCRD: *requireServiceMonitorCRDs,
 		}
+		if raw, present := os.LookupEnv(driver.PreflightPendingStorageClassesEnv); present {
+			opts.PendingStorageClassesConfigured = true
+			if pending, err := driver.ParsePendingStorageClasses(raw); err == nil {
+				opts.PendingStorageClasses = pending
+			}
+		}
 		if err := driver.RunPreflightCommand(ctx, cfg, exec.New(), opts, *output, os.Stdout); err != nil {
 			klog.Errorf("Preflight failed: %v", err)
 			return 1

@@ -16,12 +16,17 @@ import (
 
 func renderUpgradeChart(t *testing.T, values map[string]interface{}) (map[string]string, error) {
 	t.Helper()
+	return renderChartForRelease(t, values, chartutil.ReleaseOptions{Name: "test", Namespace: "kube-system", Revision: 1, IsUpgrade: true})
+}
+
+func renderChartForRelease(t *testing.T, values map[string]interface{}, release chartutil.ReleaseOptions) (map[string]string, error) {
+	t.Helper()
 	chart, err := loader.Load("../../../helm/opennebula-csi")
 	require.NoError(t, err)
 	if _, ok := values["credentials"]; !ok {
 		values["credentials"] = map[string]interface{}{"existingSecret": map[string]interface{}{"name": "fixture"}}
 	}
-	renderedValues, err := chartutil.ToRenderValues(chart, values, chartutil.ReleaseOptions{Name: "test", Namespace: "kube-system", Revision: 1, IsUpgrade: true}, chartutil.DefaultCapabilities)
+	renderedValues, err := chartutil.ToRenderValues(chart, values, release, chartutil.DefaultCapabilities)
 	require.NoError(t, err)
 	return engine.Render(chart, renderedValues)
 }

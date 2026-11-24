@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	testingexec "k8s.io/utils/exec/testing"
 )
@@ -70,12 +71,12 @@ func TestCheckLocalImmediateBindingWarnsForLocalImmediate(t *testing.T) {
 			return path, nil
 		},
 	}, PreflightOptions{})
-	outcome, message := runner.checkLocalImmediateBinding(context.Background(), client, []datastoreSchema.Datastore{
+	_, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		{ID: 100, Name: "local-ds", DSMad: "fs", TMMad: "local", StateRaw: 0, Type: "IMAGE"},
 	})
 
-	assert.Equal(t, "warn", outcome)
-	assert.Contains(t, message, "local-immediate")
+	assert.Equal(t, "warn", checks["local_immediate_binding"].Outcome)
+	assert.Contains(t, checks["local_immediate_binding"].Message, "local-immediate")
 }
 
 func TestCheckLocalImmediateBindingFailsWhenPolicyRequiresIt(t *testing.T) {
@@ -92,12 +93,12 @@ func TestCheckLocalImmediateBindingFailsWhenPolicyRequiresIt(t *testing.T) {
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	outcome, message := runner.checkLocalImmediateBinding(context.Background(), client, []datastoreSchema.Datastore{
+	_, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		{ID: 100, Name: "local-ds", DSMad: "fs", TMMad: "local", StateRaw: 0, Type: "IMAGE"},
 	})
 
-	assert.Equal(t, "fail", outcome)
-	assert.Contains(t, message, "Immediate")
+	assert.Equal(t, "fail", checks["local_immediate_binding"].Outcome)
+	assert.Contains(t, checks["local_immediate_binding"].Message, "Immediate")
 }
 
 func TestCheckLocalImmediateBindingPassesForWaitForFirstConsumer(t *testing.T) {
@@ -113,12 +114,12 @@ func TestCheckLocalImmediateBindingPassesForWaitForFirstConsumer(t *testing.T) {
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	outcome, message := runner.checkLocalImmediateBinding(context.Background(), client, []datastoreSchema.Datastore{
+	_, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		{ID: 100, Name: "local-ds", DSMad: "fs", TMMad: "local", StateRaw: 0, Type: "IMAGE"},
 	})
 
-	assert.Equal(t, "pass", outcome)
-	assert.Contains(t, message, "no local-backed StorageClasses")
+	assert.Equal(t, "pass", checks["local_immediate_binding"].Outcome)
+	assert.Contains(t, checks["local_immediate_binding"].Message, "no local-backed StorageClasses")
 }
 
 func TestInspectStorageClassesIncludesWarnings(t *testing.T) {
@@ -133,7 +134,7 @@ func TestInspectStorageClassesIncludesWarnings(t *testing.T) {
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	summaries := runner.inspectStorageClasses(context.Background(), client, []datastoreSchema.Datastore{
+	summaries, _ := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		{ID: 100, Name: "local-ds", DSMad: "fs", TMMad: "local", StateRaw: 0, Type: "IMAGE"},
 	})
 
@@ -153,7 +154,7 @@ func TestInspectStorageClassesWarnsOnMixedBackends(t *testing.T) {
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	summaries := runner.inspectStorageClasses(context.Background(), client, []datastoreSchema.Datastore{
+	summaries, _ := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		newPreflightDatastore(100, "local-a", "fs", "local", "IMAGE", nil),
 		newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", map[string]string{
 			"SPARKAI_CSI_SHARE_BACKEND":          "cephfs",
@@ -189,7 +190,7 @@ func TestInspectStorageClassesUsesStandardCephFSSecretRefs(t *testing.T) {
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	summaries := runner.inspectStorageClasses(context.Background(), client, []datastoreSchema.Datastore{
+	summaries, _ := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", map[string]string{
 			"SPARKAI_CSI_SHARE_BACKEND":          "cephfs",
 			"SPARKAI_CSI_CEPHFS_FS_NAME":         "cephfs-prod",
@@ -231,7 +232,7 @@ func TestInspectStorageClassesWarnsWhenKernelCephFSMounterIsUnsupported(t *testi
 	})
 
 	runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
-	summaries := runner.inspectStorageClasses(context.Background(), client, []datastoreSchema.Datastore{
+	summaries, _ := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 		newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", map[string]string{
 			"SPARKAI_CSI_SHARE_BACKEND":          "cephfs",
 			"SPARKAI_CSI_CEPHFS_FS_NAME":         "cephfs-prod",
@@ -266,4 +267,12 @@ func newPreflightDatastore(id int, name, dsMad, tmMad, datastoreType string, att
 		StateRaw: 0,
 		Template: *tpl,
 	}
+}
+
+func runPreflightStorageClassAudit(runner *PreflightRunner, client kubernetes.Interface, pool []datastoreSchema.Datastore) ([]PreflightStorageClassSummary, map[string]PreflightCheckResult) {
+	checks := map[string]PreflightCheckResult{}
+	summaries := runner.auditStorageClasses(context.Background(), client, pool, func(check, outcome, message string) {
+		checks[check] = PreflightCheckResult{Check: check, Outcome: outcome, Message: message}
+	})
+	return summaries, checks
 }

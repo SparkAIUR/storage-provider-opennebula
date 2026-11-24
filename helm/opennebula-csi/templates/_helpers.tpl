@@ -411,3 +411,51 @@ Create chart name and version as used by the chart label.
 {{- $base := include "opennebula-csi.fullname" .root -}}
 {{- printf "%s%s" (trunc (int (sub 63 (len $suffix))) $base | trimSuffix "-") $suffix -}}
 {{- end -}}
+
+{{- define "opennebula-csi.storageClassManifest" -}}
+{{- $root := .root -}}
+{{- $class := .class -}}
+{{- $specHash := include "opennebula-csi.storageClassSpecHash" $class -}}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ $class.name }}
+  annotations:
+  {{- with $class.annotations }}
+{{ toYaml . | nindent 4 }}
+  {{- end }}
+    storage-provider.opennebula.sparkaiur.io/chart-managed: "true"
+    storage-provider.opennebula.sparkaiur.io/release-name: {{ $root.Release.Name | quote }}
+    storage-provider.opennebula.sparkaiur.io/release-namespace: {{ (include "opennebula-csi.namespace" $root) | quote }}
+    storage-provider.opennebula.sparkaiur.io/spec-hash: {{ $specHash | quote }}
+    storage-provider.opennebula.sparkaiur.io/applied-spec-hash: {{ $specHash | quote }}
+  labels:
+    app.kubernetes.io/name: {{ include "opennebula-csi.name" $root }}
+    app.kubernetes.io/instance: {{ $root.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $root.Release.Service }}
+  {{- with $class.labels }}
+{{ toYaml . | nindent 4 }}
+  {{- end }}
+provisioner: csi.opennebula.io
+reclaimPolicy: {{ default "Delete" $class.reclaimPolicy }}
+allowVolumeExpansion: {{ default false $class.allowVolumeExpansion }}
+mountOptions:
+{{- if $class.mountOptions }}
+{{ toYaml $class.mountOptions | nindent 2 }}
+{{- else }}
+  []
+{{- end }}
+volumeBindingMode: {{ default "Immediate" $class.volumeBindingMode }}
+{{- with $class.allowedTopologies }}
+allowedTopologies:
+{{ toYaml . | nindent 2 }}
+{{- end }}
+parameters:
+{{- if $class.parameters }}
+{{- range $key, $value := $class.parameters }}
+  {{ $key }}: {{ printf "%v" $value | quote }}
+{{- end }}
+{{- else }}
+  {}
+{{- end }}
+{{- end }}

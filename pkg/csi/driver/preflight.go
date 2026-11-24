@@ -32,12 +32,16 @@ type SecretRef struct {
 }
 
 type PreflightOptions struct {
-	Datastores               []string
-	NodeStageSecretRefs      []SecretRef
-	ProvisionerSecretRefs    []SecretRef
-	RequireSnapshotCRDs      bool
-	RequireServiceMonitorCRD bool
+	Datastores                      []string
+	NodeStageSecretRefs             []SecretRef
+	ProvisionerSecretRefs           []SecretRef
+	RequireSnapshotCRDs             bool
+	RequireServiceMonitorCRD        bool
+	PendingStorageClasses           []storagev1.StorageClass
+	PendingStorageClassesConfigured bool
 }
+
+const PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
 
 type PreflightCheckResult struct {
 	Check   string `json:"check"`
@@ -47,6 +51,7 @@ type PreflightCheckResult struct {
 
 type PreflightStorageClassSummary struct {
 	Name                 string   `json:"name"`
+	Pending              bool     `json:"pending,omitempty"`
 	Backend              string   `json:"backend"`
 	Mounter              string   `json:"mounter,omitempty"`
 	VolumeBindingMode    string   `json:"volumeBindingMode"`
@@ -92,6 +97,14 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		if outcome == "fail" {
 			failed = true
 		}
+	}
+
+	if r.Options.PendingStorageClassesConfigured {
+		if r.Options.PendingStorageClasses == nil {
+			appendResult("pending_storageclasses", "fail", "expected a JSON array of StorageClasses with nonempty names")
+			return PreflightReport{Passed: false, Results: results}
+		}
+		appendResult("pending_storageclasses", "pass", fmt.Sprintf("received %d chart StorageClasses", len(r.Options.PendingStorageClasses)))
 	}
 
 	bridgeIdentities, err := loadCephBridgeIdentities(r.Config)
@@ -182,7 +195,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 
 	kubeClient, discoClient, kubeErr := preflightKubeClients()
 	if kubeErr != nil {
-		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD {
+		if len(r.Options.NodeStageSecretRefs) > 0 || len(r.Options.ProvisionerSecretRefs) > 0 || r.Options.RequireSnapshotCRDs || r.Options.RequireServiceMonitorCRD || r.Options.PendingStorageClassesConfigured {
 			appendResult("kubernetes_api", "fail", fmt.Sprintf("failed to initialize Kubernetes client for preflight: %v", kubeErr))
 		} else {
 			appendResult("kubernetes_api", "skip", "Kubernetes client not available; skipping cluster-scoped preflight checks")
@@ -219,25 +232,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 			appendResult("servicemonitor_crd", "skip", "ServiceMonitor CRD validation was not requested")
 		}
 
-		storageClassSummaries := r.inspectStorageClasses(ctx, kubeClient, datastorePool.Datastores)
-		if anyCephFSKernelMounter(storageClassSummaries) {
-			switch err := r.validateCephFSKernelMounterRuntime(); {
-			case err == nil:
-				appendResult("cephfs_kernel_mount_prereqs", "pass", "kernel CephFS StorageClasses have local runtime prerequisites available")
-			default:
-				appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
-			}
-		} else {
-			appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
-		}
-
-		outcome, message := r.checkLocalImmediateBinding(ctx, kubeClient, datastorePool.Datastores)
-		appendResult("local_immediate_binding", outcome, message)
-		results = append(results, PreflightCheckResult{
-			Check:   "storageclass_audit",
-			Outcome: "pass",
-			Message: fmt.Sprintf("inspected %d CSI StorageClasses", len(storageClassSummaries)),
-		})
+		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, datastorePool.Datastores, appendResult)
 		return PreflightReport{
 			Passed:         !failed,
 			Results:        results,
@@ -268,7 +263,7 @@ func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec u
 					warnings = strings.Join(summary.Warnings, "; ")
 				}
 				fmt.Fprintf(w, "- %s backend=%s mounter=%s binding=%s expansion=%t validation=%s warnings=%s\n",
-					summary.Name, summary.Backend, summary.Mounter, summary.VolumeBindingMode, summary.AllowVolumeExpansion, summary.ValidationSupport, warnings)
+					preflightStorageClassName(summary.Name, summary.Pending), summary.Backend, summary.Mounter, summary.VolumeBindingMode, summary.AllowVolumeExpansion, summary.ValidationSupport, warnings)
 			}
 		}
 	case "json":
@@ -286,6 +281,19 @@ func RunPreflightCommand(ctx context.Context, cfg config.CSIPluginConfig, exec u
 	}
 
 	return nil
+}
+
+func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
+	var classes []storagev1.StorageClass
+	if err := json.Unmarshal([]byte(raw), &classes); err != nil || classes == nil {
+		return nil, fmt.Errorf("pending StorageClasses must be a JSON array")
+	}
+	for index, class := range classes {
+		if strings.TrimSpace(class.Name) == "" {
+			return nil, fmt.Errorf("pending StorageClass at index %d has no name", index)
+		}
+	}
+	return classes, nil
 }
 
 func ParseSecretRefsCSV(raw string) ([]SecretRef, error) {
@@ -477,15 +485,58 @@ func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface,
 	return client, client.Discovery(), nil
 }
 
-func (r *PreflightRunner) checkLocalImmediateBinding(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore) (string, string) {
-	policy := normalizeLocalImmediateBindingPolicy(r.Config)
-	storageClasses, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return "fail", fmt.Sprintf("failed to list storage classes for local binding validation: %v", err)
-	}
+type preflightStorageClass struct {
+	class   storagev1.StorageClass
+	pending bool
+}
 
+func preflightStorageClassName(name string, pending bool) string {
+	if pending {
+		return name + " (pending chart class)"
+	}
+	return name
+}
+
+func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore, appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
+	live, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		appendResult("cephfs_kernel_mount_prereqs", "skip", "live StorageClass list unavailable")
+		appendResult("local_immediate_binding", "fail", fmt.Sprintf("failed to list storage classes for local binding validation: %v", err))
+		appendResult("storageclass_audit", "skip", "live StorageClass list unavailable")
+		return nil
+	}
+	census := make([]preflightStorageClass, 0, len(live.Items)+len(r.Options.PendingStorageClasses))
+	liveNames := make(map[string]struct{}, len(live.Items))
+	for _, class := range live.Items {
+		liveNames[class.Name] = struct{}{}
+		census = append(census, preflightStorageClass{class: class})
+	}
+	for _, class := range r.Options.PendingStorageClasses {
+		if _, exists := liveNames[class.Name]; !exists {
+			census = append(census, preflightStorageClass{class: class, pending: true})
+		}
+	}
+	summaries := r.inspectStorageClasses(census, pool)
+	if anyCephFSKernelMounter(summaries) {
+		if err := r.validateCephFSKernelMounterRuntime(); err != nil {
+			appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
+		} else {
+			appendResult("cephfs_kernel_mount_prereqs", "pass", "kernel CephFS StorageClasses have local runtime prerequisites available")
+		}
+	} else {
+		appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
+	}
+	outcome, message := r.checkLocalImmediateBinding(census, pool)
+	appendResult("local_immediate_binding", outcome, message)
+	appendResult("storageclass_audit", "pass", fmt.Sprintf("inspected %d CSI StorageClasses", len(summaries)))
+	return summaries
+}
+
+func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass, pool []datastoreSchema.Datastore) (string, string) {
+	policy := normalizeLocalImmediateBindingPolicy(r.Config)
 	warnings := make([]string, 0)
-	for _, storageClass := range storageClasses.Items {
+	for _, entry := range census {
+		storageClass := entry.class
 		if storageClass.Provisioner != DefaultDriverName {
 			continue
 		}
@@ -493,7 +544,7 @@ func (r *PreflightRunner) checkLocalImmediateBinding(ctx context.Context, client
 			continue
 		}
 		if volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {
-			warnings = append(warnings, fmt.Sprintf("%s uses Immediate binding for local-backed provisioning", storageClass.Name))
+			warnings = append(warnings, fmt.Sprintf("%s uses Immediate binding for local-backed provisioning", preflightStorageClassName(storageClass.Name, entry.pending)))
 		}
 	}
 
@@ -506,13 +557,10 @@ func (r *PreflightRunner) checkLocalImmediateBinding(ctx context.Context, client
 	return "warn", strings.Join(warnings, "; ")
 }
 
-func (r *PreflightRunner) inspectStorageClasses(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore) []PreflightStorageClassSummary {
-	storageClasses, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil
-	}
+func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass, pool []datastoreSchema.Datastore) []PreflightStorageClassSummary {
 	summaries := make([]PreflightStorageClassSummary, 0)
-	for _, storageClass := range storageClasses.Items {
+	for _, entry := range census {
+		storageClass := entry.class
 		if storageClass.Provisioner != DefaultDriverName {
 			continue
 		}
@@ -533,6 +581,7 @@ func (r *PreflightRunner) inspectStorageClasses(ctx context.Context, client kube
 		}
 		summary := PreflightStorageClassSummary{
 			Name:                 storageClass.Name,
+			Pending:              entry.pending,
 			Backend:              backend,
 			Mounter:              mounter,
 			VolumeBindingMode:    mode,
