@@ -362,7 +362,11 @@ func EffectiveCompatibleSystemDatastores(imageDS datastoreSchema.Datastore, pool
 		return nil
 	}
 	byID := make(map[int]datastoreSchema.Datastore, len(pool))
+	duplicated := make(map[int]struct{})
 	for _, datastore := range pool {
+		if _, ok := byID[datastore.ID]; ok {
+			duplicated[datastore.ID] = struct{}{}
+		}
 		byID[datastore.ID] = datastore
 	}
 	effective := make([]int, 0, len(declared))
@@ -373,6 +377,10 @@ func EffectiveCompatibleSystemDatastores(imageDS datastoreSchema.Datastore, pool
 		}
 		systemDS, ok := byID[id]
 		if !ok {
+			continue
+		}
+		if _, ambiguous := duplicated[id]; ambiguous {
+			// Row order must not decide which duplicate is compatible.
 			continue
 		}
 		if err := ValidateImageSystemDatastoreCompatibility(imageDS, systemDS); err != nil {

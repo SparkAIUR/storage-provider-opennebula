@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	inventory "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
@@ -230,4 +231,94 @@ func TestInventoryAdmissionRepeatedNamesOnlyBlockTheDefaultAlias(t *testing.T) {
 	mutations, err = createThroughAdmission(t, healthy+aliasClaim, selection("default"))
 	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 	require.Zero(t, mutations)
+}
+
+func TestDuplicateSystemDatastoreIsNotCompatibleByRowOrder(t *testing.T) {
+	imageDS := newTypedTestDatastore(131, "PRODKUBE2", "fs", "fs_lvm_ssh", "0", map[string]string{"COMPATIBLE_SYS_DS": "104,123"})
+	localSystem := newTypedTestDatastore(104, "DEVONeb1", "", "fs_lvm_ssh", "1", nil)
+	cephSystem := newTypedTestDatastore(123, "ceph-system", "", "ceph", "1", map[string]string{"DISK_TYPE": "RBD"})
+	shadowLocal := newTypedTestDatastore(123, "shadow", "", "fs_lvm_ssh", "1", nil)
+	for _, pool := range [][]datastoreSchema.Datastore{
+		{imageDS, localSystem, cephSystem, shadowLocal},
+		{imageDS, localSystem, shadowLocal, cephSystem},
+	} {
+		require.Equal(t, []int{104}, EffectiveCompatibleSystemDatastores(imageDS, pool))
+	}
+}
+
+func TestInventoryAdmissionUnrelatedRepeatedIDRowDoesNotBlockHealthyTarget(t *testing.T) {
+	healthy := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	unrelated := `<DATASTORE><ID>700</ID><ID>701</ID><NAME>other</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE>`
+	for _, identifier := range []string{"100", "default"} {
+		mutations, err := createThroughAdmission(t, healthy+unrelated, DatastoreSelectionConfig{
+			Authorize:    inventoryAuthority(t, inventorycache.AuthorityModeStrict, inventoryRecord("ds-100", 100, true, false)),
+			Identifiers:  []string{identifier},
+			Policy:       DatastoreSelectionPolicyOrdered,
+			AllowedTypes: []string{"local"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, mutations)
+	}
+	// The unverified row cannot stand in for either of its IDs.
+	mutations, err := createThroughAdmission(t, healthy+unrelated, DatastoreSelectionConfig{
+		Identifiers:  []string{"701"},
+		Policy:       DatastoreSelectionPolicyOrdered,
+		AllowedTypes: []string{"local"},
+	})
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+	require.Zero(t, mutations)
+	mutations, err = createThroughAdmission(t, `<DATASTORE><ID>x</ID><NAME>bad</NAME></DATASTORE>`+healthy, DatastoreSelectionConfig{
+		Identifiers:  []string{"100"},
+		Policy:       DatastoreSelectionPolicyOrdered,
+		AllowedTypes: []string{"local"},
+	})
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence, "an undeterminable row could be any datastore")
+	require.Zero(t, mutations)
+}
+
+func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
+	source := `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+	target := `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
+	var args []fixtureParam
+	held, cloned, updates := false, false, 0
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.imagepool.info":
+			body := source
+			if cloned {
+				body += target
+			}
+			return true, "<IMAGE_POOL>" + body + "</IMAGE_POOL>", 0
+		case "one.image.info":
+			if args[1].number() == 8 {
+				return true, target, 0
+			}
+			return true, source, 0
+		case "one.datastorepool.info":
+			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
+		case "one.image.clone":
+			cloned, held = true, true // the hold lands while the clone is acknowledged
+			return true, "8", 0
+		case "one.image.update":
+			updates++
+			return true, "8", 0
+		default:
+			return false, "unexpected " + method, 0x800
+		}
+	}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+	denied := fmt.Errorf("datastore 100 entered maintenance")
+	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Authorize: func(context.Context, int) error {
+			if held {
+				return denied
+			}
+			return nil
+		},
+		Identifiers:        []string{"100"},
+		AllowedTypes:       []string{"local"},
+		CloneRequiredBytes: 128 * sizeConversion,
+	})
+	require.True(t, cloned)
+	require.ErrorIs(t, err, denied)
+	require.Zero(t, updates, "the new target's provenance is not written under a hold")
 }

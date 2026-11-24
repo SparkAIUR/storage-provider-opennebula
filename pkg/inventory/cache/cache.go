@@ -42,8 +42,9 @@ type DatastoreEligibility struct {
 var ErrAmbiguousDatastoreAuthority = errors.New("ambiguous inventory datastore authority")
 
 // datastoreRecordIDs returns every OpenNebula ID a record is associated with:
-// its spec discovery ID, its observed status ID, and the ID encoded in a
-// controller-generated canonical name (ds-<id>). A record without a spec ID
+// its spec discovery ID, its observed status ID, the observed provider ID of
+// its topology projection, and the ID encoded in a controller-generated
+// canonical name (ds-<id>). A record without a spec ID
 // (zero) but with an observed status ID is a legacy status-only association.
 // More than one ID means the record's identity is contradictory.
 func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
@@ -59,6 +60,10 @@ func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
 	}
 	if observedID != 0 {
 		add(observedID)
+	}
+	if providerID := item.Status.OpenNebula.ID; providerID != 0 {
+		// The provider identity attached to the topology projection.
+		add(providerID)
 	}
 	if canonicalID, ok := canonicalDatastoreObjectID(item.Name); ok {
 		add(canonicalID)
@@ -96,7 +101,7 @@ func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id in
 			continue
 		}
 		if len(ids) > 1 {
-			klog.ErrorS(ErrAmbiguousDatastoreAuthority, "Inventory datastore record has contradictory identity", "datastoreID", id, "record", item.Name, "specID", item.Spec.Discovery.OpenNebulaDatastoreID, "statusID", item.Status.ID)
+			klog.ErrorS(ErrAmbiguousDatastoreAuthority, "Inventory datastore record has contradictory identity", "datastoreID", id, "record", item.Name, "specID", item.Spec.Discovery.OpenNebulaDatastoreID, "statusID", item.Status.ID, "providerID", item.Status.OpenNebula.ID)
 			return nil, true, fmt.Errorf("%w: datastore %d has an inventory record with contradictory identity", ErrAmbiguousDatastoreAuthority, id)
 		}
 		names = append(names, item.Name)

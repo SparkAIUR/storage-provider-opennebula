@@ -120,17 +120,32 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 	return datastore, nil
 }
 
-// readVerifiedDatastorePool reads the datastore pool once and refuses it when
-// any row's raw ID is missing, malformed or repeated, since such a row could
-// claim any requested ID. GoCA decodes those fields as scalars, so a repeated
-// element would otherwise silently keep only one value. When the "default"
-// alias is requested, a row with repeated NAME elements that include
-// "default" is refused too, because it could decide the alias. The decoded
-// pool comes from the same response that was verified.
+// readVerifiedDatastorePool reads the datastore pool once and checks each
+// row's raw identity, since GoCA decodes ID and NAME as scalars and would
+// silently keep one of several values. identifiers are the numeric IDs and
+// aliases the caller will resolve.
+//
+//   - A row with a missing or unparseable ID could be any datastore, so the
+//     whole pool is refused.
+//   - A row listing several IDs is refused when one of them, or the requested
+//     "default" alias by its name, is requested; otherwise it is dropped as
+//     unverified so it cannot stand in for another datastore.
+//   - When "default" is requested, a row with repeated NAME elements that
+//     include "default" is refused because it could decide the alias.
+//
+// The decoded pool comes from the same response that was verified.
 func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, identifiers []string) ([]datastoreSchema.Datastore, error) {
 	aliasRequested := false
+	requested := make(map[int]struct{}, len(identifiers))
 	for _, identifier := range identifiers {
-		aliasRequested = aliasRequested || strings.EqualFold(strings.TrimSpace(identifier), "default")
+		trimmed := strings.TrimSpace(identifier)
+		if strings.EqualFold(trimmed, "default") {
+			aliasRequested = true
+			continue
+		}
+		if id, err := strconv.Atoi(trimmed); err == nil {
+			requested[id] = struct{}{}
+		}
 	}
 	response, err := ctrl.Client.DatastorePoolInfo(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -149,21 +164,44 @@ func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, ident
 	if err := xml.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
-	for _, row := range raw.Rows {
-		if len(row.IDs) != 1 {
-			return nil, fmt.Errorf("%w: datastore pool row has %d IDs", ErrConflictingAttachmentEvidence, len(row.IDs))
+	keep := make([]bool, len(raw.Rows))
+	for i, row := range raw.Rows {
+		if len(row.IDs) == 0 {
+			return nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
 		}
-		id, err := strconv.Atoi(strings.TrimSpace(row.IDs[0]))
-		if err != nil || id < 0 {
-			return nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, row.IDs[0])
+		ids := make([]int, 0, len(row.IDs))
+		for _, rawID := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(rawID))
+			if err != nil || id < 0 {
+				return nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, rawID)
+			}
+			ids = append(ids, id)
 		}
-		if aliasRequested && len(row.Names) > 1 && slices.Contains(row.Names, "default") {
-			return nil, fmt.Errorf("%w: datastore %d has repeated names and may claim the default alias", ErrConflictingAttachmentEvidence, id)
+		if aliasRequested && slices.Contains(row.Names, "default") && (len(row.Names) > 1 || len(ids) > 1) {
+			return nil, fmt.Errorf("%w: datastore %v has repeated identity and may claim the default alias", ErrConflictingAttachmentEvidence, ids)
 		}
+		if len(ids) > 1 {
+			for _, id := range ids {
+				if _, ok := requested[id]; ok {
+					return nil, fmt.Errorf("%w: datastore %d shares a pool row with IDs %v", ErrConflictingAttachmentEvidence, id, ids)
+				}
+			}
+			continue
+		}
+		keep[i] = true
 	}
 	var pool datastoreSchema.Pool
 	if err := xml.Unmarshal(body, &pool); err != nil {
 		return nil, err
 	}
-	return pool.Datastores, nil
+	if len(pool.Datastores) != len(raw.Rows) {
+		return nil, fmt.Errorf("%w: datastore pool rows could not be aligned", ErrConflictingAttachmentEvidence)
+	}
+	verified := make([]datastoreSchema.Datastore, 0, len(pool.Datastores))
+	for i, datastore := range pool.Datastores {
+		if keep[i] {
+			verified = append(verified, datastore)
+		}
+	}
+	return verified, nil
 }

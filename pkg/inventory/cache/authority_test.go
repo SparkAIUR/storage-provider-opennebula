@@ -199,3 +199,14 @@ func TestRepointedCanonicalRecordKeepsHold(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedProviderIdentityConflictIsAmbiguous(t *testing.T) {
+	// A held record whose topology projection observed provider datastore 100
+	// while its discovery and status name 201.
+	held := authorityRecord("ds-201", 201, true)
+	held.Status.ID = 201
+	held.Status.OpenNebula.ID = 100
+	p := authorityProvider(t, AuthorityModeStrict, held, authorityRecord("ds-100", 100, false))
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 100), ErrAmbiguousDatastoreAuthority)
+	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 201), ErrAmbiguousDatastoreAuthority)
+}

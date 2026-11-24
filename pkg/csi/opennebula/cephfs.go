@@ -433,7 +433,7 @@ func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeI
 		return SharedVolumeMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, nil)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(metadata.DatastoreID)})
 	if err != nil {
 		return SharedVolumeMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared volume %q: %w", volumeID, err)
 	}
@@ -457,7 +457,7 @@ func (p *CephFSVolumeProvider) validateSharedSnapshot(ctx context.Context, snaps
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, err
 	}
 
-	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, nil)
+	datastores, err := readVerifiedDatastorePool(ctx, p.ctrl, []string{strconv.Itoa(metadata.DatastoreID)})
 	if err != nil {
 		return SharedVolumeSnapshotMetadata{}, Datastore{}, fmt.Errorf("failed to inspect datastores for shared snapshot %q: %w", snapshotID, err)
 	}

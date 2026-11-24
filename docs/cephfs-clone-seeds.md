@@ -19,7 +19,8 @@ one-csi-seed-<40 hex characters>
 ```
 
 The hex digest is SHA-256 over the exact clone identity: filesystem, source
-subvolume group, source subvolume and target subvolume. CSI `CreateSnapshot`
+subvolume group, source subvolume, effective target subvolume group and target
+subvolume. CSI `CreateSnapshot`
 names are always sanitized into `one-csi-snap-*`, so a user snapshot can never
 occupy a seed name. A reserved seed belongs to exactly one clone request.
 
@@ -39,17 +40,20 @@ not a user snapshot.
 
 ### Clone protocol
 
-For each admitted destination the provider:
+The source handle's filesystem must match its datastore's current CephFS
+filesystem, so reads, writes and cleanup address one filesystem. For each
+destination the provider:
 
-1. Checks inventory authority before any backend write.
+1. Checks inventory authority before reading the target.
 2. Reads the target's clone status. If the target already exists, no seed is
    taken and no clone is dispatched. While Ceph reports the clone's source
    (pending or in progress), the source must be this request's source
    subvolume with the reserved seed, the legacy seed (a clone dispatched
-   before upgrade), or, for a restore, the user snapshot. Any other source
-   stops the request with `ErrCloneConflict` and a logged diagnostic.
-3. Otherwise creates the reserved seed, rechecks authority, then dispatches
-   the clone.
+   before upgrade), or, for a restore, the user snapshot. A pending or
+   running clone that reports no source, or another source, stops the request
+   with `ErrCloneConflict` and a logged diagnostic.
+3. Otherwise rechecks authority, creates the reserved seed (volume clones),
+   rechecks authority again, then dispatches the clone.
 4. Rechecks authority before resizing the completed clone.
 
 ### Seed cleanup
@@ -59,16 +63,24 @@ The reserved seed is removed with a bounded, cancellation-independent context
 
 - The clone was observed complete or failed, including by a readback after an
   interrupted wait.
-- No clone outcome was observed, and a readback shows the target absent after
-  Ceph answered. This covers denial, cancellation or rejection after seeding.
+- This attempt created the seed (it was absent just before), no clone outcome
+  was observed, and a readback shows the target absent after Ceph answered.
+  This covers denial, cancellation or rejection after seeding.
 
 The seed is kept, and the error names it, when the clone may still be pending
-or running, or when a seed create was interrupted and its outcome is unknown.
+or running, when a seed create was interrupted and its outcome is unknown, or
+when the seed predates this attempt and no clone outcome was observed (an
+earlier interrupted dispatch may still land).
 A command counts as interrupted when the caller's context ended or the Ceph
 command's own deadline expired. Removal uses `--force`, which only tolerates
 an absent snapshot. Ceph still refuses to remove a snapshot with pending clones.
 
-### Known gap
+### Known gaps
+
+A retry denied by a maintenance hold, or skipped for capacity, performs no
+backend access, so a reserved seed left by an earlier attempt stays until the
+next admitted retry observes the clone outcome and releases it.
+
 
 Ceph does not report a completed clone's source. A retry that finds the target
 already complete accepts it by its deterministic target name, as earlier
@@ -91,8 +103,15 @@ A legacy record with no spec ID but an observed status ID still resolves for
 topology. It can hold a datastore but never grants authority on its own, so
 strict mode keeps treating that ID as having no record.
 
-Provider pool reads refuse a row whose raw ID is missing, malformed or
-repeated. When the `default` alias is requested, they also refuse a row whose
-repeated names include `default`. A requested ID or alias matching more than
+The record identity also includes the provider ID its topology projection
+observed (`status.opennebula.id`).
+
+Provider pool reads refuse the pool when a row's raw ID is missing or
+malformed, since such a row could be any datastore. A row listing several IDs
+is refused when any of them is requested, or when it is named `default` and the
+alias is requested; otherwise it is dropped as unverified. When the `default`
+alias is requested, a row whose repeated names include `default` is refused.
+Duplicate system datastore IDs are never treated as compatible, so pool row
+order cannot decide topology compatibility. A requested ID or alias matching more than
 one pool row is refused. These identity conflicts surface as `Unavailable`
 from `CreateVolume`, with no provider mutation.

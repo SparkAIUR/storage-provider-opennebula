@@ -401,6 +401,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
+				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
+					return nil, e
+				}
 				if _, e = p.verifiedCloneTarget(ctx, target, sourceVolumeID); e != nil {
 					return nil, e
 				}
@@ -409,6 +412,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				}
 				target, e = p.ctrl.Image(existing).InfoContext(ctx, true)
 				if e != nil {
+					return nil, e
+				}
+				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
 					return nil, e
 				}
 				targetSize, e := effectiveImageSize(target)
@@ -479,6 +485,11 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if target.ID == sourceVolumeID || target.Name != name {
 			return nil, fmt.Errorf("clone target identity differs from request")
 		}
+		// Provenance is written only to the exact image on the datastore
+		// that admission authorized.
+		if e := cloneTargetBoundTo(target, cloneID, name, datastore.ID); e != nil {
+			return nil, e
+		}
 		// Normalizing the new target's provenance is a further write; recheck
 		// destination authority after the clone round trips.
 		if selection.Authorize != nil {
@@ -497,6 +508,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		target, e = p.ctrl.Image(cloneID).InfoContext(ctx, true)
 		if e != nil {
+			return nil, e
+		}
+		if e := cloneTargetBoundTo(target, cloneID, name, datastore.ID); e != nil {
 			return nil, e
 		}
 		targetSize, e := effectiveImageSize(target)
@@ -2995,6 +3009,15 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 	default:
 		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d has unsupported attachment backend %q", datastoreID, observed.Backend)}
 	}
+}
+
+// cloneTargetBoundTo reports whether an observed clone target is the exact
+// image, name and destination datastore that admission authorized.
+func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID int) error {
+	if target == nil || target.ID != imageID || target.Name != name || target.DatastoreID == nil || *target.DatastoreID != datastoreID {
+		return fmt.Errorf("%w: clone target identity or datastore differs from the authorized target", ErrCloneConflict)
+	}
+	return nil
 }
 
 func findDatastoreByID(pool []datastoreSchema.Datastore, id int) (datastoreSchema.Datastore, error) {
