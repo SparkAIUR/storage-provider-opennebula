@@ -191,7 +191,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, nil
 	}
 	owned := storageClassOwnedByRelease(live, desired.ReleaseName, desired.ReleaseNamespace)
-	ownershipBlock := storageClassHelmOwnershipBlockReason(live, desired)
+	ownershipBlock := storageClassHelmOwnershipBlockReason(live.ObjectMeta, desired)
 	if !owned {
 		if ownershipBlock == "" && storageClassHasCSIAnnotations(live) {
 			ownershipBlock = storageClassForeignOwnershipReason
@@ -241,6 +241,9 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
 	}
 	if !owned {
+		if reason := desiredStorageClassHelmOwnershipBlockReason(desired); reason != "" {
+			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
+		}
 		updated := live.DeepCopy()
 		ensureStorageClassReconcileAnnotations(updated, desired, desiredHash)
 		if _, err := client.StorageV1().StorageClasses().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
@@ -320,6 +323,9 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 }
 
 func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash string) (*storagev1.StorageClass, string) {
+	if reason := desiredStorageClassHelmOwnershipBlockReason(desired); reason != "" {
+		return nil, reason
+	}
 	annotations := cloneStringMap(desired.Annotations)
 	labels := cloneStringMap(desired.Labels)
 	sc := &storagev1.StorageClass{
@@ -353,10 +359,18 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 			delete(sc.Labels, storageClassManagedByLabel)
 		}
 	}
-	if reason := storageClassHelmOwnershipBlockReason(sc, desired); reason != "" {
-		return nil, "invalid desired Helm ownership: " + reason
-	}
 	return sc, ""
+}
+
+func desiredStorageClassHelmOwnershipBlockReason(desired StorageClassReconcileDesired) string {
+	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
+		return ""
+	}
+	metadata := metav1.ObjectMeta{Annotations: desired.Annotations, Labels: desired.Labels}
+	if reason := storageClassHelmOwnershipBlockReason(metadata, desired); reason != "" {
+		return "invalid desired Helm ownership: " + reason
+	}
+	return ""
 }
 
 func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired StorageClassReconcileDesired, desiredHash string) {
@@ -391,10 +405,10 @@ func storageClassHasCSIAnnotations(sc *storagev1.StorageClass) bool {
 	return false
 }
 
-func storageClassHelmOwnershipBlockReason(sc *storagev1.StorageClass, desired StorageClassReconcileDesired) string {
-	helmName, hasHelmName := sc.Annotations[storageClassHelmReleaseNameAnnotation]
-	helmNamespace, hasHelmNamespace := sc.Annotations[storageClassHelmReleaseNamespaceAnnotation]
-	managedByHelm := sc.Labels[storageClassManagedByLabel] == "Helm"
+func storageClassHelmOwnershipBlockReason(metadata metav1.ObjectMeta, desired StorageClassReconcileDesired) string {
+	helmName, hasHelmName := metadata.Annotations[storageClassHelmReleaseNameAnnotation]
+	helmNamespace, hasHelmNamespace := metadata.Annotations[storageClassHelmReleaseNamespaceAnnotation]
+	managedByHelm := metadata.Labels[storageClassManagedByLabel] == "Helm"
 	if !managedByHelm && !hasHelmName && !hasHelmNamespace {
 		return ""
 	}

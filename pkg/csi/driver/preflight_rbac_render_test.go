@@ -22,12 +22,16 @@ import (
 // preflightRBAC is the rendered preflight permission set, keyed the way the API
 // server stores it (namespaced objects by namespace and name).
 type preflightRBAC struct {
-	job                 batchv1.Job
+	renderedRBAC
+	job   batchv1.Job
+	hooks []*release.Hook
+}
+
+type renderedRBAC struct {
 	clusterRoles        map[string]rbacv1.ClusterRole
 	clusterRoleBindings []rbacv1.ClusterRoleBinding
 	roles               map[string]rbacv1.Role // namespace/name
 	roleBindings        []rbacv1.RoleBinding
-	hooks               []*release.Hook
 }
 
 func renderPreflightRBAC(t *testing.T, releaseName string, revision int, preflight map[string]interface{}) preflightRBAC {
@@ -43,7 +47,10 @@ func renderPreflightRBAC(t *testing.T, releaseName string, revision int, preflig
 	rendered, err := engine.Render(chart, ctx)
 	require.NoError(t, err)
 
-	out := preflightRBAC{clusterRoles: map[string]rbacv1.ClusterRole{}, roles: map[string]rbacv1.Role{}}
+	out := preflightRBAC{renderedRBAC: renderedRBAC{
+		clusterRoles: map[string]rbacv1.ClusterRole{},
+		roles:        map[string]rbacv1.Role{},
+	}}
 	files := map[string]string{}
 	seen := map[string]struct{}{}
 	for path, raw := range rendered {
@@ -98,13 +105,17 @@ func (r preflightRBAC) allowsNamedSecret(verb string, ref SecretRef) bool {
 		Name:      r.job.Spec.Template.Spec.ServiceAccountName,
 		Namespace: r.job.Namespace,
 	}
+	return r.allows(account, verb, "", "secrets", ref.Namespace, ref.Name)
+}
+
+func (r renderedRBAC) allows(account rbacv1.Subject, verb, group, resource, namespace, name string) bool {
 	matches := func(values []string, value string) bool {
 		return slices.Contains(values, value) || slices.Contains(values, "*")
 	}
 	allows := func(rules []rbacv1.PolicyRule) bool {
 		return slices.ContainsFunc(rules, func(rule rbacv1.PolicyRule) bool {
-			return matches(rule.Verbs, verb) && matches(rule.APIGroups, "") && matches(rule.Resources, "secrets") &&
-				(len(rule.ResourceNames) == 0 || slices.Contains(rule.ResourceNames, ref.Name))
+			return matches(rule.Verbs, verb) && matches(rule.APIGroups, group) && matches(rule.Resources, resource) &&
+				(len(rule.ResourceNames) == 0 || (name != "" && slices.Contains(rule.ResourceNames, name)))
 		})
 	}
 	for _, binding := range r.clusterRoleBindings {
@@ -113,8 +124,11 @@ func (r preflightRBAC) allowsNamedSecret(verb string, ref SecretRef) bool {
 			return true
 		}
 	}
+	if namespace == "" {
+		return false
+	}
 	for _, binding := range r.roleBindings {
-		if binding.Namespace != ref.Namespace || binding.RoleRef.APIGroup != rbacv1.GroupName ||
+		if binding.Namespace != namespace || binding.RoleRef.APIGroup != rbacv1.GroupName ||
 			!slices.Contains(binding.Subjects, account) {
 			continue
 		}

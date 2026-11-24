@@ -2,11 +2,12 @@
 {{- $storageClassReconcileEnabled := (get $storageClassReconcile "enabled") | default false -}}
 {{- if and $storageClassReconcileEnabled .Values.storageClasses }}
 {{- /*
-Dedicated, short-lived identity for the pre-upgrade StorageClass reconcile
+Dedicated identity for the pre-upgrade StorageClass reconcile
 Job. Every object is a pre-upgrade hook so it exists before the Job even on the
-first upgrade from a chart that ran the Job as the controller. Grants never
-outlive the hook run: Helm deletes hook-succeeded hooks after the hooks
-succeed, and deletes earlier hook-succeeded hooks when a later hook Job fails.
+first upgrade from a chart that ran the Job as the controller. Helm attempts
+cleanup after hook success or a Job failure it observes while watching.
+Grants can remain if Job creation is rejected, Helm is interrupted, or an
+API delete fails.
 The failed Job and its input ConfigMap keep their own retention policies.
 */}}
 {{- $name := include "opennebula-csi.revisionName" (dict "root" . "component" "storageclass-reconcile") }}
@@ -49,8 +50,8 @@ rules:
     resources: ["storageclasses"]
     resourceNames: {{ $classNames | toJson }}
     verbs: ["get", "update", "delete"]
-  # Kubernetes cannot scope create by resourceNames; the reconciler creates
-  # only configured names, and this identity exists only during the hook.
+  # Kubernetes cannot scope create by resourceNames. The reconciler creates
+  # only configured names.
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["create"]

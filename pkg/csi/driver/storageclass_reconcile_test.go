@@ -342,6 +342,9 @@ func TestStorageClassReconcileRejectsInvalidDesiredHelmOwnership(t *testing.T) {
 	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))
 	live := prior[name].DeepCopy()
 	live.UID, live.ResourceVersion = "uid-verified", "7"
+	target, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	adoptable := target[name].DeepCopy()
+	adoptable.Annotations, adoptable.Labels = nil, nil
 	for _, claim := range []struct {
 		name        string
 		manager     string
@@ -382,14 +385,18 @@ func TestStorageClassReconcileRejectsInvalidDesiredHelmOwnership(t *testing.T) {
 		desired.Labels = map[string]string{"app.kubernetes.io/managed-by": claim.manager}
 		desired.Annotations = claim.annotations
 		for _, operation := range []struct {
-			name    string
-			objects []runtime.Object
-		}{{name: "create"}, {name: "recreate", objects: []runtime.Object{live.DeepCopy()}}} {
+			name string
+			live *storagev1.StorageClass
+		}{{name: "create"}, {name: "recreate", live: live}, {name: "adopt", live: adoptable}} {
 			t.Run(claim.name+"/"+operation.name, func(t *testing.T) {
 				flags := flag.NewFlagSet(operation.name, flag.ContinueOnError)
 				_, opts := BindStorageClassReconcileCLI(flags)
 				require.NoError(t, flags.Parse([]string{"--storageclass-reconcile-namespace=default", "--storageclass-reconcile-configmap=sc-reconcile"}))
-				client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, operation.objects...)
+				var objects []runtime.Object
+				if operation.live != nil {
+					objects = append(objects, operation.live.DeepCopy())
+				}
+				client := reconcileFixture(t, []StorageClassReconcileDesired{desired}, objects...)
 				var out bytes.Buffer
 				require.ErrorContains(t, RunStorageClassReconcile(ctx, client, *opts, &out), blocked)
 				require.Equal(t, "storageclass opennebula-local: blocked ("+blocked+")\n", out.String())
@@ -398,10 +405,10 @@ func TestStorageClassReconcileRejectsInvalidDesiredHelmOwnership(t *testing.T) {
 						require.Equal(t, "get", action.GetVerb())
 					}
 				}
-				if operation.name == "recreate" {
+				if operation.live != nil {
 					after, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
 					require.NoError(t, err)
-					require.Equal(t, live, after)
+					require.Equal(t, operation.live, after)
 				}
 			})
 		}
