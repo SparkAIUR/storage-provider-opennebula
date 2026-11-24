@@ -36,6 +36,7 @@ def set_node_count(bundle, count):
     template = bundle["nodePods"]["items"][0]
     pods = [copy.deepcopy(template) for _ in range(count)]
     for index, pod in enumerate(pods):
+        pod["metadata"]["uid"] = f"pod-{index}"
         pod["spec"]["nodeName"] = str(index)
     bundle["nodePods"]["items"] = pods
 
@@ -566,3 +567,63 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             str(rejected.exception.__cause__),
             "stable qualification requires distinct, non-empty cluster UIDs",
         )
+
+    def test_stable_entrypoints_reject_duplicate_controller_pod(self):
+        self.stable_assets()
+        bundle = self.receipt["clusters"]["hpldb"]["readback"]
+        bundle["controller"]["spec"]["replicas"] = 2
+        bundle["controller"]["status"]["readyReplicas"] = 2
+        pods = bundle["controlPods"]["items"]
+        second = copy.deepcopy(pods[0])
+        second["metadata"]["uid"] = "pod-controller-second"
+        pods.insert(1, second)
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        self.assertEqual(self.record(self.qualification)["status"], "native-verified")
+
+        second["metadata"]["labels"]["controller-revision-hash"] = "old-revision"
+        self.write_receipt()
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stderr), (1, "old controller revision\n"))
+
+        pods[1] = copy.deepcopy(pods[0])
+        self.write_receipt()
+        candidate = str(self.restricted / "candidate.json")
+        evidence = str(self.restricted / "native.json")
+        projected_candidate = self.root / "candidate.json"
+        projected_receipt = self.root / "native-projection.json"
+        package = self.root / "stable"
+        approval = self.root / "reviewed-hashes.json"
+        public_candidate = str(self.qualification / "candidate.json")
+        public_receipt = self.qualification / "native-projection.json"
+        approval.write_text(json.dumps({
+            "restricted_evidence_sha256": raw_sha256(Path(evidence).read_bytes()),
+            "projection_sha256": raw_sha256(public_receipt.read_bytes()),
+        }))
+        error = "stable qualification requires distinct, non-empty pod UIDs"
+        for result in (
+            self.qualify("--stable"),
+            self.run_tool(
+                "upgrade_evidence.py", "project", "--candidate", candidate, "--evidence", evidence,
+                "--candidate-output", str(projected_candidate), "--evidence-output", str(projected_receipt),
+            ),
+            self.run_tool(
+                "upgrade_evidence.py", "qualify", "--public", "--approval-file", str(approval),
+                "--candidate", public_candidate, "--evidence", str(public_receipt),
+            ),
+            self.run_tool(
+                "promote_chart.py", "--version", "0.6.0", "--output", str(package),
+                "--candidate", candidate, "--receipt", evidence,
+            ),
+            self.run_tool(
+                "promote_chart.py", "--version", "0.6.0", "--output", str(package),
+                "--candidate", public_candidate, "--receipt", str(public_receipt),
+            ),
+        ):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", error + "\n"))
+        for output in (projected_candidate, projected_receipt, package):
+            self.assertFalse(output.exists())
+        with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
+            self.record(self.qualification)
+        self.assertEqual(str(rejected.exception.__cause__), error)

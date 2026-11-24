@@ -179,6 +179,15 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         ),
         "revision not owned by daemonset",
     )
+    if stable:
+        uids = [
+            pod.get("metadata", {}).get("uid")
+            for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
+        ]
+        require(
+            all(nonempty_text(uid) for uid in uids) and len(set(uids)) == len(uids),
+            "stable qualification requires distinct, non-empty pod UIDs",
+        )
     nodes = set()
     for pod in bundle["nodePods"]["items"]:
         require(not pod["metadata"].get("deletionTimestamp"), "node pod terminating")

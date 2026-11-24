@@ -111,6 +111,7 @@ class RestrictedFixture:
             pods = bundle["nodePods"]["items"] + bundle["controlPods"]["items"]
             for index, pod in enumerate(pods):
                 pod["metadata"]["name"] = f"dummy-secret-pod-{index}"
+                pod["metadata"]["uid"] = f"dummy-secret-{cluster}-pod-uid-{index}"
                 pod["metadata"]["labels"]["controller-revision-hash"] = "dummy-secret-rev"
                 pod["spec"]["volumes"] = [{"secret": {"secretName": "dummy-secret-volume"}}]
                 pod["status"]["podIP"] = "dummy-secret-10.0.0.1"
@@ -386,6 +387,41 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             self.assertNotIn("nodeName", pod["spec"])
         for pod in nodes + hpldb["controlPods"]["items"]:
             self.assertEqual(pod["status"]["conditions"], [{"type": "Ready", "status": "True"}])
+
+    def test_only_stable_qualification_requires_distinct_nonempty_pod_uids(self):
+        for case in ("missing node UID", "blank inventory UID", "shared node UID", "shared node/control UID"):
+            with self.subTest(case=case):
+                for public in (False, True):
+                    receipt = copy.deepcopy(self.receipt_p if public else self.restricted_receipt)
+                    bundle = receipt["clusters"]["hpldb"]["readback"]
+                    first, second, *_ = [pod["metadata"] for pod in bundle["nodePods"]["items"]]
+                    inventory = bundle["controlPods"]["items"][1]["metadata"]
+                    error = "stable qualification requires distinct, non-empty pod UIDs"
+                    if case == "missing node UID":
+                        del first["uid"]
+                    elif case == "blank inventory UID":
+                        inventory["uid"] = " "
+                    elif case == "shared node UID":
+                        second["uid"] = first["uid"]
+                    else:
+                        inventory["uid"] = first["uid"]
+                    if public:
+                        result = self.qualify_public(receipt=receipt)
+                        if case == "missing node UID":
+                            error = "missing field 'uid'"
+                        elif case == "blank inventory UID":
+                            error = "expected uid alias"
+                    else:
+                        self.write_restricted(self.restricted_candidate, receipt)
+                        self.assert_ordinary_pod_checks(bundle)
+                        result = self.cli(
+                            "qualify", "--stable",
+                            "--candidate", str(self.restricted / "candidate.json"),
+                            "--evidence", str(self.restricted / "native.json"),
+                        )
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(leaks(result.stderr))
 
     def documented_dispatch(self, workspace, ref):
         guide = (ROOT / "docs/release-compatibility.md").read_text()
@@ -846,7 +882,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
-    def realistic_dispatch_fixture(self, replicas):
+    def realistic_dispatch_fixture(self, replicas, *, snapshotter):
         candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
         images = candidate["images"]
         driver = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "7" * 64
@@ -854,7 +890,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         candidate["resolvedImageDigests"] = {driver: ["sha256:" + "e" * 64]}
         node_names = ("opennebula-csi", "csi-node-driver-registrar", "liveness-probe")
         controller_names = ("opennebula-csi", "csi-provisioner", "csi-attacher", "csi-resizer", "liveness-probe")
-        if replicas == 1:
+        if snapshotter:
             controller_names += ("csi-snapshotter",)
         for result in receipt["clusters"].values():
             bundle = result["readback"]
@@ -869,18 +905,17 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             bundle["controller"]["spec"]["replicas"] = replicas
             bundle["controller"]["status"]["readyReplicas"] = replicas
             controller = bundle["controlPods"]["items"][0]
-            controller["metadata"]["uid"] = f"{bundle['cluster']}-controller-0"
             for index in range(1, replicas):
                 extra = copy.deepcopy(controller)
                 extra["metadata"]["name"] += f"-replica-{index}"
-                extra["metadata"]["uid"] = f"{bundle['cluster']}-controller-{index}"
+                extra["metadata"]["uid"] += f"-replica-{index}"
                 bundle["controlPods"]["items"].insert(index, extra)
             for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
                 for status in pod["status"]["containerStatuses"]:
                     if images[status["name"]] == driver:
                         status["imageID"] = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "e" * 64
         self.write_restricted(candidate, receipt)
-        workspace = self.root / f"dispatch-{replicas}"
+        workspace = self.root / f"dispatch-{replicas}-snapshotter-{snapshotter}"
         workspace.mkdir()
         out = workspace / "public"
         approval = self.project_files(out)
@@ -906,16 +941,20 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             for controller in controllers:
                 self.assertEqual(tuple(c["name"] for c in controller["spec"]["containers"]), controller_names)
             self.assertEqual(tuple(c["name"] for c in inventory["spec"]["containers"]), ("inventory-controller",))
+            uids = [pod["metadata"]["uid"] for pod in nodes + controllers + [inventory]]
+            self.assertEqual(len(set(uids)), count + replicas + 1)
+            for uid in uids:
+                self.assertRegex(uid, r"^uid-[1-9][0-9]*$")
         return workspace, payload
 
     def test_realistic_stable_projection_dispatch_respects_payload_limit(self):
-        for replicas in (1, 3):
-            with self.subTest(replicas=replicas):
-                workspace, payload = self.realistic_dispatch_fixture(replicas)
+        for replicas, snapshotter, fits in ((1, False, True), (1, True, False), (3, False, False)):
+            with self.subTest(replicas=replicas, snapshotter=snapshotter):
+                workspace, payload = self.realistic_dispatch_fixture(replicas, snapshotter=snapshotter)
                 size = len(json.dumps(payload, separators=(",", ":")))
                 dispatch = self.documented_dispatch(workspace, payload["ref"])
                 result = dispatch()
-                if replicas == 1:
+                if fits:
                     self.assertLessEqual(size, 65535)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads((workspace / "dispatch-inputs.json").read_bytes()), payload["inputs"])

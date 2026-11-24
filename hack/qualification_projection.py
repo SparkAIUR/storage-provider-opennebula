@@ -78,7 +78,7 @@ def _containers(containers):
 def _pod(alias, pod, images, *, node, controller=False):
     containers, statuses = ue.pod_containers(pod)
     meta = pod["metadata"]
-    out_meta = {}
+    out_meta = {"uid": alias("uid", meta["uid"])}
     if node or controller:
         revision = meta.get("labels", {}).get("controller-revision-hash")
         if revision is not None:
@@ -391,6 +391,7 @@ OWNER = {"uid": _alias("uid"), "controller": Leaf("controller true", lambda v: v
 CONTAINERS = [{"name": NAME, "image": PIN}]
 POD = {
     "metadata": {
+        "uid": _alias("uid"),
         "labels": Optional({"controller-revision-hash": Optional(_alias("revision"))}),
         "ownerReferences": Optional([OWNER]),
     },

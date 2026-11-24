@@ -32,6 +32,7 @@ class EvidenceTest(unittest.TestCase):
         def pod(n):
             return {
                 "metadata": {
+                    "uid": f"pod-{n}",
                     "labels": {"controller-revision-hash": "ds-new"},
                     "ownerReferences": [owner],
                 },
@@ -503,6 +504,7 @@ class PromoteCLITest(unittest.TestCase):
                     copy.deepcopy(prototype) for _ in range(count)
                 ]
                 for n, pod in enumerate(bundle["nodePods"]["items"]):
+                    pod["metadata"]["uid"] = f"pod-{n}"
                     pod["spec"]["nodeName"] = str(n)
                 gates = [
                     "createDelete",
