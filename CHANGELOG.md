@@ -12,7 +12,7 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Pass pending StorageClass data literally to the mandatory hook. The hook image, including any `preflight.image` override, must support `--preflight-require-pending-storageclasses`. Older images fail during flag parsing and block the release.
 - Limit pending StorageClass input to audited fields and CSI Secret reference presence. Mandatory rendering fails if the encoded input exceeds 96 KiB after dollar escaping.
 - Audit StorageClasses with provisioning datastore defaults independently of the preflight feasibility selector. Mandatory preflight with the `fail` policy can now reject existing local `Immediate` classes that were previously misclassified.
-- Use the controller's datastore overrides in mandatory preflight and fail the StorageClass audit when provisioning datastores cannot be resolved.
+- Apply controller datastore overrides only to the mandatory StorageClass audit. Fail mandatory checks for unresolved datastores or unsupported effective selection policies.
 - Document that mandatory preflight runs after reconcile and that a failed check can leave recreated StorageClasses in place without hook rollback. Inspect the hook Job results and current StorageClass UID and spec, and correct the failed inputs before retrying.
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
 - Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.

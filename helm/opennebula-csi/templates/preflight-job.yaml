@@ -85,7 +85,8 @@ spec:
                 {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) }}
                   {{- fail (printf "mandatory preflight cannot mirror controller.extraEnv %s: use a literal without variable expansion, a ConfigMap or Secret key reference, or the shared %s setting" $env.name $setting) }}
                 {{- end }}
-{{ toYaml (list $env) | nindent 12 }}
+                {{- $censusName := replace "ONE_CSI_" "ONE_CSI_PREFLIGHT_CENSUS_" $env.name }}
+{{ toYaml (list (set (deepCopy $env) "name" $censusName)) | nindent 12 }}
               {{- end }}
             {{- end }}
             {{- $pending := list }}

@@ -46,6 +46,9 @@ type PreflightOptions struct {
 
 const (
 	PreflightPendingStorageClassesEnv = "ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES"
+	preflightCensusDefaultDatastores  = "ONE_CSI_PREFLIGHT_CENSUS_DEFAULT_DATASTORES"
+	preflightCensusAllowedTypes       = "ONE_CSI_PREFLIGHT_CENSUS_ALLOWED_DATASTORE_TYPES"
+	preflightCensusDatastorePolicy    = "ONE_CSI_PREFLIGHT_CENSUS_DATASTORE_SELECTION_POLICY"
 
 	preflightBackendDriverParameter              = "driver"
 	preflightProvisionerSecretNameParameter      = "csi.storage.k8s.io/provisioner-secret-name"
@@ -412,6 +415,11 @@ func (r *PreflightRunner) selectionConfig() (opennebula.DatastoreSelectionConfig
 		return opennebula.DatastoreSelectionConfig{}, false, err
 	}
 
+	if r.Options.RequirePendingStorageClasses {
+		if _, err := opennebula.NewDatastoreSelector(selection.Policy); err != nil {
+			return opennebula.DatastoreSelectionConfig{}, false, fmt.Errorf("unsupported datastore selection policy for the feasibility check; verify driver.datastoreSelectionPolicy")
+		}
+	}
 	return selection, true, nil
 }
 
@@ -597,10 +605,26 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 	}
 	driver := &Driver{PluginConfig: r.Config}
+	defaults := driver.datastoreSelectionDefaults()
+	if r.Options.RequirePendingStorageClasses {
+		if _, present := os.LookupEnv(preflightCensusDefaultDatastores); present {
+			defaults.Identifiers, _ = r.Config.GetStringSlice(preflightCensusDefaultDatastores)
+		}
+		if _, present := os.LookupEnv(preflightCensusAllowedTypes); present {
+			defaults.AllowedTypes, _ = r.Config.GetStringSlice(preflightCensusAllowedTypes)
+		}
+		if policy, present := os.LookupEnv(preflightCensusDatastorePolicy); present {
+			defaults.Policy = opennebula.NormalizeDatastoreSelectionPolicy(policy)
+		}
+	}
 	var unresolved []string
 	for i := range census {
 		entry := &census[i]
-		if selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters); err == nil {
+		selection, err := driver.datastoreSelectionConfig(entry.class.Parameters, defaults)
+		if err == nil && r.Options.RequirePendingStorageClasses {
+			_, err = opennebula.NewDatastoreSelector(selection.Policy)
+		}
+		if err == nil {
 			entry.datastores, _ = opennebula.ResolveDatastores(pool, selection)
 		}
 		if len(entry.datastores) == 0 {

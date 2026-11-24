@@ -3,6 +3,10 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -354,31 +358,106 @@ func TestPreflightFeasibilitySelectionPreservesStorageClassDefaults(t *testing.T
 }
 
 func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
-	pool := []datastoreSchema.Datastore{
-		newPreflightDatastore(100, "local", "fs", "local", "IMAGE", nil),
-		newPreflightDatastore(200, "rbd", "ceph", "ceph", "IMAGE", map[string]string{
-			"DISK_TYPE": "RBD", "POOL_NAME": "fixture-pool", "CEPH_HOST": "fixture-monitor",
-			"CEPH_USER": "fixture-user", "CEPH_SECRET": "fixture-reference", "BRIDGE_LIST": "192.0.2.10",
-		}),
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			Method string `xml:"methodName"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&call); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var response string
+		switch call.Method {
+		case "one.system.version":
+			response = "7.4.0"
+		case "one.datastorepool.info":
+			response = `<DATASTORE_POOL>
+<DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>
+<DATASTORE><ID>200</ID><NAME>rbd</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE>
+<DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST><CEPH_HOST>` + r.Host + `</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>
+</TEMPLATE></DATASTORE></DATASTORE_POOL>`
+		case "one.hostpool.info":
+			response = `<HOST_POOL><HOST><ID>7</ID><NAME>bridge.example.invalid</NAME><STATE>2</STATE></HOST></HOST_POOL>`
+		default:
+			t.Errorf("unexpected API %s", call.Method)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var escaped strings.Builder
+		require.NoError(t, xml.EscapeText(&escaped, []byte(response)))
+		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>%s</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`, escaped.String())
+		require.NoError(t, err)
+	}))
+	t.Cleanup(provider.Close)
+	kube := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/apis/storage.k8s.io/v1/storageclasses" {
+			t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":[]}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(kube.Close)
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(kubeconfig, []byte(fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: fixture
+  cluster: {server: %s}
+contexts:
+- name: fixture
+  context: {cluster: fixture}
+current-context: fixture
+`, kube.URL)), 0600))
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	t.Setenv("KUBECONFIG", kubeconfig)
+	for _, key := range []string{preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	const invalidPolicy = "ordred-fixture"
+	localDefaults := []corev1.EnvVar{
+		{Name: config.DefaultDatastoresVar, Value: "100"},
+		{Name: config.AllowedDatastoreTypesVar, Value: "local"},
+		{Name: config.DatastorePolicyVar, Value: "ordered"},
 	}
 	for _, tc := range []struct {
-		name, backend, outcome string
-		extraEnv               []corev1.EnvVar
+		name, backend, binding, localOutcome      string
+		explicitDatastores                        []string
+		extraEnv                                  []corev1.EnvVar
+		classPolicy, sharedPolicy                 string
+		wantCensusFailure, wantFeasibilityFailure bool
 	}{
-		{name: "shared defaults", backend: "ceph-rbd", outcome: "pass"},
-		{name: "controller overrides", backend: "local", outcome: "fail", extraEnv: []corev1.EnvVar{
-			{Name: config.DefaultDatastoresVar, Value: "100"},
-			{Name: config.AllowedDatastoreTypesVar, Value: "local,ceph"},
-			{Name: config.DatastorePolicyVar, Value: "ordered"},
-		}},
+		{name: "shared defaults", backend: "ceph-rbd", binding: "Immediate", localOutcome: "pass"},
+		{name: "explicit feasibility target", backend: "local", binding: "WaitForFirstConsumer", localOutcome: "pass",
+			explicitDatastores: []string{"200"}, extraEnv: localDefaults},
+		{name: "implicit feasibility target", backend: "local", binding: "Immediate", localOutcome: "fail", extraEnv: localDefaults},
+		{name: "unsupported class policy", classPolicy: invalidPolicy, wantCensusFailure: true},
+		{name: "unsupported shared policy", sharedPolicy: invalidPolicy, wantFeasibilityFailure: true},
+		{name: "unsupported census policy", extraEnv: []corev1.EnvVar{{Name: config.DatastorePolicyVar, Value: invalidPolicy}}, wantCensusFailure: true},
+		{name: "class policy takes precedence", backend: "ceph-rbd", localOutcome: "pass", classPolicy: "autopilot",
+			extraEnv: []corev1.EnvVar{{Name: config.DatastorePolicyVar, Value: invalidPolicy}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			binding := tc.binding
+			if binding == "" {
+				binding = "WaitForFirstConsumer"
+			}
+			sharedPolicy := tc.sharedPolicy
+			if sharedPolicy == "" {
+				sharedPolicy = "least-used"
+			}
 			values := map[string]any{
-				"driver": map[string]any{"defaultDatastores": []string{"200"}, "allowedDatastoreTypes": []string{"ceph"}},
+				"driver": map[string]any{"defaultDatastores": []string{"200"}, "allowedDatastoreTypes": []string{"local", "ceph"}, "datastoreSelectionPolicy": sharedPolicy},
 				"preflight": map[string]any{"enabled": true, "failReleaseOnError": true,
-					"datastores": []string{"200"}, "localImmediateBindingPolicy": "fail"},
-				"controller":     preflightControllerEnvValues(t, tc.extraEnv...),
-				"storageClasses": []any{map[string]any{"name": "fixture", "volumeBindingMode": "Immediate"}},
+					"datastores": tc.explicitDatastores, "localImmediateBindingPolicy": "fail"},
+				"controller": preflightControllerEnvValues(t, tc.extraEnv...),
+				"storageClasses": []any{map[string]any{"name": "fixture-class", "volumeBindingMode": binding,
+					"parameters": map[string]any{"datastoreSelectionPolicy": tc.classPolicy}}},
 			}
 			rendered, err := renderUpgradeChart(t, values)
 			require.NoError(t, err)
@@ -386,20 +465,46 @@ func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
 			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
 			for _, env := range job.Spec.Template.Spec.Containers[0].Env {
 				switch env.Name {
-				case config.DefaultDatastoresVar, config.AllowedDatastoreTypesVar, config.DatastorePolicyVar, config.PreflightLocalImmediateBindingPolicyVar:
+				case config.DefaultDatastoresVar, config.AllowedDatastoreTypesVar, config.DatastorePolicyVar, config.PreflightLocalImmediateBindingPolicyVar,
+					preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy:
 					t.Setenv(env.Name, env.Value)
 				}
 			}
 			classes, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
 			require.NoError(t, err)
-			runner := NewPreflightRunner(config.LoadConfiguration(), nil, PreflightOptions{
-				RequirePendingStorageClasses: true, PendingStorageClasses: classes,
+			cfg := config.LoadConfiguration()
+			cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, provider.URL)
+			cfg.OverrideVal(config.OpenNebulaCredentialsVar, "fixture:fixture")
+			cfg.OverrideVal(config.CephBridgeIdentitiesVar, "")
+			exec := &testingexec.FakeExec{LookPathFunc: func(path string) (string, error) { return path, nil }}
+			runner := NewPreflightRunner(cfg, exec, PreflightOptions{
+				Datastores: tc.explicitDatastores, RequirePendingStorageClasses: true,
+				PendingStorageClasses: classes, PendingStorageClassesConfigured: true,
 			})
-			summaries, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(), pool)
-			require.Len(t, summaries, 1)
-			require.Equal(t, tc.backend, summaries[0].Backend)
+			report := runner.Run(context.Background())
+			checks := make(map[string]PreflightCheckResult)
+			for _, result := range report.Results {
+				require.NotContains(t, result.Message, invalidPolicy)
+				checks[result.Check] = result
+			}
+			require.Equal(t, "pass", checks["opennebula_auth"].Outcome, "%+v", report.Results)
+			require.Equal(t, !(tc.wantFeasibilityFailure || tc.wantCensusFailure || tc.localOutcome == "fail"), report.Passed, "%+v", report.Results)
+			if tc.wantFeasibilityFailure {
+				require.Equal(t, "fail", checks["datastore_resolution"].Outcome)
+				require.Contains(t, checks["datastore_resolution"].Message, "unsupported datastore selection policy")
+				return
+			}
+			require.Equal(t, "pass", checks["datastore_200_feasibility"].Outcome)
+			require.NotContains(t, checks, "datastore_100_feasibility")
+			if tc.wantCensusFailure {
+				require.Equal(t, "fail", checks["storageclass_datastore_resolution"].Outcome)
+				require.Contains(t, checks["storageclass_datastore_resolution"].Message, "fixture-class")
+				return
+			}
+			require.Len(t, report.StorageClasses, 1)
+			require.Equal(t, tc.backend, report.StorageClasses[0].Backend)
 			require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
-			require.Equal(t, tc.outcome, checks["local_immediate_binding"].Outcome)
+			require.Equal(t, tc.localOutcome, checks["local_immediate_binding"].Outcome)
 		})
 	}
 }
@@ -436,13 +541,18 @@ func TestMandatoryPreflightMirrorsControllerDatastoreKeyRefs(t *testing.T) {
 		var hasUnrelated bool
 		for _, item := range env {
 			switch item.Name {
-			case config.DefaultDatastoresVar, config.DatastorePolicyVar:
+			case config.DefaultDatastoresVar, config.DatastorePolicyVar, preflightCensusDefaultDatastores, preflightCensusDatastorePolicy:
 				matching = append(matching, item)
 			case unrelated:
 				hasUnrelated = true
 			}
 		}
-		require.Equal(t, want, matching)
+		expected := append([]corev1.EnvVar(nil), want...)
+		if !isController {
+			expected[2].Name = preflightCensusDefaultDatastores
+			expected[3].Name = preflightCensusDatastorePolicy
+		}
+		require.Equal(t, expected, matching)
 		require.Equal(t, isController, hasUnrelated)
 	}
 	assertOrderedOverrides(job.Spec.Template.Spec.Containers[0].Env, false)
