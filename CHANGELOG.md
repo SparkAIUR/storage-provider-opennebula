@@ -9,8 +9,8 @@ Current source target is OpenNebula 7.4.0, with no direct OpenNebula host action
 - Use the same cleanup procedure for legacy cluster-wide grants and grants restored by rollback or re-upgrade. An exact target that restores broader grants requires separate authorization and fresh readback afterward. Publication and unaffected clusters are independent. [Rollback and re-upgrade](docs/ceph-bridge-identities.md#rollback-and-re-upgrade)
 - Leave missing StorageClasses to Helm in the pre-upgrade reconcile hook. The hook image, including any `storageClassReconcile.image` override, must support `--storageclass-reconcile-create-missing=false`. Older builds exit during flag parsing. Direct Go calls and the manual reconcile CLI create missing classes by default.
 - Delete chart-owned StorageClasses only with the verified UID and resourceVersion as preconditions. After an accepted delete, recreate only when a fresh read returns `NotFound`.
-- Block reconciliation of an already terminating StorageClass before adoption, deletion, or recreation in both the manual CLI and Helm hook.
-- Block StorageClass adoption when CSI or Helm ownership is foreign or partial, even when the live spec matches the chart.
+- Block adoption or recreation of a terminating StorageClass in both the manual CLI and Helm hook. Preserve unchanged and skipped results.
+- Check the Helm manager label and actual release name and namespace before adopting or recreating a StorageClass. The CSI namespace override applies only to CSI ownership.
 - Replace source-text test checks with the packaged chart's exact template bytes and the driver's resolved feature-gate defaults, including `localRWOAutoProtection`.
 
 ## v0.6.0-rc.4, unreleased

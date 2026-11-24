@@ -233,6 +233,8 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 			payloadHashes := make(map[string]string, len(desired))
 			for _, item := range desired {
 				payloadHashes[item.Name] = item.SpecHash
+				require.Equal(t, "reconcile", item.ReleaseName)
+				require.Equal(t, "default", item.HelmReleaseNamespace)
 				require.Equal(t, chartHashes[item.Name], storageClassDesiredSpecHash(item), item.Name)
 			}
 			require.Equal(t, chartHashes, payloadHashes)
@@ -249,6 +251,9 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 			require.NotEqual(t, chartHashes[previous.Name], previousHash)
 			require.Equal(t, previousHash, storageClassLiveSpecHash(&previous))
 			live := previous.DeepCopy()
+			require.Equal(t, "Helm", live.Labels["app.kubernetes.io/managed-by"])
+			live.Annotations["meta.helm.sh/release-name"] = "reconcile"
+			live.Annotations["meta.helm.sh/release-namespace"] = "default"
 			live.UID, live.ResourceVersion = "uid-rendered", "11"
 			client := fake.NewSimpleClientset(&input, live)
 			seen := enforceStorageClassDeletePreconditions(t, client, nil)
