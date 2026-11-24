@@ -425,17 +425,32 @@ current-context: fixture
 		{Name: config.AllowedDatastoreTypesVar, Value: "local"},
 		{Name: config.DatastorePolicyVar, Value: "ordered"},
 	}
+	sharedLocal := []corev1.EnvVar{{Name: config.DefaultDatastoresVar, Value: "100"}}
+	var optionalDefaults []corev1.EnvVar
+	for _, key := range []string{config.DefaultDatastoresVar, config.AllowedDatastoreTypesVar, config.DatastorePolicyVar} {
+		optionalDefaults = append(optionalDefaults, corev1.EnvVar{Name: key, ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "fixture-datastores"}, Key: key, Optional: boolPtrPreflight(true),
+			},
+		}})
+	}
 	for _, tc := range []struct {
 		name, backend, binding, localOutcome      string
 		explicitDatastores                        []string
-		extraEnv                                  []corev1.EnvVar
+		sharedEnv, extraEnv                       []corev1.EnvVar
 		classPolicy, sharedPolicy                 string
 		wantCensusFailure, wantFeasibilityFailure bool
+		optionalKeysResolveEmpty                  bool
 	}{
 		{name: "shared defaults", backend: "ceph-rbd", binding: "Immediate", localOutcome: "pass"},
 		{name: "explicit feasibility target", backend: "local", binding: "WaitForFirstConsumer", localOutcome: "pass",
 			explicitDatastores: []string{"200"}, extraEnv: localDefaults},
 		{name: "implicit feasibility target", backend: "local", binding: "Immediate", localOutcome: "fail", extraEnv: localDefaults},
+		{name: "shared literal", backend: "local", localOutcome: "pass", explicitDatastores: []string{"200"}, sharedEnv: sharedLocal},
+		{name: "controller overrides shared literal", backend: "ceph-rbd", localOutcome: "pass", explicitDatastores: []string{"200"},
+			sharedEnv: sharedLocal, extraEnv: []corev1.EnvVar{{Name: config.DefaultDatastoresVar, Value: "200"}}},
+		{name: "missing optional datastore keys", backend: "ceph-rbd", localOutcome: "pass", extraEnv: optionalDefaults},
+		{name: "resolved empty datastore keys", backend: "local", localOutcome: "pass", extraEnv: optionalDefaults, optionalKeysResolveEmpty: true},
 		{name: "unsupported class policy", classPolicy: invalidPolicy, wantCensusFailure: true},
 		{name: "unsupported shared policy", sharedPolicy: invalidPolicy, wantFeasibilityFailure: true},
 		{name: "unsupported census policy", extraEnv: []corev1.EnvVar{{Name: config.DatastorePolicyVar, Value: invalidPolicy}}, wantCensusFailure: true},
@@ -452,7 +467,8 @@ current-context: fixture
 				sharedPolicy = "least-used"
 			}
 			values := map[string]any{
-				"driver": map[string]any{"defaultDatastores": []string{"200"}, "allowedDatastoreTypes": []string{"local", "ceph"}, "datastoreSelectionPolicy": sharedPolicy},
+				"driver": map[string]any{"defaultDatastores": []string{"200"}, "allowedDatastoreTypes": []string{"local", "ceph"},
+					"datastoreSelectionPolicy": sharedPolicy, "env": preflightControllerEnvValues(t, tc.sharedEnv...)["extraEnv"]},
 				"preflight": map[string]any{"enabled": true, "failReleaseOnError": true,
 					"datastores": tc.explicitDatastores, "localImmediateBindingPolicy": "fail"},
 				"controller": preflightControllerEnvValues(t, tc.extraEnv...),
@@ -467,11 +483,25 @@ current-context: fixture
 				switch env.Name {
 				case config.DefaultDatastoresVar, config.AllowedDatastoreTypesVar, config.DatastorePolicyVar, config.PreflightLocalImmediateBindingPolicyVar,
 					preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy:
+					if env.ValueFrom != nil {
+						require.NotNil(t, env.ValueFrom.ConfigMapKeyRef)
+						require.Equal(t, boolPtrPreflight(true), env.ValueFrom.ConfigMapKeyRef.Optional)
+						if !tc.optionalKeysResolveEmpty {
+							continue
+						}
+					}
 					t.Setenv(env.Name, env.Value)
 				}
 			}
 			classes, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
 			require.NoError(t, err)
+			if tc.optionalKeysResolveEmpty {
+				t.Chdir(t.TempDir())
+				require.NoError(t, os.WriteFile("opennebula-csi-config.yaml", []byte(`ONE_CSI_DEFAULT_DATASTORES: [100]
+ONE_CSI_ALLOWED_DATASTORE_TYPES: local
+ONE_CSI_DATASTORE_SELECTION_POLICY: autopilot
+`), 0600))
+			}
 			cfg := config.LoadConfiguration()
 			cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, provider.URL)
 			cfg.OverrideVal(config.OpenNebulaCredentialsVar, "fixture:fixture")
@@ -569,7 +599,7 @@ func TestMandatoryPreflightMirrorsControllerDatastoreKeyRefs(t *testing.T) {
 	require.Equal(t, baseline[preflight], advisory[preflight])
 }
 
-func TestMandatoryPreflightRejectsControllerOnlyDatastoreInputs(t *testing.T) {
+func TestMandatoryPreflightRejectsPodDependentDatastoreInputs(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting string
 		env           corev1.EnvVar
@@ -583,19 +613,63 @@ func TestMandatoryPreflightRejectsControllerOnlyDatastoreInputs(t *testing.T) {
 		{name: "dependent literal", setting: "driver.datastoreSelectionPolicy", env: corev1.EnvVar{
 			Name: config.DatastorePolicyVar, Value: "$(FIXTURE_VALUE)",
 		}},
+		{name: "literal with key reference", setting: "driver.defaultDatastores", env: corev1.EnvVar{
+			Name: config.DefaultDatastoresVar, Value: "FIXTURE_VALUE", ValueFrom: &corev1.EnvVarSource{
+				ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "ids"},
+			},
+		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			values := map[string]any{
+		for _, source := range []struct{ section, key string }{{"driver", "env"}, {"controller", "extraEnv"}} {
+			t.Run(source.section+"/"+tc.name, func(t *testing.T) {
+				values := map[string]any{
+					"preflight":    map[string]any{"enabled": true, "failReleaseOnError": true},
+					source.section: map[string]any{source.key: preflightControllerEnvValues(t, tc.env)["extraEnv"]},
+				}
+				_, err := renderUpgradeChart(t, values)
+				require.ErrorContains(t, err, "mandatory preflight cannot mirror "+source.section+"."+source.key+" "+tc.env.Name)
+				require.ErrorContains(t, err, "shared "+tc.setting+" setting")
+				require.NotContains(t, err.Error(), "FIXTURE_VALUE")
+				values["preflight"] = map[string]any{"enabled": true, "failReleaseOnError": false}
+				_, err = renderUpgradeChart(t, values)
+				require.NoError(t, err)
+				values["preflight"] = map[string]any{"enabled": false, "failReleaseOnError": true}
+				_, err = renderUpgradeChart(t, values)
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
+func TestMandatoryPreflightAcceptsNullDatastoreKeyRefValues(t *testing.T) {
+	selector := map[string]any{"name": "settings", "key": "datastore-ids", "optional": true}
+	for _, ref := range []string{"configMapKeyRef", "secretKeyRef"} {
+		t.Run(ref, func(t *testing.T) {
+			entry := map[string]any{"name": config.DefaultDatastoresVar, "value": nil, "valueFrom": map[string]any{ref: selector}}
+			rendered, err := renderUpgradeChart(t, map[string]any{
 				"preflight":  map[string]any{"enabled": true, "failReleaseOnError": true},
-				"controller": preflightControllerEnvValues(t, tc.env),
-			}
-			_, err := renderUpgradeChart(t, values)
-			require.ErrorContains(t, err, "mandatory preflight cannot mirror controller.extraEnv "+tc.env.Name)
-			require.ErrorContains(t, err, "shared "+tc.setting+" setting")
-			require.NotContains(t, err.Error(), "FIXTURE_VALUE")
-			values["preflight"] = map[string]any{"enabled": true, "failReleaseOnError": false}
-			_, err = renderUpgradeChart(t, values)
+				"driver":     map[string]any{"env": []any{entry}},
+				"controller": map[string]any{"extraEnv": []any{entry}},
+			})
 			require.NoError(t, err)
+			var job batchv1.Job
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+			var refs []corev1.EnvVar
+			for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+				if (env.Name == config.DefaultDatastoresVar || env.Name == preflightCensusDefaultDatastores) && env.ValueFrom != nil {
+					refs = append(refs, env)
+				}
+			}
+			wantSelector := corev1.LocalObjectReference{Name: "settings"}
+			var wantSource corev1.EnvVarSource
+			if ref == "secretKeyRef" {
+				wantSource.SecretKeyRef = &corev1.SecretKeySelector{LocalObjectReference: wantSelector, Key: "datastore-ids", Optional: boolPtrPreflight(true)}
+			} else {
+				wantSource.ConfigMapKeyRef = &corev1.ConfigMapKeySelector{LocalObjectReference: wantSelector, Key: "datastore-ids", Optional: boolPtrPreflight(true)}
+			}
+			require.Equal(t, []corev1.EnvVar{
+				{Name: config.DefaultDatastoresVar, ValueFrom: &wantSource},
+				{Name: preflightCensusDefaultDatastores, ValueFrom: &wantSource},
+			}, refs)
 		})
 	}
 }
@@ -767,7 +841,8 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 		{name: "rbd", ids: "200", backend: "ceph-rbd", local: "pass", kernel: "skip"},
 		{name: "fuse", ids: "300", backend: "cephfs", mounter: "fuse", local: "pass", kernel: "skip"},
 		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass"},
-		{name: "mixed", ids: "100,300", backend: "mixed", local: "fail", kernel: "skip"},
+		{name: "local-and-cephfs", ids: "100,300", backend: "mixed", local: "fail", kernel: "skip"},
+		{name: "local-and-rbd", ids: "100,200", backend: "mixed", local: "fail", kernel: "skip"},
 	}
 	classes := make([]any, 0, len(cases))
 	for _, tc := range cases {
@@ -815,6 +890,12 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 			require.True(t, pending[0].Pending)
 			live[0].Pending = true
 			require.Equal(t, live, pending)
+			const cephFSDiskWarning = "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend"
+			if tc.name == "local-and-cephfs" {
+				require.Contains(t, pending[0].Warnings, cephFSDiskWarning)
+			} else {
+				require.NotContains(t, pending[0].Warnings, cephFSDiskWarning)
+			}
 			require.Equal(t, tc.local, liveChecks["local_immediate_binding"].Outcome)
 			require.Equal(t, tc.local, pendingChecks["local_immediate_binding"].Outcome)
 			require.Equal(t, tc.kernel, liveChecks["cephfs_kernel_mount_prereqs"].Outcome)

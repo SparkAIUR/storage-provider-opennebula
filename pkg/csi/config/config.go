@@ -16,6 +16,7 @@ limitations under the License.
 package config
 
 import (
+	"os"
 	"strings"
 
 	"github.com/fsnotify/fsnotify"
@@ -236,8 +237,7 @@ func initViper() *viper.Viper {
 
 	viper.SetDefault(OpenNebulaRPCEndpointVar, defaultOpenNebulaRPCEndpoint)
 	viper.SetDefault(CephBridgeIdentitiesVar, "")
-	viper.SetDefault(DatastorePolicyVar, defaultDatastorePolicy)
-	viper.SetDefault(AllowedDatastoreTypesVar, defaultAllowedDatastoreTypes)
+	setDatastoreDefaults(viper)
 	viper.SetDefault(FeatureGatesVar, defaultFeatureGates)
 	viper.SetDefault(MetricsEndpointVar, defaultMetricsEndpoint)
 	viper.SetDefault(KubeAPIQPSVar, defaultKubeAPIQPS)
@@ -324,6 +324,41 @@ func initViper() *viper.Viper {
 	viper.SetTypeByDefaultValue(true)
 
 	return viper
+}
+
+func setDatastoreDefaults(v *viper.Viper) {
+	v.SetDefault(DatastorePolicyVar, defaultDatastorePolicy)
+	v.SetDefault(AllowedDatastoreTypesVar, defaultAllowedDatastoreTypes)
+}
+
+func (c CSIPluginConfig) WithDatastoreEnvAliases(defaultsEnv, allowedTypesEnv, policyEnv string) (CSIPluginConfig, error) {
+	view := viper.New()
+	view.SetTypeByDefaultValue(true)
+	setDatastoreDefaults(view)
+	readFile := false
+	for key, alias := range map[string]string{
+		DefaultDatastoresVar:     defaultsEnv,
+		AllowedDatastoreTypesVar: allowedTypesEnv,
+		DatastorePolicyVar:       policyEnv,
+	} {
+		value, present := os.LookupEnv(alias)
+		switch {
+		case !present:
+			view.Set(key, c.viper.Get(key))
+		case value != "":
+			view.Set(key, value)
+		default:
+			readFile = readFile || c.viper.InConfig(key)
+		}
+	}
+	if readFile {
+		view.SetConfigFile(c.viper.ConfigFileUsed())
+		view.SetConfigType("yaml")
+		if err := view.ReadInConfig(); err != nil {
+			return CSIPluginConfig{}, err
+		}
+	}
+	return CSIPluginConfig{viper: view}, nil
 }
 
 // Following methods are for abstracting the viper library

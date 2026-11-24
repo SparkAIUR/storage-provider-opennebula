@@ -384,6 +384,37 @@ Create chart name and version as used by the chart label.
 {{- end }}
 {{- end }}
 
+{{- define "opennebula-csi.preflightCensusEnv" -}}
+{{- $settings := dict
+  "ONE_CSI_DEFAULT_DATASTORES" "driver.defaultDatastores"
+  "ONE_CSI_ALLOWED_DATASTORE_TYPES" "driver.allowedDatastoreTypes"
+  "ONE_CSI_DATASTORE_SELECTION_POLICY" "driver.datastoreSelectionPolicy" -}}
+{{- $census := list -}}
+{{- range $source, $entries := dict "driver.env" .Values.driver.env "controller.extraEnv" .Values.controller.extraEnv -}}
+  {{- range $env := $entries -}}
+    {{- with $setting := get $settings $env.name -}}
+      {{- $value := get $env "value" -}}
+      {{- if kindIs "invalid" $value -}}
+        {{- $value = "" -}}
+      {{- end -}}
+      {{- $ref := get $env "valueFrom" -}}
+      {{- $keyRef := and (kindIs "map" $ref) (eq (len $ref) 1) (or (hasKey $ref "configMapKeyRef") (hasKey $ref "secretKeyRef")) -}}
+      {{- $invalidSource := and (hasKey $env "valueFrom") (or (not $keyRef) $value) -}}
+      {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) -}}
+        {{- fail (printf "mandatory preflight cannot mirror %s %s: use a literal without variable expansion, a ConfigMap or Secret key reference, or the shared %s setting" $source $env.name $setting) -}}
+      {{- end -}}
+      {{- if eq $source "controller.extraEnv" -}}
+        {{- $name := replace "ONE_CSI_" "ONE_CSI_PREFLIGHT_CENSUS_" $env.name -}}
+        {{- $census = append $census (set (deepCopy $env) "name" $name) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- with $census -}}
+  {{- toYaml . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "opennebula-csi.image" -}}
 {{- if .digest -}}{{ .repository }}@{{ .digest }}{{- else -}}{{ .repository }}:{{ .tag }}{{- end -}}
 {{- end -}}

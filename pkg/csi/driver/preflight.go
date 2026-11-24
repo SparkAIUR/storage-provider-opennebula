@@ -604,23 +604,19 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 			census = append(census, preflightStorageClass{class: class, pending: true})
 		}
 	}
-	driver := &Driver{PluginConfig: r.Config}
-	defaults := driver.datastoreSelectionDefaults()
+	censusConfig := r.Config
 	if r.Options.RequirePendingStorageClasses {
-		if _, present := os.LookupEnv(preflightCensusDefaultDatastores); present {
-			defaults.Identifiers, _ = r.Config.GetStringSlice(preflightCensusDefaultDatastores)
-		}
-		if _, present := os.LookupEnv(preflightCensusAllowedTypes); present {
-			defaults.AllowedTypes, _ = r.Config.GetStringSlice(preflightCensusAllowedTypes)
-		}
-		if policy, present := os.LookupEnv(preflightCensusDatastorePolicy); present {
-			defaults.Policy = opennebula.NormalizeDatastoreSelectionPolicy(policy)
+		censusConfig, err = r.Config.WithDatastoreEnvAliases(preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy)
+		if err != nil {
+			appendResult("storageclass_datastore_resolution", "fail", "failed to load datastore configuration for the StorageClass audit")
+			return nil
 		}
 	}
+	driver := &Driver{PluginConfig: censusConfig}
 	var unresolved []string
 	for i := range census {
 		entry := &census[i]
-		selection, err := driver.datastoreSelectionConfig(entry.class.Parameters, defaults)
+		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
 		if err == nil && r.Options.RequirePendingStorageClasses {
 			_, err = opennebula.NewDatastoreSelector(selection.Policy)
 		}
@@ -703,7 +699,7 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 			AllowVolumeExpansion: allowExpansion,
 			ValidationSupport:    validationSupportForBackend(backend),
 		}
-		if backend == "mixed" {
+		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 		}
 		if backend == "local" && volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {

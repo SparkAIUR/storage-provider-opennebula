@@ -20,48 +20,44 @@ const (
 )
 
 func (d *Driver) GetDatastoreSelectionConfig(params map[string]string) (opennebula.DatastoreSelectionConfig, error) {
-	return d.datastoreSelectionConfig(params, d.datastoreSelectionDefaults())
-}
-
-func (d *Driver) datastoreSelectionDefaults() opennebula.DatastoreSelectionConfig {
-	return opennebula.DatastoreSelectionConfig{
-		Identifiers:  d.getDefaultDatastoreIdentifiers(),
-		Policy:       opennebula.NormalizeDatastoreSelectionPolicy(d.getDefaultDatastorePolicy()),
-		AllowedTypes: d.getAllowedDatastoreTypes(),
-	}
-}
-
-func (d *Driver) datastoreSelectionConfig(params map[string]string, selection opennebula.DatastoreSelectionConfig) (opennebula.DatastoreSelectionConfig, error) {
+	policy := opennebula.NormalizeDatastoreSelectionPolicy(d.getDefaultDatastorePolicy())
 	if rawPolicy := strings.TrimSpace(params[storageClassParamDatastoreSelectionPolicy]); rawPolicy != "" {
-		selection.Policy = opennebula.NormalizeDatastoreSelectionPolicy(rawPolicy)
+		policy = opennebula.NormalizeDatastoreSelectionPolicy(rawPolicy)
 	}
 
+	identifiers := d.getDefaultDatastoreIdentifiers()
 	if rawIdentifiers := strings.TrimSpace(params[storageClassParamDatastoreIDs]); rawIdentifiers != "" {
-		selection.Identifiers = splitCSV(rawIdentifiers)
+		identifiers = splitCSV(rawIdentifiers)
 	}
 
-	if len(selection.Identifiers) == 0 {
+	if len(identifiers) == 0 {
 		return opennebula.DatastoreSelectionConfig{}, fmt.Errorf("no datastores configured; set %s or storage class parameter %s", config.DefaultDatastoresVar, storageClassParamDatastoreIDs)
 	}
 
 	if d.inventoryEligibility != nil && d.inventoryEligibility.Enabled() {
-		filtered, err := d.inventoryEligibility.FilterIdentifiers(selection.Identifiers)
+		filtered, err := d.inventoryEligibility.FilterIdentifiers(identifiers)
 		if err != nil {
 			return opennebula.DatastoreSelectionConfig{}, err
 		}
-		selection.Identifiers = filtered
+		identifiers = filtered
 	}
 
-	if len(selection.Identifiers) == 0 {
+	if len(identifiers) == 0 {
 		return opennebula.DatastoreSelectionConfig{}, fmt.Errorf("no eligible datastores remain after inventory authority filtering")
 	}
 
+	var authorize func(context.Context, int) error
 	if provider, ok := d.inventoryEligibility.(interface {
 		AuthorizeDatastore(context.Context, int) error
 	}); ok && d.inventoryEligibility.Enabled() {
-		selection.Authorize = provider.AuthorizeDatastore
+		authorize = provider.AuthorizeDatastore
 	}
-	return selection, nil
+	return opennebula.DatastoreSelectionConfig{
+		Authorize:    authorize,
+		Identifiers:  identifiers,
+		Policy:       policy,
+		AllowedTypes: d.getAllowedDatastoreTypes(),
+	}, nil
 }
 
 func filterProvisioningParams(params map[string]string) map[string]string {
