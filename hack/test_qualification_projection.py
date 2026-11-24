@@ -589,6 +589,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         restricted = copy.deepcopy(self.restricted_receipt)
         bundle = restricted["clusters"]["hpldb"]["readback"]
         inventory = bundle["inventory"]
+        inventory["status"]["updateRevision"] = "dummy-secret-unused-inventory-revision"
         del inventory["spec"]["replicas"]
         uid = "dummy-secret-inventory-replicaset"
         bundle["replicaSets"]["items"].append({"metadata": {
@@ -605,8 +606,15 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         projected = json.loads((out / "native-projection.json").read_bytes())
         projected_inventory = projected["clusters"]["hpldb"]["readback"]["inventory"]
         self.assertEqual(projected_inventory["status"]["updatedReplicas"], 1)
+        self.assertNotIn("updateRevision", projected_inventory["status"])
         result = self.qualify_public(projected_candidate, projected)
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+        projected_inventory["status"]["updateRevision"] = "revision-999"
+        result = self.qualify_public(projected_candidate, projected)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unapproved field", result.stderr)
+        del projected_inventory["status"]["updateRevision"]
 
         for updated in (0, None, 2):
             with self.subTest(updated=updated):

@@ -120,7 +120,7 @@ def _workload(alias, workload, *, inventory=False):
         spec["replicas"] = workload["spec"]["replicas"]
     fields = ("observedGeneration", "readyReplicas")
     status = _pick(workload["status"], (*fields, "updatedReplicas") if inventory else fields)
-    if "updateRevision" in workload["status"]:
+    if not inventory and "updateRevision" in workload["status"]:
         status["updateRevision"] = alias("revision", workload["status"]["updateRevision"])
     return {
         "metadata": {"uid": alias("uid", meta["uid"]), "generation": meta["generation"]},
@@ -407,8 +407,11 @@ WORKLOAD = {
     "status": {
         "observedGeneration": Optional(INT),
         "readyReplicas": Optional(INT),
-        "updateRevision": Optional(_alias("revision")),
     },
+}
+CONTROLLER = {
+    **WORKLOAD,
+    "status": {**WORKLOAD["status"], "updateRevision": Optional(_alias("revision"))},
 }
 INVENTORY = {**WORKLOAD, "status": {**WORKLOAD["status"], "updatedReplicas": Optional(INT)}}
 
@@ -438,7 +441,7 @@ READBACK = {
     "replicaSets": {"items": [{"metadata": {"uid": _alias("uid"), "ownerReferences": Optional([OWNER])}}]},
     "nodePods": {"items": [NODE_POD]},
     "controlPods": {"items": [POD]},
-    "controller": WORKLOAD,
+    "controller": CONTROLLER,
     "inventory": INVENTORY,
     "helmRelease": _flux_spec(True),
     "kustomization": _flux_spec(False),
