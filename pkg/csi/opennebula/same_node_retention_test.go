@@ -350,8 +350,15 @@ func TestDiskLookupDistinguishesBlankAndMalformedImageReferences(t *testing.T) {
 			require.ErrorContains(t, err, "malformed VM disk image identity")
 			require.Empty(t, attachments)
 			size, err := p.completedDiskSize(ctx, 11, 2, 7, "")
-			require.NoError(t, err)
-			require.EqualValues(t, 1_073_741_824, size)
+			if imageID == "" {
+				require.NoError(t, err)
+				require.EqualValues(t, 1_073_741_824, size)
+			} else {
+				// A malformed sibling reference could be the same image, so the
+				// completion read refuses it exactly as the attachment lookup does.
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Zero(t, size)
+			}
 			require.Zero(t, mutations.Load())
 		})
 	}

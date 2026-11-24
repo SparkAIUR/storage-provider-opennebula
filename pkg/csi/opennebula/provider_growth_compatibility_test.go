@@ -32,6 +32,8 @@ type growthFixtureConfig struct {
 	versionReply                          func() (bool, string, int)
 	pendingReads                          int32
 	beforeObservation                     func(string)
+	// postResize rewrites the VM observed after the resize was dispatched.
+	postResize func(string) string
 }
 
 func growthCompatibilityFixture(t *testing.T, version string, restoring bool, options ...func(*growthFixtureConfig)) (*PersistentDiskVolumeProvider, *growthProtocolState) {
@@ -60,7 +62,11 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 				markers = "<RESIZE>YES</RESIZE><SIZE_PREV>128</SIZE_PREV>"
 			}
 		}
-		return fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>%d</SIZE><ORIGINAL_SIZE>128</ORIGINAL_SIZE>%s%s</DISK>%s</TEMPLATE></VM>`, st.sizeMB.Load(), cfg.diskFacts, markers, cfg.extraDisk)
+		observed := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>%d</SIZE><ORIGINAL_SIZE>128</ORIGINAL_SIZE>%s%s</DISK>%s</TEMPLATE></VM>`, st.sizeMB.Load(), cfg.diskFacts, markers, cfg.extraDisk)
+		if cfg.postResize != nil && st.resizeCalls.Load() > 0 {
+			observed = cfg.postResize(observed)
+		}
+		return observed
 	}
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		if cfg.beforeObservation != nil {
@@ -487,5 +493,33 @@ func TestProviderGrowthCompatibilityObservationContextErrors(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestProviderGrowthCompletionRejectsContradictoryReadback(t *testing.T) {
+	for name, rewrite := range map[string]func(string) string{
+		"different VM": func(vm string) string {
+			return strings.Replace(vm, "<ID>11</ID>", "<ID>12</ID>", 1)
+		},
+		"duplicate slot": func(vm string) string {
+			return strings.Replace(vm, "</TEMPLATE>", "<DISK><IMAGE_ID>9</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdc</TARGET><SIZE>256</SIZE></DISK></TEMPLATE>", 1)
+		},
+		"image attached twice": func(vm string) string {
+			return strings.Replace(vm, "</TEMPLATE>", "<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>3</DISK_ID><TARGET>vdc</TARGET><SIZE>256</SIZE></DISK></TEMPLATE>", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, st := growthCompatibilityFixture(t, "7.4.1", false, func(cfg *growthFixtureConfig) {
+				cfg.postResize = rewrite
+			})
+			before := st.marker.Load()
+			size, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.Error(t, err)
+			require.Zero(t, size)
+			require.EqualValues(t, 1, st.resizeCalls.Load(), "the resize was dispatched")
+			require.Zero(t, st.metadataWrites.Load(), "no CSI_REQUESTED_SIZE_BYTES update from a contradictory readback")
+			require.Equal(t, before, st.marker.Load())
+			require.Zero(t, st.otherMutations.Load())
+		})
 	}
 }
