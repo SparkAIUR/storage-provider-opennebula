@@ -474,7 +474,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, err
 			}
 		}
-		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage)
+		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, selection.Authorize)
 		if err != nil {
 			return nil, err
 		}
@@ -3062,7 +3062,15 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	if err != nil {
 		return 0, err
 	}
-	if size < selection.CloneRequiredBytes || (selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes) {
+	if size < selection.CloneRequiredBytes {
+		recorded, err := effectiveImageSize(target)
+		if err == nil && recorded >= selection.CloneRequiredBytes &&
+			(selection.CloneLimitBytes <= 0 || recorded <= selection.CloneLimitBytes) {
+			return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof", ErrCloneCapacity, imageID, size, recorded)
+		}
+		return 0, ErrCloneCapacity
+	}
+	if selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes {
 		return 0, ErrCloneCapacity
 	}
 	return size, nil

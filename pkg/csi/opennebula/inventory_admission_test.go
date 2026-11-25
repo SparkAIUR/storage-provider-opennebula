@@ -2,6 +2,7 @@ package opennebula
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -211,6 +212,37 @@ func TestDiskCloneRechecksAdmissionAtDispatch(t *testing.T) {
 	require.True(t, normalized, "the fixture must exercise source normalization")
 	require.ErrorIs(t, err, denied)
 	require.Zero(t, clones, "a hold installed during source normalization must stop the clone")
+}
+
+func TestDiskCloneSourceHoldBlocksLegacyNormalizationAcrossDatastores(t *testing.T) {
+	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.imagepool.info":
+			return true, "<IMAGE_POOL>" + source + "</IMAGE_POOL>", 0
+		case "one.image.info":
+			return true, source, 0
+		case "one.datastorepool.info":
+			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 101, "destination") + "</DATASTORE_POOL>", 0
+		default:
+			t.Errorf("unexpected operation %s", method)
+			return false, "unexpected " + method, 0x800
+		}
+	})
+	denied := errors.New("source datastore is held")
+	var checked []int
+	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Identifiers: []string{"101"}, AllowedTypes: []string{"local"},
+		Authorize: func(_ context.Context, id int) error {
+			checked = append(checked, id)
+			if id == 100 {
+				return denied
+			}
+			return nil
+		},
+	})
+	require.ErrorIs(t, err, denied)
+	require.Equal(t, []int{101, 100}, checked)
 }
 
 func TestInventoryAdmissionRepeatedNamesOnlyBlockTheDefaultAlias(t *testing.T) {
@@ -657,6 +689,37 @@ func TestProvisioningAdvertisesOnlyAttachableCephSystemDatastores(t *testing.T) 
 		_, err := p.ResolveProvisioningDatastores(context.Background(), selection)
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "mismatched-")
+	}
+}
+
+func TestStrictDiskAllocationRequiresImageCategory(t *testing.T) {
+	for _, row := range []struct {
+		name, category string
+		valid          bool
+	}{
+		{"absent", "", false},
+		{"file-only", "<TYPE>FILE</TYPE>", false},
+		{"root IMAGE", "<TYPE>IMAGE</TYPE>", true},
+		{"template IMAGE", "<TEMPLATE><TYPE>IMAGE_DS</TYPE></TEMPLATE>", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			body := strings.NewReplacer(
+				"<TYPE>IMAGE</TYPE>", row.category,
+				"<TM_MAD>local</TM_MAD>", "<TM_MAD>ssh</TM_MAD>",
+			).Replace(fmt.Sprintf(admissionLocalDatastoreXML, 100, "default"))
+			for _, identifier := range []string{"100", "default"} {
+				mutations, err := createThroughAdmission(t, body, DatastoreSelectionConfig{
+					Identifiers: []string{identifier}, AllowedTypes: []string{"local"},
+				})
+				if row.valid {
+					require.NoError(t, err)
+					require.Equal(t, 1, mutations)
+				} else {
+					require.True(t, IsDatastoreConfigError(err))
+					require.Zero(t, mutations)
+				}
+			}
+		})
 	}
 }
 

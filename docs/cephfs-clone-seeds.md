@@ -58,26 +58,30 @@ destination the provider:
    running clone that reports no source, or another source, stops the request
    with `ErrCloneConflict` and a logged diagnostic.
 3. Otherwise, for a volume clone, checks whether the reserved seed already
-   exists, rechecks authority at the seed-create boundary, creates the seed,
-   rechecks authority again and dispatches the clone. A restore rechecks
-   authority after the target read and dispatches.
-4. Rechecks authority before resizing the completed clone.
+   exists, checks source and destination authority at the seed-create boundary,
+   creates the seed, then rechecks destination authority before dispatch.
+   A restore rechecks destination authority after the target read and dispatches.
+4. Rechecks destination authority before resizing the completed clone.
 
 ### Seed cleanup
 
 The reserved seed is removed with a bounded, cancellation-independent context
-(`cephFSSeedCleanupTimeout`) when no clone of the request can still read it:
+(`cephFSSeedCleanupTimeout`) after a fresh source datastore admission check and
+when no clone of the request can still read it:
 
-- The clone was observed complete or failed, including by a readback after an
-  interrupted wait.
+- The driver observes a terminal status after Ceph acknowledges a dispatch
+  from this seed or after Ceph identifies this exact source and seed in
+  the target status. The same rule applies to interrupted readbacks.
 - This attempt created the seed (it was absent just before), no clone outcome
   was observed, and a readback shows the target absent after Ceph answered.
   This covers denial, cancellation or rejection after seeding.
 
 The seed is kept, and the error names it, when the clone may still be pending
 or running, when a seed create was interrupted and its outcome is unknown, or
-when the seed predates this attempt and no clone outcome was observed (an
-earlier interrupted dispatch may still land).
+when the seed predates this attempt and no bound clone outcome was observed (an
+earlier interrupted dispatch may still land). Source datastore holds also keep
+the seed in place. The controller logs a retained seed when the clone itself
+succeeds.
 A failed Ceph command is settled three ways: it never started, Ceph answered
 with an error (`Error E...`), or its reply was lost (caller cancellation, the
 command deadline, a client-side `ETIMEDOUT`/`EINTR`/connection error, or no
@@ -92,16 +96,13 @@ reserved seed absent and both treat it as their own. The CSI external
 provisioner normally serializes a claim, but closing this fully needs
 coordination across controller replicas and is not part of this change.
 
-A retry denied by a maintenance hold, or skipped for capacity, performs no
-backend access, so a reserved seed left by an earlier attempt stays until the
-next admitted retry observes the clone outcome and releases it.
-
-
-Ceph does not report a completed clone's source. A retry that finds the target
-already complete accepts it by its deterministic target name, as earlier
-releases did. Proving the source of a completed target would need persisted
-provenance, such as subvolume metadata written at dispatch. That would be a new
-on-disk protocol and is not part of this change.
+A retry denied by a destination maintenance hold or skipped for capacity leaves
+the earlier seed in place. Ceph can omit the source of a completed clone. A
+retry that finds the target already complete still accepts it by deterministic
+target name, as earlier releases did. A terminal status without a verified
+source or acknowledged dispatch cannot authorize seed removal. Operators
+should correlate the exact seed with the original clone attempt before
+manual cleanup.
 
 Clone sources resolve their datastore through the verified pool described
 below. Existing-handle operations (publish, expand, delete, snapshot) keep

@@ -18,11 +18,18 @@ import (
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 )
 
-type datastoreAuthorityXML struct {
-	IDs   []string `xml:"ID"`
-	Names []string `xml:"NAME"`
-	Body  string   `xml:",innerxml"`
+type datastoreAuthorityIDXML struct {
+	Value    string     `xml:",chardata"`
+	Children []struct{} `xml:",any"`
 }
+
+type datastoreAuthorityXML struct {
+	IDs   []datastoreAuthorityIDXML `xml:"ID"`
+	Names []string                  `xml:"NAME"`
+	Body  string                    `xml:",innerxml"`
+}
+
+var errUnscopedDatastoreIdentity = errors.New("datastore pool contains an unscoped identity")
 
 func readDatastoreAuthorityPool(ctx context.Context, ctrl *goca.Controller) ([]datastoreAuthorityXML, error) {
 	response, err := ctrl.Client.DatastorePoolInfo(ctx)
@@ -38,6 +45,17 @@ func readDatastoreAuthorityPool(ctx context.Context, ctrl *goca.Controller) ([]d
 	}
 	if err := xml.Unmarshal([]byte(response.Body()), &pool); err != nil {
 		return nil, err
+	}
+	for _, row := range pool.Rows {
+		if len(row.IDs) == 0 {
+			return nil, fmt.Errorf("%w: %w: datastore pool row has no ID", ErrConflictingAttachmentEvidence, errUnscopedDatastoreIdentity)
+		}
+		for _, raw := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(raw.Value))
+			if err != nil || id < 0 || len(raw.Children) != 0 {
+				return nil, fmt.Errorf("%w: %w: datastore pool row identity is unverified", ErrConflictingAttachmentEvidence, errUnscopedDatastoreIdentity)
+			}
+		}
 	}
 	return pool.Rows, nil
 }
@@ -67,13 +85,11 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 	var datastore datastoreSchema.Datastore
 	var selected *datastoreAuthorityXML
 	for _, row := range rows {
-		matching, unknown := false, len(row.IDs) == 0
-		for _, raw := range row.IDs {
-			id, err := strconv.Atoi(strings.TrimSpace(raw))
-			matching = matching || (err == nil && id == datastoreID)
-			unknown = unknown || err != nil || id < 0
-		}
-		if unknown || (matching && (selected != nil || len(row.IDs) != 1)) {
+		matching := slices.ContainsFunc(row.IDs, func(raw datastoreAuthorityIDXML) bool {
+			id, _ := strconv.Atoi(strings.TrimSpace(raw.Value))
+			return id == datastoreID
+		})
+		if matching && (selected != nil || len(row.IDs) != 1) {
 			return datastore, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, datastoreID)
 		}
 		if matching {
@@ -179,13 +195,17 @@ func validateImageDatastoreDrivers(datastore datastoreSchema.Datastore) error {
 }
 
 type DatastoreInventory struct {
-	Datastores []datastoreSchema.Datastore
-	Topology   map[int][]int
-	Unverified map[int]bool
+	Datastores       []datastoreSchema.Datastore
+	Topology         map[int][]int
+	Unverified       map[int]bool
+	UnscopedIdentity bool
 }
 
 func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (DatastoreInventory, error) {
 	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
+	if errors.Is(err, errUnscopedDatastoreIdentity) {
+		return DatastoreInventory{UnscopedIdentity: true}, nil
+	}
 	if err != nil {
 		return DatastoreInventory{}, err
 	}
@@ -197,8 +217,8 @@ func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (Datasto
 	seen := make(map[int]bool, len(rows))
 	for _, row := range rows {
 		for _, value := range row.IDs {
-			id, err := strconv.Atoi(strings.TrimSpace(value))
-			if err != nil || id < 0 || seen[id] {
+			id, _ := strconv.Atoi(strings.TrimSpace(value.Value))
+			if seen[id] {
 				continue
 			}
 			seen[id] = true
@@ -218,17 +238,6 @@ func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controlle
 	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
 	if err != nil {
 		return nil, err
-	}
-	for _, row := range rows {
-		if len(row.IDs) == 0 {
-			return nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
-		}
-		for _, raw := range row.IDs {
-			id, err := strconv.Atoi(strings.TrimSpace(raw))
-			if err != nil || id < 0 {
-				return nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, raw)
-			}
-		}
 	}
 	if rows == nil {
 		rows = []datastoreAuthorityXML{}
@@ -261,7 +270,7 @@ func selectProvisioningDatastore(rows []datastoreAuthorityXML, identifier string
 			if id >= 0 || len(row.IDs) != 1 || len(row.Names) != 1 {
 				return datastoreSchema.Datastore{}, fmt.Errorf("%w: default datastore alias is ambiguous", ErrConflictingAttachmentEvidence)
 			}
-			id, _ = strconv.Atoi(strings.TrimSpace(row.IDs[0]))
+			id, _ = strconv.Atoi(strings.TrimSpace(row.IDs[0].Value))
 		}
 		if id >= 0 {
 			return selectDatastoreAuthority(rows, id, true)

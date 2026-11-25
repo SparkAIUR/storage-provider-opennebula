@@ -278,6 +278,35 @@ func TestDatastoreSyncRetainsCustomAuthorityAndRejectsUnverifiedRows(t *testing.
 	require.Empty(t, pvcs.Items)
 }
 
+func TestDatastoreSyncTreatsUnscopedProviderIDAsUnverified(t *testing.T) {
+	for _, id := range []string{"", "<ID>malformed</ID>", "<ID>100<EXTRA/></ID>"} {
+		t.Run(fmt.Sprintf("row-id=%q", id), func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			require.NoError(t, syncer.syncDatastores(ctx))
+			var original inventoryv1alpha1.OpenNebulaDatastore
+			key := ctrlclient.ObjectKey{Name: datastoreObjectName(100)}
+			require.NoError(t, client.Get(ctx, key, &original))
+			require.Equal(t, ptr.To(100), original.Status.OpenNebula.ID)
+
+			provider.mu.Lock()
+			provider.datastorePoolXML = "<DATASTORE_POOL><DATASTORE>" + id + "<NAME>ceph</NAME></DATASTORE>" +
+				"<DATASTORE><ID>111</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD></DATASTORE></DATASTORE_POOL>"
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncDatastores(ctx))
+			var current inventoryv1alpha1.OpenNebulaDatastore
+			require.NoError(t, client.Get(ctx, key, &current))
+			require.Equal(t, original.Status.OpenNebula.ID, current.Status.OpenNebula.ID)
+			require.Equal(t, original.Status.OpenNebula.Name, current.Status.OpenNebula.Name)
+			require.Equal(t, original.Status.OpenNebula.State, current.Status.OpenNebula.State)
+			require.Equal(t, inventoryv1alpha1.DatastoreHealthLookupFailed, current.Status.Health)
+			require.Equal(t, "DatastoreUnverified", conditionsByType(current.Status.Conditions)["Discovered"].Reason)
+			require.Error(t, inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict).AuthorizeDatastore(ctx, 100))
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(111)}, &current)))
+		})
+	}
+}
+
 func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {
 	for _, from := range []int{0, 101} {
 		for _, present := range []bool{false, true} {

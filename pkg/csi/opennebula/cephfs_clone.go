@@ -101,7 +101,7 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 
 	result, release, err := p.cloneIntoCandidates(ctx, req, sourceDatastore, &plan, candidates, sharedFilesystemSubvolumeGroup(req.Parameters))
 	if plan.seed != nil && plan.seed.state != cephFSSeedUntouched {
-		if seedErr := p.finalizeTemporarySeed(ctx, *plan.seed, release, req.Secrets); seedErr != nil {
+		if seedErr := p.finalizeTemporarySeed(ctx, *plan.seed, release, req); seedErr != nil {
 			reported := p.reportRetainedSeed(err, *plan.seed, req.Name, seedErr)
 			if err != nil {
 				err = reported
@@ -189,7 +189,7 @@ type cephFSSeedRelease struct {
 	// retain explains why a clone may still need the seed.
 	retain string
 	// target is the clone target the seed was taken for.
-	target *cephFSCloneTarget
+	target cephFSCloneTarget
 }
 
 type cephFSCloneTarget struct {
@@ -350,8 +350,18 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			return nil, release, err
 		}
 		snapshot, seed, bound := plan.forTarget(req, metadata)
-		verify := cephFSCloneSourceVerifier(plan.source, bound)
-		release = cephFSSeedRelease{target: &cephFSCloneTarget{datastore: datastore, metadata: metadata}}
+		verifySource := cephFSCloneSourceVerifier(plan.source, bound)
+		var reportedSnapshot string
+		verify := func(status cephFSCloneStatus) error {
+			if err := verifySource(status); err != nil {
+				return err
+			}
+			if status.Source != nil {
+				reportedSnapshot = status.Source.Snapshot
+			}
+			return nil
+		}
+		release = cephFSSeedRelease{target: cephFSCloneTarget{datastore: datastore, metadata: metadata}}
 
 		// Bind an existing target before taking a seed: a retry, or a legacy
 		// clone dispatched before upgrade, resumes without a new seed.
@@ -361,18 +371,16 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 
 		var outcome cephFSCloneOutcome
+		var acknowledged bool
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
 		if exists {
 			if verifyErr := verify(status); verifyErr != nil {
 				finishAttempt()
 				return nil, release, verifyErr
 			}
-			boundToSeed := seed != nil && status.Source != nil && status.Source.Snapshot == seed.name
 			outcome, err = p.waitForBoundClone(ctx, datastore, metadata, req.Secrets, verify, seed != nil)
-			if seed != nil && (boundToSeed || outcome == cephFSCloneComplete || outcome == cephFSCloneTerminal) {
-				// The reserved seed an earlier attempt of this clone took is
-				// released once the clone is terminal and reported while it may
-				// still be read; removing an absent one is a no-op.
+			if seed != nil && (reportedSnapshot == seed.name ||
+				(reportedSnapshot == "" && (outcome == cephFSCloneComplete || outcome == cephFSCloneTerminal))) {
 				seed.state = cephFSSeedPreexisting
 				plan.seed = seed
 			}
@@ -385,24 +393,35 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				}
 			} else {
 				plan.seed = seed
-				admit := func() error { return authorizeCephFSClone(ctx, req, datastore.ID) }
+				admit := func() error {
+					if datastore.ID != seed.datastore.ID {
+						if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+							return err
+						}
+					}
+					return authorizeCephFSClone(ctx, req, seed.datastore.ID)
+				}
 				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
-				// Late recheck: a hold installed while seeding stops the
-				// clone, and an owned seed is released.
+				// Recheck the destination after seeding and before dispatch.
 				if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
 			}
-			outcome, err = p.cloneFromSnapshot(ctx, datastore, snapshot, metadata, req.Secrets, verify, seed != nil)
+			outcome, acknowledged, err = p.cloneFromSnapshot(ctx, datastore, snapshot, metadata, req.Secrets, verify, seed != nil)
 		}
 		finishAttempt()
 		switch outcome {
 		case cephFSCloneComplete, cephFSCloneTerminal:
-			release.terminal = true
+			if seed != nil {
+				release.terminal = reportedSnapshot == seed.name || (reportedSnapshot == "" && acknowledged)
+				if !release.terminal {
+					release.retain = fmt.Sprintf("terminal status for clone %s on datastore %d is not bound to this seed", metadata.SubvolumeName, datastore.ID)
+				}
+			}
 		case cephFSCloneAmbiguous:
 			release.retain = fmt.Sprintf("clone %s on datastore %d may still be in progress", metadata.SubvolumeName, datastore.ID)
 		}
@@ -565,7 +584,7 @@ func (p *CephFSVolumeProvider) seedExists(ctx context.Context, seed cephFSTempor
 // cancellation. Ceph's own pending-clone protection still applies: the
 // removal fails while a clone references the seed. It returns why the seed
 // remains when it does.
-func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed cephFSTemporarySeed, release cephFSSeedRelease, secrets map[string]string) error {
+func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed cephFSTemporarySeed, release cephFSSeedRelease, req SharedVolumeCloneRequest) error {
 	switch seed.state {
 	case cephFSSeedUntouched:
 		return nil
@@ -583,12 +602,7 @@ func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed c
 	if !release.terminal {
 		// No clone outcome was observed; release only when the target has
 		// no clone that could still read the seed.
-		if release.target == nil {
-			return fmt.Errorf("temporary CephFS seed %s on subvolume %s retained: its clone target is unknown", seed.name, seed.source.SubvolumeName)
-		}
-		switch p.probeCloneOutcome(ctx, release.target.datastore, release.target.metadata, secrets, false) {
-		case cephFSCloneNotStarted, cephFSCloneComplete, cephFSCloneTerminal:
-		default:
+		if p.probeCloneOutcome(ctx, release.target.datastore, release.target.metadata, req.Secrets, nil, false) != cephFSCloneNotStarted {
 			return fmt.Errorf("temporary CephFS seed %s on subvolume %s retained: clone %s state is unresolved", seed.name, seed.source.SubvolumeName, release.target.metadata.SubvolumeName)
 		}
 	}
@@ -601,7 +615,10 @@ func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed c
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cephFSSeedCleanupTimeout)
 	defer cancel()
-	if _, err := p.runCephCommand(cleanupCtx, seed.datastore, secrets, args...); err != nil {
+	if err := authorizeCephFSClone(cleanupCtx, req, seed.datastore.ID); err != nil {
+		return fmt.Errorf("temporary CephFS seed %s on subvolume %s retained: source datastore %d cleanup denied: %w", seed.name, seed.source.SubvolumeName, seed.datastore.ID, err)
+	}
+	if _, err := p.runCephCommand(cleanupCtx, seed.datastore, req.Secrets, args...); err != nil {
 		return fmt.Errorf("temporary CephFS seed %s on subvolume %s cleanup failed: %w", seed.name, seed.source.SubvolumeName, err)
 	}
 	return nil
@@ -610,7 +627,7 @@ func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed c
 // cloneFromSnapshot starts the clone and waits for it. When probe is set (a
 // seed is at stake) an interrupted request or wait is read back with a
 // bounded context.
-func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore Datastore, source SharedVolumeSnapshotMetadata, target SharedVolumeMetadata, secrets map[string]string, verify func(cephFSCloneStatus) error, probe bool) (cephFSCloneOutcome, error) {
+func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore Datastore, source SharedVolumeSnapshotMetadata, target SharedVolumeMetadata, secrets map[string]string, verify func(cephFSCloneStatus) error, probe bool) (cephFSCloneOutcome, bool, error) {
 	args := []string{"fs", "subvolume", "snapshot", "clone", source.FSName, source.SubvolumeName, source.SnapshotName, target.SubvolumeName}
 	if source.SubvolumeGroup != "" {
 		args = append(args, "--group_name", source.SubvolumeGroup)
@@ -623,18 +640,19 @@ func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore 
 	if err != nil && !isCephAlreadyExistsError(err, output) {
 		outcome := classifyCephCommand(ctx, err, output)
 		if outcome == cephCommandNotDispatched {
-			return cephFSCloneNotStarted, err
+			return cephFSCloneNotStarted, false, err
 		}
 		if !probe {
-			return cephFSCloneAmbiguous, err
+			return cephFSCloneAmbiguous, false, err
 		}
 		// A request whose reply was lost may still be processed after an
 		// absent readback, so absence only proves nothing started when Ceph
 		// itself answered and rejected the request.
-		return p.probeCloneOutcome(ctx, datastore, target, secrets, outcome == cephCommandUnknown), err
+		return p.probeCloneOutcome(ctx, datastore, target, secrets, verify, outcome == cephCommandUnknown), false, err
 	}
 
-	return p.waitForBoundClone(ctx, datastore, target, secrets, verify, probe)
+	outcome, waitErr := p.waitForBoundClone(ctx, datastore, target, secrets, verify, probe)
+	return outcome, err == nil, waitErr
 }
 
 // waitForBoundClone waits for the target clone, reading back an interrupted
@@ -642,15 +660,13 @@ func (p *CephFSVolumeProvider) cloneFromSnapshot(ctx context.Context, datastore 
 func (p *CephFSVolumeProvider) waitForBoundClone(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string, verify func(cephFSCloneStatus) error, probe bool) (cephFSCloneOutcome, error) {
 	outcome, err := p.waitForCloneCompletion(ctx, datastore, target, secrets, verify)
 	if probe && outcome == cephFSCloneAmbiguous && cephCommandInterrupted(ctx, err) {
-		outcome = p.probeCloneOutcome(ctx, datastore, target, secrets, true)
+		outcome = p.probeCloneOutcome(ctx, datastore, target, secrets, verify, true)
 	}
 	return outcome, err
 }
 
 // probeCloneOutcome classifies a clone whose request or wait was cut short.
-// Only a confirmed terminal clone, or a confirmed absent clone after Ceph
-// answered, releases the seed.
-func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string, interrupted bool) cephFSCloneOutcome {
+func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string, verify func(cephFSCloneStatus) error, interrupted bool) cephFSCloneOutcome {
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cephFSSeedCleanupTimeout)
 	defer cancel()
 	status, err := p.getCloneStatus(probeCtx, datastore, target, secrets)
@@ -658,6 +674,9 @@ func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore 
 		if isCephNotFoundError(err, nil) && !interrupted && !cephCommandInterrupted(probeCtx, err) {
 			return cephFSCloneNotStarted
 		}
+		return cephFSCloneAmbiguous
+	}
+	if verify != nil && verify(status) != nil {
 		return cephFSCloneAmbiguous
 	}
 	switch status.State {

@@ -203,8 +203,12 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 		for _, tc := range []struct {
 			name, old, replacement string
 			success                bool
+			requiredMiB            int64
+			ambiguous              bool
 		}{
 			{name: "explicit zero parent and inherited marker", success: true},
+			{name: "legacy marker alone fits larger request", requiredMiB: 256, ambiguous: true},
+			{name: "native capacity proves larger request", old: "<SIZE>128</SIZE>", replacement: "<SIZE>256</SIZE>", requiredMiB: 256, success: true},
 			{name: "missing size", old: "<SIZE>128</SIZE>"},
 			{name: "empty size", old: "<SIZE>128</SIZE>", replacement: "<SIZE/>"},
 			{name: "zero size", old: "<SIZE>128</SIZE>", replacement: "<SIZE>0</SIZE>"},
@@ -215,6 +219,9 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 			{name: "missing owner", old: "<OWNER>csi.opennebula.io</OWNER>"},
 			{name: "different owner", old: "<OWNER>csi.opennebula.io</OWNER>", replacement: "<OWNER>operator</OWNER>"},
 		} {
+			if !existing && tc.requiredMiB > 128 {
+				continue
+			}
 			t.Run(fmt.Sprintf("existing=%t/%s", existing, tc.name), func(t *testing.T) {
 				var args []fixtureParam
 				clones, targetReads := 0, 0
@@ -248,7 +255,8 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 						return false, "unexpected", 0x800
 					}
 				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneRequiredBytes: 134217728, CloneLimitBytes: 134217728}
+				requested := max(128, tc.requiredMiB) * 1024 * 1024
+				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneRequiredBytes: requested, CloneLimitBytes: requested}
 				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
 				require.Equal(t, 3, targetReads)
 				if existing {
@@ -258,10 +266,14 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 				}
 				if tc.success {
 					require.NoError(t, err)
-					require.EqualValues(t, 128*1024*1024, result.CapacityBytes)
+					require.Equal(t, requested, result.CapacityBytes)
 				} else {
 					require.Error(t, err)
 					require.Nil(t, result)
+					if tc.ambiguous {
+						require.ErrorIs(t, err, ErrCloneCapacity)
+						require.ErrorContains(t, err, "legacy marker of 268435456 bytes has no independent target capacity proof")
+					}
 				}
 			})
 		}

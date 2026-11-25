@@ -18,7 +18,7 @@ import (
 )
 
 func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
-	for _, restartAt := range []string{"running", "before-status", "after-pvc"} {
+	for _, restartAt := range []string{"running", "before-status", "after-pvc-healthy", "after-pvc-unverified", "after-pvc-repointed"} {
 		t.Run(restartAt, func(t *testing.T) {
 			ctx := context.Background()
 			scheme := runtime.NewScheme()
@@ -42,18 +42,36 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 				current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
 				require.NoError(t, client.Status().Update(ctx, current))
 			}
-			if restartAt == "after-pvc" {
+			switch restartAt {
+			case "after-pvc-healthy", "after-pvc-unverified", "after-pvc-repointed":
 				require.NoError(t, client.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "default"}}))
 			}
-			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, node))
-			node.Status.ActiveHotplugPressure = 8
-			require.NoError(t, client.Status().Update(ctx, node))
-			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: datastore.Name}, datastore))
-			datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(112)
-			require.NoError(t, client.Update(ctx, datastore))
+			if restartAt != "after-pvc-healthy" {
+				require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, node))
+				node.Status.ActiveHotplugPressure = 8
+				require.NoError(t, client.Status().Update(ctx, node))
+			}
+			switch restartAt {
+			case "after-pvc-unverified":
+				discovered = nil
+			case "running", "before-status", "after-pvc-repointed":
+				require.NoError(t, client.Get(ctx, types.NamespacedName{Name: datastore.Name}, datastore))
+				datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(112)
+				require.NoError(t, client.Update(ctx, datastore))
+			}
 			s = &Syncer{client: client, apiReader: client, kube: kube, namespace: "default"}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
+			if restartAt == "after-pvc-unverified" || restartAt == "after-pvc-repointed" {
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, current.Status.Phase)
+				var jobs batchv1.JobList
+				var pvcs corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &jobs))
+				require.NoError(t, client.List(ctx, &pvcs))
+				require.Empty(t, jobs.Items)
+				require.Empty(t, pvcs.Items)
+				return
+			}
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: "default"}, &corev1.PersistentVolumeClaim{}))
 			job := &batchv1.Job{}

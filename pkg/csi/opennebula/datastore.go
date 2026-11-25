@@ -176,7 +176,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %q is not enabled", identifier)}
 		}
 
-		if err := validateProvisioningDatastoreCategory(candidate); err != nil {
+		if err := validateProvisioningDatastoreCategory(candidate, strict); err != nil {
 			return nil, err
 		}
 
@@ -493,15 +493,22 @@ func inferDatastoreType(source datastoreSchema.Datastore) string {
 	return "unknown"
 }
 
-func validateProvisioningDatastoreCategory(source datastoreSchema.Datastore) error {
+func validateProvisioningDatastoreCategory(source datastoreSchema.Datastore, strict bool) error {
 	switch normalizeDatastoreCategory(source) {
-	case "", string(datastoreSchema.Image), string(datastoreSchema.File):
+	case string(datastoreSchema.Image):
 		return nil
-	default:
-		templateType := strings.TrimSpace(getDatastoreAttribute(source, "TYPE"))
-		return &datastoreConfigError{
-			message: fmt.Sprintf("datastore %d has OpenNebula type %q (template TYPE=%q) and cannot be used for CSI provisioning; select an IMAGE or FILE datastore", source.ID, source.Type, templateType),
+	case "":
+		if !strict {
+			return nil
 		}
+	case string(datastoreSchema.File):
+		if !strict || strings.EqualFold(strings.TrimSpace(getDatastoreAttribute(source, sharedBackendAttr)), sharedBackendCephFS) {
+			return nil
+		}
+	}
+	templateType := strings.TrimSpace(getDatastoreAttribute(source, "TYPE"))
+	return &datastoreConfigError{
+		message: fmt.Sprintf("datastore %d has OpenNebula type %q (template TYPE=%q) and cannot be used for CSI provisioning; select an IMAGE datastore or a FILE datastore configured for CephFS", source.ID, source.Type, templateType),
 	}
 }
 

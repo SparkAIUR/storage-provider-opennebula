@@ -16,14 +16,15 @@ The post-RC3 source correction for deleting Ceph same-node VolumeAttachments has
 
 Attached growth waits for terminal VM/LCM state and cleared RESIZE/SIZE_PREV. CSI_REQUESTED_SIZE_BYTES is written and read back only after completion. Reattach and ordinary publish retries restore that verified capacity only when any required growth meets the [provider growth prerequisite](#provider-growth-metadata-prerequisite-2026-11-13), including when canonical image size is stale. Attachment lookup remains read-only for detach and reconciliation callers. Ordinary publish restoration, including already-attached retries, runs inside the node queue callback under the same volume lock as ControllerExpandVolume; the lock covers resize and marker read/merge/write/readback. Completed queue observations still require that callback, and a coalesced request without its own verified response returns Aborted. Never detach a legacy expanded volume based only on optimistic SIZE: record provider disk completion and guest/device capacity first. OpenNebula7.4.0 does not contain the7.4.1 LVM metadata correction; do not claim canonical image metadata alone proves physical capacity. Never repair metadata, detach, delete forcibly or clear quarantine as an upgrade side effect.
 
-Clones inherit CSI_IMAGE_ID atomically from the source template. The driver normalizes self and CSI_CLONE_SOURCE_IMAGE_ID together, with ownership and readback checks. Retry after lost acknowledgement reconciles an inherited or already normalized target, checks capacity and selected datastore, and avoids a second clone. Existing targets use their own capacity even if the source has grown since creation; fresh clones validate source limits and the completed target readback. An existing target without provable origin requires operator investigation. Name equality alone is insufficient. Sources outside the existing csi.opennebula.io ownership convention are rejected. Disk clone capacity errors map to CSI OutOfRange. Target conflicts return AlreadyExists, and conflicting provider evidence returns Unavailable. The operator can find conflict details in the controller log.
+Clones inherit CSI_IMAGE_ID atomically from the source template. The driver normalizes self and CSI_CLONE_SOURCE_IMAGE_ID together, with ownership and readback checks. Retry after lost acknowledgement reconciles an inherited or already normalized target, checks capacity and selected datastore, and avoids a second clone. Existing targets use their native capacity even if the source has grown since creation. Fresh clones validate source limits and the completed target readback. Normalizing source metadata requires admission for the source datastore. An existing target without provable origin requires operator investigation. Name equality alone is insufficient. Sources outside the existing csi.opennebula.io ownership convention are rejected. Disk clone capacity errors map to CSI OutOfRange. Target conflicts return AlreadyExists, and conflicting provider evidence returns Unavailable. The operator can find conflict details in the controller log.
 
 A ready target that still carries the source image ID receives its own native
 capacity marker in the same update as its lineage. The driver verifies that
 marker on readback. Existing normalized clones retain their recorded capacity.
-Legacy markers on those clones may represent a legitimate expansion or
-inherited source capacity, and this correction leaves that ambiguity to
-operator investigation.
+A legacy marker on a normalized clone may represent a legitimate expansion or
+inherited source capacity. If only that marker fits the clone request, the retry
+returns CSI OutOfRange with the ambiguity and leaves the existing image and
+marker intact. Clone retry does not expand the image.
 
 
 Freeze and review artifacts before execution:

@@ -147,7 +147,7 @@ func TestBuildDatastoreStatusEnabled(t *testing.T) {
 		Parameters: map[string]string{"datastoreIDs": "111"},
 	}}
 
-	status := s.buildDatastoreStatus(item, ds, nil, nil, scs, nil, nil)
+	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, scs, nil, nil)
 	if status.Phase != inventoryv1alpha1.DatastorePhaseEnabled {
 		t.Fatalf("expected phase %q, got %q", inventoryv1alpha1.DatastorePhaseEnabled, status.Phase)
 	}
@@ -193,14 +193,14 @@ func TestBuildDatastoreStatusAvailableDisabledAndUnavailable(t *testing.T) {
 		FreeMB:  3 * 1024 * 1024,
 	}
 
-	available := s.buildDatastoreStatus(base, ds, nil, nil, nil, nil, nil)
+	available := s.buildDatastoreStatus(base, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, nil)
 	if available.Phase != inventoryv1alpha1.DatastorePhaseAvailable {
 		t.Fatalf("expected available phase, got %q", available.Phase)
 	}
 
 	disabledItem := base.DeepCopy()
 	disabledItem.Spec.Enabled = false
-	disabled := s.buildDatastoreStatus(*disabledItem, ds, nil, nil, []storagev1.StorageClass{{
+	disabled := s.buildDatastoreStatus(*disabledItem, ds, normalizeDatastore(ds, nil), nil, nil, []storagev1.StorageClass{{
 		ObjectMeta: metav1.ObjectMeta{Name: "sc"},
 		Parameters: map[string]string{"datastoreIDs": "100"},
 	}}, nil, nil)
@@ -211,7 +211,7 @@ func TestBuildDatastoreStatusAvailableDisabledAndUnavailable(t *testing.T) {
 	maintenanceItem := base.DeepCopy()
 	maintenanceItem.Spec.MaintenanceMode = true
 	maintenanceItem.Spec.MaintenanceMessage = "operator drain"
-	maintenance := s.buildDatastoreStatus(*maintenanceItem, ds, nil, nil, []storagev1.StorageClass{{
+	maintenance := s.buildDatastoreStatus(*maintenanceItem, ds, normalizeDatastore(ds, nil), nil, nil, []storagev1.StorageClass{{
 		ObjectMeta: metav1.ObjectMeta{Name: "sc"},
 		Parameters: map[string]string{"datastoreIDs": "100"},
 	}}, nil, nil)
@@ -224,7 +224,7 @@ func TestBuildDatastoreStatusAvailableDisabledAndUnavailable(t *testing.T) {
 
 	unavailableItem := base.DeepCopy()
 	unavailableItem.Spec.Discovery.ExpectedBackend = "ceph-rbd"
-	unavailable := s.buildDatastoreStatus(*unavailableItem, ds, nil, nil, nil, nil, nil)
+	unavailable := s.buildDatastoreStatus(*unavailableItem, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, nil)
 	if unavailable.Phase != inventoryv1alpha1.DatastorePhaseUnavailable {
 		t.Fatalf("expected unavailable phase, got %q", unavailable.Phase)
 	}
@@ -259,7 +259,7 @@ func TestBuildDatastoreStatusStorageClassDetails(t *testing.T) {
 		FreeMB:  512,
 	}
 	immediate := storagev1.VolumeBindingImmediate
-	status := s.buildDatastoreStatus(item, ds, nil, nil, []storagev1.StorageClass{{
+	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, []storagev1.StorageClass{{
 		ObjectMeta:           metav1.ObjectMeta{Name: "opennebula-local"},
 		Parameters:           map[string]string{"datastoreIDs": "111"},
 		VolumeBindingMode:    &immediate,
@@ -350,6 +350,7 @@ func TestNormalizeDatastoreTypeAndBackend(t *testing.T) {
 			},
 		},
 		ds,
+		normalizeDatastore(ds, nil),
 		nil,
 		nil,
 		nil,
@@ -426,7 +427,7 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 			},
 		},
 	}
-	status := s.buildDatastoreStatus(item, ds, nil, nil, nil, nil, benchmark)
+	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, benchmark)
 	if status.MetricsDisplay != "R:12k W:8k p99:4ms" {
 		t.Fatalf("expected benchmark metrics display to win, got %q", status.MetricsDisplay)
 	}
@@ -646,7 +647,7 @@ func TestBuildDatastoreStatusCountsPVCsAndClaims(t *testing.T) {
 		},
 	}
 
-	status := s.buildDatastoreStatus(item, ds, []corev1.PersistentVolume{pv}, map[string]corev1.PersistentVolumeClaim{"db/claim-a": pvc}, nil, nil, nil)
+	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), []corev1.PersistentVolume{pv}, map[string]corev1.PersistentVolumeClaim{"db/claim-a": pvc}, nil, nil, nil)
 	if status.Usage.BoundPVCCount != 1 {
 		t.Fatalf("expected 1 bound PVC, got %d", status.Usage.BoundPVCCount)
 	}

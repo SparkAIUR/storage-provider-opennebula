@@ -38,7 +38,7 @@ func imageIdentityNumber(info *img.Image, key string) (int, error) {
 
 // OpenNebula clone_template copies the whole template. A child's inherited self
 // marker is durable origin evidence even if its clone acknowledgement was lost.
-func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Context, info *img.Image) (*img.Image, error) {
+func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Context, info *img.Image, authorize func(context.Context, int) error) (*img.Image, error) {
 	if err := verifyCloneOwner(info); err != nil {
 		return nil, err
 	}
@@ -58,6 +58,14 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 	}
 	if parent == info.ID {
 		return nil, fmt.Errorf("image cannot be its own clone parent")
+	}
+	if authorize != nil {
+		if info.DatastoreID == nil {
+			return nil, fmt.Errorf("%w: clone source datastore is unavailable", ErrConflictingAttachmentEvidence)
+		}
+		if err := authorize(ctx, *info.DatastoreID); err != nil {
+			return nil, err
+		}
 	}
 	return p.writeImageIdentity(ctx, info, parent, 0)
 }
