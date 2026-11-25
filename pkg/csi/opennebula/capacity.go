@@ -90,6 +90,17 @@ func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imag
 	return info, nil
 }
 
+func (p *PersistentDiskVolumeProvider) readPersistentResizeImage(ctx context.Context, imageID int, volume string, ownership bool) (*img.Image, error) {
+	info, err := p.readResizeImage(ctx, imageID, volume, ownership)
+	if err != nil {
+		return nil, err
+	}
+	if info.Persistent == nil || *info.Persistent != 1 {
+		return nil, fmt.Errorf("%w: image persistence is unknown or inconsistent", ErrConflictingAttachmentEvidence)
+	}
+	return info, nil
+}
+
 func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
 	state, lcm, err := info.State()
 	if err != nil {
@@ -110,53 +121,44 @@ func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
 	return diskSizeBytesFromTemplate(disk)
 }
 
-func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, size int64) error {
-	vmID, vmName := identity.id, identity.name
-	restoring := vmName != ""
-	if restoring {
-		if err := p.verifyPublishMutation(ctx, vmID, id, vmName, nil); err != nil {
+func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, completed int64) error {
+	restoring := identity.name != ""
+	var size int64
+	err := p.verifyGrowthMutation(ctx, identity, id, func() error {
+		info, err := p.readPersistentResizeImage(ctx, id, volume, restoring)
+		if err != nil {
 			return err
 		}
-	}
-	info, err := p.readResizeImage(ctx, id, volume, restoring)
+		existing, err := effectiveImageSize(info)
+		if err != nil {
+			return err
+		}
+		var actual int64
+		if restoring {
+			_, actual, err = p.observeGrowthTarget(ctx, identity, diskID, info)
+		} else {
+			actual, err = p.completedDiskSize(ctx, identity.id, diskID, id, "")
+		}
+		if err != nil {
+			return err
+		}
+		if actual != completed {
+			return fmt.Errorf("completed capacity changed before recording it")
+		}
+		size = max(existing, completed)
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	existing, err := effectiveImageSize(info)
-	if err != nil {
-		return err
-	}
-	completed := size
-	if existing > size {
-		size = existing
 	}
 	tpl := img.NewTemplate()
 	if err := tpl.AddPair(requestedSizeTag, strconv.FormatInt(size, 10)); err != nil {
 		return err
 	}
-	var actual int64
-	if restoring {
-		_, disk, err := p.observeGrowthTarget(ctx, identity, diskID, info)
-		if err != nil {
-			return err
-		}
-		actual, err = diskSizeBytesFromTemplate(*disk)
-		if err != nil {
-			return err
-		}
-	} else {
-		actual, err = p.completedDiskSize(ctx, vmID, diskID, id, vmName)
-		if err != nil {
-			return err
-		}
-	}
-	if actual != completed {
-		return fmt.Errorf("completed capacity changed before recording it")
-	}
 	if err := p.ctrl.Image(id).UpdateContext(ctx, tpl.String(), parameters.Merge); err != nil {
 		return err
 	}
-	info, err = p.readResizeImage(ctx, id, volume, false)
+	info, err := p.readPersistentResizeImage(ctx, id, volume, false)
 	if err != nil {
 		return err
 	}

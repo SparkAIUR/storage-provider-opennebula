@@ -472,6 +472,30 @@ func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
 	}
 }
 
+func TestInventoryAdmissionValidatesRawStateBeforeSelection(t *testing.T) {
+	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	for _, state := range []string{
+		"<STATE>0</STATE><STATE>1</STATE>",
+		"<STATE>1</STATE><STATE>0</STATE>",
+	} {
+		for _, identifier := range []string{"100", "default"} {
+			t.Run(identifier+state, func(t *testing.T) {
+				selected := strings.Replace(base, "<STATE>0</STATE>", state, 1)
+				selection := DatastoreSelectionConfig{
+					Identifiers: []string{identifier}, AllowedTypes: []string{"local"},
+				}
+				mutations, err := createThroughAdmission(t, selected, selection)
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Zero(t, mutations)
+				unrelated := strings.Replace(selected, "<ID>100</ID><NAME>default</NAME>", "<ID>900</ID><NAME>unrelated</NAME>", 1)
+				mutations, err = createThroughAdmission(t, unrelated+base, selection)
+				require.NoError(t, err)
+				require.Equal(t, 1, mutations)
+			})
+		}
+	}
+}
+
 func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
 	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})

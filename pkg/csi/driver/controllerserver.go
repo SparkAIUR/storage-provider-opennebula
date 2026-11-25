@@ -109,6 +109,9 @@ func provisioningConflictStatus(err error) error {
 	if errors.Is(err, opennebula.ErrConflictingAttachmentEvidence) {
 		return status.Error(codes.Unavailable, "provider storage evidence conflicts; retry after provider reconciliation")
 	}
+	if errors.Is(err, opennebula.ErrCloneTargetCollision) {
+		return status.Error(codes.AlreadyExists, "the existing CephFS target is bound to a different source")
+	}
 	return status.Error(codes.AlreadyExists, "the existing image does not match the requested clone")
 }
 
@@ -255,6 +258,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				switch {
 				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, provisioningConflictStatus(cloneErr)
+				case errors.Is(cloneErr, opennebula.ErrCloneTargetCollision):
+					s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
 					return nil, provisioningConflictStatus(cloneErr)
 				case opennebula.IsDatastoreTopologyError(cloneErr):
 					s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))

@@ -125,18 +125,17 @@ strict mode keeps treating that ID as having no record.
 The record identity also includes the provider ID its topology projection
 observed (`status.opennebula.id`).
 
-Strict resolution applies where provisioning or cloning writes. Capacity
-reporting, preflight and node recovery keep the established resolution.
-Provisioning also refuses a selected datastore whose raw row repeats an
-authority field (name, state, capacity, drivers, or Ceph/CephFS template
-attributes).
+Provisioning, cloning and both mandatory preflight checks use the same raw
+datastore resolver. It verifies the selected row before using its state,
+capacity, drivers or Ceph/CephFS template attributes. Capacity reporting,
+advisory preflight and node recovery keep their established resolution.
 
 Provider pool reads refuse the pool when a row's raw ID is missing or
 malformed, since such a row could be any datastore. A row listing several IDs
 is refused when any of them is requested, or when it is named `default` and the
-alias is requested. A claim on another row's ID is kept as a duplicate of that
-ID, so the duplicate refusal applies; other claims are dropped as unverified. When the `default`
-alias is requested, a row whose repeated names include `default` is refused.
+alias is requested. Each raw ID claim counts when checking for duplicate
+identities. A row whose repeated names include `default` is refused when that
+alias is requested.
 Duplicate system datastore IDs are never treated as compatible, so pool row
 order cannot decide topology compatibility. A requested ID or alias matching more than
 one pool row is refused. These identity conflicts surface as `Unavailable`

@@ -267,12 +267,6 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 	if imageID < 0 {
 		return fmt.Errorf("image identity is required to verify volume absence")
 	}
-	if _, err := p.lookupImageID(ctx, volume); !errors.Is(err, ErrVolumeNotFound) {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("volume handle now resolves to a live image")
-	}
 	if _, err := p.ctrl.Image(imageID).InfoContext(ctx, true); !IsAuthoritativeVolumeAbsence(err) {
 		if err != nil {
 			return fmt.Errorf("cannot verify pinned image absence: %w", err)
@@ -298,6 +292,13 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 		if err := p.verifyPinnedVMDiskAbsent(ctx, imageID, vmID, vms); err != nil {
 			return err
 		}
+	}
+	row, err := p.findPinnedImageInPool(ctx, volume, imageID)
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		return fmt.Errorf("%w: deleted image is still visible in the provider pool", ErrConflictingAttachmentEvidence)
 	}
 	return ctx.Err()
 }
@@ -342,13 +343,6 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 	if imageID <= 0 || vmID <= 0 {
 		return fmt.Errorf("pinned image and VM identities are required")
 	}
-	liveID, err := p.lookupImageID(ctx, volume)
-	if err != nil {
-		return err
-	}
-	if liveID != imageID {
-		return fmt.Errorf("live image identity changed while checking VM absence")
-	}
 	metadata, err := p.inspectVolumeAttachment(WithExpectedImageID(ctx, imageID), volume, "", vmID, false)
 	if err != nil {
 		return err
@@ -361,6 +355,24 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 	}
 	if imageWide && metadata.ImageRunningVMs != 0 {
 		return fmt.Errorf("image still has VM owners")
+	}
+	row, err := p.findPinnedImageInPool(ctx, volume, imageID)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return fmt.Errorf("%w: live image is missing from the provider pool", ErrConflictingAttachmentEvidence)
+	}
+	image, err := decodeScopedImageInfo([]byte("<IMAGE>"+row.Body+"</IMAGE>"), "ID", "NAME", "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
+	if err != nil {
+		return err
+	}
+	if _, err := validateAttachmentImage(image); err != nil {
+		return err
+	}
+	if image.StateRaw != metadata.ImageStateRaw || image.RunningVMs != metadata.ImageRunningVMs ||
+		slices.ContainsFunc(image.VMs.ID, func(id int) bool { return !slices.Contains(metadata.ImageVMIDs, id) }) {
+		return fmt.Errorf("%w: final image pool ownership differs from the VM census", ErrConflictingAttachmentEvidence)
 	}
 	return ctx.Err()
 }
@@ -712,7 +724,7 @@ func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, v
 		return 0, err
 	}
 	if actual < size && actual > 0 {
-		if err := p.authorizePersistentDiskGrowth(ctx, volume, identity, diskID, id); err != nil {
+		if err := p.authorizePersistentDiskGrowth(ctx, volume, identity, diskID, id, actual); err != nil {
 			return 0, err
 		}
 		mb := size / sizeConversion
@@ -1489,25 +1501,7 @@ func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get datastores info: %w", err)
-	}
-
-	resolved, err := resolveDatastores(datastores, selection, rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyProvisioningCandidates(rows, resolved); err != nil {
-		return nil, err
-	}
-
-	ordered, err := OrderDatastores(resolved, selection.Policy)
-	if err != nil {
-		return nil, err
-	}
-
-	return ordered, nil
+	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
 }
 
 func (p *PersistentDiskVolumeProvider) findAttachedVolumeDisk(ctx context.Context, volumeID int) (int, int, bool, int64, error) {
@@ -1784,10 +1778,7 @@ func WithPublishMutationAuthorization(ctx context.Context, volume, node string, 
 func (p *PersistentDiskVolumeProvider) verifyPublishMutation(ctx context.Context, vmID, imageID int, vmName string, verifyTarget func() error) error {
 	admitted, ok := ctx.Value(publishMutationKey{}).(publishMutationAdmission)
 	if !ok {
-		if verifyTarget != nil {
-			return verifyTarget()
-		}
-		return ctx.Err()
+		return verifyTarget()
 	}
 	if admitted.vmID != vmID || admitted.imageID != imageID {
 		return status.Error(codes.Unavailable, "publish mutation target differs from admission")
@@ -1849,6 +1840,7 @@ func IsAuthoritativeVolumeAbsence(err error) bool {
 
 var ErrCloneCapacity = errors.New("unsupported clone capacity")
 var ErrCloneConflict = errors.New("incompatible or uncertain clone target")
+var ErrCloneTargetCollision = fmt.Errorf("%w: target bound to a different source", ErrCloneConflict)
 
 // These errors mean absence observed through a successful provider response, never transport failure.
 var ErrVolumeNotFound = errors.New("volume not found")
@@ -1856,20 +1848,63 @@ var ErrAttachmentNotFound = errors.New("volume attachment not found")
 var errAttachmentOwnershipLag = errors.New("attachment ownership has not converged")
 var ErrConflictingAttachmentEvidence = errors.New("attachment evidence is contradictory or malformed")
 
-func (p *PersistentDiskVolumeProvider) lookupImageID(ctx context.Context, name string) (int, error) {
+func (p *PersistentDiskVolumeProvider) readImagePool(ctx context.Context) ([]imageIdentityXML, error) {
 	response, err := p.ctrl.Client.ImagePoolInfo(ctx, parameters.PoolWhoAll, -1, -1)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
-		return -1, err
+		return nil, err
 	}
 	var pool struct {
 		XMLName xml.Name           `xml:"IMAGE_POOL"`
 		Images  []imageIdentityXML `xml:"IMAGE"`
 	}
 	if err := xml.Unmarshal([]byte(response.Body()), &pool); err != nil {
+		return nil, err
+	}
+	return pool.Images, nil
+}
+
+func (p *PersistentDiskVolumeProvider) findPinnedImageInPool(ctx context.Context, name string, imageID int) (*imageIdentityXML, error) {
+	rows, err := p.readImagePool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var found *imageIdentityXML
+	for _, row := range rows {
+		claimsID := false
+		if len(row.IDs) == 0 || len(row.Names) == 0 || slices.ContainsFunc(row.Names, func(raw string) bool {
+			return strings.TrimSpace(raw) == ""
+		}) {
+			return nil, fmt.Errorf("%w: image pool row lacks identity evidence", ErrConflictingAttachmentEvidence)
+		}
+		for _, raw := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || id < 0 {
+				return nil, fmt.Errorf("%w: image pool row lacks valid ID evidence", ErrConflictingAttachmentEvidence)
+			}
+			claimsID = claimsID || id == imageID
+		}
+		if !claimsID && !slices.Contains(row.Names, name) {
+			continue
+		}
+		id, valid := row.imageID()
+		if found != nil || !valid || id != imageID || len(row.Names) != 1 || row.Names[0] != name {
+			return nil, fmt.Errorf("%w: image handle or pinned ID is ambiguous in the provider pool", ErrConflictingAttachmentEvidence)
+		}
+		found = &row
+	}
+	return found, nil
+}
+
+func (p *PersistentDiskVolumeProvider) lookupImageID(ctx context.Context, name string) (int, error) {
+	rows, err := p.readImagePool(ctx)
+	if err != nil {
 		return -1, err
 	}
 	found := -1
-	for _, v := range pool.Images {
+	for _, v := range rows {
 		if slices.Contains(v.Names, name) {
 			id, valid := v.imageID()
 			if !valid || len(v.Names) != 1 {
@@ -1890,6 +1925,7 @@ func (p *PersistentDiskVolumeProvider) lookupImageID(ctx context.Context, name s
 type imageIdentityXML struct {
 	IDs   []string `xml:"ID"`
 	Names []string `xml:"NAME"`
+	Body  string   `xml:",innerxml"`
 }
 
 func (info imageIdentityXML) imageID() (int, bool) {
@@ -1994,6 +2030,10 @@ func (p *PersistentDiskVolumeProvider) readAttachmentImageInfo(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
+	return validateAttachmentImage(info)
+}
+
+func validateAttachmentImage(info *img.Image) (*img.Image, error) {
 	if _, err := info.State(); err != nil {
 		return nil, fmt.Errorf("%w: image state is unknown", ErrConflictingAttachmentEvidence)
 	}
@@ -2015,7 +2055,10 @@ func (p *PersistentDiskVolumeProvider) readScopedImageInfo(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	data := []byte(response.Body())
+	return decodeScopedImageInfo([]byte(response.Body()), required...)
+}
+
+func decodeScopedImageInfo(data []byte, required ...string) (*img.Image, error) {
 	if err := validateImageAuthorityXML(data, required...); err != nil {
 		if len(required) != 0 && !errors.Is(err, ErrConflictingAttachmentEvidence) {
 			return nil, fmt.Errorf("%w: malformed image authority XML: %v", ErrConflictingAttachmentEvidence, err)

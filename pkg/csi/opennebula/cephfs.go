@@ -502,25 +502,7 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	datastores, rows, err := readVerifiedDatastorePool(ctx, p.ctrl, selection.Identifiers)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get datastores info: %w", err)
-	}
-
-	resolved, err := resolveDatastores(datastores, selection, rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyProvisioningCandidates(rows, resolved); err != nil {
-		return nil, err
-	}
-
-	ordered, err := OrderDatastores(resolved, selection.Policy)
-	if err != nil {
-		return nil, err
-	}
-
-	return ordered, nil
+	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
 }
 
 func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) (int64, error) {

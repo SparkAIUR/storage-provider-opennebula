@@ -250,6 +250,41 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("required node containers missing from pod", result.stderr)
 
+    def test_stable_control_workloads_require_chart_containers(self):
+        for workload, index, missing in (
+            ("controller", 0, "csi-attacher"),
+            ("inventory", 1, "inventory-controller"),
+        ):
+            with self.subTest(workload=workload):
+                restricted = copy.deepcopy(self.restricted_receipt)
+                projected = copy.deepcopy(self.receipt_p)
+                for receipt in (restricted, projected):
+                    bundle = receipt["clusters"]["hpldb"]["readback"]
+                    pod = bundle["controlPods"]["items"][index]
+                    template = bundle[workload]["spec"]["template"]["spec"]["containers"]
+                    declared = pod["spec"]["containers"]
+                    statuses = pod["status"]["containerStatuses"]
+                    if workload == "inventory":
+                        pin = receipt["images"]["opennebula-csi"]
+                        for containers in (template, declared):
+                            containers[:] = [{"name": "opennebula-csi", "image": pin}]
+                        statuses[:] = [{"name": "opennebula-csi", "imageID": pin, "ready": True}]
+                    else:
+                        for containers in (template, declared, statuses):
+                            containers[:] = [c for c in containers if c["name"] != missing]
+                self.write_restricted(self.restricted_candidate, restricted)
+                results = (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(receipt=projected),
+                )
+                for result in results:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"required {workload} containers missing", result.stderr)
+
     def test_restricted_qualify_requires_absolute_artifact_locators(self):
         candidate = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"

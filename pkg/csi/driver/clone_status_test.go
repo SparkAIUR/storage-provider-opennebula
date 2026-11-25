@@ -123,3 +123,53 @@ func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateVolumeOnlyClassifiesProvenCephFSTargetCollisions(t *testing.T) {
+	snapshot, err := opennebula.EncodeSharedVolumeSnapshotID(opennebula.SharedVolumeSnapshotMetadata{
+		DatastoreID: 100, FSName: "fixture-filesystem", SubvolumeName: "source", SnapshotName: "fixture-snapshot",
+	})
+	require.NoError(t, err)
+	for _, restore := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, message string
+			err           error
+			code          codes.Code
+		}{
+			{"proven collision", "the existing CephFS target is bound to a different source", opennebula.ErrCloneTargetCollision, codes.AlreadyExists},
+			{"unknown or drifting source", "failed to clone shared filesystem volume", opennebula.ErrCloneConflict, codes.Internal},
+		} {
+			t.Run(fmt.Sprintf("restore=%t/%s", restore, tc.name), func(t *testing.T) {
+				block := &MockOpenNebulaVolumeProviderTestify{}
+				shared := &MockSharedFilesystemProviderTestify{}
+				block.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+					Return([]opennebula.Datastore{{ID: 100, Type: "cephfs", Backend: "cephfs"}}, nil).Once()
+				shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return(
+					(*opennebula.SharedVolumeCreateResult)(nil), fmt.Errorf("source /private/fixture: %w", tc.err),
+				).Once()
+				server := getTestControllerServerWithAllowedTypes(block, shared, "local,cephfs")
+				server.driver.featureGates.CephFSClones = true
+				server.driver.featureGates.CephFSSnapshots = true
+				req := &csi.CreateVolumeRequest{
+					Name:               "child",
+					VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("child", "node").VolumeCapability},
+					Parameters:         map[string]string{storageClassParamDatastoreIDs: "100"},
+					Secrets:            map[string]string{"adminID": "fixture", "adminKey": "fixture"},
+					VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "fixture-source"},
+					}},
+				}
+				if restore {
+					req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+						Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapshot},
+					}}
+				}
+				resp, err := reviewControllerClient(t, server).CreateVolume(context.Background(), req)
+				require.Nil(t, resp)
+				require.Equal(t, tc.code, status.Code(err))
+				require.Equal(t, tc.message, status.Convert(err).Message())
+				block.AssertExpectations(t)
+				shared.AssertExpectations(t)
+			})
+		}
+	}
+}

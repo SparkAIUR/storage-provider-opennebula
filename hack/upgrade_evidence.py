@@ -55,6 +55,10 @@ PACKAGED_SIDECARS = {
     "snapshotter": "csi-snapshotter",
 }
 REQUIRED_NODE_CONTAINERS = {"opennebula-csi", PACKAGED_SIDECARS["registrar"], PACKAGED_SIDECARS["liveness"]}
+REQUIRED_CONTROL_CONTAINERS = {
+    "controller": {"opennebula-csi", *(PACKAGED_SIDECARS[name] for name in ("provisioner", "attacher", "resizer", "liveness"))},
+    "inventory": {"inventory-controller"},
+}
 KUBERNETES_MINOR = re.compile(r"v[0-9]+\.[0-9]+")
 _VERSION_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 KUBERNETES_GIT_VERSION = re.compile(
@@ -273,6 +277,12 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         uid = workload["metadata"]["uid"]
         if strict_pods:
             require(nonempty_text(uid) and uid not in workloads, "controller/inventory workload identity is ambiguous")
+            declared = workload["spec"]["template"]["spec"]["containers"]
+            containers = containers_by_name(declared) if declared else {}
+            require(
+                REQUIRED_CONTROL_CONTAINERS[key] <= containers.keys(),
+                f"required {key} containers missing from workload template",
+            )
         workloads[uid] = workload
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
     counts = dict.fromkeys(workloads, 0)

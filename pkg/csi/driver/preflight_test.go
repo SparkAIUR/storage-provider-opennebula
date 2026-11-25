@@ -10,6 +10,7 @@ import (
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/stretchr/testify/assert"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -271,7 +272,9 @@ func newPreflightDatastore(id int, name, dsMad, tmMad, datastoreType string, att
 
 func runPreflightStorageClassAudit(runner *PreflightRunner, client kubernetes.Interface, pool []datastoreSchema.Datastore) ([]PreflightStorageClassSummary, map[string]PreflightCheckResult) {
 	checks := map[string]PreflightCheckResult{}
-	summaries := runner.auditStorageClasses(context.Background(), client, pool, func(check, outcome, message string) {
+	summaries := runner.auditStorageClasses(context.Background(), client, func(selection opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error) {
+		return opennebula.ResolveDatastores(pool, selection)
+	}, func(check, outcome, message string) {
 		checks[check] = PreflightCheckResult{Check: check, Outcome: outcome, Message: message}
 	})
 	return summaries, checks

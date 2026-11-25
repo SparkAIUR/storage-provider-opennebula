@@ -17,19 +17,23 @@ var supportedGrowthVersion = regexp.MustCompile(`^7\.4\.(0|[1-9][0-9]*)$`)
 
 // authorizePersistentDiskGrowth is operation-specific. Probe and satisfied-capacity
 // retries retain 7.4.0 support. No result is cached across growth attempts.
-func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, imageID int) error {
-	vmID, vmName := identity.id, identity.name
+func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, imageID int, expectedSize int64) error {
+	vmName := identity.name
 	deny := func(reason string) error {
 		return &datastoreConfigError{message: fmt.Sprintf("persistent disk growth requires verified OpenNebula 7.4.1+ metadata support for non-NONE transfer targets: %s", reason)}
 	}
 	observe := func() (string, error) {
-		image, err := p.readResizeImage(ctx, imageID, volume, vmName != "")
+		image, err := p.readPersistentResizeImage(ctx, imageID, volume, vmName != "")
 		if err == nil {
-			target, _, observeErr := p.observeGrowthTarget(ctx, identity, diskID, image)
-			if observeErr == nil {
+			var target string
+			var size int64
+			target, size, err = p.observeGrowthTarget(ctx, identity, diskID, image)
+			if err == nil {
+				if size != expectedSize {
+					return "", deny("selected disk capacity changed")
+				}
 				return target, ctx.Err()
 			}
-			err = observeErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
@@ -57,25 +61,36 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 	if target != "NONE" && patch < 1 {
 		return deny(fmt.Sprintf("provider %s lacks persistent %s-target detach metadata support", version, target))
 	}
-	if vmName != "" {
-		if err := p.verifyPublishMutation(ctx, vmID, imageID, vmName, nil); err != nil {
+	return p.verifyGrowthMutation(ctx, identity, imageID, func() error {
+		current, err := observe()
+		if err != nil {
 			return err
 		}
-	}
-	current, err := observe()
-	if err != nil {
-		return err
-	}
-	if current != target {
-		return deny("disk transfer target changed")
-	}
-	return nil
+		if current != target {
+			return deny("disk transfer target changed")
+		}
+		return nil
+	})
 }
 
-func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, identity attachmentVMIdentity, diskID int, image *img.Image) (string, *shared.Disk, error) {
-	if image.Persistent == nil || *image.Persistent != 1 {
-		return "", nil, fmt.Errorf("image persistence is unknown or inconsistent")
+func (p *PersistentDiskVolumeProvider) verifyGrowthMutation(ctx context.Context, identity attachmentVMIdentity, imageID int, verifyProvider func() error) error {
+	admitted, ok := ctx.Value(publishMutationKey{}).(publishMutationAdmission)
+	if identity.name == "" || !ok {
+		return verifyProvider()
 	}
+	if err := p.verifyPublishMutation(ctx, identity.id, imageID, identity.name, nil); err != nil {
+		return err
+	}
+	if err := verifyProvider(); err != nil {
+		return err
+	}
+	if err := admitted.verifyNode(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, identity attachmentVMIdentity, diskID int, image *img.Image) (string, int64, error) {
 	imageID, vmID, vmName := image.ID, identity.id, identity.name
 	restoring := vmName != ""
 	var censusDisk VolumeDiskRecord
@@ -84,40 +99,40 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 		censusDisk, err = p.verifyRestorationCensus(ctx, identity, diskID, image)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", nil, ctxErr
+				return "", 0, ctxErr
 			}
-			return "", nil, err
+			return "", 0, err
 		}
 	}
 	info, err := p.readResizeVM(ctx, vmID)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", nil, ctxErr
+		return "", 0, ctxErr
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("cannot inspect VM identity: %w", err)
+		return "", 0, fmt.Errorf("cannot inspect VM identity: %w", err)
 	}
 	if info.ID != vmID {
-		return "", nil, fmt.Errorf("VM identity changed")
+		return "", 0, fmt.Errorf("VM identity changed")
 	}
 	state, lcm, err := info.State()
 	if err != nil || ((state != vm.Active || lcm != vm.Running) && (state != vm.Poweroff || lcm != vm.LcmInit)) {
-		return "", nil, fmt.Errorf("VM is not in a terminal eligible growth state")
+		return "", 0, fmt.Errorf("VM is not in a terminal eligible growth state")
 	}
 	var selected *shared.Disk
 	if restoring {
 		if censusDisk.NodeName != vmName {
-			return "", nil, fmt.Errorf("restoration VM name differs from the census")
+			return "", 0, fmt.Errorf("restoration VM name differs from the census")
 		}
 		if err := verifyVMName(info, censusDisk.NodeName); err != nil {
-			return "", nil, err
+			return "", 0, err
 		}
 		slot, disk, err := publishDiskFromVM(info, imageID, vmID)
 		if err != nil || slot != diskID {
-			return "", nil, fmt.Errorf("restoration attachment or disk slot is unverified")
+			return "", 0, fmt.Errorf("restoration attachment or disk slot is unverified")
 		}
 		observed, err := attachmentDiskRecord(info, info.Template.GetDisks(), *disk, imageID)
 		if err != nil || observed != censusDisk {
-			return "", nil, fmt.Errorf("restoration disk differs from the owner census")
+			return "", 0, fmt.Errorf("restoration disk differs from the owner census")
 		}
 		selected = disk
 	} else {
@@ -125,36 +140,34 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 		// attachment of the image in a unique slot equal to the dispatched one.
 		slot, disk, err := publishDiskFromVM(info, imageID, vmID)
 		if err != nil {
-			return "", nil, fmt.Errorf("ambiguous attachment identity: %w", err)
+			return "", 0, fmt.Errorf("ambiguous attachment identity: %w", err)
 		}
 		if slot != diskID {
-			return "", nil, fmt.Errorf("attachment identity changed")
+			return "", 0, fmt.Errorf("attachment identity changed")
 		}
 		selected = disk
 	}
-	if selected == nil {
-		return "", nil, fmt.Errorf("attachment identity changed")
-	}
 	if previous, _ := selected.Get("SIZE_PREV"); strings.TrimSpace(previous) != "" {
-		return "", nil, fmt.Errorf("disk growth remains pending")
+		return "", 0, fmt.Errorf("disk growth remains pending")
 	}
 	if marker, _ := selected.Get("RESIZE"); marker != "" && marker != "NO" && marker != "0" && marker != "false" {
-		return "", nil, fmt.Errorf("disk growth remains pending")
+		return "", 0, fmt.Errorf("disk growth remains pending")
 	}
 	persistent, _ := selected.Get("PERSISTENT")
 	clone, _ := selected.Get("CLONE")
 	tm, _ := selected.Get("TM_MAD")
 	target, _ := selected.Get("LN_TARGET")
 	if !strings.EqualFold(persistent, "YES") || !strings.EqualFold(clone, "NO") || strings.TrimSpace(tm) == "" {
-		return "", nil, fmt.Errorf("disk persistence, clone mode or transfer driver is unknown or inconsistent")
+		return "", 0, fmt.Errorf("disk persistence, clone mode or transfer driver is unknown or inconsistent")
 	}
 	target = strings.ToUpper(target)
 	switch target {
 	case "NONE", "SYSTEM", "SELF":
 	default:
-		return "", nil, fmt.Errorf("effective transfer target is unknown")
+		return "", 0, fmt.Errorf("effective transfer target is unknown")
 	}
-	return target, selected, nil
+	size, err := diskSizeBytesFromTemplate(*selected)
+	return target, size, err
 }
 
 func (p *PersistentDiskVolumeProvider) verifyRestorationCensus(ctx context.Context, identity attachmentVMIdentity, diskID int, image *img.Image) (VolumeDiskRecord, error) {

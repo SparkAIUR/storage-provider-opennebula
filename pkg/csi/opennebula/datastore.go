@@ -138,9 +138,6 @@ func ResolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	return resolveDatastores(pool, selection, nil)
 }
 
-// resolveDatastores additionally refuses, when strict (provisioning and
-// cloning), a requested datastore whose ID or "default" alias matches more
-// than one pool row.
 func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig, authority []datastoreAuthorityXML) ([]Datastore, error) {
 	strict := authority != nil
 	if len(selection.Identifiers) == 0 {
@@ -149,19 +146,19 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 
 	allowedTypes := normalizeAllowedDatastoreTypes(selection.AllowedTypes)
 	poolByID := make(map[int]datastoreSchema.Datastore, len(pool))
-	duplicateIDs := make(map[int]struct{})
 	var defaultDatastore *datastoreSchema.Datastore
-	defaultCount := 0
 	for _, candidate := range pool {
-		if _, ok := poolByID[candidate.ID]; ok {
-			duplicateIDs[candidate.ID] = struct{}{}
-		}
 		poolByID[candidate.ID] = candidate
 		if candidate.Name == "default" {
 			candidateCopy := candidate
 			defaultDatastore = &candidateCopy
-			defaultCount++
 		}
+	}
+	lookup := func(identifier string) (datastoreSchema.Datastore, error) {
+		if strict {
+			return selectProvisioningDatastore(authority, identifier)
+		}
+		return resolveDatastoreIdentifier(identifier, poolByID, defaultDatastore)
 	}
 
 	resolved := make([]Datastore, 0, len(selection.Identifiers))
@@ -169,17 +166,9 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	topologyFiltered := make([]int, 0)
 	var topologyConflict error
 	for _, identifier := range selection.Identifiers {
-		if strict && defaultCount > 1 && strings.EqualFold(strings.TrimSpace(identifier), "default") {
-			return nil, fmt.Errorf("%w: default datastore alias matches %d datastores", ErrConflictingAttachmentEvidence, defaultCount)
-		}
-		candidate, err := resolveDatastoreIdentifier(identifier, poolByID, defaultDatastore)
+		candidate, err := lookup(identifier)
 		if err != nil {
 			return nil, err
-		}
-		// Refuse ambiguous provider identity instead of letting the first or
-		// last pool row decide which datastore record is authoritative.
-		if _, duplicated := duplicateIDs[candidate.ID]; strict && duplicated {
-			return nil, fmt.Errorf("%w: datastore %d identity is unverified", ErrConflictingAttachmentEvidence, candidate.ID)
 		}
 
 		normalized := datastoreFromSchema(candidate)
@@ -294,10 +283,6 @@ func normalizeAllowedDatastoreTypes(values []string) map[string]struct{} {
 
 func resolveDatastoreIdentifier(identifier string, poolByID map[int]datastoreSchema.Datastore, defaultDatastore *datastoreSchema.Datastore) (datastoreSchema.Datastore, error) {
 	trimmed := strings.TrimSpace(identifier)
-	if trimmed == "" {
-		return datastoreSchema.Datastore{}, &datastoreConfigError{message: "datastore identifier cannot be empty"}
-	}
-
 	if strings.EqualFold(trimmed, "default") {
 		if defaultDatastore == nil {
 			return datastoreSchema.Datastore{}, &datastoreConfigError{message: "default datastore alias was requested but no datastore named \"default\" exists"}
@@ -306,11 +291,9 @@ func resolveDatastoreIdentifier(identifier string, poolByID map[int]datastoreSch
 		return *defaultDatastore, nil
 	}
 
-	id, err := strconv.Atoi(trimmed)
+	id, err := parseDatastoreIdentifier(trimmed)
 	if err != nil {
-		return datastoreSchema.Datastore{}, &datastoreConfigError{
-			message: fmt.Sprintf("unsupported datastore identifier %q: use datastore IDs or the default alias", trimmed),
-		}
+		return datastoreSchema.Datastore{}, err
 	}
 
 	candidate, ok := poolByID[id]
@@ -319,6 +302,17 @@ func resolveDatastoreIdentifier(identifier string, poolByID map[int]datastoreSch
 	}
 
 	return candidate, nil
+}
+
+func parseDatastoreIdentifier(identifier string) (int, error) {
+	if identifier == "" {
+		return 0, &datastoreConfigError{message: "datastore identifier cannot be empty"}
+	}
+	id, err := strconv.Atoi(identifier)
+	if err != nil {
+		return 0, &datastoreConfigError{message: fmt.Sprintf("unsupported datastore identifier %q: use datastore IDs or the default alias", identifier)}
+	}
+	return id, nil
 }
 
 // NormalizeDatastore exposes the same provider state and backend attributes to inventory.

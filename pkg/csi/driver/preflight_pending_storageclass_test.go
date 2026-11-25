@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
@@ -358,6 +359,8 @@ func TestPreflightFeasibilitySelectionPreservesStorageClassDefaults(t *testing.T
 }
 
 func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
+	var extraRows atomic.Value
+	extraRows.Store("")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call struct {
 			Method string `xml:"methodName"`
@@ -376,7 +379,7 @@ func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
 <DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>
 <DATASTORE><ID>200</ID><NAME>rbd</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE>
 <DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST><CEPH_HOST>` + r.Host + `</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>
-</TEMPLATE></DATASTORE></DATASTORE_POOL>`
+</TEMPLATE></DATASTORE>` + extraRows.Load().(string) + "</DATASTORE_POOL>"
 		case "one.hostpool.info":
 			response = `<HOST_POOL><HOST><ID>7</ID><NAME>bridge.example.invalid</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 		default:
@@ -420,6 +423,10 @@ current-context: fixture
 		require.NoError(t, os.Unsetenv(key))
 	}
 	const invalidPolicy = "ordred-fixture"
+	const defaultRow = `<DATASTORE><ID>%d</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>`
+	ambiguousDefault := fmt.Sprintf(defaultRow, 400) + fmt.Sprintf(defaultRow, 401)
+	ambiguousState := strings.Replace(fmt.Sprintf(defaultRow, 400), "<STATE>0</STATE>", "<STATE>0</STATE><STATE>1</STATE>", 1)
+	defaultSelector := []corev1.EnvVar{{Name: config.DefaultDatastoresVar, Value: "default"}}
 	localDefaults := []corev1.EnvVar{
 		{Name: config.DefaultDatastoresVar, Value: "100"},
 		{Name: config.AllowedDatastoreTypesVar, Value: "local"},
@@ -438,7 +445,7 @@ current-context: fixture
 		name, backend, binding, localOutcome      string
 		explicitDatastores                        []string
 		sharedEnv, extraEnv                       []corev1.EnvVar
-		classPolicy, sharedPolicy                 string
+		classPolicy, sharedPolicy, providerRows   string
 		wantCensusFailure, wantFeasibilityFailure bool
 		optionalKeysResolveEmpty                  bool
 	}{
@@ -451,6 +458,11 @@ current-context: fixture
 			sharedEnv: sharedLocal, extraEnv: []corev1.EnvVar{{Name: config.DefaultDatastoresVar, Value: "200"}}},
 		{name: "missing optional datastore keys", backend: "ceph-rbd", localOutcome: "pass", extraEnv: optionalDefaults},
 		{name: "resolved empty datastore keys", backend: "local", localOutcome: "pass", extraEnv: optionalDefaults, optionalKeysResolveEmpty: true},
+		{name: "ambiguous default in census", providerRows: ambiguousDefault, extraEnv: defaultSelector, wantCensusFailure: true},
+		{name: "ambiguous default in feasibility", providerRows: ambiguousDefault, explicitDatastores: []string{"default"}, wantFeasibilityFailure: true},
+		{name: "conflicting state in census", providerRows: ambiguousState, extraEnv: defaultSelector, wantCensusFailure: true},
+		{name: "conflicting state in feasibility", providerRows: ambiguousState, explicitDatastores: []string{"400"}, wantFeasibilityFailure: true},
+		{name: "unrelated conflicting row", providerRows: ambiguousState, backend: "ceph-rbd", localOutcome: "pass"},
 		{name: "unsupported class policy", classPolicy: invalidPolicy, wantCensusFailure: true},
 		{name: "unsupported shared policy", sharedPolicy: invalidPolicy, wantFeasibilityFailure: true},
 		{name: "unsupported census policy", extraEnv: []corev1.EnvVar{{Name: config.DatastorePolicyVar, Value: invalidPolicy}}, wantCensusFailure: true},
@@ -458,6 +470,7 @@ current-context: fixture
 			extraEnv: []corev1.EnvVar{{Name: config.DatastorePolicyVar, Value: invalidPolicy}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			extraRows.Store(tc.providerRows)
 			binding := tc.binding
 			if binding == "" {
 				binding = "WaitForFirstConsumer"
@@ -521,7 +534,12 @@ ONE_CSI_DATASTORE_SELECTION_POLICY: autopilot
 			require.Equal(t, !(tc.wantFeasibilityFailure || tc.wantCensusFailure || tc.localOutcome == "fail"), report.Passed, "%+v", report.Results)
 			if tc.wantFeasibilityFailure {
 				require.Equal(t, "fail", checks["datastore_resolution"].Outcome)
-				require.Contains(t, checks["datastore_resolution"].Message, "unsupported datastore selection policy")
+				if tc.sharedPolicy != "" {
+					require.Contains(t, checks["datastore_resolution"].Message, "unsupported datastore selection policy")
+				} else {
+					require.Contains(t, checks["datastore_resolution"].Message, "unable to resolve datastores")
+					require.NotContains(t, checks, "datastore_400_feasibility")
+				}
 				return
 			}
 			require.Equal(t, "pass", checks["datastore_200_feasibility"].Outcome)

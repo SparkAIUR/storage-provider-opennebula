@@ -15,6 +15,22 @@ from upgrade_evidence import evaluate, validate_receipt
 from supervise_rollout import validate_drain
 
 
+def set_control_pod_images(bundle, images):
+    for pod, workload, names in zip(
+        bundle["controlPods"]["items"], ("controller", "inventory"),
+        (
+            ("opennebula-csi", "csi-provisioner", "csi-attacher", "csi-resizer", "liveness-probe"),
+            ("inventory-controller",),
+        ),
+    ):
+        containers = [{"name": name, "image": images[name]} for name in names]
+        pod["spec"]["containers"] = containers
+        pod["status"]["containerStatuses"] = [
+            {"name": name, "ready": True, "imageID": images[name]} for name in names
+        ]
+        bundle[workload]["spec"]["template"]["spec"]["containers"] = copy.deepcopy(containers)
+
+
 def hplzdev_evidence(candidate, bundle):
     candidate = copy.deepcopy(candidate)
     bundle = copy.deepcopy(bundle)
@@ -28,6 +44,10 @@ def hplzdev_evidence(candidate, bundle):
         "liveness-probe": "registry/liveness@sha256:" + "f" * 64,
     }
     candidate["images"].update(node_pins)
+    candidate["images"]["inventory-controller"] = node_pins["opennebula-csi"]
+    for name, digest in (("csi-provisioner", "b"), ("csi-attacher", "c"), ("csi-resizer", "d")):
+        candidate["images"][name] = f"registry/{name}@sha256:" + digest * 64
+    set_control_pod_images(bundle, candidate["images"])
     bundle.update(cluster="hplzdev", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
     bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
@@ -291,6 +311,18 @@ class EvidenceTest(unittest.TestCase):
                     "name": "unreported-sidecar", "imageID": candidate["images"]["driver"], "ready": True,
                 })
                 with self.assertRaisesRegex(ValueError, "pod container status coverage differs"):
+                    evaluate(latest, candidate)
+
+                latest = copy.deepcopy(observed)
+                missing_container = "csi-attacher" if workload == "controller" else "inventory-controller"
+                control_pod = latest["controlPods"]["items"][index]
+                for container_set in (
+                    latest[workload]["spec"]["template"]["spec"]["containers"],
+                    control_pod["spec"]["containers"],
+                    control_pod["status"]["containerStatuses"],
+                ):
+                    container_set[:] = [c for c in container_set if c["name"] != missing_container]
+                with self.assertRaisesRegex(ValueError, f"required {workload} containers missing"):
                     evaluate(latest, candidate)
 
     def test_incomplete_and_wrong_identity_rejected(self):
@@ -697,6 +729,7 @@ class PromoteCLITest(unittest.TestCase):
                 "csi-snapshotter",
             ]:
                 candidate["images"][name] = "registry/" + name + "@sha256:" + "a" * 64
+            candidate["images"]["inventory-controller"] = candidate["images"]["opennebula-csi"]
             binding = hashlib.sha256(
                 json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()
@@ -722,6 +755,7 @@ class PromoteCLITest(unittest.TestCase):
                 [("hpldb", 3, "1.36"), ("hplsvc", 10, "1.35"), ("bravo", 13, "1.35")]
             ):
                 bundle = copy.deepcopy(self.bundle)
+                set_control_pod_images(bundle, candidate["images"])
                 bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate[
                     "chartVersion"
                 ]

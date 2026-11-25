@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
-	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	utilexec "k8s.io/utils/exec"
@@ -150,9 +149,24 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 	appendResult("opennebula_auth", "pass", fmt.Sprintf("connected to OpenNebula API at %s", endpoint))
 
 	ctrl := goca.NewController(client.Client)
-	datastorePool, err := ctrl.Datastores().InfoContext(ctx)
+	var resolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error)
+	if r.Options.RequirePendingStorageClasses {
+		resolve, err = opennebula.ReadProvisioningDatastoreResolver(ctx, ctrl)
+	} else {
+		pool, poolErr := ctrl.Datastores().InfoContext(ctx)
+		err = poolErr
+		if err == nil {
+			resolve = func(selection opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error) {
+				return opennebula.ResolveDatastores(pool.Datastores, selection)
+			}
+		}
+	}
 	if err != nil {
-		appendResult("datastore_resolution", "fail", fmt.Sprintf("failed to list OpenNebula datastores: %v", err))
+		message := fmt.Sprintf("failed to list OpenNebula datastores: %v", err)
+		if r.Options.RequirePendingStorageClasses {
+			message = "unable to verify the OpenNebula datastore pool for mandatory preflight"
+		}
+		appendResult("datastore_resolution", "fail", message)
 		return PreflightReport{Passed: false, Results: results}
 	}
 
@@ -166,7 +180,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 	if !hasDatastores {
 		appendResult("datastore_resolution", "skip", "no preflight datastores were configured; skipping datastore validation")
 	} else {
-		resolvedDatastores, err = opennebula.ResolveDatastores(datastorePool.Datastores, selection)
+		resolvedDatastores, err = resolve(selection)
 		if err != nil {
 			message := err.Error()
 			if r.Options.RequirePendingStorageClasses {
@@ -256,7 +270,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 			appendResult("servicemonitor_crd", "skip", "ServiceMonitor CRD validation was not requested")
 		}
 
-		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, datastorePool.Datastores, appendResult)
+		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, resolve, appendResult)
 		return PreflightReport{
 			Passed:         !failed,
 			Results:        results,
@@ -579,7 +593,7 @@ func preflightStorageClassName(name string, pending bool) string {
 	return name
 }
 
-func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, pool []datastoreSchema.Datastore, appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
+func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, resolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error), appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
 	live, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		appendResult("cephfs_kernel_mount_prereqs", "skip", "live StorageClass list unavailable")
@@ -617,11 +631,8 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	for i := range census {
 		entry := &census[i]
 		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
-		if err == nil && r.Options.RequirePendingStorageClasses {
-			_, err = opennebula.NewDatastoreSelector(selection.Policy)
-		}
 		if err == nil {
-			entry.datastores, _ = opennebula.ResolveDatastores(pool, selection)
+			entry.datastores, _ = resolve(selection)
 		}
 		if len(entry.datastores) == 0 {
 			unresolved = append(unresolved, preflightStorageClassName(entry.class.Name, entry.pending))

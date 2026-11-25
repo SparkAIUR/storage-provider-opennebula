@@ -389,3 +389,49 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderAbsenceRejectsHandleRecreatedDuringVMCensus(t *testing.T) {
+	for _, proof := range []string{"deleted image", "image-wide release", "retired VM"} {
+		t.Run(proof, func(t *testing.T) {
+			var wire *nodeAttachmentProtocol
+			var recreate atomic.Bool
+			provider, protocol := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if (method == "one.vmpool.infoextended" || method == "one.vmpool.info") && recreate.CompareAndSwap(true, false) {
+					wire.mu.Lock()
+					wire.hideImageName = true
+					wire.extraImages = `<IMAGE><ID>8</ID><NAME>volume-test</NAME></IMAGE>`
+					wire.mu.Unlock()
+				}
+			})
+			wire = protocol
+			wire.mu.Lock()
+			delete(wire.disks, 41)
+			wire.missingImage = proof == "deleted image"
+			if proof == "retired VM" {
+				wire.disks[42] = 128
+			}
+			wire.mu.Unlock()
+			ctx := context.Background()
+			verify := func() error {
+				switch proof {
+				case "deleted image":
+					return provider.VerifyVolumeAbsent(ctx, "volume-test", 7, 41)
+				case "image-wide release":
+					return provider.VerifyVolumeReleased(ctx, "volume-test", 7, 41)
+				default:
+					return provider.VerifyVolumeAbsentFromVM(ctx, "volume-test", 7, 41)
+				}
+			}
+			require.NoError(t, verify())
+			recreate.Store(true)
+			require.ErrorContains(t, verify(), "image handle or pinned ID is ambiguous")
+			require.False(t, recreate.Load())
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			require.Empty(t, wire.mutations)
+			if proof == "retired VM" {
+				require.Equal(t, 128, wire.disks[42])
+			}
+		})
+	}
+}

@@ -469,6 +469,9 @@ func cephFSCloneSourceVerifier(source SharedVolumeMetadata, boundSnapshots []str
 			// Ceph does not report the source of a finished clone.
 			return nil
 		}
+		if strings.TrimSpace(reported.Volume) == "" || strings.TrimSpace(reported.Subvolume) == "" || strings.TrimSpace(reported.Snapshot) == "" {
+			return fmt.Errorf("%w: CephFS clone reports incomplete source identity", ErrCloneConflict)
+		}
 		if reported.Volume == source.FSName && reported.Subvolume == source.SubvolumeName &&
 			reported.Group == source.SubvolumeGroup && slices.Contains(boundSnapshots, reported.Snapshot) {
 			return nil
@@ -476,7 +479,7 @@ func cephFSCloneSourceVerifier(source SharedVolumeMetadata, boundSnapshots []str
 		klog.ErrorS(ErrCloneConflict, "CephFS clone target is bound to a different source",
 			"expectedFS", source.FSName, "expectedGroup", source.SubvolumeGroup, "expectedSubvolume", source.SubvolumeName, "expectedSnapshots", boundSnapshots,
 			"reportedFS", reported.Volume, "reportedGroup", reported.Group, "reportedSubvolume", reported.Subvolume, "reportedSnapshot", reported.Snapshot)
-		return fmt.Errorf("%w: CephFS clone target reports source %s/%s/%s@%s, not this request's source", ErrCloneConflict, reported.Volume, reported.Group, reported.Subvolume, reported.Snapshot)
+		return fmt.Errorf("%w: CephFS clone target reports source %s/%s/%s@%s, not this request's source", ErrCloneTargetCollision, reported.Volume, reported.Group, reported.Subvolume, reported.Snapshot)
 	}
 }
 

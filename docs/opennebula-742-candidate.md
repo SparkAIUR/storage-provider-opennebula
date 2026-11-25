@@ -125,6 +125,12 @@ These paths are admitted at runtime on 7.4.2, supported by the source audit and 
 
 Native receipts must record the observed provider version. Do not relabel RC1 through RC4 receipts for this candidate.
 
+Capacity restoration checks the pinned Kubernetes Node and volume binding before
+and after reading the exact OpenNebula image and disk. Kubernetes and OpenNebula
+provide separate observations. A provider change during the final Kubernetes
+check, or a change after the final checks and before OpenNebula receives the
+write, can still escape detection at admission.
+
 ## Supervised hplzdev rollout
 
 After source approval and protected candidate publication, freeze the hplzdev candidate evidence with chart version `0.6.0-rc.1.one.7.4.2`, the published image pins and runtime digest aliases, the live `kube-system` UID, and the owned ControllerRevision hash for the current OnDelete DaemonSet template. Use the [one-node drain and approval procedure](opennebula-74-upgrade.md) for each of the three nodes. The operator owns cordoning, consumer shutdown, mount and process inspection, VM attachment verification, and cleanup.

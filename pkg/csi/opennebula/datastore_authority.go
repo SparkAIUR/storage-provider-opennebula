@@ -19,8 +19,9 @@ import (
 )
 
 type datastoreAuthorityXML struct {
-	IDs  []string `xml:"ID"`
-	Body string   `xml:",innerxml"`
+	IDs   []string `xml:"ID"`
+	Names []string `xml:"NAME"`
+	Body  string   `xml:",innerxml"`
 }
 
 func readDatastoreAuthorityPool(ctx context.Context, ctrl *goca.Controller) ([]datastoreAuthorityXML, error) {
@@ -126,112 +127,65 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 	return datastore, nil
 }
 
-// readVerifiedDatastorePool reads the datastore pool once and checks each
-// row's raw identity, since GoCA decodes ID and NAME as scalars and would
-// silently keep one of several values. identifiers are the numeric IDs and
-// aliases the caller will resolve.
-//
-//   - A row with a missing or unparseable ID could be any datastore, so the
-//     whole pool is refused.
-//   - A row listing several IDs is refused when one of them, or the requested
-//     "default" alias by its name, is requested. A claim on another row's ID is
-//     kept as a duplicate of that ID; other claims are dropped as unverified.
-//   - When "default" is requested, a row with repeated NAME elements that
-//     include "default" is refused because it could decide the alias.
-//
-// The decoded pool comes from the same response that was verified.
-func readVerifiedDatastorePool(ctx context.Context, ctrl *goca.Controller, identifiers []string) ([]datastoreSchema.Datastore, []datastoreAuthorityXML, error) {
-	aliasRequested := false
-	requested := make(map[int]struct{}, len(identifiers))
-	for _, identifier := range identifiers {
-		trimmed := strings.TrimSpace(identifier)
-		if strings.EqualFold(trimmed, "default") {
-			aliasRequested = true
-			continue
-		}
-		if id, err := strconv.Atoi(trimmed); err == nil {
-			requested[id] = struct{}{}
-		}
-	}
-	response, err := ctrl.Client.DatastorePoolInfo(ctx)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, nil, ctxErr
-	}
+func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
+	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	body := []byte(response.Body())
-	var raw struct {
-		Rows []struct {
-			IDs   []string `xml:"ID"`
-			Names []string `xml:"NAME"`
-			Body  string   `xml:",innerxml"`
-		} `xml:"DATASTORE"`
-	}
-	if err := xml.Unmarshal(body, &raw); err != nil {
-		return nil, nil, err
-	}
-	authority := make([]datastoreAuthorityXML, 0, len(raw.Rows))
-	for _, row := range raw.Rows {
-		authority = append(authority, datastoreAuthorityXML{IDs: row.IDs, Body: row.Body})
-	}
-	keep := make([]bool, len(raw.Rows))
-	multi := make(map[int][]int)
-	for i, row := range raw.Rows {
+	for _, row := range rows {
 		if len(row.IDs) == 0 {
-			return nil, nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
+			return nil, fmt.Errorf("%w: datastore pool row has no ID", ErrConflictingAttachmentEvidence)
 		}
-		ids := make([]int, 0, len(row.IDs))
-		for _, rawID := range row.IDs {
-			id, err := strconv.Atoi(strings.TrimSpace(rawID))
+		for _, raw := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(raw))
 			if err != nil || id < 0 {
-				return nil, nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, rawID)
-			}
-			ids = append(ids, id)
-		}
-		if aliasRequested && slices.Contains(row.Names, "default") && (len(row.Names) > 1 || len(ids) > 1) {
-			return nil, nil, fmt.Errorf("%w: datastore %v has repeated identity and may claim the default alias", ErrConflictingAttachmentEvidence, ids)
-		}
-		if len(ids) > 1 {
-			for _, id := range ids {
-				if _, ok := requested[id]; ok {
-					return nil, nil, fmt.Errorf("%w: datastore %d shares a pool row with IDs %v", ErrConflictingAttachmentEvidence, id, ids)
-				}
-			}
-			multi[i] = ids
-			continue
-		}
-		keep[i] = true
-	}
-	var pool datastoreSchema.Pool
-	if err := xml.Unmarshal(body, &pool); err != nil {
-		return nil, nil, err
-	}
-	if len(pool.Datastores) != len(raw.Rows) {
-		return nil, nil, fmt.Errorf("%w: datastore pool rows could not be aligned", ErrConflictingAttachmentEvidence)
-	}
-	verified := make([]datastoreSchema.Datastore, 0, len(pool.Datastores))
-	present := make(map[int]struct{}, len(pool.Datastores))
-	for i, datastore := range pool.Datastores {
-		if keep[i] {
-			verified = append(verified, datastore)
-			present[datastore.ID] = struct{}{}
-		}
-	}
-	// A multi-ID row that also claims a real datastore's ID is kept as an
-	// explicit duplicate of that ID, so the shared duplicate refusal for
-	// requested IDs, the default alias and system-datastore compatibility
-	// applies instead of the claim being silently dropped.
-	for i, ids := range multi {
-		for _, id := range ids {
-			if _, ok := present[id]; ok {
-				claim := pool.Datastores[i]
-				claim.ID = id
-				verified = append(verified, claim)
+				return nil, fmt.Errorf("%w: datastore pool row identity %q is unverified", ErrConflictingAttachmentEvidence, raw)
 			}
 		}
 	}
-	return verified, authority, nil
+	if rows == nil {
+		rows = []datastoreAuthorityXML{}
+	}
+	return func(selection DatastoreSelectionConfig) ([]Datastore, error) {
+		resolved, err := resolveDatastores(nil, selection, rows)
+		if err != nil {
+			return nil, err
+		}
+		return OrderDatastores(resolved, selection.Policy)
+	}, nil
+}
+
+func resolveProvisioningDatastores(ctx context.Context, ctrl *goca.Controller, selection DatastoreSelectionConfig) ([]Datastore, error) {
+	resolve, err := ReadProvisioningDatastoreResolver(ctx, ctrl)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get datastores info: %w", err)
+	}
+	return resolve(selection)
+}
+
+func selectProvisioningDatastore(rows []datastoreAuthorityXML, identifier string) (datastoreSchema.Datastore, error) {
+	identifier = strings.TrimSpace(identifier)
+	if strings.EqualFold(identifier, "default") {
+		id := -1
+		for _, row := range rows {
+			if !slices.Contains(row.Names, "default") {
+				continue
+			}
+			if id >= 0 || len(row.IDs) != 1 || len(row.Names) != 1 {
+				return datastoreSchema.Datastore{}, fmt.Errorf("%w: default datastore alias is ambiguous", ErrConflictingAttachmentEvidence)
+			}
+			id, _ = strconv.Atoi(strings.TrimSpace(row.IDs[0]))
+		}
+		if id >= 0 {
+			return selectDatastoreAuthority(rows, id)
+		}
+		return datastoreSchema.Datastore{}, &datastoreConfigError{message: "default datastore alias was requested but no datastore named \"default\" exists"}
+	}
+	id, err := parseDatastoreIdentifier(identifier)
+	if err != nil {
+		return datastoreSchema.Datastore{}, err
+	}
+	return selectDatastoreAuthority(rows, id)
 }
 
 func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datastoreAuthorityXML, required []int) ([]int, error) {
@@ -254,16 +208,4 @@ func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datast
 	}
 	sort.Ints(effective)
 	return slices.Compact(effective), conflict
-}
-
-// verifyProvisioningCandidates checks each selected candidate's raw pool row
-// for repeated authority fields, so a scalar decoder cannot pick one of
-// several backend addresses for a create, clone or cleanup.
-func verifyProvisioningCandidates(rows []datastoreAuthorityXML, candidates []Datastore) error {
-	for _, candidate := range candidates {
-		if _, err := selectDatastoreAuthority(rows, candidate.ID); err != nil {
-			return err
-		}
-	}
-	return nil
 }

@@ -256,6 +256,8 @@ func TestProviderGrowthCompatibility742RejectsUnverifiedImageReadback(t *testing
 		{"wrong image ID", "<ID>7</ID>", "<ID>8</ID>"},
 		{"wrong handle", "<NAME>volume-test</NAME>", "<NAME>another-volume</NAME>"},
 		{"repeated size", "<SIZE>128</SIZE>", "<SIZE>999</SIZE><SIZE>128</SIZE>"},
+		{"unknown persistence", "<PERSISTENT>1</PERSISTENT>", ""},
+		{"nonpersistent image", "<PERSISTENT>1</PERSISTENT>", "<PERSISTENT>0</PERSISTENT>"},
 		{"missing marker", verifiedMarker, ""},
 		{"duplicate marker", verifiedMarker, verifiedMarker + verifiedMarker},
 		{"stale marker", verifiedMarker, "<CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"},
@@ -753,7 +755,7 @@ func TestProviderRestorationRechecksProviderAfterAdmission(t *testing.T) {
 			admissions := 0
 			ctx := WithPublishMutationAuthorization(context.Background(), "volume-test", "node-test", 11, 7, func(context.Context) error {
 				admissions++
-				replaced.Store((beforeWrite == "resize" && admissions == 1) || (beforeWrite == "capacity" && admissions == 2))
+				replaced.Store((beforeWrite == "resize" && admissions == 1) || (beforeWrite == "capacity" && admissions == 3))
 				return nil
 			})
 			err := p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7)
@@ -767,16 +769,88 @@ func TestProviderRestorationRechecksProviderAfterAdmission(t *testing.T) {
 			case "capacity":
 				require.Error(t, err)
 				require.True(t, replaced.Load())
-				require.Equal(t, 2, admissions)
+				require.Equal(t, 3, admissions)
 				require.EqualValues(t, 1, st.resizeCalls.Load())
 				require.Zero(t, st.metadataWrites.Load())
 			case "unchanged":
 				require.NoError(t, err)
-				require.Equal(t, 2, admissions)
+				require.Equal(t, 4, admissions)
 				require.EqualValues(t, 1, st.resizeCalls.Load())
 				require.EqualValues(t, 1, st.metadataWrites.Load())
 			}
 			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestProviderRestorationRechecksAdmissionAfterProviderCensus(t *testing.T) {
+	for _, trigger := range []int32{1, 3} {
+		t.Run(fmt.Sprint(trigger), func(t *testing.T) {
+			var admissions atomic.Int32
+			var replaced atomic.Bool
+			p, st := growthCompatibilityFixture(t, "7.4.2", true, func(cfg *growthFixtureConfig) {
+				cfg.beforeObservation = func(method string) {
+					if method == "one.vmpool.infoextended" && admissions.Load() == trigger {
+						replaced.Store(true)
+					}
+				}
+			})
+			admissionErr := errors.New("fixture Kubernetes Node UID changed")
+			ctx := WithPublishMutationAuthorization(context.Background(), "volume-test", "node-test", 11, 7, func(context.Context) error {
+				admissions.Add(1)
+				if replaced.Load() {
+					return admissionErr
+				}
+				return nil
+			})
+			err := p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7)
+			require.ErrorIs(t, err, admissionErr)
+			require.Equal(t, trigger+1, admissions.Load())
+			require.Equal(t, (trigger-1)/2, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestProviderGrowthDispatchRequiresPositiveFreshDiskSize(t *testing.T) {
+	for _, size := range []string{"", "<SIZE>0</SIZE>", "<SIZE>192</SIZE>"} {
+		t.Run(size, func(t *testing.T) {
+			var versionRead atomic.Bool
+			p, st := growthCompatibilityFixture(t, "7.4.2", false, func(cfg *growthFixtureConfig) {
+				cfg.versionReply = func() (bool, string, int) {
+					versionRead.Store(true)
+					return true, "7.4.2", 0
+				}
+				cfg.fromVMInfoRead = 1
+				cfg.rewriteVMInfo = func(xml string) string {
+					if versionRead.Load() {
+						return strings.Replace(xml, "<SIZE>128</SIZE>", size, 1)
+					}
+					return xml
+				}
+			})
+			_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.Error(t, err)
+			require.True(t, versionRead.Load())
+			require.Zero(t, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
+		})
+	}
+}
+
+func TestProviderGrowthAlreadySatisfiedStillRequiresPersistentWriteEvidence(t *testing.T) {
+	for _, persistence := range []string{"", "0"} {
+		t.Run(fmt.Sprintf("persistence=%q", persistence), func(t *testing.T) {
+			p, st := growthCompatibilityFixture(t, "7.4.2", false, func(cfg *growthFixtureConfig) {
+				cfg.initialMB = 256
+				cfg.imagePersistent = persistence
+			})
+			_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			require.Zero(t, st.versionCalls.Load())
+			require.Zero(t, st.resizeCalls.Load())
+			require.Zero(t, st.metadataWrites.Load())
 		})
 	}
 }
@@ -788,6 +862,8 @@ func TestProviderGrowthRejectsConflictingImageAtWriteBoundaries(t *testing.T) {
 			{"dispatch", "<PERSISTENT>1</PERSISTENT>", "<PERSISTENT>0</PERSISTENT><PERSISTENT>1</PERSISTENT>"},
 			{"dispatch", "<NAME>volume-test</NAME>", "<NAME>other-volume</NAME>"},
 			{"capacity", "<SIZE>128</SIZE>", "<SIZE>128</SIZE><SIZE>999</SIZE>"},
+			{"capacity", "<PERSISTENT>1</PERSISTENT>", ""},
+			{"capacity", "<PERSISTENT>1</PERSISTENT>", "<PERSISTENT>0</PERSISTENT>"},
 			{"capacity", "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>999999999</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>"},
 		} {
 			t.Run(fmt.Sprintf("%s/%s/restoration=%t", tc.phase, tc.field, restoring), func(t *testing.T) {
