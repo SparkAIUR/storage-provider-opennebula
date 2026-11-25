@@ -81,6 +81,7 @@ const (
 )
 
 type validationClaimAuthority struct {
+	claimUID            string
 	datastoreID         int
 	datastoreUID        types.UID
 	datastoreGeneration int64
@@ -173,7 +174,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
 	}
 	return &validationClaimAuthority{
-		datastoreID: id, datastoreUID: record.UID, datastoreGeneration: record.Generation, request: request,
+		claimUID: uid, datastoreID: id, datastoreUID: record.UID, datastoreGeneration: record.Generation, request: request,
 	}, nil
 }
 

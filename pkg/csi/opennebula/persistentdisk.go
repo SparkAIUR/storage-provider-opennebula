@@ -42,11 +42,14 @@ import (
 )
 
 const (
-	ownerTag            = "OWNER"
-	sizeConversion      = 1024 * 1024
-	fsTypeTag           = "FS"
-	volumeUsedTimeout   = 30 * time.Second
-	hotplugPollInterval = time.Second
+	ownerTag           = "OWNER"
+	validationClaimTag = "CSI_VALIDATION_CLAIM_UID"
+
+	ValidationImageIDAttribute = "storage-provider.opennebula.sparkaiur.io/validation-image-id"
+	sizeConversion             = 1024 * 1024
+	fsTypeTag                  = "FS"
+	volumeUsedTimeout          = 30 * time.Second
+	hotplugPollInterval        = time.Second
 )
 
 type PersistentDiskVolumeProvider struct {
@@ -102,6 +105,14 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 	tpl.Add(imk.Size, int(sizeMB))
 	tpl.Add(imk.Persistent, "YES")
 	tpl.AddPair(ownerTag, owner)
+	if uid := selection.ValidationClaimUID; uid != "" {
+		if name != "pvc-"+uid {
+			return nil, status.Error(codes.FailedPrecondition, "validation volume name differs from the claim UID")
+		}
+		if err := tpl.AddPair(validationClaimTag, uid); err != nil {
+			return nil, err
+		}
+	}
 	tpl.Add(imk.Type, string(image.Datablock))
 	if immutable {
 		tpl.Add(imk.PersistentType, "SHAREABLE")
@@ -151,7 +162,15 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			return nil, fmt.Errorf("failed to wait for volume readiness: %w", err)
 		}
 
+		var validationImageID *int
+		if uid := selection.ValidationClaimUID; uid != "" {
+			if err := p.VerifyValidationDisk(ctx, imageID, datastore.ID, uid); err != nil {
+				return nil, err
+			}
+			validationImageID = &imageID
+		}
 		return &VolumeCreateResult{
+			ValidationImageID:     validationImageID,
 			Datastore:             datastore,
 			CapacityBytes:         size,
 			FallbackUsed:          len(attemptedDatastores) > 1,
@@ -1974,19 +1993,18 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 		}
 		seen[key] = true
 	}
-	for _, field := range required {
-		if !seen[field] {
-			return fmt.Errorf("%w: required image field %s is missing", ErrConflictingAttachmentEvidence, field)
-		}
-	}
 	if len(image.Templates) > 1 {
 		return fmt.Errorf("%w: repeated image field TEMPLATE", ErrConflictingAttachmentEvidence)
 	}
 	for _, template := range image.Templates {
 		for _, field := range template.Fields {
 			key := field.XMLName.Local
-			if key != requestedSizeTag && key != "FORCE_DELETE" {
+			validationField := (key == validationClaimTag || key == ownerTag) && slices.Contains(required, key)
+			if key != requestedSizeTag && key != "FORCE_DELETE" && !validationField {
 				continue
+			}
+			if slices.Contains(required, key) && len(field.Children) != 0 {
+				return fmt.Errorf("%w: required image template field %s is invalid", ErrConflictingAttachmentEvidence, key)
 			}
 			if seen[key] {
 				return fmt.Errorf("%w: repeated image template field %s", ErrConflictingAttachmentEvidence, key)
@@ -1998,6 +2016,11 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 				}
 			}
 			seen[key] = true
+		}
+	}
+	for _, field := range required {
+		if !seen[field] {
+			return fmt.Errorf("%w: required image field %s is missing", ErrConflictingAttachmentEvidence, field)
 		}
 	}
 	return nil
@@ -3029,6 +3052,37 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 	return attachments, vmNames, nil
 }
 
+type ValidationDiskVerifier interface {
+	VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error
+}
+
+func (p *PersistentDiskVolumeProvider) VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error {
+	return VerifyValidationDisk(ctx, p.ctrl, imageID, datastoreID, claimUID)
+}
+
+func VerifyValidationDisk(ctx context.Context, ctrl *goca.Controller, imageID, datastoreID int, claimUID string) error {
+	if imageID < 0 || datastoreID < 0 || claimUID == "" {
+		return status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
+	}
+	if ctrl == nil {
+		return status.Error(codes.Unavailable, "OpenNebula validation disk readback is unavailable")
+	}
+	provider := PersistentDiskVolumeProvider{ctrl: ctrl}
+	info, err := provider.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", validationClaimTag, ownerTag)
+	if err != nil {
+		if errors.Is(err, ErrConflictingAttachmentEvidence) {
+			return status.Errorf(codes.FailedPrecondition, "unverified validation image %d: %v", imageID, err)
+		}
+		return status.Errorf(codes.Unavailable, "cannot read validation image %d: %v", imageID, err)
+	}
+	markers := info.Template.GetStrs(validationClaimTag)
+	if info.ID != imageID || info.Name != "pvc-"+claimUID || info.DatastoreID == nil || *info.DatastoreID != datastoreID ||
+		verifyCloneOwner(info) != nil || len(markers) != 1 || markers[0] != claimUID {
+		return status.Errorf(codes.FailedPrecondition, "image %d does not prove disposable disk backing for claim UID %s on datastore %d", imageID, claimUID, datastoreID)
+	}
+	return nil
+}
+
 func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Context, volume string, imageID int) (Datastore, error) {
 	image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID")
 	if err != nil {
@@ -3060,6 +3114,8 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 	if observed.Backend == datastoreTypeCeph && datastore.DiskType != cephDiskTypeRBD {
 		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d lacks consistent Ceph RBD evidence", datastoreID)}
 	}
+	declared, _ := compatibleSystemDatastores(datastore)
+	observed.CompatibleSystemDatastores, _ = verifiedSystemDatastores(datastore, datastores, declared, nil)
 	return observed, nil
 }
 

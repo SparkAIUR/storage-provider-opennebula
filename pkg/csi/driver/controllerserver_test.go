@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -522,6 +523,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"released hold still cached", false, 111, 111, codes.OK},
 		{"shared maintenance hold", false, 111, 111, codes.Unavailable},
 		{"reuse authorized", false, 111, 111, codes.OK},
+		{"reuse foreign disk", false, 111, 111, codes.FailedPrecondition},
 		{"reuse authority unavailable", false, 111, 111, codes.Unavailable},
 		{"reuse wrong datastore", false, 111, 111, codes.FailedPrecondition},
 	} {
@@ -635,6 +637,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(7, volumeSize, nil).Once()
 				provider.On("VolumeReadyWithTimeout", 7).Return(true, nil).Once()
 				provider.On("InspectVolumeDatastore", mock.Anything, volumeName, 7).Return(existing, nil).Once()
+				var proofErr error
+				if tc.name == "reuse foreign disk" {
+					proofErr = status.Error(codes.FailedPrecondition, "no disposable image ownership")
+				}
+				provider.On("VerifyValidationDisk", mock.Anything, 7, existing.ID, "claim-uid").Return(proofErr).Once()
 			} else if sharedHold {
 				create := shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return(nil, nil).Once()
 				create.Run(func(args mock.Arguments) {
@@ -675,11 +682,14 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					}
 					selection := args.Get(7).(opennebula.DatastoreSelectionConfig)
 					if !strings.HasPrefix(tc.name, "ordinary ") && assert.NotNil(t, selection.Authorize) {
+						assert.Equal(t, "claim-uid", selection.ValidationClaimUID)
 						if err := selection.Authorize(ctx, tc.selected); err != nil {
 							create.Return(nil, err)
 							return
 						}
 						assert.Error(t, selection.Authorize(ctx, tc.selected+1))
+						imageID := 7
+						create.Return(&opennebula.VolumeCreateResult{Datastore: datastore, ValidationImageID: &imageID}, nil)
 					}
 					allocations.Add(1)
 				})
@@ -740,6 +750,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if tc.code == codes.OK {
 				require.Equal(t, volumeName, response.GetVolume().GetVolumeId())
+				if strings.HasPrefix(tc.name, "ordinary ") {
+					require.NotContains(t, response.GetVolume().GetVolumeContext(), opennebula.ValidationImageIDAttribute)
+				} else {
+					require.Equal(t, "7", response.GetVolume().GetVolumeContext()[opennebula.ValidationImageIDAttribute])
+				}
 				if reuse {
 					require.Zero(t, allocations.Load())
 				} else {
@@ -791,9 +806,80 @@ func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
 		Parameters: selectConflictingTopologyNode(cs),
 	})
 	require.Nil(t, resp)
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.ErrorContains(t, err, "conflicts with verified OpenNebula topology")
 	provider.AssertExpectations(t)
+}
+
+func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
+	for _, tc := range []struct {
+		name, selected             string
+		requisite, preferred       []*csi.Topology
+		required                   []int
+		clone, reuse, wrongBacking bool
+		code                       codes.Code
+	}{
+		{name: "selected zero drift before create", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, code: codes.Unavailable},
+		{name: "selected zero drift before clone", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, clone: true, code: codes.Unavailable},
+		{name: "selected zero drift before reuse", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, reuse: true, code: codes.Unavailable},
+		{name: "selected zero in mixed requisite", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104"), topologyForSystemDatastore("0")}, preferred: []*csi.Topology{topologyForSystemDatastore("104")}, required: []int{0}},
+		{name: "preferred alone leaves disks eligible", preferred: []*csi.Topology{topologyForSystemDatastore("104")}},
+		{name: "selected zero without requisite", selected: "0", required: []int{0}},
+		{name: "zero requisite without selected node", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true},
+		{name: "existing disk outside requisite", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true, wrongBacking: true, code: codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			cs := getTestControllerServerWithAllowedTypes(provider, nil, "local")
+			const volume = "topology-volume"
+			params := map[string]string{storageClassParamDatastoreIDs: "100"}
+			if tc.selected != "" {
+				node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{topologySystemDSLabel: tc.selected}}}
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
+				}}
+				cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
+				params[paramPVCName], params[paramPVCNamespace] = claim.Name, claim.Namespace
+			}
+			selection := mock.MatchedBy(func(cfg opennebula.DatastoreSelectionConfig) bool {
+				return reflect.DeepEqual(tc.required, cfg.RequiredSystemDatastores)
+			})
+			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{0}}
+			provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil).Once()
+			if tc.reuse && (tc.code == codes.OK || tc.wrongBacking) {
+				cs.volumeProvider = staleAttachmentTestProvider{provider}
+				provider.On("VolumeExists", mock.Anything, volume).Return(7, volumeSize, nil).Once()
+				provider.On("VolumeReadyWithTimeout", 7).Return(true, nil).Once()
+				existing := ds
+				if tc.wrongBacking {
+					existing.CompatibleSystemDatastores = []int{104}
+				}
+				provider.On("InspectVolumeDatastore", mock.Anything, volume, 7).Return(existing, nil).Once()
+			} else if tc.code == codes.OK {
+				provider.On("VolumeExists", mock.Anything, volume).Return(-1, -1, nil).Once()
+				provider.On("CreateVolume", mock.Anything, volume, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
+					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+			}
+
+			req := &csi.CreateVolumeRequest{
+				Name: volume, Parameters: params,
+				CapacityRange:             &csi.CapacityRange{RequiredBytes: volumeSize},
+				AccessibilityRequirements: &csi.TopologyRequirement{Requisite: tc.requisite, Preferred: tc.preferred},
+				VolumeCapabilities: []*csi.VolumeCapability{{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+				}},
+			}
+			if tc.clone {
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"},
+				}}
+			}
+			_, err := cs.CreateVolume(context.Background(), req)
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			provider.AssertExpectations(t)
+		})
+	}
 }
 
 func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
@@ -1134,9 +1220,8 @@ func TestCreateVolumePassesSelectedTopologyToDatastoreSelection(t *testing.T) {
 			storageClassParamDatastoreIDs: "131",
 		},
 		AccessibilityRequirements: &csi.TopologyRequirement{
-			Preferred: []*csi.Topology{
-				topologyForSystemDatastore("123"),
-			},
+			Requisite: []*csi.Topology{topologyForSystemDatastore("123")},
+			Preferred: []*csi.Topology{topologyForSystemDatastore("104")},
 		},
 	})
 
@@ -3140,6 +3225,10 @@ func (m *MockOpenNebulaVolumeProviderTestify) ResolveProvisioningDatastores(ctx 
 	}
 	args := m.Called(ctx, selection)
 	return args.Get(0).([]opennebula.Datastore), args.Error(1)
+}
+
+func (m *MockOpenNebulaVolumeProviderTestify) VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error {
+	return m.Called(ctx, imageID, datastoreID, claimUID).Error(0)
 }
 
 func (m *MockOpenNebulaVolumeProviderTestify) CloneVolume(ctx context.Context, name string, sourceVolume string, selection opennebula.DatastoreSelectionConfig) (*opennebula.VolumeCreateResult, error) {

@@ -3,6 +3,8 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,17 +20,17 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 	if s == nil || s.driver == nil {
 		return selection, nil
 	}
+	required := systemDatastoresFromTopologies(requirements.GetRequisite())
+	selection.RequiredSystemDatastores = required
 	systemDS, ok, err := s.selectedNodeSystemDatastore(ctx, params)
 	if err != nil {
 		return selection, err
 	}
 	if ok {
+		if len(required) > 0 && !slices.Contains(required, systemDS) {
+			return selection, fmt.Errorf("selected node system datastore %d is outside CSI requisite system datastores %v", systemDS, required)
+		}
 		selection.RequiredSystemDatastores = []int{systemDS}
-		return selection, nil
-	}
-	required := systemDatastoresFromTopologyRequirement(requirements)
-	if len(required) > 0 {
-		selection.RequiredSystemDatastores = required
 	}
 	return selection, nil
 }
@@ -53,16 +55,6 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, para
 		return 0, false, nil
 	}
 	return id, true, nil
-}
-
-func systemDatastoresFromTopologyRequirement(requirements *csi.TopologyRequirement) []int {
-	if requirements == nil {
-		return nil
-	}
-	if preferred := systemDatastoresFromTopologies(requirements.GetPreferred()); len(preferred) > 0 {
-		return preferred
-	}
-	return systemDatastoresFromTopologies(requirements.GetRequisite())
 }
 
 func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {

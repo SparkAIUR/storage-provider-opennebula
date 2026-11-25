@@ -52,7 +52,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			ds := datastoreSchema.Datastore{ID: 111, Name: "local"}
 			discovered := map[int]datastoreSchema.Datastore{111: ds}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
-			bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+			bindBenchmarkFixtureClaim(t, provider, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
@@ -188,7 +188,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 				pvc, err := s.buildBenchmarkPVC(&resolved, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved))
 				require.NoError(t, err)
 				pvc.UID = "retained-pvc"
-				builder.WithObjects(pvc, benchmarkFixtureBind(pvc, 111))
+				builder.WithObjects(pvc, benchmarkFixtureBind(provider, pvc, 111))
 			}
 			changed, jobCreates := false, 0
 			client := builder.WithInterceptorFuncs(interceptor.Funcs{
@@ -234,7 +234,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 			s.client, s.apiReader = client, client
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: ds}, nil))
 			if !retained && name != "maintenance-during-class-read" {
-				bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+				bindBenchmarkFixtureClaim(t, provider, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: ds}, nil))
 			}
 			require.True(t, changed)
@@ -254,6 +254,10 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 		makeJob                 bool
 	}{
 		{name: "owned bound claim", backing: ptr.To(111), selector: "111", makeJob: true},
+		{name: "retained disk rebound", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
+		{name: "unverifiable legacy disk", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
+		{name: "wrong disk handle", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
+		{name: "wrong provider disk owner", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
 		{name: "static CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
 		{name: "dynamic CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, makeJob: true},
 		{name: "bound to another datastore", backing: ptr.To(222), selector: "111", message: "backed by datastore 222, expected 111"},
@@ -266,7 +270,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "binding", Generation: 1, UID: "binding-run"},
 				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 			}
-			ctrl, _ := benchmarkProviderFixture(t)
+			ctrl, provider := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
@@ -280,8 +284,12 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
 				WithObjects(run, benchmarkAdmissionDatastore(), class)
+			var pv *corev1.PersistentVolume
+			foreignDisk := false
 			if tc.backing != nil {
-				builder.WithObjects(validationBindingFixture(t, claim, *tc.backing, tc.mode))
+				pv = validationBindingFixture(t, provider, claim, *tc.backing, tc.mode)
+				foreignDisk = alterValidationDiskBinding(provider, claim, pv, tc.name)
+				builder.WithObjects(pv)
 			}
 			client := builder.WithObjects(claim).WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 			s.client, s.apiReader = client, client
@@ -293,7 +301,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				require.Empty(t, jobs.Items)
 				require.Contains(t, run.Status.Message, tc.message)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-				if tc.mode == opennebula.SharedVolumeModeStatic {
+				if tc.mode == opennebula.SharedVolumeModeStatic || foreignDisk {
 					job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
 					bindValidationJobClaim(job, claim)
 					job.Status.Succeeded = 1
@@ -304,6 +312,15 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 					require.Nil(t, run.Status.SelectedDatastoreID)
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+					if foreignDisk {
+						run.Status.Phase = inventoryv1alpha1.ValidationPhaseFailed
+						run.Status.ObservedGeneration = run.Generation
+						require.NoError(t, client.Status().Update(ctx, run))
+						require.ErrorContains(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), "resources retained")
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
+					}
 				}
 				return
 			}
@@ -514,6 +531,10 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 		{name: "different datastore", backing: ptr.To(222), message: "backed by datastore 222, expected 111"},
 		{name: "bound delayed claim", backing: ptr.To(111), message: "validation job created"},
 		{name: "terminating datastore", backing: ptr.To(111), message: "inventory authority rejected datastore 111"},
+		{name: "retained disk rebound", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
+		{name: "unverifiable legacy disk", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
+		{name: "wrong disk handle", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
+		{name: "wrong provider disk owner", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
 		{name: "static CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
 		{name: "dynamic CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "validation job created"},
 		{name: "competing authority during PV read", backing: ptr.To(111), message: "ambiguous inventory datastore authority"},
@@ -530,7 +551,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
 			ds.Spec.Validation.RunNonce = "fixture"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
-			ctrl, _ := benchmarkProviderFixture(t)
+			ctrl, provider := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
 			require.NoError(t, err)
@@ -541,8 +562,12 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, storagev1.AddToScheme(scheme))
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds)
+			var pv *corev1.PersistentVolume
+			foreignDisk := false
 			if tc.backing != nil {
-				builder.WithObjects(validationBindingFixture(t, claim, *tc.backing, tc.mode))
+				pv = validationBindingFixture(t, provider, claim, *tc.backing, tc.mode)
+				foreignDisk = alterValidationDiskBinding(provider, claim, pv, tc.name)
+				builder.WithObjects(pv)
 			}
 			client := builder.WithObjects(ds, claim, benchmarkFixtureClass("local", 111)).
 				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
@@ -567,7 +592,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 			require.Contains(t, ds.Status.Validation.Message, tc.message)
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-			if tc.mode == opennebula.SharedVolumeModeStatic {
+			if tc.mode == opennebula.SharedVolumeModeStatic || foreignDisk {
 				job := s.buildValidationJob(ds, inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "fixture"), claim.Name)
 				bindValidationJobClaim(job, claim)
 				job.UID, job.Status.Succeeded = "old-job", 1
@@ -577,6 +602,14 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, ds.Status.Validation.Phase)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+				if foreignDisk {
+					ds.Status.Validation.Phase = inventoryv1alpha1.ValidationPhaseFailed
+					require.NoError(t, client.Status().Update(ctx, ds))
+					require.ErrorContains(t, s.reconcileValidation(ctx, ds), "resources retained")
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
+				}
 			}
 		})
 	}
@@ -593,7 +626,8 @@ func TestManualValidationFinishesRecordedLegacyRunAndRetriesOwnedCleanup(t *test
 			ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
 			ds.Spec.Validation.RunNonce = "manual"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
-			s := &Syncer{namespace: "default", kube: fake.NewSimpleClientset()}
+			ctrl, provider := benchmarkProviderFixture(t)
+			s := &Syncer{ctrl: ctrl, namespace: "default", kube: fake.NewSimpleClientset()}
 			pvcName := inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "manual")
 			jobName := inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "manual")
 			claim, err := s.buildValidationPVC(ds, pvcName)
@@ -603,7 +637,7 @@ func TestManualValidationFinishesRecordedLegacyRunAndRetriesOwnedCleanup(t *test
 			claim.CreationTimestamp = metav1.NewTime(base.Add(time.Minute))
 			job.CreationTimestamp = metav1.NewTime(base.Add(2 * time.Minute))
 			job.Status.Succeeded = 1
-			pv := benchmarkFixtureBind(claim, 111)
+			pv := benchmarkFixtureBind(provider, claim, 111)
 			started := metav1.NewTime(base.Add(3 * time.Minute))
 			ds.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
 				LastRunNonce: "manual", JobName: jobName, LastRunTime: &started, Phase: inventoryv1alpha1.ValidationPhaseRunning,
@@ -707,7 +741,7 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 				retained, err = s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 				require.NoError(t, err)
 				retained.UID = "old-claim"
-				builder.WithObjects(retained, benchmarkFixtureBind(retained, 111))
+				builder.WithObjects(retained, benchmarkFixtureBind(provider, retained, 111))
 			}
 			client := builder.Build()
 			s.client, s.apiReader = client, client
@@ -734,7 +768,7 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			if tc.mutateRead == 2 {
-				bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+				bindBenchmarkFixtureClaim(t, provider, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			}
 			provider.mu.Lock()
@@ -796,7 +830,7 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 			require.NoError(t, corev1.AddToScheme(scheme))
 			require.NoError(t, batchv1.AddToScheme(scheme))
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-			ctrl, _ := benchmarkProviderFixture(t)
+			ctrl, provider := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl}
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, ds).
 				WithObjects(run, ds, benchmarkFixtureClass("local", 111))
@@ -810,10 +844,41 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 				}
 				require.NoError(t, err)
 				claim.UID = "original-claim"
-				builder.WithObjects(claim, benchmarkFixtureBind(claim, 111))
+				builder.WithObjects(claim, benchmarkFixtureBind(provider, claim, 111))
 			}
-			armed, injected, writes, claimReads := false, false, 0, 0
+			armed, injected, writes, claimReads, datastoreReads := false, false, 0, 0, 0
+			inject := func(ctx context.Context, c ctrlclient.WithWatch) error {
+				injected = true
+				current := &inventoryv1alpha1.OpenNebulaDatastore{}
+				require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current))
+				switch tc.drift {
+				case "maintenance":
+					current.Spec.MaintenanceMode = true
+					return c.Update(ctx, current)
+				case "termination":
+					return c.Delete(ctx, current)
+				case "duplicate":
+					duplicate := benchmarkAdmissionDatastore()
+					duplicate.Name, duplicate.UID = "duplicate", "duplicate-uid"
+					return c.Create(ctx, duplicate)
+				case "generation":
+					current.Generation++
+					return c.Update(ctx, current)
+				}
+				return nil
+			}
 			client := builder.WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if _, readingAuthority := list.(*inventoryv1alpha1.OpenNebulaDatastoreList); tc.manual && armed && readingAuthority {
+						datastoreReads++
+						if datastoreReads == 2 {
+							if err := inject(ctx, c); err != nil {
+								return err
+							}
+						}
+					}
+					return c.List(ctx, list, opts...)
+				},
 				Create: func(ctx context.Context, c ctrlclient.WithWatch, object ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
 					writes++
 					return createBenchmarkFixtureObject(ctx, c, object, opts...)
@@ -823,36 +888,18 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 						return err
 					}
 					_, readingRun := object.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun)
-					_, readingDatastore := object.(*inventoryv1alpha1.OpenNebulaDatastore)
 					_, readingClaim := object.(*corev1.PersistentVolumeClaim)
 					if armed && readingClaim {
 						claimReads++
 					}
-					finalRead := (tc.manual && readingDatastore) || (!tc.manual && readingRun)
+					finalRead := !tc.manual && readingRun
 					if tc.name == "benchmark Job claim read" {
 						finalRead = readingClaim && claimReads == 2
 					}
 					if !armed || injected || !finalRead {
 						return nil
 					}
-					injected = true
-					current := &inventoryv1alpha1.OpenNebulaDatastore{}
-					require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current))
-					switch tc.drift {
-					case "maintenance":
-						current.Spec.MaintenanceMode = true
-						return c.Update(ctx, current)
-					case "termination":
-						return c.Delete(ctx, current)
-					case "duplicate":
-						duplicate := benchmarkAdmissionDatastore()
-						duplicate.Name, duplicate.UID = "duplicate", "duplicate-uid"
-						return c.Create(ctx, duplicate)
-					case "generation":
-						current.Generation++
-						return c.Update(ctx, current)
-					}
-					return nil
+					return inject(ctx, c)
 				},
 			}).Build()
 			s.client, s.apiReader = client, client
@@ -916,7 +963,7 @@ func TestBenchmarkAdmissionUsesFreshCephFSProfile(t *testing.T) {
 					var claims corev1.PersistentVolumeClaimList
 					require.NoError(t, client.List(ctx, &claims))
 					require.Len(t, claims.Items, 1)
-					bindBenchmarkFixtureClaim(t, client, claims.Items[0].Name, 111)
+					bindBenchmarkFixtureClaim(t, provider, client, claims.Items[0].Name, 111)
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 				}
 				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
@@ -954,24 +1001,63 @@ func benchmarkFixtureClass(name string, id int) *storagev1.StorageClass {
 	}
 }
 
-func benchmarkFixtureBind(claim *corev1.PersistentVolumeClaim, id int) *corev1.PersistentVolume {
-	claim.Spec.VolumeName = "bound-" + claim.Name
+func benchmarkFixtureBind(provider *statusWriteProvider, claim *corev1.PersistentVolumeClaim, id int) *corev1.PersistentVolume {
+	claim.Spec.VolumeName = "pvc-" + string(claim.UID)
 	claim.Status.Phase = corev1.ClaimBound
+	provider.mu.Lock()
+	if provider.validationImages == nil {
+		provider.validationImages = make(map[int]string)
+	}
+	imageID := 400 + len(provider.validationImages)
+	provider.validationImages[imageID] = fmt.Sprintf(
+		"<IMAGE><ID>%d</ID><NAME>%s</NAME><DATASTORE_ID>%d</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>",
+		imageID, claim.Spec.VolumeName, id, claim.UID)
+	provider.mu.Unlock()
 	return &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName, UID: "bound-pv"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: claim.Spec.VolumeName, UID: "bound-pv",
+			Annotations: map[string]string{"pv.kubernetes.io/provisioned-by": "csi.opennebula.io"},
+		},
 		Spec: corev1.PersistentVolumeSpec{
 			ClaimRef: &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
 			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
-				Driver: "csi.opennebula.io", VolumeHandle: "fixture-handle",
-				VolumeAttributes: map[string]string{annotationDatastoreID: fmt.Sprint(id)},
+				Driver: "csi.opennebula.io", VolumeHandle: claim.Spec.VolumeName,
+				VolumeAttributes: map[string]string{
+					annotationDatastoreID: fmt.Sprint(id), opennebula.ValidationImageIDAttribute: fmt.Sprint(imageID),
+				},
 			}},
 		},
 	}
 }
 
-func validationBindingFixture(t *testing.T, claim *corev1.PersistentVolumeClaim, id int, mode opennebula.SharedVolumeMode) *corev1.PersistentVolume {
+func alterValidationDiskBinding(provider *statusWriteProvider, claim *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume, scenario string) bool {
+	switch scenario {
+	case "retained disk rebound":
+		pv.Name = "pvc-previous-application-claim"
+		pv.Spec.CSI.VolumeHandle = pv.Name
+		pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+		claim.Spec.VolumeName = pv.Name
+	case "unverifiable legacy disk":
+		delete(pv.Spec.CSI.VolumeAttributes, opennebula.ValidationImageIDAttribute)
+	case "wrong disk handle":
+		pv.Spec.CSI.VolumeHandle = "pvc-previous-application-claim"
+	case "wrong provider disk owner":
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		for id, body := range provider.validationImages {
+			provider.validationImages[id] = strings.Replace(body,
+				"<CSI_VALIDATION_CLAIM_UID>"+string(claim.UID)+"</CSI_VALIDATION_CLAIM_UID>",
+				"<CSI_VALIDATION_CLAIM_UID>previous-application-claim</CSI_VALIDATION_CLAIM_UID>", 1)
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func validationBindingFixture(t *testing.T, provider *statusWriteProvider, claim *corev1.PersistentVolumeClaim, id int, mode opennebula.SharedVolumeMode) *corev1.PersistentVolume {
 	t.Helper()
-	pv := benchmarkFixtureBind(claim, id)
+	pv := benchmarkFixtureBind(provider, claim, id)
 	if mode == "" {
 		return pv
 	}
@@ -989,12 +1075,12 @@ func validationBindingFixture(t *testing.T, claim *corev1.PersistentVolumeClaim,
 	return pv
 }
 
-func bindBenchmarkFixtureClaim(t *testing.T, client ctrlclient.Client, name string, id int) {
+func bindBenchmarkFixtureClaim(t *testing.T, provider *statusWriteProvider, client ctrlclient.Client, name string, id int) {
 	t.Helper()
 	ctx := context.Background()
 	claim := &corev1.PersistentVolumeClaim{}
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Namespace: "default", Name: name}, claim))
-	require.NoError(t, client.Create(ctx, benchmarkFixtureBind(claim, id)))
+	require.NoError(t, client.Create(ctx, benchmarkFixtureBind(provider, claim, id)))
 	require.NoError(t, client.Update(ctx, claim))
 	claim.Status.Phase = corev1.ClaimBound
 	require.NoError(t, client.Status().Update(ctx, claim))
@@ -1054,7 +1140,7 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 					var claims corev1.PersistentVolumeClaimList
 					require.NoError(t, client.List(ctx, &claims))
 					require.Len(t, claims.Items, 1)
-					bindBenchmarkFixtureClaim(t, client, claims.Items[0].Name, 111)
+					bindBenchmarkFixtureClaim(t, provider, client, claims.Items[0].Name, 111)
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 				}
 				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
@@ -1131,7 +1217,7 @@ func TestBenchmarkDatastoreIDPresence(t *testing.T) {
 				if explicit {
 					require.Len(t, claims.Items, 1)
 					require.Equal(t, "0", claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
-					bindBenchmarkFixtureClaim(t, client, claims.Items[0].Name, 0)
+					bindBenchmarkFixtureClaim(t, provider, client, claims.Items[0].Name, 0)
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				} else {
 					require.Empty(t, claims.Items)
@@ -1288,7 +1374,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "generation", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
 				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(112), StorageClassName: "local"},
 			}
-			ctrl, _ := benchmarkProviderFixture(t)
+			ctrl, provider := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl}
 			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *previous)
 			pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *previous)
@@ -1352,7 +1438,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 				require.Empty(t, pvcs.Items)
 				return
 			}
-			bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+			bindBenchmarkFixtureClaim(t, provider, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
 			require.EqualValues(t, 2, current.Status.ObservedGeneration)
@@ -1456,7 +1542,7 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			priorPVC, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			priorPVC.UID = "prior-claim"
-			priorPV := benchmarkFixtureBind(priorPVC, 0)
+			priorPV := benchmarkFixtureBind(provider, priorPVC, 0)
 			unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "another-run", UID: "another-uid", Generation: 1},
 				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(222)},
@@ -1568,12 +1654,13 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 					Result: inventoryv1alpha1.ValidationResult{ReadIops: ptr.To(int64(999))},
 				}
 			}
-			s := &Syncer{namespace: "default"}
+			ctrl, provider := benchmarkProviderFixture(t)
+			s := &Syncer{ctrl: ctrl, namespace: "default"}
 			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
 			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			claim.UID = "metrics-claim"
-			pv := benchmarkFixtureBind(claim, 111)
+			pv := benchmarkFixtureBind(provider, claim, 111)
 			job := s.buildBenchmarkJob(run, jobName, claim.Name)
 			bindValidationJobClaim(job, claim)
 			job.UID, job.Status.Failed = "metrics-job", 1

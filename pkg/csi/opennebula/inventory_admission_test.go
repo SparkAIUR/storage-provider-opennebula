@@ -883,3 +883,44 @@ func TestStrictImageDriversAgreeBeforeAllocation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
+	const uid = "fixture-claim"
+	const name = "pvc-fixture-claim"
+	var allocatedTemplate string
+	var diskMarker string
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.datastorepool.info":
+			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
+		case "one.image.allocate":
+			for _, line := range strings.Split(allocatedTemplate, "\n") {
+				key, quoted, _ := strings.Cut(line, "=")
+				if strings.TrimSpace(key) == "CSI_VALIDATION_CLAIM_UID" {
+					value, err := strconv.Unquote(strings.TrimSpace(quoted))
+					require.NoError(t, err)
+					diskMarker = value
+				}
+			}
+			return true, "42", 0
+		case "one.image.info":
+			return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>`, name, diskMarker), 0
+		default:
+			t.Errorf("unexpected OpenNebula request %s", method)
+			return false, "unexpected request", 0x800
+		}
+	}, func(method string, body []byte) {
+		if method == "one.image.allocate" {
+			allocatedTemplate = fixtureArgs(t, body)[1].String
+		}
+	})
+	ctx := context.Background()
+	result, err := p.CreateVolume(ctx, name, 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil,
+		DatastoreSelectionConfig{Identifiers: []string{"100"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}, ValidationClaimUID: uid})
+	require.NoError(t, err)
+	require.Equal(t, ptr.To(42), result.ValidationImageID)
+	require.NoError(t, p.VerifyValidationDisk(ctx, 42, 100, uid))
+	require.Error(t, p.VerifyValidationDisk(ctx, 42, 100, "different-claim"))
+	require.Error(t, p.VerifyValidationDisk(ctx, 7, 100, uid))
+	require.Error(t, p.VerifyValidationDisk(ctx, 42, 101, uid))
+}

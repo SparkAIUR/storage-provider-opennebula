@@ -127,6 +127,7 @@ type vmAuthorityXML struct {
 	Names     []string            `xml:"NAME"`
 	States    []string            `xml:"STATE"`
 	LCMStates []string            `xml:"LCM_STATE"`
+	LastPoll  int                 `xml:"LAST_POLL"`
 	Templates []vmSchema.Template `xml:"TEMPLATE"`
 }
 
@@ -157,6 +158,7 @@ func (raw vmAuthorityXML) vm(required vmEvidence) (vmSchema.VM, error) {
 		return info, fmt.Errorf("%w: invalid VM NAME", ErrConflictingAttachmentEvidence)
 	}
 	info.Name = raw.Names[0]
+	info.LastPoll = raw.LastPoll
 	if len(raw.Templates) > 1 || (required&vmDisks != 0 && len(raw.Templates) == 0) {
 		return info, fmt.Errorf("%w: invalid multiplicity of VM TEMPLATE", ErrConflictingAttachmentEvidence)
 	}
@@ -284,7 +286,21 @@ func (p *PersistentDiskVolumeProvider) readVMInfo(ctx context.Context, vmID int,
 	if err != nil {
 		return nil, err
 	}
-	data := []byte(response.Body())
+	return decodeVMInfo([]byte(response.Body()), vmID, required)
+}
+
+func DecodeVMObservation(data []byte, vmID int, vmName string) (*vmSchema.VM, error) {
+	info, err := decodeVMInfo(data, vmID, vmState)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(info.Name, vmName) {
+		return nil, fmt.Errorf("%w: VM %d name differs across observations", ErrConflictingAttachmentEvidence, vmID)
+	}
+	return info, nil
+}
+
+func decodeVMInfo(data []byte, vmID int, required vmEvidence) (*vmSchema.VM, error) {
 	var raw vmAuthorityXML
 	if err := xml.Unmarshal(data, &raw); err != nil {
 		return nil, err

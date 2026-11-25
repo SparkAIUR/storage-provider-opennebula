@@ -29,6 +29,7 @@ type DatastoreSelectionConfig struct {
 	Policy                   DatastoreSelectionPolicy
 	AllowedTypes             []string
 	RequiredSystemDatastores []int
+	ValidationClaimUID       string
 }
 
 type Datastore struct {
@@ -49,6 +50,7 @@ type Datastore struct {
 }
 
 type VolumeCreateResult struct {
+	ValidationImageID     *int
 	Datastore             Datastore
 	CapacityBytes         int64
 	FallbackUsed          bool
@@ -211,7 +213,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 		if _, ok := seen[normalized.ID]; ok {
 			continue
 		}
-		if !datastoreSatisfiesRequiredSystemDatastores(normalized, selection.RequiredSystemDatastores) {
+		if !DatastoreSatisfiesRequiredSystemDatastores(normalized, selection.RequiredSystemDatastores) {
 			topologyFiltered = append(topologyFiltered, normalized.ID)
 			continue
 		}
@@ -232,7 +234,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	return resolved, nil
 }
 
-func datastoreSatisfiesRequiredSystemDatastores(datastore Datastore, required []int) bool {
+func DatastoreSatisfiesRequiredSystemDatastores(datastore Datastore, required []int) bool {
 	if len(required) == 0 {
 		return true
 	}

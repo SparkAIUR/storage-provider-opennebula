@@ -68,7 +68,7 @@ func filterProvisioningParams(params map[string]string) map[string]string {
 	filtered := make(map[string]string, len(params))
 	for key, value := range params {
 		switch key {
-		case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy, storageClassParamFSType, storageClassParamSharedFilesystemPath, storageClassParamSharedFilesystemGroup, storageClassParamCephFSMounter:
+		case opennebula.ValidationImageIDAttribute, storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy, storageClassParamFSType, storageClassParamSharedFilesystemPath, storageClassParamSharedFilesystemGroup, storageClassParamCephFSMounter:
 			continue
 		default:
 			if strings.HasPrefix(key, "csi.storage.k8s.io/") {

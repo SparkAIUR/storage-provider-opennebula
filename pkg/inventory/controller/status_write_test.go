@@ -36,6 +36,8 @@ type statusWriteProvider struct {
 	freeMB              int
 	vmLCMState          int
 	vmHistory           string
+	vmInfoPrefix        string
+	validationImages    map[int]string
 	datastoreIDs        []int
 	datastorePoolXML    string
 	beforeDatastoreRead func()
@@ -50,6 +52,11 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call struct {
 			Method string `xml:"methodName"`
+			Params []struct {
+				Int *int `xml:"value>i4"`
+				Alt *int `xml:"value>int"`
+				I8  *int `xml:"value>i8"`
+			} `xml:"params>param"`
 		}
 		require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
 		provider.mu.Lock()
@@ -74,7 +81,21 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		case "one.vmpool.info":
 			body = "<VM_POOL>" + vm + "</VM_POOL>"
 		case "one.vm.info":
-			body = vm
+			body = strings.Replace(vm, "<VM>", "<VM>"+provider.vmInfoPrefix, 1)
+		case "one.image.info":
+			require.GreaterOrEqual(t, len(call.Params), 2)
+			param := call.Params[1]
+			if id := param.Int; id != nil {
+				body = provider.validationImages[*id]
+			} else if id := param.Alt; id != nil {
+				body = provider.validationImages[*id]
+			} else if id := param.I8; id != nil {
+				body = provider.validationImages[*id]
+			}
+			if body == "" {
+				t.Errorf("unexpected validation image lookup for %+v", param)
+				ok, body, code = 0, "missing validation image", 0x800
+			}
 		default:
 			t.Errorf("unexpected XML-RPC method %s", call.Method)
 			ok, body, code = 0, "unexpected", 0x800
@@ -478,6 +499,40 @@ func TestNodeSyncClearsVerifiedZeroWhenDatastoreAuthorityIsLost(t *testing.T) {
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &current))
 			require.Nil(t, current.Status.OpenNebula.SystemDatastoreID)
 			require.Empty(t, current.Status.Storage.TopologySystemDatastore)
+		})
+	}
+}
+
+func TestNodeSyncRejectsConflictingVMInfoBeforePublishingTopology(t *testing.T) {
+	for name, prefix := range map[string]string{
+		"ID": "<ID>12</ID>", "name": "<NAME>another-vm</NAME>",
+		"state": "<STATE>8</STATE>", "LCM state": "<LCM_STATE>4</LCM_STATE>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			provider.mu.Lock()
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS>"
+			provider.datastorePoolXML = "<DATASTORE_POOL><DATASTORE><ID>0</ID><NAME>system-zero</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>"
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncNodes(ctx))
+			var current inventoryv1alpha1.OpenNebulaNode
+			key := types.NamespacedName{Name: "node-test"}
+			require.NoError(t, client.Get(ctx, key, &current))
+			require.Equal(t, ptr.To(0), current.Status.OpenNebula.SystemDatastoreID)
+			require.True(t, current.Status.Hotplug.Ready)
+
+			provider.mu.Lock()
+			provider.vmInfoPrefix = prefix
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncNodes(ctx))
+			require.NoError(t, client.Get(ctx, key, &current))
+			require.Equal(t, "VMNotReady", current.Status.DisplayState)
+			require.Nil(t, current.Status.OpenNebula.SystemDatastoreID)
+			require.False(t, current.Status.Hotplug.Ready)
+			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, key.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotContains(t, node.Labels, topologySystemDSLabel)
 		})
 	}
 }

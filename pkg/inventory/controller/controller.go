@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -719,11 +718,11 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 	}
 	log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", vmID)
 	response, err := s.ctrl.Client.VMInfo(ctx, vmID, true)
-	vmInfo := &vmSchema.VM{}
+	var vmInfo *vmSchema.VM
 	if err == nil {
-		err = xml.Unmarshal([]byte(response.Body()), vmInfo)
+		vmInfo, err = opennebula.DecodeVMObservation([]byte(response.Body()), vmID, vmName)
 	}
-	if err != nil || vmInfo.ID != vmID || !strings.EqualFold(vmInfo.Name, vmName) {
+	if err != nil {
 		status.Phase = inventoryv1alpha1.NodePhaseDegraded
 		status.DisplayState = "VMNotReady"
 		status.Conditions = []metav1.Condition{
@@ -736,10 +735,9 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 	systemHistory, systemHistoryErr := opennebula.DecodeVMSystemDatastoreHistory([]byte(response.Body()))
 	hostID := 0
 	hostName := ""
-	if len(vmInfo.HistoryRecords) > 0 {
-		latest := vmInfo.HistoryRecords[len(vmInfo.HistoryRecords)-1]
-		hostID = latest.HID
-		hostName = latest.Hostname
+	if systemHistoryErr == nil {
+		hostID = systemHistory.HID
+		hostName = systemHistory.Hostname
 	}
 	status.OpenNebula = inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{
 		VMID:     vmInfo.ID,
@@ -1458,7 +1456,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return s.client.Status().Update(ctx, ds)
 	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) error {
-		_, authority, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
+		_, _, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
 		if err != nil {
 			return err
 		}
@@ -1470,15 +1468,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 				return err
 			}
 		}
-		current := &inventoryv1alpha1.OpenNebulaDatastore{}
-		if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current); err != nil {
-			return err
-		}
-		if current.UID != ds.UID || current.Generation != ds.Generation || !current.DeletionTimestamp.IsZero() ||
-			current.Name != authority.Name || current.UID != authority.UID || current.Generation != authority.Generation {
-			return fmt.Errorf("datastore validation configuration changed")
-		}
-		_, err = inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, authority)
+		_, err = inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, ds)
 		return err
 	}
 	jobErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
@@ -2557,7 +2547,7 @@ func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.Persi
 	if id != requested {
 		return "", fmt.Errorf("PV %s is backed by datastore %d, expected %d", pv.Name, id, requested)
 	}
-	if err := verifySharedValidationBacking(pvc, pv, id); err != nil {
+	if err := s.verifyDisposableValidationBacking(ctx, pvc, pv, id); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -2576,16 +2566,30 @@ func (s *Syncer) readValidationClaimPV(ctx context.Context, pvc *corev1.Persiste
 	return pv, nil
 }
 
-func verifySharedValidationBacking(pvc *corev1.PersistentVolumeClaim, pv corev1.PersistentVolume, id int) error {
+func (s *Syncer) verifyDisposableValidationBacking(ctx context.Context, pvc *corev1.PersistentVolumeClaim, pv corev1.PersistentVolume, id int) error {
 	csi := pv.Spec.CSI
-	if csi == nil || csi.Driver != validationCSIProvisioner ||
-		(!opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) &&
-			csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] != "cephfs") {
+	if csi == nil || csi.Driver != validationCSIProvisioner {
+		return fmt.Errorf("PV %s has no verified OpenNebula backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	volumeName := "pvc-" + string(pvc.UID)
+	if opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) ||
+		csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] == "cephfs" {
+		metadata, err := opennebula.DecodeSharedVolumeID(csi.VolumeHandle)
+		if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume(volumeName) {
+			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+		}
 		return nil
 	}
-	metadata, err := opennebula.DecodeSharedVolumeID(csi.VolumeHandle)
-	if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume("pvc-"+string(pvc.UID)) {
-		return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+
+	rawImageID := csi.VolumeAttributes[opennebula.ValidationImageIDAttribute]
+	imageID, err := strconv.Atoi(rawImageID)
+	if err != nil || imageID < 0 || strconv.Itoa(imageID) != rawImageID || id < 0 ||
+		pv.Name != volumeName || csi.VolumeHandle != volumeName ||
+		pv.Annotations["pv.kubernetes.io/provisioned-by"] != validationCSIProvisioner {
+		return fmt.Errorf("PV %s does not prove disposable native disk backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	if err := opennebula.VerifyValidationDisk(ctx, s.ctrl, imageID, id, string(pvc.UID)); err != nil {
+		return fmt.Errorf("PV %s does not prove disposable native disk backing for PVC %s/%s; resources retained: %w", pv.Name, pvc.Namespace, pvc.Name, err)
 	}
 	return nil
 }
@@ -2606,7 +2610,7 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 	if !ok {
 		id = -1
 	}
-	return verifySharedValidationBacking(pvc, pv, id)
+	return s.verifyDisposableValidationBacking(ctx, pvc, pv, id)
 }
 
 func selectedDatastoreFromPV(pv corev1.PersistentVolume) (int, string, bool) {
