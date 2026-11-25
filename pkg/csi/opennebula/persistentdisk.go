@@ -404,6 +404,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("source volume cannot be empty")
 	}
 
+	if err := p.verifyPinnedVolumeHandle(ctx, sourceVolume); err != nil {
+		return nil, err
+	}
 	sourceVolumeID, _, err := p.VolumeExists(ctx, sourceVolume)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve source volume %q: %w", sourceVolume, err)
@@ -693,6 +696,9 @@ func (p *PersistentDiskVolumeProvider) ListSnapshots(ctx context.Context, snapsh
 func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume string, size int64, allowDetached bool) (int64, error) {
 	if size <= 0 {
 		return 0, fmt.Errorf("requested capacity must be positive")
+	}
+	if err := p.verifyPinnedVolumeHandle(ctx, volume); err != nil {
+		return 0, err
 	}
 	id, current, err := p.volumeExists(ctx, volume, func(ctx context.Context, id int) (*img.Image, error) {
 		return p.readResizeImage(ctx, id, volume, false)
@@ -2086,6 +2092,21 @@ func decodeScopedImageInfo(data []byte, required ...string) (*img.Image, error) 
 	}
 	info.ID = id
 	return &info.Image, nil
+}
+
+func (p *PersistentDiskVolumeProvider) verifyPinnedVolumeHandle(ctx context.Context, volume string) error {
+	id, pinned := ctx.Value(expectedImageIdentity{}).(int)
+	if !pinned {
+		return nil
+	}
+	row, err := p.findPinnedImageInPool(ctx, volume, id)
+	if err != nil {
+		return fmt.Errorf("%w: cannot verify validation image %d in the provider pool: %w", ErrConflictingAttachmentEvidence, id, err)
+	}
+	if row == "" {
+		return fmt.Errorf("%w: validation image %d is absent from the provider pool", ErrConflictingAttachmentEvidence, id)
+	}
+	return nil
 }
 
 func (p *PersistentDiskVolumeProvider) VolumeExists(ctx context.Context, volume string) (int, int, error) {

@@ -931,6 +931,12 @@ func TestControllerPublishAndDeleteHonorValidationImagePin(t *testing.T) {
 						if scenario == "exact" {
 							require.NoError(t, err)
 							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])
+							if backend == "local" {
+								require.Eventually(t, func() bool {
+									current, err := driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+									return err == nil && current.Annotations[annotationLastAttachedNode] == node.Name
+								}, time.Second, time.Millisecond)
+							}
 							response, err = client.ControllerPublishVolume(ctx, req)
 							require.NoError(t, err)
 							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])
@@ -952,6 +958,127 @@ func TestControllerPublishAndDeleteHonorValidationImagePin(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestControllerExpandAndCloneHonorValidationImagePin(t *testing.T) {
+	const volume = "pvc-validation-source"
+	const mib = 1024 * 1024
+	for _, operation := range []string{"expand", "clone"} {
+		for _, pin := range []string{"7", "42"} {
+			t.Run(operation+"/pin="+pin, func(t *testing.T) {
+				pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+				pv.Name, pvc.Spec.VolumeName = volume, volume
+				pvc.UID = "validation-source"
+				pv.Spec.ClaimRef.UID = pvc.UID
+				pv.Spec.CSI.VolumeAttributes = map[string]string{opennebula.ValidationImageIDAttribute: pin}
+				pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+				driver := newStickyTestDriver(t, pv, pvc)
+
+				ctx := context.Background()
+				if operation == "expand" {
+					provider, wire := nodeAttachmentProvider(t)
+					wire.mu.Lock()
+					wire.imageName, wire.version, wire.marker = volume, "7.4.2", 128*mib
+					wire.disks[41] = 128
+					wire.mu.Unlock()
+					client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
+					response, err := client.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+						VolumeId: volume, CapacityRange: &csi.CapacityRange{RequiredBytes: 256 * mib},
+					})
+					wire.mu.Lock()
+					defer wire.mu.Unlock()
+					if pin == "42" {
+						require.Equal(t, codes.Unavailable, status.Code(err))
+						require.Empty(t, wire.mutations)
+					} else {
+						require.NoError(t, err)
+						require.EqualValues(t, 256*mib, response.GetCapacityBytes())
+						require.Equal(t, []string{"resize:41:256", "marker:268435456"}, wire.mutations)
+					}
+					return
+				}
+
+				const target = "clone-target"
+				var clonedFrom, normalized atomic.Int32
+				image := func(id int, name string, tags string) string {
+					return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><PERSISTENT>1</PERSISTENT><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, id, name, tags)
+				}
+				sourceImage := image(7, volume, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>")
+				endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var call struct {
+						Method string `xml:"methodName"`
+						Params []struct {
+							Int    int    `xml:"value>int"`
+							I4     int    `xml:"value>i4"`
+							String string `xml:"value>string"`
+						} `xml:"params>param"`
+					}
+					require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
+					body, bodyType := "", "string"
+					switch call.Method {
+					case "one.datastorepool.info":
+						body = `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE></DATASTORE_POOL>`
+					case "one.imagepool.info":
+						body = "<IMAGE_POOL>" + sourceImage + "</IMAGE_POOL>"
+					case "one.image.info":
+						id := call.Params[1].Int + call.Params[1].I4
+						if id == 7 {
+							body = sourceImage
+						} else {
+							require.Equal(t, 8, id)
+							require.Positive(t, clonedFrom.Load())
+							tags := "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
+							if normalized.Load() != 0 {
+								tags = "<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID><CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"
+							}
+							body = image(8, target, tags)
+						}
+					case "one.image.clone":
+						clonedFrom.Store(int32(call.Params[1].Int + call.Params[1].I4))
+						require.Equal(t, target, call.Params[2].String)
+						body, bodyType = "8", "int"
+					case "one.image.update":
+						require.Equal(t, 8, call.Params[1].Int+call.Params[1].I4)
+						normalized.Add(1)
+						body, bodyType = "8", "int"
+					default:
+						t.Errorf("unexpected provider method %s", call.Method)
+					}
+					var escaped strings.Builder
+					require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
+					_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><%s>%s</%s></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`, bodyType, escaped.String(), bodyType)
+					require.NoError(t, err)
+				}))
+				defer endpoint.Close()
+				provider, err := opennebula.NewPersistentDiskVolumeProvider(opennebula.NewClient(opennebula.OpenNebulaConfig{
+					Endpoint: endpoint.URL, Credentials: "fixture:fixture",
+				}), opennebula.HotplugTimeoutPolicy{BaseTimeout: time.Second, MaxTimeout: time.Second, PollInterval: time.Millisecond}, opennebula.CephBridgeIdentities{})
+				require.NoError(t, err)
+				client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
+				response, err := client.CreateVolume(ctx, &csi.CreateVolumeRequest{
+					Name: target, Parameters: map[string]string{storageClassParamDatastoreIDs: "100"},
+					CapacityRange: &csi.CapacityRange{RequiredBytes: 128 * mib},
+					VolumeCapabilities: []*csi.VolumeCapability{{
+						AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+						AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+					}},
+					VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: volume},
+					}},
+				})
+				if pin == "42" {
+					require.Equal(t, codes.Unavailable, status.Code(err))
+					require.Zero(t, clonedFrom.Load())
+					require.Zero(t, normalized.Load())
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, target, response.GetVolume().GetVolumeId())
+					require.EqualValues(t, 7, clonedFrom.Load())
+					require.EqualValues(t, 1, normalized.Load())
+				}
+			})
 		}
 	}
 }

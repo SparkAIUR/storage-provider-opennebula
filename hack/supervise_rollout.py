@@ -150,7 +150,7 @@ def require_inventory_fio_quiescent(get, jobs, pods):
     return {(namespace, claim) for (namespace, _), (_, claims, _) in known.items() for claim in claims}
 
 
-def require_inventory_reclaim_resolved(get, volumes, claims, fio_claims):
+def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
     by_name = {(c["metadata"]["namespace"], c["metadata"]["name"]): c for c in claims}
     name_pattern = re.compile(r"one-ds-(?:bench|validate)-pvc-[a-z0-9][a-z0-9.-]{0,39}-[0-9a-f]{8}")
     prefix = "storage-provider.opennebula.sparkaiur.io/"
@@ -181,18 +181,25 @@ def require_inventory_reclaim_resolved(get, volumes, claims, fio_claims):
         cm = claim.get("metadata", {})
         exact = (nonempty_text(ref.get("uid")) and cm.get("uid") == ref["uid"]
                  and claim.get("spec", {}).get("volumeName") == meta["name"])
+        stable = (
+            exact and nonempty_text(meta.get("uid"))
+            and not (cm.get("deletionTimestamp") or meta.get("deletionTimestamp"))
+            and claim.get("status", {}).get("phase") == volume.get("status", {}).get("phase") == "Bound"
+        )
+        cephfs = csi.get("driver") == driver and (
+            csi.get("volumeHandle", "").startswith("cephfs:")
+            or csi.get("volumeAttributes", {}).get(backend_key) == "cephfs"
+            or meta.get("annotations", {}).get(backend_key) == "cephfs"
+        )
         if exact:
             bound.add(key)
-        if (spec.get("persistentVolumeReclaimPolicy") == "Retain" or csi.get("driver") != driver
-                or not (csi.get("volumeHandle", "").startswith("cephfs:")
-                        or csi.get("volumeAttributes", {}).get(backend_key) == "cephfs"
-                        or meta.get("annotations", {}).get(backend_key) == "cephfs")):
+        if not cephfs:
             continue
         plausible = (
             validation_claim(key, cm if exact else {})
             or (name_pattern.fullmatch(key[1] or "") and (not exact or cm.get("deletionTimestamp")))
         )
-        require(not plausible,
+        require(not plausible or (stable and spec.get("persistentVolumeReclaimPolicy") == "Retain"),
                 f"possible RC4 validation PV {meta['name']} has unresolved CephFS reclaim custody. "
                 "Preserve the PV and backing and resolve custody under separate authority before activation")
 
@@ -202,17 +209,6 @@ def require_inventory_reclaim_resolved(get, volumes, claims, fio_claims):
             continue
         if spec.get("volumeMode") == "Block":
             continue
-        class_name = spec.get("storageClassName")
-        if nonempty_text(class_name):
-            try:
-                storage_class = get("get", "storageclass", class_name)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                raise EvidenceError(f"cannot verify reclaim policy for possible RC4 validation PVC {key[0]}/{key[1]}") from None
-            provisioner = storage_class.get("provisioner")
-            if (storage_class["metadata"]["name"] == class_name and not storage_class["metadata"].get("deletionTimestamp")
-                    and (storage_class.get("reclaimPolicy") == "Retain"
-                         or (nonempty_text(provisioner) and provisioner != driver))):
-                continue
         require(False, f"possible RC4 validation PVC {key[0]}/{key[1]} can provision unresolved CephFS reclaim. "
                 "Resolve custody under separate authority before activation")
 
@@ -495,7 +491,7 @@ def main():
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
         jobs, pods = complete_census("jobs"), complete_census("pods")
         fio_claims = require_inventory_fio_quiescent(get, jobs, pods)
-        require_inventory_reclaim_resolved(get, complete_census("pv"), complete_census("pvc"), fio_claims)
+        require_inventory_reclaim_resolved(complete_census("pv"), complete_census("pvc"), fio_claims)
         if before_activation:
             require(require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods) == hold,
                     "RC4 inventory controller hold changed during census")

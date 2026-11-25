@@ -773,6 +773,9 @@ class SupervisionTest(unittest.TestCase):
                     ("receipt expired during census", "quiescence evidence expired"),
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
+                    ("terminating Retain PV", "unresolved CephFS reclaim custody"),
+                    ("released Retain PV", "unresolved CephFS reclaim custody"),
+                    ("Retain without reciprocal binding", "unresolved CephFS reclaim custody"),
                     ("validation claim deleting", "unresolved CephFS reclaim custody"),
                     ("bound Delete then claim disappears", "unresolved CephFS reclaim custody"),
                     ("bound unknown policy", "unresolved CephFS reclaim custody"),
@@ -781,7 +784,7 @@ class SupervisionTest(unittest.TestCase):
                     ("legacy claim without Job", "unresolved CephFS reclaim custody"),
                     ("ordinary similarly named CephFS PV", ""),
                     ("pending Delete class", "can provision unresolved CephFS reclaim"),
-                    ("pending Retain class", ""),
+                    ("pending Retain class with available Delete PV", "can provision unresolved CephFS reclaim"),
                     ("pending native block", ""),
                 ):
                     with self.subTest(name=name, scenario=scenario):
@@ -831,7 +834,9 @@ class SupervisionTest(unittest.TestCase):
                         if scenario in ("released PV missing claim", "terminating validation PV",
                                         "validation claim deleting", "ordinary similarly named CephFS PV",
                                         "bound Delete then claim disappears", "bound unknown policy",
-                                        "bound Retain", "bound native disk", "legacy claim without Job"):
+                                        "bound Retain", "bound native disk", "legacy claim without Job",
+                                        "terminating Retain PV", "released Retain PV",
+                                        "Retain without reciprocal binding"):
                             ordinary = scenario == "ordinary similarly named CephFS PV"
                             pv_claim = "one-ds-bench-pvc-unrelated-01234567" if ordinary else claim
                             missing = scenario == "released PV missing claim"
@@ -840,9 +845,10 @@ class SupervisionTest(unittest.TestCase):
                                 "spec": {"persistentVolumeReclaimPolicy": "Delete",
                                          "claimRef": {"namespace": "inventory", "name": pv_claim, "uid": "legacy"},
                                          "csi": {"driver": "csi.opennebula.io", "volumeHandle": "cephfs:fixture"}},
-                                "status": {"phase": "Released" if missing else "Bound"},
+                                "status": {"phase": "Released" if missing or scenario == "released Retain PV" else "Bound"},
                             })
-                            if scenario == "bound Retain":
+                            if scenario in ("bound Retain", "terminating Retain PV", "released Retain PV",
+                                            "Retain without reciprocal binding"):
                                 volumes[0]["spec"]["persistentVolumeReclaimPolicy"] = "Retain"
                             if scenario == "bound unknown policy":
                                 del volumes[0]["spec"]["persistentVolumeReclaimPolicy"]
@@ -850,8 +856,10 @@ class SupervisionTest(unittest.TestCase):
                                 volumes[0]["spec"]["csi"].update(volumeHandle="pvc-legacy", volumeAttributes={
                                     "storage-provider.opennebula.sparkaiur.io/backend": "ceph-rbd",
                                 })
-                            if scenario == "terminating validation PV":
+                            if scenario in ("terminating validation PV", "terminating Retain PV"):
                                 volumes[0]["metadata"]["deletionTimestamp"] = verified_at.isoformat()
+                            if scenario == "Retain without reciprocal binding":
+                                volumes[0]["spec"]["claimRef"]["uid"] = "other-claim"
                             if not missing:
                                 claims.append({
                                     "metadata": {"namespace": "inventory", "name": pv_claim, "uid": "legacy",
@@ -868,6 +876,15 @@ class SupervisionTest(unittest.TestCase):
                                 "spec": {"storageClassName": "validation-storage",
                                          "volumeMode": "Block" if scenario == "pending native block" else "Filesystem"},
                                 "status": {"phase": "Pending"},
+                            })
+
+                        if scenario == "pending Retain class with available Delete PV":
+                            volumes.append({
+                                "metadata": {"name": "available-cephfs", "uid": "available-pv"},
+                                "spec": {"storageClassName": "validation-storage",
+                                         "persistentVolumeReclaimPolicy": "Delete",
+                                         "csi": {"driver": "csi.opennebula.io", "volumeHandle": "cephfs:fixture"}},
+                                "status": {"phase": "Available"},
                             })
 
                         now = verified_at
@@ -907,7 +924,7 @@ class SupervisionTest(unittest.TestCase):
                             if query == ["get", "storageclass", "validation-storage", "-o", "json"]:
                                 return json.dumps({"metadata": {"name": "validation-storage"},
                                                    "provisioner": "csi.opennebula.io",
-                                                   "reclaimPolicy": "Retain" if scenario == "pending Retain class" else "Delete",
+                                                   "reclaimPolicy": "Retain" if scenario == "pending Retain class with available Delete PV" else "Delete",
                                                    "parameters": {"driver": "cephfs"}})
                             if query == ["-n", "inventory", "get", "pvc", claim, "-o", "json"]:
                                 return json.dumps({"metadata": {"name": claim, "namespace": "inventory", "uid": "claimed"},

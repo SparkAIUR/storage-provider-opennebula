@@ -169,6 +169,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	selection, topologyErr := s.applyCreateVolumeTopology(ctx, selection, rawParams, req.GetAccessibilityRequirements())
+	if errors.Is(topologyErr, errUnsatisfiableCSIRequisite) {
+		s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
+		return nil, status.Error(codes.ResourceExhausted, topologyErr.Error())
+	}
 
 	if err := validateAccessMode(volumeCapabilities, selection.AllowedTypes); err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
@@ -439,7 +443,16 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if req.GetCapacityRange() != nil {
 				selection.CloneLimitBytes = req.GetCapacityRange().GetLimitBytes()
 			}
-			result, err := s.volumeProvider.CloneVolume(ctx, name, source.Volume.GetVolumeId(), selection)
+			sourceID := source.Volume.GetVolumeId()
+			pin, err := s.validationImagePinForHandle(ctx, sourceID)
+			if err != nil {
+				return nil, err
+			}
+			sourceCtx := ctx
+			if pin != nil {
+				sourceCtx = opennebula.WithExpectedImageID(ctx, *pin)
+			}
+			result, err := s.volumeProvider.CloneVolume(sourceCtx, name, sourceID, selection)
 			if err != nil {
 				switch {
 				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
@@ -2047,9 +2060,19 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 	release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.GetVolumeId()))
 	defer release()
 
+	pin, err := s.validationImagePinForHandle(ctx, req.GetVolumeId())
+	if err != nil {
+		return nil, err
+	}
+	if pin != nil {
+		ctx = opennebula.WithExpectedImageID(ctx, *pin)
+	}
 	newSize, err := s.volumeProvider.ExpandVolume(ctx, req.GetVolumeId(), requestedBytes, s.driver.featureGates.DetachedDiskExpansion)
 	if err != nil {
 		switch {
+		case pin != nil && errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
+			s.driver.metrics.RecordOperation("controller_expand_volume", "disk", "unavailable", time.Since(started))
+			return nil, attachmentEvidenceUnavailable("volume image identity is unverified for expansion", err)
 		case opennebula.IsDatastoreConfigError(err):
 			s.driver.metrics.RecordOperation("controller_expand_volume", "disk", "failed_precondition", time.Since(started))
 			return nil, status.Error(codes.FailedPrecondition, err.Error())

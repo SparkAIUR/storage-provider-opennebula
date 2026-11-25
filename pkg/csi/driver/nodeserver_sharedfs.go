@@ -41,9 +41,6 @@ func isSharedFilesystemRequest(volumeID string, publishContext map[string]string
 func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID string, volumeContext map[string]string) error {
 	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
 	if err != nil {
-		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
-			return status.Error(codes.FailedPrecondition, err.Error())
-		}
 		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
 	}
 	uid := volumeContext[paramPVCUID]

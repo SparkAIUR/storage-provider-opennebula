@@ -823,14 +823,21 @@ func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
 }
 
 func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
+	malformed := &csi.Topology{Segments: map[string]string{topologySystemDSLabel: "104.0"}}
+	compound := &csi.Topology{Segments: map[string]string{topologySystemDSLabel: "104", "fixture.example/zone": "east"}}
 	for _, tc := range []struct {
 		name, selected, drift      string
 		requisite, preferred       []*csi.Topology
 		required, ranking          []int
 		clone, reuse, wrongBacking bool
-		disabled                   bool
+		disabled, noProvider       bool
 		code                       codes.Code
 	}{
+		{name: "decimal label cannot authorize allocation", requisite: []*csi.Topology{malformed}, noProvider: true, code: codes.ResourceExhausted},
+		{name: "compound term cannot authorize clone", requisite: []*csi.Topology{compound}, clone: true, noProvider: true, code: codes.ResourceExhausted},
+		{name: "empty and unusable terms cannot authorize reuse", selected: "0", requisite: []*csi.Topology{nil, malformed, compound}, reuse: true, noProvider: true, code: codes.ResourceExhausted},
+		{name: "complete alternative authorizes placement", requisite: []*csi.Topology{compound, malformed, topologyForSystemDatastore("0")}, required: []int{0}},
+		{name: "unsupported preference stays advisory", preferred: []*csi.Topology{compound, malformed, topologyForSystemDatastore("0")}, ranking: []int{0}},
 		{name: "selected zero drift before create", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, code: codes.Unavailable},
 		{name: "selected zero drift before clone", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, clone: true, code: codes.Unavailable},
 		{name: "selected zero drift before reuse", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, reuse: true, code: codes.Unavailable},
@@ -845,7 +852,7 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 		{name: "selected zero without requisite", selected: "0", required: []int{0}},
 		{name: "zero requisite without selected node", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true},
 		{name: "existing disk outside requisite", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true, wrongBacking: true, code: codes.Unavailable},
-		{name: "disabled creates on unlabeled selected node", selected: "unlabeled", disabled: true},
+		{name: "disabled creates on unlabeled selected node", selected: "unlabeled", requisite: []*csi.Topology{malformed}, disabled: true},
 		{name: "disabled clones on unlabeled selected node", selected: "unlabeled", clone: true, disabled: true},
 		{name: "disabled reuses on unlabeled selected node", selected: "unlabeled", reuse: true, disabled: true},
 	} {
@@ -891,7 +898,9 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 					reflect.DeepEqual(tc.ranking, cfg.PreferredSystemDatastores)
 			})
 			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{0}}
-			provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil).Once()
+			if !tc.noProvider {
+				provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil).Once()
+			}
 			if tc.reuse && (tc.code == codes.OK || tc.wrongBacking) {
 				cs.volumeProvider = staleAttachmentTestProvider{provider}
 				provider.On("VolumeExists", mock.Anything, volume).Return(7, volumeSize, nil).Once()
@@ -927,7 +936,15 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 			_, err := cs.CreateVolume(context.Background(), req)
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if tc.disabled {
-				require.Empty(t, cs.driver.kubeRuntime.client.(*fake.Clientset).Actions())
+				for _, action := range cs.driver.kubeRuntime.client.(*fake.Clientset).Actions() {
+					require.NotEqual(t, "nodes", action.GetResource().Resource)
+				}
+			}
+			if tc.noProvider {
+				require.Empty(t, provider.Calls)
+				if tc.selected != "" {
+					require.Empty(t, cs.driver.kubeRuntime.client.(*fake.Clientset).Actions())
+				}
 			}
 			provider.AssertExpectations(t)
 		})

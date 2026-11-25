@@ -15,12 +15,17 @@ import (
 )
 
 var errNodeSystemDatastoreConflict = errors.New("node system datastore label conflicts with verified OpenNebula topology")
+var errUnsatisfiableCSIRequisite = errors.New("no CSI requisite topology term can be satisfied by OpenNebula")
 
 func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, selection opennebula.DatastoreSelectionConfig, params map[string]string, requirements *csi.TopologyRequirement) (opennebula.DatastoreSelectionConfig, error) {
 	if s == nil || s.driver == nil || !s.driver.featureGates.TopologyAccessibility {
 		return selection, nil
 	}
-	required := systemDatastoresFromTopologies(requirements.GetRequisite())
+	requisite := requirements.GetRequisite()
+	required := systemDatastoresFromTopologies(requisite)
+	if len(requisite) > 0 && len(required) == 0 {
+		return selection, errUnsatisfiableCSIRequisite
+	}
 	selection.RequiredSystemDatastores = required
 	systemDS, ok, err := s.selectedNodeSystemDatastore(ctx, params)
 	if err != nil {
@@ -70,15 +75,13 @@ func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {
 	seen := map[int]struct{}{}
 	values := make([]int, 0, len(topologies))
 	for _, topology := range topologies {
-		if topology == nil {
+		segments := topology.GetSegments()
+		if len(segments) != 1 {
 			continue
 		}
-		raw := strings.TrimSpace(topology.GetSegments()[topologySystemDSLabel])
-		if raw == "" {
-			continue
-		}
+		raw := segments[topologySystemDSLabel]
 		id, err := strconv.Atoi(raw)
-		if err != nil || id < 0 {
+		if err != nil || id < 0 || strconv.Itoa(id) != raw {
 			continue
 		}
 		if _, ok := seen[id]; ok {

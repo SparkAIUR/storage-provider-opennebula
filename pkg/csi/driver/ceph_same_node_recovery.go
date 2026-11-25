@@ -516,6 +516,17 @@ func observedHistoryBackendForImage(history VolumeHistoryRecord, imageID int) st
 	return backend
 }
 
+func (s *ControllerServer) validationImagePinForHandle(ctx context.Context, volume string) (*int, error) {
+	pv, err := s.ownedDeletionPV(ctx, volume)
+	if err != nil {
+		return nil, attachmentEvidenceUnavailable("validation PV identity is unreadable", err)
+	}
+	if pv == nil {
+		return nil, nil
+	}
+	return s.validationPVImagePin(ctx, pv)
+}
+
 func (s *ControllerServer) validationPVImagePin(ctx context.Context, pv *corev1.PersistentVolume) (*int, error) {
 	csi, ref := pv.Spec.CSI, pv.Spec.ClaimRef
 	raw, present := csi.VolumeAttributes[opennebula.ValidationImageIDAttribute]
@@ -548,9 +559,6 @@ func (s *ControllerServer) pvHasValidationClaimContract(ctx context.Context, pv 
 func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volumeID string) error {
 	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
 	if err != nil {
-		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
-			return status.Error(codes.FailedPrecondition, err.Error())
-		}
 		return attachmentEvidenceUnavailable("shared volume identity is unverified", err)
 	}
 	runtime := s.driver.kubeRuntime

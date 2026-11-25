@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -168,7 +170,45 @@ func TestInspectStorageClassesWarnsOnMixedBackends(t *testing.T) {
 
 	assert.Len(t, summaries, 1)
 	assert.Equal(t, "mixed", summaries[0].Backend)
+	assert.Equal(t, "unverified", summaries[0].ValidationSupport)
 	assert.Contains(t, summaries[0].Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
+}
+
+func TestPreflightReportsManualValidationOnlyForVerifiedSelection(t *testing.T) {
+	for _, tc := range []struct {
+		selector, verdict string
+	}{
+		{"100", "manual"},
+		{"", "unverified"},
+		{"default", "unverified"},
+		{"999", "unverified"},
+		{"100,101", "unverified"},
+	} {
+		t.Run("datastore="+tc.selector, func(t *testing.T) {
+			cfg := config.LoadConfiguration()
+			cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+			client := fake.NewSimpleClientset(&storagev1.StorageClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "validation-class"}, Provisioner: DefaultDriverName,
+				Parameters: map[string]string{storageClassParamDatastoreIDs: tc.selector},
+			})
+			runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
+			summaries, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
+				newPreflightDatastore(100, "default", "fs", "local", "IMAGE", nil),
+				newPreflightDatastore(101, "other", "fs", "local", "IMAGE", nil),
+			})
+			require.Equal(t, "pass", checks["storageclass_audit"].Outcome)
+			report := PreflightReport{Passed: true, StorageClasses: summaries}
+			var out bytes.Buffer
+			require.NoError(t, writePreflightReport(report, "json", &out))
+			var decoded PreflightReport
+			require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+			require.Len(t, decoded.StorageClasses, 1)
+			require.Equal(t, tc.verdict, decoded.StorageClasses[0].ValidationSupport)
+			out.Reset()
+			require.NoError(t, writePreflightReport(report, "text", &out))
+			require.Contains(t, strings.Fields(out.String()), "validation="+tc.verdict)
+		})
+	}
 }
 
 func TestInspectStorageClassesUsesStandardCephFSSecretRefs(t *testing.T) {

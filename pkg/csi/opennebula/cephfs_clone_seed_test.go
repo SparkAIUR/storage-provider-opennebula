@@ -3,7 +3,6 @@ package opennebula
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -945,9 +944,6 @@ func TestCephFSInventoryValidationDoesNotCreateAdoptOrReclaim(t *testing.T) {
 	require.ErrorIs(t, err, ErrCephFSInventoryValidationDisabled)
 	require.Nil(t, result)
 
-	wire := `{"datastoreID":300,"mode":"dynamic","backend":"cephfs","fsName":"cephfs-prod","subvolumeGroup":"csi","subvolumeName":"previous","subpath":"/volumes/csi/previous/data","validationClaimUID":"validation-claim","validationBacking":"old"}`
-	handle := "cephfs:" + base64.RawURLEncoding.EncodeToString([]byte(wire))
-	require.ErrorIs(t, p.DeleteSharedVolume(ctx, handle, secrets), ErrCephFSInventoryValidationDisabled)
 	require.Empty(t, model.commands)
 }
 

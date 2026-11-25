@@ -117,18 +117,10 @@ func DecodeSharedVolumeID(volumeID string) (SharedVolumeMetadata, error) {
 		return SharedVolumeMetadata{}, &datastoreConfigError{message: fmt.Sprintf("failed to decode shared volume ID %q: %v", volumeID, err)}
 	}
 
-	var wire struct {
-		SharedVolumeMetadata
-		ValidationClaimUID json.RawMessage `json:"validationClaimUID"`
-		ValidationBacking  json.RawMessage `json:"validationBacking"`
-	}
-	if err := json.Unmarshal(payload, &wire); err != nil {
+	var metadata SharedVolumeMetadata
+	if err := json.Unmarshal(payload, &metadata); err != nil {
 		return SharedVolumeMetadata{}, &datastoreConfigError{message: fmt.Sprintf("failed to parse shared volume metadata from %q: %v", volumeID, err)}
 	}
-	if wire.ValidationClaimUID != nil || wire.ValidationBacking != nil {
-		return SharedVolumeMetadata{}, ErrCephFSInventoryValidationDisabled
-	}
-	metadata := wire.SharedVolumeMetadata
 	if metadata.Backend == "" {
 		metadata.Backend = sharedBackendCephFS
 	}
