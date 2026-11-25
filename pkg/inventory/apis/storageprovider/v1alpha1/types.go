@@ -182,9 +182,9 @@ type OpenNebulaDatastoreBenchmarkRunSpec struct {
 type OpenNebulaDatastoreBenchmarkRunStatus struct {
 	ObservedGeneration    int64            `json:"observedGeneration,omitempty"`
 	Phase                 string           `json:"phase,omitempty"`
-	DatastoreID           int              `json:"datastoreID,omitempty"`
+	DatastoreID           *int             `json:"datastoreID,omitempty"`
 	DatastoreName         string           `json:"datastoreName,omitempty"`
-	SelectedDatastoreID   int              `json:"selectedDatastoreID,omitempty"`
+	SelectedDatastoreID   *int             `json:"selectedDatastoreID,omitempty"`
 	SelectedDatastoreName string           `json:"selectedDatastoreName,omitempty"`
 	Backend               string           `json:"backend,omitempty"`
 	JobName               string           `json:"jobName,omitempty"`
@@ -273,7 +273,7 @@ type OpenNebulaNodeOpenNebulaStatus struct {
 	HostID              int    `json:"hostID,omitempty"`
 	HostName            string `json:"hostName,omitempty"`
 	ClusterID           int    `json:"clusterID,omitempty"`
-	SystemDatastoreID   int    `json:"systemDatastoreID,omitempty"`
+	SystemDatastoreID   *int   `json:"systemDatastoreID,omitempty"`
 	SystemDatastoreName string `json:"systemDatastoreName,omitempty"`
 }
 

@@ -194,9 +194,13 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			return nil, err
 		}
 		normalized.Backend = profile.Type
+		declared, err := compatibleSystemDatastores(candidate)
+		if err != nil {
+			return nil, err
+		}
 		if strict {
 			var conflict error
-			normalized.CompatibleSystemDatastores, conflict = verifiedSystemDatastores(candidate, authority, selection.RequiredSystemDatastores)
+			normalized.CompatibleSystemDatastores, conflict = verifiedSystemDatastores(candidate, authority, declared, selection.RequiredSystemDatastores)
 			if conflict != nil && profile.Type != datastoreTypeCephFS {
 				topologyConflict = conflict
 			}
@@ -321,6 +325,7 @@ func NormalizeDatastore(source datastoreSchema.Datastore) Datastore {
 }
 
 func datastoreFromSchema(source datastoreSchema.Datastore) Datastore {
+	compatible, _ := compatibleSystemDatastores(source)
 	enabled := false
 	if state, err := source.State(); err == nil {
 		enabled = state == datastoreSchema.Ready
@@ -338,42 +343,27 @@ func datastoreFromSchema(source datastoreSchema.Datastore) Datastore {
 		FreeBytes:                  int64(source.FreeMB) * mib,
 		TotalBytes:                 int64(source.TotalMB) * mib,
 		Enabled:                    enabled,
-		CompatibleSystemDatastores: compatibleSystemDatastores(source),
+		CompatibleSystemDatastores: compatible,
 		Ceph:                       datastoreCephAttributes(source),
 		CephFS:                     datastoreCephFSAttributes(source),
 	}
 }
 
-func compatibleSystemDatastores(ds datastoreSchema.Datastore) []int {
+func compatibleSystemDatastores(ds datastoreSchema.Datastore) ([]int, error) {
 	raw := getDatastoreAttribute(ds, compatibleSysDSAttr)
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-
-	replacer := strings.NewReplacer(",", " ", ";", " ")
-	parts := strings.Fields(replacer.Replace(raw))
-	ids := make([]int, 0, len(parts))
-	for _, part := range parts {
-		value := strings.TrimSpace(part)
-		if value == "" {
-			continue
-		}
-		id, err := strconv.Atoi(value)
-		if err != nil {
-			continue
+	var ids []int
+	for _, token := range strings.Fields(strings.NewReplacer(",", " ", ";", " ").Replace(raw)) {
+		id, err := strconv.Atoi(token)
+		if err != nil || id < 0 {
+			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d has invalid %s value %q", ds.ID, compatibleSysDSAttr, token)}
 		}
 		ids = append(ids, id)
 	}
-
-	if len(ids) == 0 {
-		return nil
-	}
-
-	return ids
+	return ids, nil
 }
 
 func EffectiveCompatibleSystemDatastores(imageDS datastoreSchema.Datastore, pool []datastoreSchema.Datastore) []int {
-	declared := compatibleSystemDatastores(imageDS)
+	declared, _ := compatibleSystemDatastores(imageDS)
 	if len(declared) == 0 {
 		return nil
 	}

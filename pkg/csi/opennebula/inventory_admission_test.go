@@ -621,6 +621,27 @@ func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
 	}
 }
 
+func TestProvisioningAndInventoryRejectMalformedTopologyDeclaration(t *testing.T) {
+	image := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,typo</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
+	system := `<DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>`
+	for _, required := range [][]int{nil, {0}} {
+		mutations, err := createThroughAdmission(t, image+system, DatastoreSelectionConfig{
+			Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredSystemDatastores: required,
+		})
+		require.ErrorContains(t, err, "invalid COMPATIBLE_SYS_DS")
+		require.Zero(t, mutations)
+	}
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		require.Equal(t, "one.datastorepool.info", method)
+		return true, "<DATASTORE_POOL>" + image + system + "</DATASTORE_POOL>", 0
+	})
+	inventory, err := ReadDatastoreInventory(context.Background(), p.ctrl)
+	require.NoError(t, err)
+	require.True(t, inventory.Unverified[100])
+	require.Empty(t, inventory.Topology[100])
+}
+
 func TestInventoryAdmissionValidatesRawStateBeforeSelection(t *testing.T) {
 	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
 	for _, state := range []string{

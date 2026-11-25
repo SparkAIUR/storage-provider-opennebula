@@ -734,6 +734,7 @@ class SupervisionTest(unittest.TestCase):
                 "final peer pod unowned": "unowned node pod",
                 "original consumer returns": "consumer still running",
                 "replacement consumer returns": "consumer replacement on node",
+                "peer goes unready during consumer read": "another node unavailable",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
@@ -928,6 +929,8 @@ class SupervisionTest(unittest.TestCase):
                                 census.pop()
                             elif scenario == "final peer pod unowned":
                                 census[1]["metadata"]["ownerReferences"][0]["uid"] = "other"
+                            elif scenario == "peer goes unready during consumer read" and consumer_reads == 2:
+                                census[1]["status"]["conditions"][0]["status"] = "False"
                         return json.dumps({"items": census})
 
                     with (

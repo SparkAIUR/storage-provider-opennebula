@@ -604,8 +604,9 @@ Benchmark defaults:
 - CephFS datastores default PVC access mode to `ReadWriteMany`
 - all other datastores default PVC access mode to `ReadWriteOnce`
 - benchmark Jobs default `activeDeadlineSeconds` to `900`
-- terminal benchmark runs clean up Jobs and PVCs bound to their run UID
-- legacy Jobs or PVCs without a verifiable run UID need operator cleanup. A run pending deletion keeps its finalizer until the controller confirms cleanup
+- terminal benchmark runs clean up Jobs bound to their controlling Run UID
+- the shipped inventory ServiceAccount can create PVCs. An authorized operator must remove the benchmark PVC after the run reports `Cleanup pending`. Verify the exact claim's controlling owner reference against the Run UID and check for remaining consumers before deleting it
+- a Run keeps its finalizer and waits to advance to a new generation until cleanup is confirmed. Other Runs continue independently. Resources with unverified ownership require operator investigation
 - `spec.fioArgs` is additive: required fio defaults stay in place unless you override them explicitly
 
 ```bash

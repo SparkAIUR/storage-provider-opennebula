@@ -14,7 +14,7 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 	if s == nil || s.driver == nil {
 		return selection
 	}
-	if systemDS := s.selectedNodeSystemDatastore(ctx, params); systemDS > 0 {
+	if systemDS, ok := s.selectedNodeSystemDatastore(ctx, params); ok {
 		selection.RequiredSystemDatastores = []int{systemDS}
 		return selection
 	}
@@ -25,23 +25,23 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 	return selection
 }
 
-func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) int {
+func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) (int, bool) {
 	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil {
-		return 0
+		return 0, false
 	}
 	selectedNode, err := s.driver.kubeRuntime.SelectedNodeForPVC(ctx, params[paramPVCNamespace], params[paramPVCName])
 	if err != nil || strings.TrimSpace(selectedNode) == "" {
-		return 0
+		return 0, false
 	}
 	systemDS, err := s.driver.kubeRuntime.NodeSystemDatastore(ctx, selectedNode)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	id, err := strconv.Atoi(strings.TrimSpace(systemDS))
-	if err != nil || id <= 0 {
-		return 0
+	if err != nil || id < 0 {
+		return 0, false
 	}
-	return id
+	return id, true
 }
 
 func systemDatastoresFromTopologyRequirement(requirements *csi.TopologyRequirement) []int {
@@ -69,7 +69,7 @@ func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {
 			continue
 		}
 		id, err := strconv.Atoi(raw)
-		if err != nil || id <= 0 {
+		if err != nil || id < 0 {
 			continue
 		}
 		if _, ok := seen[id]; ok {

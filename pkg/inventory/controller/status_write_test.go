@@ -35,6 +35,7 @@ type statusWriteProvider struct {
 	datastoreState      int
 	freeMB              int
 	vmLCMState          int
+	vmHistory           string
 	datastoreIDs        []int
 	datastorePoolXML    string
 	beforeDatastoreRead func()
@@ -54,7 +55,7 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		provider.mu.Lock()
 		defer provider.mu.Unlock()
 		ok, body, code := 1, "", 0
-		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/></VM>`, provider.vmLCMState)
+		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/>%s</VM>`, provider.vmLCMState, provider.vmHistory)
 		switch call.Method {
 		case "one.datastorepool.info":
 			if provider.beforeDatastoreRead != nil {
@@ -228,15 +229,18 @@ func TestDatastoreSyncRefreshesStatusOnlyTopologyWithoutProvisioningAuthority(t 
 			Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{Allowed: true},
 		},
 		Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-			OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
-				ID: ptr.To(100), CompatibleSystemDatastores: []int{99},
-			},
+			OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{Name: "legacy-zero", CompatibleSystemDatastores: []int{99}},
 		},
 	}
 	syncer, client, provider, _ := statusWriteFixture(t, legacy)
 	authority := inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict)
-	const image = `<DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><TOTAL_MB>1000</TOTAL_MB><TEMPLATE><COMPATIBLE_SYS_DS>106</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>`
+	const image = `<DATASTORE><ID>0</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><TOTAL_MB>1000</TOTAL_MB><TEMPLATE><COMPATIBLE_SYS_DS>106</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>`
 	const system = `<DATASTORE><ID>106</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><STATE>0</STATE><TM_MAD>ssh</TM_MAD></DATASTORE>`
+	_, err := syncer.kube.CoreV1().PersistentVolumes().Create(ctx, &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "scoped-pv", Annotations: map[string]string{annotationDatastoreID: "0"}},
+		Spec:       corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Namespace: "other", Name: "private-pvc", UID: "private-uid"}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		rows string
 		want []int
@@ -252,16 +256,13 @@ func TestDatastoreSyncRefreshesStatusOnlyTopologyWithoutProvisioningAuthority(t 
 		provider.mu.Unlock()
 		require.NoError(t, syncer.syncDatastores(ctx))
 		require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(legacy), legacy))
-		require.Equal(t, ptr.To(100), legacy.Status.ID)
+		require.Nil(t, legacy.Status.ID)
+		require.Nil(t, legacy.Status.OpenNebula.ID)
+		require.Empty(t, legacy.Status.Usage.BoundClaims)
 		require.ElementsMatch(t, tc.want, legacy.Status.OpenNebula.CompatibleSystemDatastores)
 		require.Nil(t, legacy.Spec.Discovery.OpenNebulaDatastoreID)
-		require.Error(t, authority.AuthorizeDatastore(ctx, 100))
-		require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: "ds-100"}, &inventoryv1alpha1.OpenNebulaDatastore{})))
-		if tc.want != nil {
-			conditions := conditionsByType(legacy.Status.Conditions)
-			require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningEnabled"].Status)
-			require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningFeasible"].Status)
-		}
+		require.Error(t, authority.AuthorizeDatastore(ctx, 0))
+		require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: "ds-0"}, &inventoryv1alpha1.OpenNebulaDatastore{})))
 	}
 }
 
@@ -431,6 +432,30 @@ func TestDatastoreSyncRejectsStatusWriteRacingRepoint(t *testing.T) {
 			require.NoError(t, client.Get(ctx, key, item))
 			require.Equal(t, ptr.To(0), item.Spec.Discovery.OpenNebulaDatastoreID)
 			require.Equal(t, before.Status, item.Status)
+		})
+	}
+}
+
+func TestNodeSyncDistinguishesZeroFromMissingSystemDatastore(t *testing.T) {
+	for _, field := range []string{"<DS_ID>0</DS_ID>", "", "<DS_ID/>", "<DS_ID>0<EXTRA/></DS_ID>"} {
+		t.Run(field, func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			provider.mu.Lock()
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ>" + field + "</HISTORY></HISTORY_RECORDS>"
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncNodes(ctx))
+			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
+			require.NoError(t, err)
+			var current inventoryv1alpha1.OpenNebulaNode
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &current))
+			if field == "<DS_ID>0</DS_ID>" {
+				require.Equal(t, "0", node.Labels[topologySystemDSLabel])
+				require.Equal(t, ptr.To(0), current.Status.OpenNebula.SystemDatastoreID)
+			} else {
+				require.Empty(t, node.Labels[topologySystemDSLabel])
+				require.Nil(t, current.Status.OpenNebula.SystemDatastoreID)
+			}
 		})
 	}
 }

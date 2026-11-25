@@ -497,7 +497,7 @@ func TestResolveBenchmarkRunAppliesRWXContentionProfile(t *testing.T) {
 func TestBenchmarkThresholdFailure(t *testing.T) {
 	readIops := int64(10)
 	minReadIops := int64(20)
-	message := benchmarkThresholdFailure(inventoryv1alpha1.ValidationResult{ReadIops: &readIops}, inventoryv1alpha1.BenchmarkThresholds{MinReadIops: &minReadIops})
+	message := benchmarkThresholdFailure(inventoryv1alpha1.ValidationResult{ReadIops: &readIops}, nil, inventoryv1alpha1.BenchmarkThresholds{MinReadIops: &minReadIops})
 	if !strings.Contains(message, "read IOPS below threshold") {
 		t.Fatalf("expected read threshold failure, got %q", message)
 	}
@@ -580,7 +580,7 @@ func TestBuildValidationCommandSupportsSeparateValueOverrides(t *testing.T) {
 
 func TestParseFIOResultSkipsLeadingNoise(t *testing.T) {
 	payload := []byte("note: queue depth will be capped at 1\n{\"jobs\":[{\"read\":{\"iops\":12000,\"bw_bytes\":4096,\"clat_ns\":{\"percentile\":{\"50.000000\":4000000,\"99.000000\":5000000}}},\"write\":{\"iops\":8000,\"bw_bytes\":2048,\"clat_ns\":{\"percentile\":{\"99.000000\":6000000}}}}]}")
-	result, err := parseFIOResult(payload)
+	result, _, err := parseFIOResult(payload)
 	if err != nil {
 		t.Fatalf("expected fio payload with warning prefix to parse, got %v", err)
 	}

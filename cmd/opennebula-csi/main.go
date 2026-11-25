@@ -45,7 +45,7 @@ var (
 	preflightProvisionerSecrets    = flag.String("preflight-provisioner-secrets", "", "Comma-separated namespace/name secret references for CephFS provisioner validation")
 	requireSnapshotCRDs            = flag.Bool("require-snapshot-crds", false, "Require snapshot.storage.k8s.io CRDs during preflight")
 	requireServiceMonitorCRDs      = flag.Bool("require-servicemonitor-crds", false, "Require monitoring.coreos.com ServiceMonitor CRD during preflight")
-	inventoryValidateDatastore     = flag.Int("datastore-id", 0, "OpenNebula datastore ID for inventory-validate mode")
+	inventoryValidateDatastore     = flag.Int("datastore-id", -1, "OpenNebula datastore ID for inventory-validate mode")
 	inventoryValidateSC            = flag.String("storage-class", "", "StorageClass to use for inventory-validate mode")
 	inventoryValidateSize          = flag.String("size", "", "Validation PVC size for inventory-validate mode")
 	inventoryValidateAccessModes   = flag.String("access-modes", "", "Comma-separated PVC access modes for inventory-validate mode")

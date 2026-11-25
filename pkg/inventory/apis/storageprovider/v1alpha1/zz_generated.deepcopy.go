@@ -227,6 +227,16 @@ func (in *OpenNebulaDatastoreBenchmarkRunSpec) DeepCopyInto(out *OpenNebulaDatas
 
 func (in *OpenNebulaDatastoreBenchmarkRunStatus) DeepCopyInto(out *OpenNebulaDatastoreBenchmarkRunStatus) {
 	*out = *in
+	if in.DatastoreID != nil {
+		in, out := &in.DatastoreID, &out.DatastoreID
+		*out = new(int)
+		**out = **in
+	}
+	if in.SelectedDatastoreID != nil {
+		in, out := &in.SelectedDatastoreID, &out.SelectedDatastoreID
+		*out = new(int)
+		**out = **in
+	}
 	if in.StartedAt != nil {
 		value := in.StartedAt.DeepCopy()
 		out.StartedAt = value
@@ -388,6 +398,11 @@ func (in *OpenNebulaNodeKubernetesStatus) DeepCopyInto(out *OpenNebulaNodeKubern
 
 func (in *OpenNebulaNodeOpenNebulaStatus) DeepCopyInto(out *OpenNebulaNodeOpenNebulaStatus) {
 	*out = *in
+	if in.SystemDatastoreID != nil {
+		in, out := &in.SystemDatastoreID, &out.SystemDatastoreID
+		*out = new(int)
+		**out = **in
+	}
 }
 
 func (in *OpenNebulaNodeStorageStatus) DeepCopyInto(out *OpenNebulaNodeStorageStatus) {

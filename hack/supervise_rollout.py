@@ -287,8 +287,12 @@ def main():
         return observed
 
     def validate_consumers_absent():
+        namespaces = {}
         for consumer in receipt["consumerPods"]:
-            pods = get("-n", consumer["namespace"], "get", "pods")["items"]
+            namespace = consumer["namespace"]
+            if namespace not in namespaces:
+                namespaces[namespace] = get("-n", namespace, "get", "pods")["items"]
+            pods = namespaces[namespace]
             require(
                 all(p["metadata"]["uid"] != consumer["uid"] for p in pods),
                 "consumer still running",
@@ -303,21 +307,27 @@ def main():
                 "consumer replacement on node",
             )
 
+    def peer_census(ds, approved_pod):
+        census = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
+        validate_peer_readiness(ds, census, args.context)
+        require(
+            any(
+                peer["metadata"]["uid"] == approved_pod["metadata"]["uid"]
+                and peer["spec"]["nodeName"] == args.node
+                for peer in census
+            ),
+            "approved pod missing from final census",
+        )
+        return {peer["spec"]["nodeName"]: peer for peer in census}
+
     def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
         observed_ds, pins = lab_authority(expected_ds, phase)
         if check_peers:
-            census = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-            validate_peer_readiness(observed_ds, census, args.context)
-            require(
-                any(
-                    peer["metadata"]["uid"] == before["metadata"]["uid"]
-                    and peer["spec"]["nodeName"] == args.node
-                    for peer in census
-                ),
-                "approved pod missing from final census",
-            )
+            peers = peer_census(observed_ds, before)
             validate_consumers_absent()
+            observed_ds, pins = lab_authority(expected_ds, phase)
+            require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(

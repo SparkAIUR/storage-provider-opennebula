@@ -297,7 +297,7 @@ func (p *PersistentDiskVolumeProvider) readVMInfo(ctx context.Context, vmID int,
 		return nil, fmt.Errorf("%w: requested VM %d identity differs from response %d", ErrConflictingAttachmentEvidence, vmID, info.ID)
 	}
 	if required&vmHistory != 0 {
-		record, err := decodeVMHistoryAuthority(data)
+		record, err := DecodeVMSystemDatastoreHistory(data)
 		if err != nil {
 			return nil, err
 		}
@@ -306,11 +306,15 @@ func (p *PersistentDiskVolumeProvider) readVMInfo(ctx context.Context, vmID int,
 	return &info, nil
 }
 
-func decodeVMHistoryAuthority(data []byte) (vmSchema.HistoryRecord, error) {
+func DecodeVMSystemDatastoreHistory(data []byte) (vmSchema.HistoryRecord, error) {
+	type scalar struct {
+		Value    string     `xml:",chardata"`
+		Children []struct{} `xml:",any"`
+	}
 	type row struct {
-		Seq       []string `xml:"SEQ"`
-		Datastore []string `xml:"DS_ID"`
-		Host      []string `xml:"HID"`
+		Seq       []scalar `xml:"SEQ"`
+		Datastore []scalar `xml:"DS_ID"`
+		Host      []scalar `xml:"HID"`
 		Hostname  []string `xml:"HOSTNAME"`
 	}
 	var history struct {
@@ -323,11 +327,11 @@ func decodeVMHistoryAuthority(data []byte) (vmSchema.HistoryRecord, error) {
 	if err := xml.Unmarshal(data, &history); err != nil || len(history.Groups) != 1 {
 		return record, conflict
 	}
-	number := func(fields []string) (int, bool) {
-		if len(fields) != 1 {
+	number := func(fields []scalar) (int, bool) {
+		if len(fields) != 1 || len(fields[0].Children) != 0 {
 			return 0, false
 		}
-		id, err := strconv.Atoi(strings.TrimSpace(fields[0]))
+		id, err := strconv.Atoi(strings.TrimSpace(fields[0].Value))
 		return id, err == nil && id >= 0
 	}
 	maxSeq := -1

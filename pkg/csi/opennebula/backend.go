@@ -2,7 +2,7 @@ package opennebula
 
 import (
 	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
@@ -315,35 +315,16 @@ func requireDatastoreAttributes(ds datastoreSchema.Datastore, keys ...string) er
 }
 
 func validateCompatibleSystemDatastore(imageDS datastoreSchema.Datastore, systemDatastoreID int) error {
-	raw := getDatastoreAttribute(imageDS, compatibleSysDSAttr)
-	if strings.TrimSpace(raw) == "" {
-		return nil
+	allowed, err := compatibleSystemDatastores(imageDS)
+	if err != nil {
+		return err
 	}
-
-	allowed := make(map[int]struct{})
-	for _, part := range strings.Fields(strings.NewReplacer(",", " ", ";", " ").Replace(raw)) {
-		value := strings.TrimSpace(part)
-		if value == "" {
-			continue
-		}
-		id, err := strconv.Atoi(value)
-		if err != nil {
-			return &datastoreConfigError{
-				message: fmt.Sprintf("datastore %d has invalid %s value %q", imageDS.ID, compatibleSysDSAttr, value),
-			}
-		}
-		allowed[id] = struct{}{}
-	}
-
-	if len(allowed) == 0 {
-		return nil
-	}
-	if _, ok := allowed[systemDatastoreID]; ok {
+	if len(allowed) == 0 || slices.Contains(allowed, systemDatastoreID) {
 		return nil
 	}
 
 	return &datastoreConfigError{
-		message: fmt.Sprintf("datastore %d is not compatible with target system datastore %d according to %s=%s", imageDS.ID, systemDatastoreID, compatibleSysDSAttr, strings.TrimSpace(raw)),
+		message: fmt.Sprintf("datastore %d is not compatible with target system datastore %d according to %s=%s", imageDS.ID, systemDatastoreID, compatibleSysDSAttr, getDatastoreAttribute(imageDS, compatibleSysDSAttr)),
 	}
 }
 

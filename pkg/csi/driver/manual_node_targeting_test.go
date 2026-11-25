@@ -5,13 +5,47 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 )
+
+func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
+	ctx := context.Background()
+	pv, pvc := newLocalPVAndPVC("vol-zero-placement", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+		annotationDatastoreID: "111",
+	})
+	pvc.Annotations[annotationSelectedNode] = "node-zero"
+	node := newReadyNode("node-zero", true)
+	delete(node.Labels, topologySystemDSLabel)
+	driver := newWebhookTestDriver(pv, pvc, node)
+	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
+		topologyRecord("ds-111", 111, 111, 0),
+		&inventoryv1alpha1.OpenNebulaNode{
+			ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+			Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+				Phase:      inventoryv1alpha1.NodePhaseReady,
+				OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(0)},
+			},
+		},
+	)
+	runtimeCtx := &VolumeRuntimeContext{Backend: "local", DatastoreID: 111}
+	require.NoError(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, runtimeCtx, node.Name, "target"))
+
+	controller := &ControllerServer{driver: driver}
+	selection := opennebula.DatastoreSelectionConfig{}
+	require.Equal(t, []int{0}, controller.applyCreateVolumeTopology(ctx, selection, map[string]string{
+		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
+	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("7")}}).RequiredSystemDatastores)
+	require.Equal(t, []int{0}, controller.applyCreateVolumeTopology(ctx, selection, nil, &csi.TopologyRequirement{
+		Requisite: []*csi.Topology{topologyForSystemDatastore("0")},
+	}).RequiredSystemDatastores)
+}
 
 func TestLocalRWOProtectionDecisionUsesExplicitRequiredNode(t *testing.T) {
 	pv, pvc := newLocalPVAndPVC("vol-manual", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
@@ -34,8 +68,8 @@ func TestLocalRWOProtectionDecisionUsesExplicitRequiredNode(t *testing.T) {
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-manual", "node-a")
@@ -69,8 +103,8 @@ func TestLocalRWOProtectionDecisionRejectsConflictingRequiredNodeWithoutOverride
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.OpenNebulaNodeStatus{}.Phase, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.OpenNebulaNodeStatus{}.Phase, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
 	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
 		VolumeID:     "vol-conflict",
@@ -114,8 +148,8 @@ func TestLocalRWOProtectionDecisionAllowsConflictingRequiredNodeWithOverride(t *
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
 	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
 		VolumeID:     "vol-override",
@@ -198,7 +232,7 @@ func TestLocalRWOProtectionDecisionSkipsTopologyIncompatibleHistoricalLastAttach
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 999}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(999)}}},
 	)
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-incompatible-last", "")

@@ -335,8 +335,8 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if value := strings.TrimSpace(openNebulaNode.Status.Storage.TopologySystemDatastore); value != "" {
 		return value, nil
 	}
-	if openNebulaNode.Status.OpenNebula.SystemDatastoreID > 0 {
-		return strconv.Itoa(openNebulaNode.Status.OpenNebula.SystemDatastoreID), nil
+	if id := openNebulaNode.Status.OpenNebula.SystemDatastoreID; id != nil && *id >= 0 {
+		return strconv.Itoa(*id), nil
 	}
 	return "", nil
 }

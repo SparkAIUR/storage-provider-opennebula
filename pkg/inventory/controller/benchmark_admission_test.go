@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
@@ -487,7 +488,7 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, job).WithObjects(run, job).Build()
 				s.client, s.apiReader = client, client
-				err := s.reconcileBenchmarkRun(ctx, *run, nil, nil)
+				err := s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil)
 				require.ErrorContains(t, err, "is not bound to run same-name (UID current-run)")
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 				require.Empty(t, run.Status.Phase)
@@ -516,7 +517,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 	run := previous.DeepCopy()
 	run.Generation, run.Spec.DatastoreID = 2, 111
 	run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-		ObservedGeneration: 1, DatastoreID: 112, Phase: inventoryv1alpha1.ValidationPhaseRunning,
+		ObservedGeneration: 1, DatastoreID: ptr.To(112), Phase: inventoryv1alpha1.ValidationPhaseRunning,
 		JobName: jobName, PVCName: pvcName,
 	}
 	scheme := runtime.NewScheme()
@@ -541,7 +542,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 			},
 		}).Build()
 	s.client, s.apiReader = client, client
-	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil), pending)
+	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), pending)
 	current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
 	require.Equal(t, run.Status, current.Status)
@@ -602,7 +603,7 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 			},
 		}).Build()
 	s.client, s.apiReader = client, client
-	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil), refused)
+	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), refused)
 	key := ctrlclient.ObjectKeyFromObject(run)
 	require.NoError(t, client.Get(ctx, key, run))
 	require.Equal(t, []string{benchmarkFinalizer}, run.Finalizers)
@@ -612,7 +613,7 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	require.NoError(t, client.Get(ctx, key, run))
 	require.Equal(t, []string{benchmarkFinalizer}, run.Finalizers)
 	require.Contains(t, run.Status.Message, "Cleanup pending")
-	require.Contains(t, run.Status.Message, "authorized operator verify its ownership")
+	require.Contains(t, run.Status.Message, "authorized operator verify the controlling Run UID")
 	require.Contains(t, run.Status.Message, pvcName)
 	denyPVC = false
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
@@ -626,9 +627,14 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "unrecorded", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 0, StorageClassName: "local"},
 			}
-			ctrl, _ := benchmarkProviderFixture(t)
+			ctrl, provider := benchmarkProviderFixture(t)
+			provider.mu.Lock()
+			provider.datastoreIDs = []int{0}
+			provider.mu.Unlock()
+			datastore := benchmarkAdmissionDatastore()
+			datastore.Spec.Discovery.OpenNebulaDatastoreID, datastore.Status.ID = ptr.To(0), ptr.To(0)
 			s := &Syncer{namespace: "default", ctrl: ctrl}
 			scheme := runtime.NewScheme()
 			require.NoError(t, batchv1.AddToScheme(scheme))
@@ -636,15 +642,29 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			conflict := apierrors.NewConflict(schema.GroupResource{Resource: "opennebuladatastorebenchmarkruns"}, run.Name, errors.New("run changed"))
 			failPatch := true
+			jobLists, claimLists := 0, 0
 			other := run.DeepCopy()
 			other.Generation = 9
 			foreign := s.buildBenchmarkJob(other, benchmarkResourceName(benchmarkJobPrefix, *other), "unrelated")
 			foreign.UID = "unrelated-job"
 			foreign.OwnerReferences[0].UID = "different-run"
+			unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "another-run", UID: "another-uid", Generation: 1},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 222},
+			}
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
-				WithObjects(run, benchmarkAdmissionDatastore(), foreign).
+				WithObjects(run, datastore, foreign, unrelated).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Create: createBenchmarkFixtureObject,
+					List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+						switch list.(type) {
+						case *batchv1.JobList:
+							jobLists++
+						case *corev1.PersistentVolumeClaimList:
+							claimLists++
+						}
+						return c.List(ctx, list, opts...)
+					},
 					SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, resource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
 						if failPatch {
 							return conflict
@@ -665,9 +685,11 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 			oldJob := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkJobPrefix, *run)}
 			oldPVC := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkPVCPrefix, *run)}
-			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil), conflict)
+			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), conflict)
 			require.NoError(t, client.Get(ctx, oldJob, &batchv1.Job{}))
-			require.NoError(t, client.Get(ctx, oldPVC, &corev1.PersistentVolumeClaim{}))
+			priorClaim := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, client.Get(ctx, oldPVC, priorClaim))
+			require.Equal(t, "0", priorClaim.Labels[benchmarkLabelDatastoreID])
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 			require.Empty(t, run.Status.PVCName)
 			require.Empty(t, run.Status.JobName)
@@ -678,6 +700,8 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			}
 			failPatch = false
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.Equal(t, 1, jobLists)
+			require.Equal(t, 1, claimLists)
 			require.True(t, apierrors.IsNotFound(client.Get(ctx, oldJob, &batchv1.Job{})))
 			require.True(t, apierrors.IsNotFound(client.Get(ctx, oldPVC, &corev1.PersistentVolumeClaim{})))
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(foreign), foreign))
@@ -688,6 +712,7 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
 				require.EqualValues(t, 2, run.Status.ObservedGeneration)
+				require.Equal(t, ptr.To(0), run.Status.DatastoreID)
 				require.NotEqual(t, oldPVC.Name, run.Status.PVCName)
 			}
 		})
@@ -701,7 +726,8 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 	}{
 		{name: "passing retry", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":5000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseSucceeded},
 		{name: "missing fio output", log: "invalid log from successful attempt", phase: inventoryv1alpha1.ValidationPhaseFailed, message: "metrics are unavailable"},
-		{name: "missing latency", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold"},
+		{name: "missing latency", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
+		{name: "fraction over threshold", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":10490}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 10.49 us"},
 		{name: "terminal failure", terminalFailure: true, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "benchmark failed"},
 		{name: "retry still running", retry: true, phase: inventoryv1alpha1.ValidationPhaseRunning},
 	} {
@@ -714,6 +740,15 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 						MinReadIops: ptr.To(int64(100)), MaxLatencyP99Micros: ptr.To(int64(10)),
 					},
 				},
+			}
+			if tc.retry {
+				run.Generation++
+				old := metav1.NewTime(time.Unix(1000, 0))
+				run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+					ObservedGeneration: 1, DatastoreID: ptr.To(222), Phase: inventoryv1alpha1.ValidationPhaseSucceeded,
+					StartedAt: &old, CompletedAt: &old, FailureLog: "previous attempt",
+					Result: inventoryv1alpha1.ValidationResult{ReadIops: ptr.To(int64(999))},
+				}
 			}
 			s := &Syncer{namespace: "default"}
 			jobName := benchmarkResourceName(benchmarkJobPrefix, *run)
@@ -779,9 +814,34 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
 			case tc.retry:
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+				require.Equal(t, ptr.To(111), run.Status.DatastoreID)
+				require.Nil(t, run.Status.CompletedAt)
+				require.Empty(t, run.Status.Result)
+				require.Empty(t, run.Status.FailureLog)
+				require.True(t, run.Status.StartedAt.After(time.Unix(1000, 0)))
 			}
 		})
 	}
+}
+
+func TestBenchmarkIndexUsesOnlyCurrentRecordedResults(t *testing.T) {
+	ctx := context.Background()
+	run := func(name string, specID, observedID int, observedGeneration int64) *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
+		return &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 2},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: specID},
+			Status: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+				ObservedGeneration: observedGeneration, DatastoreID: ptr.To(observedID), Phase: inventoryv1alpha1.ValidationPhaseSucceeded,
+			},
+		}
+	}
+	current := run("current", 0, 0, 2)
+	s, _, _, _ := statusWriteFixture(t, current, run("repointed", 222, 111, 1), run("old-generation", 333, 333, 1), run("conflicting", 444, 555, 2))
+	results, err := s.loadLatestBenchmarkResults(ctx)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Contains(t, results, 0)
+	require.Equal(t, current.Name, results[0].RunName)
 }
 
 func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {

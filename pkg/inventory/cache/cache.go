@@ -68,6 +68,14 @@ func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
 	return ids
 }
 
+func DatastoreRecordID(item *inventoryv1alpha1.OpenNebulaDatastore) (int, bool) {
+	ids := datastoreRecordIDs(item)
+	if len(ids) != 1 || ids[0] < 0 {
+		return 0, false
+	}
+	return ids[0], true
+}
+
 // canonicalDatastoreObjectID parses the inventory controller's ds-<id> name.
 func canonicalDatastoreObjectID(name string) (int, bool) {
 	raw, ok := strings.CutPrefix(name, "ds-")

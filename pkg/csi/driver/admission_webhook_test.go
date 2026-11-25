@@ -372,7 +372,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 			Status: inventoryv1alpha1.OpenNebulaNodeStatus{
 				Phase: inventoryv1alpha1.NodePhaseReady,
 				OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{
-					SystemDatastoreID: 104,
+					SystemDatastoreID: ptr.To(104),
 				},
 			},
 		},
@@ -434,8 +434,8 @@ func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *test
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
 	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
 		VolumeID:     "vol-conflict",
@@ -494,7 +494,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 				},
 			},
 		},
-		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: 104}}},
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
@@ -574,7 +574,7 @@ func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *t
 			Status: inventoryv1alpha1.OpenNebulaNodeStatus{
 				Phase: inventoryv1alpha1.NodePhaseNotFound,
 				OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{
-					SystemDatastoreID: 104,
+					SystemDatastoreID: ptr.To(104),
 				},
 			},
 		},

@@ -125,10 +125,11 @@ type ControllerPodDiagnostic struct {
 }
 
 type inventoryValidateResult struct {
-	DatastoreID int    `json:"datastoreID"`
+	DatastoreID *int   `json:"datastoreID,omitempty"`
 	Name        string `json:"name"`
 	Phase       string `json:"phase"`
 	Summary     string `json:"summary"`
+	Message     string `json:"message,omitempty"`
 	RunName     string `json:"runName"`
 	RunNonce    string `json:"runNonce,omitempty"`
 }
@@ -229,7 +230,7 @@ type SupportBundle struct {
 }
 
 func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig, opts InventoryValidateOptions, w io.Writer) error {
-	if opts.DatastoreID <= 0 {
+	if opts.DatastoreID < 0 {
 		return fmt.Errorf("datastore ID must be provided")
 	}
 	if strings.TrimSpace(opts.StorageClass) == "" {
@@ -283,6 +284,7 @@ func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig
 				Name:        ds.Status.Name,
 				Phase:       current.Status.Phase,
 				Summary:     benchmarkSummaryForCommand(current.Status),
+				Message:     current.Status.Message,
 				RunName:     runName,
 				RunNonce:    runName,
 			}
