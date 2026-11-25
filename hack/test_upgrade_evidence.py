@@ -654,6 +654,8 @@ class SupervisionTest(unittest.TestCase):
                 "replacement owner changed": "replacement unowned",
                 "replacement revision changed": "replacement revision differs",
                 "replacement runtime digest changed": "not ready at candidate digest",
+                "revision drift during replacement pod read": "candidate revision not owned",
+                "node drift during replacement pod read": "node must be cordoned",
             }
             live_evidence_errors = {
                 "live chart attempted RC4": "Flux chart version differs",
@@ -669,6 +671,9 @@ class SupervisionTest(unittest.TestCase):
                 "approved pod became unready": "approved pod is no longer Ready",
                 "approved pod started terminating": "approved pod is no longer Ready",
                 "approved pod UID changed": "node pod changed during final read",
+                "revision drift during approved pod read": "candidate revision not owned",
+                "node drift during approved pod read": "node must be cordoned",
+                "template drift during control read": "does not match current daemonset template",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
@@ -722,9 +727,10 @@ class SupervisionTest(unittest.TestCase):
                     r.write_text(json.dumps(approved))
 
                     node_reads = 0
+                    template_drift = revision_drift = node_drift = False
 
                     def output(command, **kwargs):
-                        nonlocal node_reads
+                        nonlocal node_reads, template_drift, revision_drift, node_drift
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
@@ -741,6 +747,8 @@ class SupervisionTest(unittest.TestCase):
                                 command[5:],
                                 ["-n", "kube-system", "get", kind, f"opennebula-csi-{key}", "-o", "json"],
                             )
+                            if scenario == "template drift during control read":
+                                template_drift = True
                             workload = copy.deepcopy(bundle[key])
                             containers = workload["spec"]["template"]["spec"]["containers"]
                             if scenario == f"{key} pin drift":
@@ -768,10 +776,10 @@ class SupervisionTest(unittest.TestCase):
                             return json.dumps(observed)
                         if "ds" in command:
                             readback = copy.deepcopy(ds)
+                            if template_drift or (mutate.called and scenario == "template changed"):
+                                readback["spec"]["template"]["metadata"] = {"annotations": {"flux-change": "set"}}
                             if mutate.called:
-                                if scenario == "template changed":
-                                    readback["spec"]["template"]["metadata"] = {"annotations": {"flux-change": "set"}}
-                                elif scenario == "strategy changed":
+                                if scenario == "strategy changed":
                                     readback["spec"]["updateStrategy"]["type"] = "RollingUpdate"
                                 elif scenario == "daemonset replaced":
                                     readback["metadata"]["uid"] = "new-ds"
@@ -779,7 +787,7 @@ class SupervisionTest(unittest.TestCase):
                         if "controllerrevision" in command:
                             self.assertIn("opennebula-csi-node-ds-new", command)
                             revision = copy.deepcopy(current)
-                            if scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
+                            if revision_drift or scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "foreign"
                             if mutate.called and scenario == "daemonset replaced":
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "new-ds"
@@ -787,6 +795,8 @@ class SupervisionTest(unittest.TestCase):
                         if "node" in command:
                             node_reads += 1
                             observed = copy.deepcopy(node)
+                            if node_drift:
+                                observed["spec"]["unschedulable"] = False
                             if mutate.called:
                                 if scenario == "node recreated":
                                     observed["metadata"]["uid"] = "new-node-uid"
@@ -801,7 +811,13 @@ class SupervisionTest(unittest.TestCase):
                             self.assertIn("plugin-0", command)
                             self.assertGreaterEqual(node_reads, 3 if mutate.called else 2)
                             observed = copy.deepcopy(replacement[0] if mutate.called else old[0])
-                            phase = "replacement" if mutate.called else "approved pod"
+                            phase = "replacement" if mutate.called else "approved"
+                            if scenario == f"revision drift during {phase} pod read":
+                                revision_drift = True
+                            if scenario == f"node drift during {phase} pod read":
+                                node_drift = True
+                            if not mutate.called:
+                                phase = "approved pod"
                             if scenario == f"{phase} became unready":
                                 observed["status"]["conditions"][0]["status"] = "False"
                             if scenario == f"{phase} started terminating":

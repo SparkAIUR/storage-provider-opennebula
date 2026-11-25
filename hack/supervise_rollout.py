@@ -252,6 +252,21 @@ def main():
         node = get("get", "node", args.node)
         return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
 
+    def lab_authority(expected_ds, phase):
+        observed, pins = daemonset_evidence()
+        require(
+            observed["metadata"]["uid"] == expected_ds["metadata"]["uid"]
+            and observed["spec"]["template"] == expected_ds["spec"]["template"]
+            and observed["status"].get("observedGeneration") == observed["metadata"]["generation"],
+            f"daemonset changed during {phase}",
+        )
+        try:
+            node = get("get", "node", args.node)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise EvidenceError(f"cannot verify approved node during {phase}") from None
+        validate_approved_node(node, receipt, lab=True)
+        return observed, pins
+
     def read_same_pod(previous):
         name = previous["metadata"]["name"]
         observed = get("-n", "kube-system", "get", "pod", name)
@@ -300,6 +315,7 @@ def main():
         for key, query in CSI_CONTROL_WORKLOADS.items():
             control_workload_images(get(*query), key, candidate["images"])
         pod = read_same_pod(current_pod)
+        approved_ds, _ = lab_authority(ds, "drain validation")
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]
@@ -307,7 +323,7 @@ def main():
             "approved pod revision changed",
         )
         require(pod_ready(pod), "approved pod is no longer Ready")
-        require(pod_owned_by(pod, ds["metadata"]["uid"]), "unowned node pod")
+        require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
     validate_drain(
         receipt,
         candidate,
@@ -351,18 +367,7 @@ def main():
         while True:
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
             if lab:
-                live_ds, node_pins = daemonset_evidence()
-                require(
-                    live_ds["metadata"]["uid"] == ds["metadata"]["uid"]
-                    and live_ds["spec"]["template"] == ds["spec"]["template"]
-                    and live_ds["status"].get("observedGeneration") == live_ds["metadata"]["generation"],
-                    "daemonset changed during replacement",
-                )
-                try:
-                    node = get("get", "node", args.node)
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    raise EvidenceError("cannot verify approved node after replacement") from None
-                validate_approved_node(node, receipt, lab=True)
+                _, node_pins = lab_authority(ds, "replacement")
             try:
                 replacement = replacement_ready(
                     pods,
@@ -381,9 +386,11 @@ def main():
                 time.sleep(5)
                 continue
             if lab:
+                observed = read_same_pod(replacement)
+                approved_ds, node_pins = lab_authority(ds, "replacement")
                 replacement = replacement_ready(
-                    [read_same_pod(replacement)],
-                    receipt["nodePodUID"], ds["metadata"]["uid"], args.node,
+                    [observed],
+                    receipt["nodePodUID"], approved_ds["metadata"]["uid"], args.node,
                     revision_hash, candidate, node_pins,
                 )
             action["replacementUID"] = replacement["metadata"]["uid"]

@@ -72,6 +72,42 @@ func TestStorageClassReconcileRecreatesUnmodifiedChartManagedClass(t *testing.T)
 	}
 }
 
+func TestStorageClassReconcileRejectsUnboundDesiredHashBeforeBatchActions(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		mutate func(*StorageClassReconcileDesired)
+	}{
+		{"provisioner", func(d *StorageClassReconcileDesired) { d.Provisioner = "example.invalid/other" }},
+		{"reclaim policy", func(d *StorageClassReconcileDesired) { d.ReclaimPolicy = "Retain" }},
+		{"expansion flag", func(d *StorageClassReconcileDesired) { d.AllowExpansion = true }},
+		{"allowed topologies", func(d *StorageClassReconcileDesired) {
+			d.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+				{Key: "example.invalid/zone", Values: []string{"west"}},
+			}}}
+		}},
+		{"mount options", func(d *StorageClassReconcileDesired) { d.MountOptions = []string{"discard"} }},
+		{"binding mode", func(d *StorageClassReconcileDesired) { d.VolumeBindingMode = "Immediate" }},
+		{"parameters", func(d *StorageClassReconcileDesired) { d.Parameters["datastoreIDs"] = "102" }},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			class := testDesiredStorageClass("forged", false)
+			tc.mutate(&class)
+			live := ownedOutdatedStorageClass(t, class.Name)
+			live.Annotations = nil
+			client := reconcileFixture(t, []StorageClassReconcileDesired{
+				testDesiredStorageClass("valid-first", false), class,
+			}, live)
+			err := RunStorageClassReconcile(context.Background(), client, StorageClassReconcileOptions{
+				Namespace: "default", ConfigMapName: "sc-reconcile", AdoptUnannotated: true,
+			}, nil)
+			require.ErrorContains(t, err, "storageclass forged specHash differs from the desired spec")
+			for _, action := range client.Actions() {
+				require.NotEqual(t, storageClassGVR, action.GetResource())
+			}
+		})
+	}
+}
+
 func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T) {
 	const name = "opennebula-local"
 	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))

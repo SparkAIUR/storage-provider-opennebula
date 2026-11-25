@@ -165,10 +165,7 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 	if desired.Name == "" {
 		return storageClassReconcileResult{}, fmt.Errorf("desired storageclass name is required")
 	}
-	desiredHash := strings.TrimSpace(desired.SpecHash)
-	if desiredHash == "" {
-		desiredHash = storageClassDesiredSpecHash(desired)
-	}
+	desiredHash := desired.SpecHash
 	result := storageClassReconcileResult{Name: desired.Name}
 	live, err := client.StorageV1().StorageClasses().Get(ctx, desired.Name, metav1.GetOptions{})
 	if err != nil {
@@ -318,6 +315,14 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 	var desired []StorageClassReconcileDesired
 	if err := json.Unmarshal([]byte(raw), &desired); err != nil {
 		return nil, fmt.Errorf("failed to decode storageclass reconcile payload: %w", err)
+	}
+	for i := range desired {
+		item := &desired[i]
+		hash := storageClassDesiredSpecHash(*item)
+		if item.SpecHash != "" && strings.TrimSpace(item.SpecHash) != hash {
+			return nil, fmt.Errorf("storageclass %s specHash differs from the desired spec", item.Name)
+		}
+		item.SpecHash = hash
 	}
 	return desired, nil
 }

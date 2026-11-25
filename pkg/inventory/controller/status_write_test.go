@@ -246,7 +246,7 @@ func TestDatastoreSyncRetainsCustomAuthorityAndRejectsUnverifiedRows(t *testing.
 
 	for _, name := range []string{"direct", "auto"} {
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: types.UID(name + "-run")},
 			Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
 		}
 		require.NoError(t, client.Create(ctx, run))
