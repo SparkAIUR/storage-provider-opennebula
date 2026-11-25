@@ -430,6 +430,14 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.candidate_assets("v0.6.0-rc.3")
         self.assertEqual(self.record()["discoveryRef"], "7.4.2-csi.0.6.0-rc.3")
 
+    def test_opennebula_742_rc1_reference_is_reserved_for_provider_qualified_tag(self):
+        self.candidate_assets("v0.6.0-rc.1")
+        self.assertEqual(self.record()["discoveryRef"], "7.4.0-csi.0.6.0-rc.1")
+        self.readback["openNebulaVersion"] = "7.4.2"
+        self.readback["exclusions"].pop()
+        with self.assertRaisesRegex(ValueError, "CSI tag targets a different OpenNebula patch"):
+            self.record()
+
     def test_malformed_or_suffixed_release_tags_are_rejected(self):
         self.candidate_assets()
         for tag in (

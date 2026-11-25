@@ -464,10 +464,7 @@ func TestResolveBenchmarkRunDefaultsCephFSAccessModesAndDeadline(t *testing.T) {
 			DatastoreID: 300,
 		},
 	}
-	ds := datastoreSchema.Datastore{ID: 300, Name: "cephfs-a", Type: "FILE", TMMad: "shared"}
-	ds.Template.AddPair(sharedBackendAttr, "cephfs")
-
-	resolved := s.resolveBenchmarkRun(item, ds, nil)
+	resolved := s.resolveBenchmarkRun(item, "cephfs", nil)
 	if len(resolved.Spec.AccessModes) != 1 || resolved.Spec.AccessModes[0] != corev1.ReadWriteMany {
 		t.Fatalf("expected cephfs default benchmark access mode RWX, got %#v", resolved.Spec.AccessModes)
 	}
@@ -488,10 +485,7 @@ func TestResolveBenchmarkRunAppliesRWXContentionProfile(t *testing.T) {
 			Profile:     "rwx-contention",
 		},
 	}
-	ds := datastoreSchema.Datastore{ID: 300, Name: "cephfs-a", Type: "FILE", TMMad: "shared"}
-	ds.Template.AddPair(sharedBackendAttr, "cephfs")
-
-	resolved := s.resolveBenchmarkRun(item, ds, nil)
+	resolved := s.resolveBenchmarkRun(item, "cephfs", nil)
 	if len(resolved.Spec.AccessModes) != 1 || resolved.Spec.AccessModes[0] != corev1.ReadWriteMany {
 		t.Fatalf("expected RWX profile access mode, got %#v", resolved.Spec.AccessModes)
 	}
@@ -516,9 +510,7 @@ func TestBuildBenchmarkPVCRejectsUnsupportedAccessMode(t *testing.T) {
 			AccessModes: []corev1.PersistentVolumeAccessMode{"ReadWriteOncePod"},
 		},
 	}
-	ds := datastoreSchema.Datastore{ID: 111, Name: "local-a", Type: "IMAGE", TMMad: "ssh"}
-
-	if _, err := s.buildBenchmarkPVC(run, ds, "pvc"); err == nil {
+	if _, err := s.buildBenchmarkPVC(run, "local", "pvc"); err == nil {
 		t.Fatal("expected unsupported access mode to fail")
 	}
 }

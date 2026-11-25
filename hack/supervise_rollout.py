@@ -15,7 +15,7 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
-    CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, control_workload_images,
+    CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, control_workload_images,
     require_hplzdev_helm_release, require_rollout_minor,
 )
 
@@ -206,6 +206,10 @@ def main():
     args = p.parse_args()
     candidate = strict_json_loads(args.candidate.read_bytes())
     lab = args.context == "hplzdev"
+    require(
+        lab or candidate.get("chartVersion") != HPLZDEV_CHART_VERSION,
+        "OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
+    )
     if lab:
         validate_hplzdev_candidate(candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
@@ -277,6 +281,17 @@ def main():
         )
         return observed
 
+    def decision_pod(previous, expected_ds, phase):
+        before = read_same_pod(previous)
+        observed_ds, pins = lab_authority(expected_ds, phase)
+        pod = read_same_pod(before)
+        version = pod["metadata"].get("resourceVersion")
+        require(
+            nonempty_text(version) and pod == before,
+            f"node pod changed during {phase}",
+        )
+        return pod, observed_ds, pins
+
     ds, pod, node_pins = live()
     validate_drain(
         receipt,
@@ -314,8 +329,7 @@ def main():
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         for key, query in CSI_CONTROL_WORKLOADS.items():
             control_workload_images(get(*query), key, candidate["images"])
-        pod = read_same_pod(current_pod)
-        approved_ds, _ = lab_authority(ds, "drain validation")
+        pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation")
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]
@@ -338,6 +352,8 @@ def main():
         "preconditions": {"uid": receipt["nodePodUID"]},
         "gracePeriodSeconds": 30,
     }
+    if lab:
+        options["preconditions"]["resourceVersion"] = pod["metadata"]["resourceVersion"]
     action = {
         "node": args.node,
         "pod": pod["metadata"]["name"],
@@ -386,8 +402,7 @@ def main():
                 time.sleep(5)
                 continue
             if lab:
-                observed = read_same_pod(replacement)
-                approved_ds, node_pins = lab_authority(ds, "replacement")
+                observed, approved_ds, node_pins = decision_pod(replacement, ds, "replacement")
                 replacement = replacement_ready(
                     [observed],
                     receipt["nodePodUID"], approved_ds["metadata"]["uid"], args.node,

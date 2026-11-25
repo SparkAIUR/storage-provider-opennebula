@@ -108,6 +108,43 @@ func TestStorageClassReconcileRejectsUnboundDesiredHashBeforeBatchActions(t *tes
 	}
 }
 
+func TestStorageClassReconcileBindsAPIDefaultsForOmittedFields(t *testing.T) {
+	const name = "opennebula-defaults"
+	values := storageClassReconcileValues(name, false)
+	values["volumeBindingMode"] = "Immediate"
+	classes, input := renderStorageClassReconcileFixture(t, values)
+	wantHash := classes[name].Annotations[storageClassAnnotationAppliedSpecHash]
+	var payload []StorageClassReconcileDesired
+	require.NoError(t, json.Unmarshal([]byte(input.Data[storageClassReconcileDataKey]), &payload))
+	require.Len(t, payload, 1)
+	desired := payload[0]
+	desired.ReclaimPolicy, desired.VolumeBindingMode = "", ""
+
+	for _, hash := range []string{wantHash, ""} {
+		t.Run(fmt.Sprintf("hash-supplied-%t", hash != ""), func(t *testing.T) {
+			ctx := context.Background()
+			desired.SpecHash = hash
+			client := reconcileFixture(t, []StorageClassReconcileDesired{desired})
+			opts := StorageClassReconcileOptions{Namespace: "default", ConfigMapName: "sc-reconcile"}
+			var out bytes.Buffer
+			require.NoError(t, RunStorageClassReconcile(ctx, client, opts, &out))
+			require.Equal(t, "storageclass "+name+": created\n", out.String())
+			created, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotNil(t, created.ReclaimPolicy)
+			require.NotNil(t, created.VolumeBindingMode)
+			require.Equal(t, corev1.PersistentVolumeReclaimDelete, *created.ReclaimPolicy)
+			require.Equal(t, storagev1.VolumeBindingImmediate, *created.VolumeBindingMode)
+			require.Equal(t, wantHash, created.Annotations[storageClassAnnotationAppliedSpecHash])
+
+			out.Reset()
+			require.NoError(t, RunStorageClassReconcile(ctx, client, opts, &out))
+			require.Equal(t, "storageclass "+name+": unchanged\n", out.String())
+			require.Equal(t, []string{name}, storageClassCreates(client))
+		})
+	}
+}
+
 func TestStorageClassReconcileTreatsMissingAllowedTopologiesAsEmpty(t *testing.T) {
 	const name = "opennebula-local"
 	prior, _ := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, false))

@@ -346,16 +346,12 @@ func desiredStorageClassObject(desired StorageClassReconcileDesired, desiredHash
 	if len(desired.AllowedTopologies) > 0 {
 		sc.AllowedTopologies = normalizeStorageClassAllowedTopologies(desired.AllowedTopologies)
 	}
-	if reclaim := strings.TrimSpace(desired.ReclaimPolicy); reclaim != "" {
-		value := corev1.PersistentVolumeReclaimPolicy(reclaim)
-		sc.ReclaimPolicy = &value
-	}
+	reclaim := storageClassReclaimPolicy(desired.ReclaimPolicy)
+	sc.ReclaimPolicy = &reclaim
 	allow := desired.AllowExpansion
 	sc.AllowVolumeExpansion = &allow
-	if mode := strings.TrimSpace(desired.VolumeBindingMode); mode != "" {
-		value := storagev1.VolumeBindingMode(mode)
-		sc.VolumeBindingMode = &value
-	}
+	mode := storageClassBindingMode(desired.VolumeBindingMode)
+	sc.VolumeBindingMode = &mode
 	ensureStorageClassReconcileAnnotations(sc, desired, desiredHash)
 	if strings.TrimSpace(desired.HelmReleaseNamespace) == "" {
 		delete(sc.Annotations, storageClassHelmReleaseNameAnnotation)
@@ -485,6 +481,14 @@ func storageClassLiveSpecHash(sc *storagev1.StorageClass) string {
 	})
 }
 
+func storageClassReclaimPolicy(value string) corev1.PersistentVolumeReclaimPolicy {
+	return corev1.PersistentVolumeReclaimPolicy(firstNonEmpty(strings.TrimSpace(value), string(corev1.PersistentVolumeReclaimDelete)))
+}
+
+func storageClassBindingMode(value string) storagev1.VolumeBindingMode {
+	return storagev1.VolumeBindingMode(firstNonEmpty(strings.TrimSpace(value), string(storagev1.VolumeBindingImmediate)))
+}
+
 func storageClassSpecHash(spec storageClassSpecFingerprint) string {
 	if spec.Parameters == nil {
 		spec.Parameters = map[string]string{}
@@ -497,8 +501,8 @@ func storageClassSpecHash(spec storageClassSpecFingerprint) string {
 		"mountOptions":         spec.MountOptions,
 		"parameters":           spec.Parameters,
 		"provisioner":          spec.Provisioner,
-		"reclaimPolicy":        spec.ReclaimPolicy,
-		"volumeBindingMode":    spec.VolumeBindingMode,
+		"reclaimPolicy":        storageClassReclaimPolicy(spec.ReclaimPolicy),
+		"volumeBindingMode":    storageClassBindingMode(spec.VolumeBindingMode),
 	})
 	if err != nil {
 		return ""

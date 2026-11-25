@@ -209,7 +209,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertTrue(leaks(self.receipt_bytes))
 
     def test_native_candidate_requires_rc_version_in_both_receipt_forms(self):
-        for version in ("0.6.0", "0.6.0-rc.3", "0.6.0-rc.4", "0.6.0-rc.1.one.7.4.2"):
+        for version in ("0.6.0", "0.6.0-rc.1", "0.6.0-rc.3", "0.6.0-rc.4", "0.6.0-rc.1.one.7.4.2"):
             with self.subTest(version=version):
                 restricted_candidate, restricted_receipt, public_candidate, public_receipt = copy.deepcopy((
                     self.restricted_candidate, self.restricted_receipt, self.candidate_p, self.receipt_p,
@@ -235,7 +235,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     if version == "0.6.0":
                         self.assertNotEqual(result.returncode, 0, result.stderr)
                         self.assertIn("release candidate version", result.stderr)
-                    elif version == "0.6.0-rc.4":
+                    elif version in ("0.6.0-rc.1", "0.6.0-rc.4"):
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("native provider patch differs from the candidate target", result.stderr)
                     else:

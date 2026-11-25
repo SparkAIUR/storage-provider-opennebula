@@ -201,22 +201,18 @@ type DatastoreInventory struct {
 	UnscopedIdentity bool
 }
 
-func VerifyProvisioningDatastore(ctx context.Context, ctrl *goca.Controller, id int) error {
+func VerifyProvisioningDatastore(ctx context.Context, ctrl *goca.Controller, id int) (Datastore, error) {
 	if ctrl == nil {
-		return fmt.Errorf("datastore %d provider connection is unavailable", id)
+		return Datastore{}, fmt.Errorf("datastore %d provider connection is unavailable", id)
 	}
-	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
+	datastores, err := resolveProvisioningDatastores(ctx, ctrl, DatastoreSelectionConfig{
+		Identifiers:  []string{strconv.Itoa(id)},
+		AllowedTypes: []string{datastoreTypeLocal, datastoreTypeCeph, datastoreTypeCephFS},
+	})
 	if err != nil {
-		return err
+		return Datastore{}, err
 	}
-	datastore, err := selectDatastoreAuthority(rows, id, true)
-	if err != nil {
-		return err
-	}
-	if datastore.StateRaw != datastoreSchema.Ready {
-		return fmt.Errorf("datastore %d is disabled", id)
-	}
-	return validateProvisioningDatastoreCategory(datastore, true)
+	return datastores[0], nil
 }
 
 func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (DatastoreInventory, error) {

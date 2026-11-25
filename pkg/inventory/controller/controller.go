@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -839,78 +840,119 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		return err
 	}
 	for _, item := range runList.Items {
-		if strings.EqualFold(item.Name, "auto") {
-			if err := s.expandAutoBenchmarkRun(ctx, &item, scs); err != nil {
-				return err
-			}
-			continue
+		if err := s.reconcileBenchmarkRun(ctx, item, discovered, scs); err != nil {
+			crlog.FromContext(ctx).Error(err, "Reconcile benchmark run", "benchmarkRun", item.Name, "runUID", item.UID)
 		}
+	}
+	return nil
+}
 
-		if item.UID == "" {
-			return fmt.Errorf("benchmark run %s has no Kubernetes UID", item.Name)
+func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass) error {
+	if strings.EqualFold(item.Name, "auto") {
+		return s.expandAutoBenchmarkRun(ctx, &item, scs)
+	}
+	if item.UID == "" {
+		return fmt.Errorf("benchmark run %s has no Kubernetes UID", item.Name)
+	}
+	current := item.DeepCopy()
+	previous := item
+	if item.Status.DatastoreID > 0 {
+		previous.Spec.DatastoreID = item.Status.DatastoreID
+	}
+	if !item.DeletionTimestamp.IsZero() {
+		if err := s.cleanupDeletingBenchmarkRun(ctx, &item, &previous); err != nil {
+			return err
 		}
-		current := item.DeepCopy()
-		previous := item
-		if item.Status.DatastoreID > 0 {
-			previous.Spec.DatastoreID = item.Status.DatastoreID
-		}
-		if !item.DeletionTimestamp.IsZero() {
-			if err := s.cleanupDeletingBenchmarkRun(ctx, &item, &previous); err != nil {
-				return err
-			}
-			if hasString(current.Finalizers, benchmarkFinalizer) {
-				before := current.DeepCopy()
-				current.Finalizers = removeString(current.Finalizers, benchmarkFinalizer)
-				if err := s.client.Patch(ctx, current, ctrlclient.MergeFromWithOptions(before, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if !hasString(current.Finalizers, benchmarkFinalizer) {
+		if hasString(current.Finalizers, benchmarkFinalizer) {
 			before := current.DeepCopy()
-			current.Finalizers = append(current.Finalizers, benchmarkFinalizer)
+			current.Finalizers = removeString(current.Finalizers, benchmarkFinalizer)
 			if err := s.client.Patch(ctx, current, ctrlclient.MergeFromWithOptions(before, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				return err
 			}
-			item = *current.DeepCopy()
 		}
-		ds, verified := discovered[item.Spec.DatastoreID]
-		datastoreName, backend := current.Status.DatastoreName, current.Status.Backend
-		if verified {
-			datastoreName, backend = ds.Name, normalizeDatastoreBackend(ds)
+		return nil
+	}
+	if !hasString(current.Finalizers, benchmarkFinalizer) {
+		before := current.DeepCopy()
+		current.Finalizers = append(current.Finalizers, benchmarkFinalizer)
+		if err := s.client.Patch(ctx, current, ctrlclient.MergeFromWithOptions(before, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+			return err
 		}
+		item = *current.DeepCopy()
+	}
+	ds, verified := discovered[item.Spec.DatastoreID]
+	datastoreName, backend := current.Status.DatastoreName, current.Status.Backend
+	if verified {
+		datastoreName, backend = ds.Name, normalizeDatastoreBackend(ds)
+	}
 
-		resolved := s.resolveBenchmarkRun(item, ds, scs)
-		jobName := benchmarkResourceName(benchmarkJobPrefix, resolved)
-		pvcName := benchmarkResourceName(benchmarkPVCPrefix, resolved)
+	resolved := s.resolveBenchmarkRun(item, backend, scs)
+	jobName := benchmarkResourceName(benchmarkJobPrefix, resolved)
+	pvcName := benchmarkResourceName(benchmarkPVCPrefix, resolved)
 
-		if isTerminalValidationPhase(current.Status.Phase) {
-			if current.Status.ObservedGeneration == resolved.Generation {
-				if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName); err != nil {
+	if isTerminalValidationPhase(current.Status.Phase) {
+		if current.Status.ObservedGeneration == resolved.Generation {
+			if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
 				return err
 			}
+			return nil
 		}
-		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}}
-		jobExists, err := s.readBenchmarkResource(ctx, &resolved, job)
-		if err != nil {
+		if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName); err != nil {
 			return err
 		}
-		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
-		pvcExists, err := s.readBenchmarkResource(ctx, &resolved, pvc)
+	}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}}
+	jobExists, err := s.readBenchmarkResource(ctx, &resolved, job)
+	if err != nil {
+		return err
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
+	pvcExists, err := s.readBenchmarkResource(ctx, &resolved, pvc)
+	if err != nil {
+		return err
+	}
+	admit := func(claim *corev1.PersistentVolumeClaim) (bool, error) {
+		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim)
 		if err != nil {
-			return err
+			return false, err
 		}
-		admit := func() (bool, error) {
-			blocked, message, err := s.benchmarkAdmissionBlocked(ctx, &resolved)
-			if !blocked || err != nil {
-				return !blocked, err
+		if message == "" {
+			datastoreName, backend = fresh.Name, fresh.Backend
+			if backend == "ceph" {
+				backend = "ceph-rbd"
 			}
+			resolved = s.resolveBenchmarkRun(item, backend, scs)
+			return true, nil
+		}
+		now := metav1.Now()
+		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+			ObservedGeneration: resolved.Generation,
+			Phase:              inventoryv1alpha1.ValidationPhaseFailed,
+			DatastoreID:        resolved.Spec.DatastoreID,
+			DatastoreName:      datastoreName,
+			Backend:            backend,
+			JobName:            jobName,
+			PVCName:            pvcName,
+			CompletedAt:        &now,
+			Summary:            "-",
+			Message:            message,
+		}
+		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+			return false, err
+		}
+		return false, s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
+	}
+
+	if !pvcExists && !jobExists {
+		admitted, err := admit(nil)
+		if err != nil {
+			return err
+		}
+		if !admitted {
+			return nil
+		}
+		pvcObj, buildErr := s.buildBenchmarkPVC(&resolved, backend, pvcName)
+		if buildErr != nil {
 			now := metav1.Now()
 			current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 				ObservedGeneration: resolved.Generation,
@@ -921,153 +963,123 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 				JobName:            jobName,
 				PVCName:            pvcName,
 				CompletedAt:        &now,
-				Summary:            "-",
-				Message:            message,
-			}
-			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-				return false, err
-			}
-			return false, s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
-		}
-
-		if !pvcExists && !jobExists {
-			admitted, err := admit()
-			if err != nil {
-				return err
-			}
-			if !admitted {
-				continue
-			}
-			pvcObj, buildErr := s.buildBenchmarkPVC(&resolved, ds, pvcName)
-			if buildErr != nil {
-				now := metav1.Now()
-				current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-					ObservedGeneration: resolved.Generation,
-					Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-					DatastoreID:        resolved.Spec.DatastoreID,
-					DatastoreName:      datastoreName,
-					Backend:            backend,
-					JobName:            jobName,
-					PVCName:            pvcName,
-					CompletedAt:        &now,
-					Message:            buildErr.Error(),
-				}
-				if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := s.client.Create(ctx, pvcObj); err != nil {
-				return err
-			}
-			pvc = pvcObj
-		}
-		selectedDatastoreID, selectedDatastoreName := s.benchmarkSelectedDatastoreForPVC(ctx, pvc)
-
-		if !jobExists {
-			admitted, err := admit()
-			if err != nil {
-				return err
-			}
-			if !admitted {
-				continue
-			}
-			if err := s.client.Create(ctx, s.buildBenchmarkJob(&resolved, jobName, pvcName)); err != nil {
-				return err
-			}
-			now := metav1.Now()
-			current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-				ObservedGeneration:    resolved.Generation,
-				Phase:                 inventoryv1alpha1.ValidationPhaseRunning,
-				DatastoreID:           resolved.Spec.DatastoreID,
-				DatastoreName:         datastoreName,
-				SelectedDatastoreID:   selectedDatastoreID,
-				SelectedDatastoreName: selectedDatastoreName,
-				Backend:               backend,
-				JobName:               jobName,
-				PVCName:               pvcName,
-				StartedAt:             &now,
-				Message:               "benchmark job created",
+				Message:            buildErr.Error(),
 			}
 			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				return err
 			}
-			continue
+			return nil
 		}
+		if err := s.client.Create(ctx, pvcObj); err != nil {
+			return err
+		}
+		pvc = pvcObj
+	}
+	selectedDatastoreID, selectedDatastoreName := s.benchmarkSelectedDatastoreForPVC(ctx, pvc)
 
-		nextStatus := current.Status
-		nextStatus.ObservedGeneration = resolved.Generation
-		nextStatus.DatastoreID = resolved.Spec.DatastoreID
-		nextStatus.DatastoreName = datastoreName
-		nextStatus.SelectedDatastoreID = selectedDatastoreID
-		nextStatus.SelectedDatastoreName = selectedDatastoreName
-		nextStatus.Backend = backend
-		nextStatus.JobName = jobName
-		nextStatus.PVCName = pvcName
-		if nextStatus.StartedAt == nil {
-			now := metav1.Now()
-			nextStatus.StartedAt = &now
+	if !jobExists {
+		admitted, err := admit(pvc)
+		if err != nil {
+			return err
 		}
-		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseRunning
-		nextStatus.Message = "benchmark job is running"
-		nextStatus.Summary = "-"
+		if !admitted {
+			return nil
+		}
+		if err := s.client.Create(ctx, s.buildBenchmarkJob(&resolved, jobName, pvcName)); err != nil {
+			return err
+		}
+		now := metav1.Now()
+		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+			ObservedGeneration:    resolved.Generation,
+			Phase:                 inventoryv1alpha1.ValidationPhaseRunning,
+			DatastoreID:           resolved.Spec.DatastoreID,
+			DatastoreName:         datastoreName,
+			SelectedDatastoreID:   selectedDatastoreID,
+			SelectedDatastoreName: selectedDatastoreName,
+			Backend:               backend,
+			JobName:               jobName,
+			PVCName:               pvcName,
+			StartedAt:             &now,
+			Message:               "benchmark job created",
+		}
+		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		return nil
+	}
 
-		if job.Status.Succeeded > 0 {
-			now := metav1.Now()
-			nextStatus.CompletedAt = &now
-			nextStatus.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
-			nextStatus.Message = "benchmark completed successfully"
-			if result, err := s.parseValidationJobLogs(ctx, job); err == nil {
-				nextStatus.Result = result
-				nextStatus.Summary = validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
-					Phase:  inventoryv1alpha1.ValidationPhaseSucceeded,
-					Result: result,
-				})
-				if thresholdErr := benchmarkThresholdFailure(result, resolved.Spec.Thresholds); thresholdErr != "" {
-					nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
-					nextStatus.Message = thresholdErr
-				}
-			} else {
-				nextStatus.FailureLog = s.validationJobLogExcerpt(ctx, job)
+	nextStatus := current.Status
+	nextStatus.ObservedGeneration = resolved.Generation
+	nextStatus.DatastoreID = resolved.Spec.DatastoreID
+	nextStatus.DatastoreName = datastoreName
+	nextStatus.SelectedDatastoreID = selectedDatastoreID
+	nextStatus.SelectedDatastoreName = selectedDatastoreName
+	nextStatus.Backend = backend
+	nextStatus.JobName = jobName
+	nextStatus.PVCName = pvcName
+	if nextStatus.StartedAt == nil {
+		now := metav1.Now()
+		nextStatus.StartedAt = &now
+	}
+	nextStatus.Phase = inventoryv1alpha1.ValidationPhaseRunning
+	nextStatus.Message = "benchmark job is running"
+	nextStatus.Summary = "-"
+
+	if job.Status.Succeeded > 0 {
+		now := metav1.Now()
+		nextStatus.CompletedAt = &now
+		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
+		nextStatus.Message = "benchmark completed successfully"
+		if result, err := s.parseValidationJobLogs(ctx, job); err == nil {
+			nextStatus.Result = result
+			nextStatus.Summary = validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
+				Phase:  inventoryv1alpha1.ValidationPhaseSucceeded,
+				Result: result,
+			})
+			if thresholdErr := benchmarkThresholdFailure(result, resolved.Spec.Thresholds); thresholdErr != "" {
+				nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
+				nextStatus.Message = thresholdErr
 			}
-			current.Status = nextStatus
-			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-				return err
-			}
-			if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-				return err
-			}
-			continue
-		}
-		if job.Status.Failed > 0 {
-			now := metav1.Now()
-			nextStatus.CompletedAt = &now
-			nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
-			nextStatus.Message = "benchmark failed"
+		} else {
 			nextStatus.FailureLog = s.validationJobLogExcerpt(ctx, job)
-			current.Status = nextStatus
-			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-				return err
-			}
-			if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-				return err
-			}
-			continue
 		}
-
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
+		if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
+			return err
+		}
+		return nil
+	}
+	if job.Status.Failed > 0 {
+		now := metav1.Now()
+		nextStatus.CompletedAt = &now
+		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
+		nextStatus.Message = "benchmark failed"
+		nextStatus.FailureLog = s.validationJobLogExcerpt(ctx, job)
+		current.Status = nextStatus
+		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	current.Status = nextStatus
+	if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+		return err
 	}
 	return nil
 }
 
 func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, scs []storagev1.StorageClass) error {
 	message := "auto benchmark runs require spec.datastoreID"
-	if id := item.Spec.DatastoreID; id > 0 {
+	if item.Spec.DatastoreID > 0 {
 		var err error
-		_, message, err = s.benchmarkAdmissionBlocked(ctx, item)
+		_, message, err = s.admitBenchmarkWrite(ctx, item, nil)
 		if err != nil {
 			return err
 		}
@@ -1107,7 +1119,7 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	return s.client.Delete(ctx, item, ctrlclient.Preconditions{UID: &item.UID, ResourceVersion: &item.ResourceVersion})
 }
 
-func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, ds datastoreSchema.Datastore, scs []storagev1.StorageClass) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
+func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, scs []storagev1.StorageClass) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
 	resolved := *item.DeepCopy()
 	applyBenchmarkProfileDefaults(&resolved)
 	if strings.TrimSpace(resolved.Spec.StorageClassName) == "" {
@@ -1117,7 +1129,7 @@ func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreB
 		resolved.Spec.Size = "1Gi"
 	}
 	if len(resolved.Spec.AccessModes) == 0 {
-		resolved.Spec.AccessModes = defaultPVCAccessModes(normalizeDatastoreBackend(ds))
+		resolved.Spec.AccessModes = defaultPVCAccessModes(backend)
 	}
 	if strings.TrimSpace(resolved.Spec.Image) == "" {
 		resolved.Spec.Image = s.defaultValidationImage
@@ -1307,12 +1319,12 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 	}, nil
 }
 
-func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, ds datastoreSchema.Datastore, pvcName string) (*corev1.PersistentVolumeClaim, error) {
+func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, pvcName string) (*corev1.PersistentVolumeClaim, error) {
 	size := run.Spec.Size
 	if strings.TrimSpace(size) == "" {
 		size = "1Gi"
 	}
-	accessModes, err := normalizePVCAccessModes(run.Spec.AccessModes, normalizeDatastoreBackend(ds))
+	accessModes, err := normalizePVCAccessModes(run.Spec.AccessModes, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -2221,63 +2233,50 @@ func (s *Syncer) cleanupDeletingBenchmarkRun(ctx context.Context, run, previous 
 		benchmarkResourceName(benchmarkJobPrefix, *run), benchmarkResourceName(benchmarkPVCPrefix, *run)); err != nil {
 		return err
 	}
-	if err := s.cleanupBenchmarkResources(ctx, previous, run.Status.JobName, run.Status.PVCName); err != nil {
-		return err
-	}
-	options := []ctrlclient.ListOption{
-		ctrlclient.InNamespace(s.namespace),
-		ctrlclient.MatchingLabels{benchmarkLabelRun: run.Name, benchmarkLabelComponent: benchmarkComponentValue},
-	}
-	var jobs batchv1.JobList
-	if err := s.apiReader.List(ctx, &jobs, options...); err != nil {
-		return err
-	}
-	var pvcs corev1.PersistentVolumeClaimList
-	if err := s.apiReader.List(ctx, &pvcs, options...); err != nil {
-		return err
-	}
-	var owned []ctrlclient.Object
-	for i := range jobs.Items {
-		owned = append(owned, &jobs.Items[i])
-	}
-	for i := range pvcs.Items {
-		owned = append(owned, &pvcs.Items[i])
-	}
-	for _, object := range owned {
-		if err := verifyBenchmarkResourceOwner(run, object); err != nil {
-			return err
-		}
-	}
-	return s.deleteBenchmarkResources(ctx, owned)
+	return s.cleanupBenchmarkResources(ctx, previous, run.Status.JobName, run.Status.PVCName)
 }
 
-func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) (bool, string, error) {
-	if blocked, message, err := s.benchmarkPinnedNodeBlocked(ctx, run); blocked || err != nil {
-		return blocked, message, err
-	}
-	var current inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
-	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(run), &current); err != nil {
-		return false, "", err
-	}
-	if current.UID == "" || current.UID != run.UID || current.Generation != run.Generation || !current.DeletionTimestamp.IsZero() {
-		return false, "", fmt.Errorf("benchmark run %s changed before admission", run.Name)
-	}
+func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim) (opennebula.Datastore, string, error) {
 	id := run.Spec.DatastoreID
+	datastore, providerErr := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id)
+	if blocked, message, err := s.benchmarkPinnedNodeBlocked(ctx, run); blocked || err != nil {
+		return opennebula.Datastore{}, message, err
+	}
 	var datastores inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := s.apiReader.List(ctx, &datastores); err != nil {
-		return false, "", err
+		return opennebula.Datastore{}, "", err
 	}
 	record, found, err := inventorycache.ResolveDatastoreRecord(datastores.Items, id)
 	if err != nil {
-		return true, err.Error(), nil
+		return opennebula.Datastore{}, err.Error(), nil
 	}
 	if !found || record.Spec.Discovery.OpenNebulaDatastoreID == nil {
-		return true, fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
+		return opennebula.Datastore{}, fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
 	}
-	if err := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id); err != nil {
-		return true, fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified: %v", id, err), nil
+	if !record.Spec.Enabled || !record.Spec.Discovery.Allowed || record.Spec.MaintenanceMode {
+		return opennebula.Datastore{}, fmt.Sprintf("inventory authority rejected datastore %d", id), nil
 	}
-	return false, "", nil
+	if providerErr != nil {
+		return opennebula.Datastore{}, fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified: %v", id, providerErr), nil
+	}
+	if claim != nil {
+		current := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claim.Name, Namespace: claim.Namespace}}
+		exists, err := s.readBenchmarkResource(ctx, run, current)
+		if err != nil {
+			return opennebula.Datastore{}, "", err
+		}
+		if !exists || claim.UID == "" || current.UID != claim.UID || !current.DeletionTimestamp.IsZero() {
+			return opennebula.Datastore{}, "", fmt.Errorf("benchmark claim %s/%s changed before admission", claim.Namespace, claim.Name)
+		}
+	}
+	var current inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
+	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(run), &current); err != nil {
+		return opennebula.Datastore{}, "", err
+	}
+	if current.UID == "" || current.UID != run.UID || current.Generation != run.Generation || !current.DeletionTimestamp.IsZero() {
+		return opennebula.Datastore{}, "", fmt.Errorf("benchmark run %s changed before admission", run.Name)
+	}
+	return datastore, "", nil
 }
 
 func (s *Syncer) benchmarkPinnedNodeBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) (bool, string, error) {

@@ -610,9 +610,9 @@ class SupervisionTest(unittest.TestCase):
         ds["metadata"]["resourceVersion"] = "1"
         current = bundle["revisions"]["items"][0]
         replacement = bundle["nodePods"]["items"]
-        replacement[0]["metadata"]["uid"] = "replacement-0"
+        replacement[0]["metadata"].update(uid="replacement-0", resourceVersion="21")
         old = copy.deepcopy(replacement)
-        old[0]["metadata"].update(uid="approved-0", labels={"controller-revision-hash": "old"})
+        old[0]["metadata"].update(uid="approved-0", resourceVersion="10", labels={"controller-revision-hash": "old"})
         node = {
             "metadata": {"uid": "node-0", "name": "0"},
             "spec": {"unschedulable": True},
@@ -656,6 +656,8 @@ class SupervisionTest(unittest.TestCase):
                 "replacement runtime digest changed": "not ready at candidate digest",
                 "revision drift during replacement pod read": "candidate revision not owned",
                 "node drift during replacement pod read": "node must be cordoned",
+                "replacement became unready during authority read": "node pod changed during replacement",
+                "replacement started terminating during authority read": "node pod changed during replacement",
             }
             live_evidence_errors = {
                 "live chart attempted RC4": "Flux chart version differs",
@@ -674,6 +676,8 @@ class SupervisionTest(unittest.TestCase):
                 "revision drift during approved pod read": "candidate revision not owned",
                 "node drift during approved pod read": "node must be cordoned",
                 "template drift during control read": "does not match current daemonset template",
+                "approved became unready during authority read": "node pod changed during drain validation",
+                "approved started terminating during authority read": "node pod changed during drain validation",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
@@ -728,9 +732,11 @@ class SupervisionTest(unittest.TestCase):
 
                     node_reads = 0
                     template_drift = revision_drift = node_drift = False
+                    last_pod_read = None
+                    pod_drift = False
 
                     def output(command, **kwargs):
-                        nonlocal node_reads, template_drift, revision_drift, node_drift
+                        nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
@@ -794,6 +800,9 @@ class SupervisionTest(unittest.TestCase):
                             return json.dumps(revision)
                         if "node" in command:
                             node_reads += 1
+                            phase = "replacement" if mutate.called else "approved"
+                            if last_pod_read == phase and scenario.startswith(phase) and scenario.endswith("during authority read"):
+                                pod_drift = True
                             observed = copy.deepcopy(node)
                             if node_drift:
                                 observed["spec"]["unschedulable"] = False
@@ -812,6 +821,13 @@ class SupervisionTest(unittest.TestCase):
                             self.assertGreaterEqual(node_reads, 3 if mutate.called else 2)
                             observed = copy.deepcopy(replacement[0] if mutate.called else old[0])
                             phase = "replacement" if mutate.called else "approved"
+                            last_pod_read = phase
+                            if pod_drift:
+                                observed["metadata"]["resourceVersion"] = "33"
+                                if "unready" in scenario:
+                                    observed["status"]["conditions"][0]["status"] = "False"
+                                else:
+                                    observed["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if scenario == f"revision drift during {phase} pod read":
                                 revision_drift = True
                             if scenario == f"node drift during {phase} pod read":
@@ -868,7 +884,10 @@ class SupervisionTest(unittest.TestCase):
                             continue
                         main()
                         action = json.loads(out.getvalue())
-                        self.assertEqual(action["deleteOptions"]["preconditions"], {"uid": "approved-0"})
+                        self.assertEqual(
+                            action["deleteOptions"]["preconditions"],
+                            {"uid": "approved-0", "resourceVersion": "10"},
+                        )
                         self.assertEqual(action["deleteOptions"]["gracePeriodSeconds"], 30)
                         if scenario == "dry run":
                             mutate.assert_not_called()
@@ -879,6 +898,31 @@ class SupervisionTest(unittest.TestCase):
                             self.assertEqual(delete.args[0][5:], ["delete", "--raw", "/api/v1/namespaces/kube-system/pods/plugin-0", "-f", "-"])
                             self.assertEqual(json.loads(delete.kwargs["input"]), action["deleteOptions"])
                             self.assertEqual(action["replacementUID"], "replacement-0")
+
+
+    def test_opennebula_742_rc1_is_refused_outside_hplzdev(self):
+        from supervise_rollout import main
+        from upgrade_evidence import TARGETS
+
+        candidate, _ = hplzdev_evidence(self.candidate, self.bundle)
+        with tempfile.TemporaryDirectory() as directory:
+            c = Path(directory) / "candidate.json"
+            c.write_text(json.dumps(candidate))
+            for context in TARGETS:
+                for execute in ([], ["--execute"]):
+                    with (
+                        self.subTest(context=context, execute=bool(execute)),
+                        patch("sys.argv", [
+                            "supervise_rollout.py", "--context", context, "--node", "0",
+                            "--candidate", str(c), "--drain", str(c), *execute,
+                        ]),
+                        patch("supervise_rollout.subprocess.check_output") as read,
+                        patch("supervise_rollout.subprocess.run") as mutate,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hplzdev"):
+                            main()
+                        read.assert_not_called()
+                        mutate.assert_not_called()
 
 
 class ChartPromotionTest(unittest.TestCase):

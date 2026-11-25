@@ -31,13 +31,14 @@ import (
 )
 
 type statusWriteProvider struct {
-	mu                sync.Mutex
-	datastoreState    int
-	freeMB            int
-	vmLCMState        int
-	datastoreIDs      []int
-	datastorePoolXML  string
-	beforeStatusPatch func(context.Context, ctrlclient.Client, ctrlclient.Object)
+	mu                  sync.Mutex
+	datastoreState      int
+	freeMB              int
+	vmLCMState          int
+	datastoreIDs        []int
+	datastorePoolXML    string
+	beforeDatastoreRead func()
+	beforeStatusPatch   func(context.Context, ctrlclient.Client, ctrlclient.Object)
 }
 
 // statusWriteFixture runs the real datastore and node sync against an XML-RPC
@@ -56,6 +57,9 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/></VM>`, provider.vmLCMState)
 		switch call.Method {
 		case "one.datastorepool.info":
+			if provider.beforeDatastoreRead != nil {
+				provider.beforeDatastoreRead()
+			}
 			body = "<DATASTORE_POOL>"
 			for _, id := range provider.datastoreIDs {
 				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>fixture-mon</CEPH_HOST><POOL_NAME>fixture-pool</POOL_NAME><CEPH_USER>fixture-user</CEPH_USER><CEPH_SECRET>fixture-secret</CEPH_SECRET></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
