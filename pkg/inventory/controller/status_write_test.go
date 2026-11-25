@@ -437,12 +437,24 @@ func TestDatastoreSyncRejectsStatusWriteRacingRepoint(t *testing.T) {
 }
 
 func TestNodeSyncClearsVerifiedZeroWhenDatastoreAuthorityIsLost(t *testing.T) {
-	for _, field := range []string{"", "<DS_ID/>", "<DS_ID>0<EXTRA/></DS_ID>"} {
-		t.Run(field, func(t *testing.T) {
+	const system = `<DATASTORE><ID>0</ID><NAME>system-zero</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><STATE>0</STATE></DATASTORE>`
+	for _, tc := range []struct {
+		name, history, rows string
+	}{
+		{"missing history datastore", "", system},
+		{"empty history datastore", "<DS_ID/>", system},
+		{"malformed history datastore", "<DS_ID>0<EXTRA/></DS_ID>", system},
+		{"missing system datastore", "<DS_ID>0</DS_ID>", ""},
+		{"duplicate system datastore", "<DS_ID>0</DS_ID>", system + system},
+		{"malformed system datastore state", "<DS_ID>0</DS_ID>", strings.Replace(system, "<STATE>0", "<STATE>9", 1)},
+		{"wrong datastore category", "<DS_ID>0</DS_ID>", strings.Replace(system, "SYSTEM", "FILE", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			syncer, client, provider, _ := statusWriteFixture(t)
 			provider.mu.Lock()
 			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS>"
+			provider.datastorePoolXML = "<DATASTORE_POOL>" + system + "</DATASTORE_POOL>"
 			provider.mu.Unlock()
 			require.NoError(t, syncer.syncNodes(ctx))
 			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
@@ -453,7 +465,8 @@ func TestNodeSyncClearsVerifiedZeroWhenDatastoreAuthorityIsLost(t *testing.T) {
 			_, err = syncer.kube.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
 			require.NoError(t, err)
 			provider.mu.Lock()
-			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ>" + field + "</HISTORY></HISTORY_RECORDS>"
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ>" + tc.history + "</HISTORY></HISTORY_RECORDS>"
+			provider.datastorePoolXML = "<DATASTORE_POOL>" + tc.rows + "</DATASTORE_POOL>"
 			provider.mu.Unlock()
 			require.NoError(t, syncer.syncNodes(ctx))
 			node, err = syncer.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
@@ -488,6 +501,7 @@ func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
 			require.NoError(t, err)
 			provider.mu.Lock()
 			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS>"
+			provider.datastorePoolXML = `<DATASTORE_POOL><DATASTORE><ID>0</ID><NAME>system-zero</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`
 			provider.mu.Unlock()
 			require.NoError(t, syncer.syncNodes(ctx))
 			node, err = syncer.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})

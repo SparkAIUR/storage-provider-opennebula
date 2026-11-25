@@ -450,11 +450,9 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	}
 	log.Info("reconciling node inventory", "kubernetesNodeCount", len(nodes.Items), "objectCount", len(nodeList.Items))
 
-	dsNames := make(map[int]string)
-	if datastores, err := s.ctrl.Datastores().InfoContext(ctx); err != nil {
+	systemDatastore, err := opennebula.ReadSystemDatastoreResolver(ctx, s.ctrl)
+	if err != nil {
 		log.Error(err, "failed to list OpenNebula datastores for node inventory")
-	} else {
-		dsNames = datastoreNameMap(datastores)
 	}
 	hotplugStates, _ := s.loadHotplugStateMap(ctx)
 	hotplugObservations, _ := s.loadHotplugObservationMap(ctx)
@@ -485,7 +483,7 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 			}
 			continue
 		}
-		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, dsNames, hotplugStates, hotplugObservations)
+		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, systemDatastore, hotplugStates, hotplugObservations)
 		label, conflict, err := s.syncNodeTopologyLabel(ctx, node, nextStatus.OpenNebula.SystemDatastoreID)
 		if err != nil {
 			log.Error(err, "failed to sync node topology label", "node", node.Name)
@@ -679,7 +677,7 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 	return status
 }
 
-func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, datastoreNames map[int]string, hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation) inventoryv1alpha1.OpenNebulaNodeStatus {
+func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, systemDatastore func(int) (datastoreSchema.Datastore, error), hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation) inventoryv1alpha1.OpenNebulaNodeStatus {
 	log := crlog.FromContext(ctx).WithName("inventory-node-status")
 	status := inventoryv1alpha1.OpenNebulaNodeStatus{
 		ObservedGeneration: item.Generation,
@@ -761,11 +759,12 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 	)
 	status.Hotplug.Diagnosis = convertHotplugDiagnosisStatus(diagnosis)
 	s.persistHotplugObservation(ctx, observation)
-	if systemHistoryErr == nil {
-		systemDSID := systemHistory.DSID
-		status.OpenNebula.SystemDatastoreID = ptr.To(systemDSID)
-		status.OpenNebula.SystemDatastoreName = datastoreNames[systemDSID]
-		status.SystemDatastoreDisplay = fmt.Sprintf("%d:%s", systemDSID, status.OpenNebula.SystemDatastoreName)
+	if systemHistoryErr == nil && systemDatastore != nil {
+		if ds, err := systemDatastore(systemHistory.DSID); err == nil {
+			status.OpenNebula.SystemDatastoreID = ptr.To(ds.ID)
+			status.OpenNebula.SystemDatastoreName = ds.Name
+			status.SystemDatastoreDisplay = fmt.Sprintf("%d:%s", ds.ID, ds.Name)
+		}
 	}
 	if state, ok := hotplugStates[node.Name]; ok {
 		status.Hotplug.InCooldown = state.PauseUntilReady || state.FailureCount == 0
@@ -973,8 +972,9 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 			err = s.reconcileBenchmarkRun(ctx, item, discovered, scs, children[item.Name])
 		}
 		var pending *benchmarkPVCDeleteDenied
-		if errors.As(err, &pending) {
-			err = errors.Join(err, s.setBenchmarkCleanupMessage(ctx, &item, pending.Error()))
+		var ownership *benchmarkOwnershipUnverified
+		if errors.As(err, &pending) || errors.As(err, &ownership) {
+			err = errors.Join(err, s.setBenchmarkCleanupMessage(ctx, &item, err.Error()))
 		} else if err == nil && strings.Contains(item.Status.Message, benchmarkCleanupPendingSeparator) {
 			err = s.setBenchmarkCleanupMessage(ctx, &item, "")
 		}
@@ -1050,20 +1050,19 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		return err
 	}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}}
-	jobExists, err := s.readBenchmarkResource(ctx, &resolved, job)
-	if err != nil {
-		return err
-	}
+	jobExists, jobErr := s.readBenchmarkResource(ctx, &resolved, job)
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
-	pvcExists, err := s.readBenchmarkResource(ctx, &resolved, pvc)
+	pvcExists, pvcErr := s.readBenchmarkResource(ctx, &resolved, pvc)
+	err := errors.Join(jobErr, pvcErr)
 	if err != nil {
-		if jobExists && job.Status.Succeeded > 0 {
+		var ownership *benchmarkOwnershipUnverified
+		if jobExists && job.Status.Succeeded > 0 && !errors.As(err, &ownership) {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		return err
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim) (bool, error) {
-		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim)
+	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) (bool, error) {
+		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkClass)
 		if err != nil {
 			return false, err
 		}
@@ -1103,7 +1102,14 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		admitted, err := admit(nil)
+		var classErr error
+		admitted, err := admit(nil, func() error {
+			classErr = s.recheckValidationStorageClass(ctx, class, resolved.Spec.DatastoreID, automaticClass)
+			return classErr
+		})
+		if classErr != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, classErr)
+		}
 		if err != nil {
 			return err
 		}
@@ -1129,9 +1135,6 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			return nil
 		}
-		if err := s.recheckValidationStorageClass(ctx, class, resolved.Spec.DatastoreID, automaticClass); err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
 			return err
 		}
@@ -1143,7 +1146,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if proofErr != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
-		admitted, err := admit(pvc)
+		admitted, err := admit(pvc, nil)
 		if err != nil {
 			return err
 		}
@@ -1279,7 +1282,7 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	message := "auto benchmark runs require spec.datastoreID"
 	if item.Spec.DatastoreID >= 0 {
 		var err error
-		_, message, err = s.admitBenchmarkWrite(ctx, item, nil)
+		_, message, err = s.admitBenchmarkWrite(ctx, item, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -1443,8 +1446,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim) error {
-		_, message, err := s.verifyValidationDatastore(ctx, *id)
+	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) error {
+		_, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
 		if err != nil {
 			return err
 		}
@@ -1481,10 +1484,9 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if err := admit(nil); err != nil {
-			return recordWait(err)
-		}
-		if err := s.recheckValidationStorageClass(ctx, class, *id, false); err != nil {
+		if err := admit(nil, func() error {
+			return s.recheckValidationStorageClass(ctx, class, *id, false)
+		}); err != nil {
 			return recordWait(err)
 		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
@@ -1504,7 +1506,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
 			return recordWait(err)
 		}
-		if err := admit(pvc); err != nil {
+		if err := admit(pvc, nil); err != nil {
 			return recordWait(err)
 		}
 		job = s.buildValidationJob(ds, jobName, pvcName)
@@ -1888,21 +1890,14 @@ func parseFIOResult(payload []byte) (inventoryv1alpha1.ValidationResult, *float6
 	if len(decoded.Jobs) == 0 {
 		return inventoryv1alpha1.ValidationResult{}, nil, fmt.Errorf("fio result did not include jobs")
 	}
-	var reads, writes []fioDirectionReport
-	var activeCount int
-	var singlePercentiles map[string]*float64
 	var worstP99 *float64
 	completeP99 := true
 	for _, job := range decoded.Jobs {
-		reads = append(reads, job.Read)
-		writes = append(writes, job.Write)
 		for _, direction := range []fioDirectionReport{job.Read, job.Write} {
 			if !direction.active() {
 				continue
 			}
-			activeCount++
-			singlePercentiles = direction.ClatNS.Percentile
-			p99 := singlePercentiles["99.000000"]
+			p99 := direction.ClatNS.Percentile["99.000000"]
 			if p99 == nil || *p99 < 0 {
 				completeP99 = false
 			} else if worstP99 == nil || *p99 > *worstP99 {
@@ -1910,14 +1905,14 @@ func parseFIOResult(payload []byte) (inventoryv1alpha1.ValidationResult, *float6
 			}
 		}
 	}
-	readIOPS, readBandwidth := sumFIOThroughput(reads)
-	writeIOPS, writeBandwidth := sumFIOThroughput(writes)
+	job := decoded.Jobs[0]
 	result := inventoryv1alpha1.ValidationResult{
-		ReadIops: readIOPS, ReadBwBytes: readBandwidth, WriteIops: writeIOPS, WriteBwBytes: writeBandwidth,
-	}
-	if activeCount == 1 {
-		result.LatencyP50Micros = percentileMicros(singlePercentiles, "50.000000")
-		result.LatencyP99Micros = percentileMicros(singlePercentiles, "99.000000")
+		ReadIops:         fioIOPS(job.Read.IOPS),
+		WriteIops:        fioIOPS(job.Write.IOPS),
+		ReadBwBytes:      job.Read.BWBytes,
+		WriteBwBytes:     job.Write.BWBytes,
+		LatencyP50Micros: percentileMicros(job.Read.ClatNS.Percentile, "50.000000"),
+		LatencyP99Micros: percentileMicros(job.Read.ClatNS.Percentile, "99.000000"),
 	}
 	if result == (inventoryv1alpha1.ValidationResult{}) && worstP99 == nil {
 		return result, nil, fmt.Errorf("fio result did not include metrics")
@@ -1944,33 +1939,11 @@ func (r fioDirectionReport) active() bool {
 		r.ClatNS.Samples > 0 || len(r.ClatNS.Percentile) != 0
 }
 
-func sumFIOThroughput(reports []fioDirectionReport) (*int64, *int64) {
-	var iops float64
-	var bandwidth int64
-	var hasIOPS, hasBandwidth, missingIOPS, missingBandwidth bool
-	for _, report := range reports {
-		active := report.active()
-		if report.IOPS != nil && *report.IOPS >= 0 {
-			iops += *report.IOPS
-			hasIOPS = true
-		} else if active {
-			missingIOPS = true
-		}
-		if report.BWBytes != nil && *report.BWBytes >= 0 && *report.BWBytes <= math.MaxInt64-bandwidth {
-			bandwidth += *report.BWBytes
-			hasBandwidth = true
-		} else if active {
-			missingBandwidth = true
-		}
+func fioIOPS(value *float64) *int64 {
+	if value == nil || *value < 0 || *value >= math.MaxInt64 {
+		return nil
 	}
-	var iopsResult, bandwidthResult *int64
-	if hasIOPS && !missingIOPS && iops < math.MaxInt64 {
-		iopsResult = ptr.To(int64(iops))
-	}
-	if hasBandwidth && !missingBandwidth {
-		bandwidthResult = ptr.To(bandwidth)
-	}
-	return iopsResult, bandwidthResult
+	return ptr.To(int64(*value))
 }
 
 func buildValidationCommand(args []string) string {
@@ -2668,12 +2641,30 @@ func verifyBenchmarkResourceOwner(run *inventoryv1alpha1.OpenNebulaDatastoreBenc
 		controller.Name == expected.Name && controller.Kind == expected.Kind && controller.APIVersion == expected.APIVersion {
 		return nil
 	}
-	return fmt.Errorf("benchmark resource %s/%s is not bound to run %s (UID %s); verify ownership and clean up the resource manually",
-		object.GetNamespace(), object.GetName(), run.Name, run.UID)
+	kind := "Job"
+	if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+		kind = "PVC"
+	}
+	return &benchmarkOwnershipUnverified{kind: kind, key: ctrlclient.ObjectKeyFromObject(object),
+		resourceUID: object.GetUID(), runName: run.Name, runUID: run.UID}
+}
+
+type benchmarkOwnershipUnverified struct {
+	kind        string
+	key         ctrlclient.ObjectKey
+	resourceUID types.UID
+	runName     string
+	runUID      types.UID
+}
+
+func (e *benchmarkOwnershipUnverified) Error() string {
+	return fmt.Sprintf("benchmark %s %s (UID %s) is not bound to run %s (UID %s); verify its controlling Run reference against original run records before manual cleanup",
+		e.kind, e.key, e.resourceUID, e.runName, e.runUID)
 }
 
 func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, jobName, pvcName string) error {
 	var owned []ctrlclient.Object
+	var readErr error
 	for _, object := range []ctrlclient.Object{
 		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}},
 		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}},
@@ -2683,11 +2674,14 @@ func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1
 		}
 		exists, err := s.readBenchmarkResource(ctx, run, object)
 		if err != nil {
-			return err
+			readErr = errors.Join(readErr, err)
 		}
 		if exists {
 			owned = append(owned, object)
 		}
+	}
+	if readErr != nil {
+		return readErr
 	}
 	return s.deleteBenchmarkResources(ctx, owned)
 }
@@ -2819,8 +2813,13 @@ func (s *Syncer) cleanupDeletingBenchmarkRun(ctx context.Context, run, previous 
 	return s.cleanupUnrecordedBenchmarkResources(ctx, run, children, currentJob, currentPVC)
 }
 
-func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int) (opennebula.Datastore, string, error) {
+func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func() error) (opennebula.Datastore, string, error) {
 	datastore, providerErr := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id)
+	if checkClass != nil {
+		if err := checkClass(); err != nil {
+			return opennebula.Datastore{}, "", err
+		}
+	}
 	var datastores inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := s.apiReader.List(ctx, &datastores); err != nil {
 		return opennebula.Datastore{}, "", err
@@ -2841,13 +2840,16 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int) (openneb
 	return datastore, "", nil
 }
 
-func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim) (opennebula.Datastore, string, error) {
-	datastore, message, err := s.verifyValidationDatastore(ctx, run.Spec.DatastoreID)
+func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func() error) (opennebula.Datastore, string, error) {
+	datastore, message, err := s.verifyValidationDatastore(ctx, run.Spec.DatastoreID, checkClass)
+	if err != nil {
+		return opennebula.Datastore{}, "", err
+	}
 	if blocked, message, err := s.benchmarkPinnedNodeBlocked(ctx, run); blocked || err != nil {
 		return opennebula.Datastore{}, message, err
 	}
-	if err != nil || message != "" {
-		return opennebula.Datastore{}, message, err
+	if message != "" {
+		return opennebula.Datastore{}, message, nil
 	}
 	if claim != nil {
 		current := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claim.Name, Namespace: claim.Namespace}}
@@ -3231,17 +3233,6 @@ func attachedVolumeHandlesDisplay(handles []string) string {
 		return strings.Join(handles, ",")
 	}
 	return fmt.Sprintf("%s (+%d more)", strings.Join(handles[:3], ","), len(handles)-3)
-}
-
-func datastoreNameMap(pool *datastoreSchema.Pool) map[int]string {
-	names := make(map[int]string)
-	if pool == nil {
-		return names
-	}
-	for _, ds := range pool.Datastores {
-		names[ds.ID] = ds.Name
-	}
-	return names
 }
 
 func filteredNodeLabels(labels map[string]string) map[string]string {

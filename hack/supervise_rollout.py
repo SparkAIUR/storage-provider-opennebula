@@ -17,7 +17,7 @@ from upgrade_evidence import (
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
     CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, control_workload_images,
-    require_rollout_helm_release, require_rollout_minor,
+    require_legacy_resolved_chart, require_rollout_helm_release, require_rollout_minor,
 )
 
 
@@ -378,6 +378,7 @@ def main():
             validate_consumers_absent()
         verify_consumer_holds()
         observed_ds, pins = lab_authority(expected_ds, phase)
+        verify_consumer_holds()
         if check_peers:
             require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
         pod = read_same_pod(before)
@@ -386,7 +387,6 @@ def main():
             nonempty_text(version) and pod == before,
             f"node pod changed during {phase}",
         )
-        verify_consumer_holds()
         return pod, observed_ds, pins
 
     ds, pod, node_pins = live()
@@ -421,7 +421,9 @@ def main():
         require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
     else:
         validate_consumers_absent()
-        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=False)
+        release = get(*CSI_HELM_RELEASE)
+        version = require_rollout_helm_release(release, candidate, lab=False)
+        require_legacy_resolved_chart(release, version, get)
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)
         require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")

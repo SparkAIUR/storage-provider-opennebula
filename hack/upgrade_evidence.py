@@ -247,6 +247,57 @@ def require_rollout_helm_release(release, candidate, *, lab):
         and (not lab or version == desired == HPLZDEV_CHART_VERSION),
         "Flux chart version differs",
     )
+    return version
+
+
+def require_legacy_resolved_chart(release, deployed_version, get):
+    release_meta = release["metadata"]
+    release_status = release["status"]
+    desired = release.get("spec", {}).get("chart", {}).get("spec", {})
+    source = desired.get("sourceRef", {})
+    namespace = source.get("namespace", release_meta["namespace"])
+    source_name = source.get("name")
+    chart_name = f'{release_meta["namespace"]}-{release_meta["name"]}'
+    require(
+        type(release_meta.get("generation")) is int
+        and release_status.get("observedGeneration") == release_meta["generation"]
+        and source.get("kind") == "HelmRepository"
+        and all(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", value)
+                for value in (namespace, source_name))
+        and release_status.get("helmChart") == f"{namespace}/{chart_name}",
+        "current Flux chart reference or desired generation is unverified",
+    )
+    chart = get("-n", namespace, "get", "helmcharts.source.toolkit.fluxcd.io", chart_name)
+    spec = chart.get("spec", {})
+    require(
+        chart.get("kind") == "HelmChart"
+        and (chart["metadata"].get("namespace"), chart["metadata"].get("name")) == (namespace, chart_name)
+        and type(chart["metadata"].get("generation")) is int and ready(chart)
+        and spec.get("chart") == desired.get("chart") == "opennebula-csi"
+        and spec.get("sourceRef") == {"kind": "HelmRepository", "name": source_name}
+        and all(spec.get(key, default) == desired.get(key, default) for key, default in (
+            ("version", "*"), ("reconcileStrategy", "ChartVersion"), ("valuesFiles", []),
+            ("ignoreMissingValuesFiles", False), ("verify", None),
+        )),
+        "current Flux HelmChart does not verify the desired chart spec and source",
+    )
+    chart_status = chart["status"]
+    revision = chart_status.get("artifact", {}).get("revision")
+    require(
+        revision != HPLZDEV_CHART_VERSION,
+        "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
+    )
+    require(revision == deployed_version, "current Flux-resolved chart differs from deployed Helm history")
+    repository = get("-n", namespace, "get", "helmrepositories.source.toolkit.fluxcd.io", source_name)
+    repository_revision = repository.get("status", {}).get("artifact", {}).get("revision")
+    require(
+        repository.get("kind") == "HelmRepository"
+        and (repository["metadata"].get("namespace"), repository["metadata"].get("name")) == (namespace, source_name)
+        and type(repository["metadata"].get("generation")) is int and ready(repository)
+        and nonempty_text(repository_revision)
+        and chart_status.get("observedSourceArtifactRevision") == repository_revision,
+        "current Flux HelmChart source artifact is unverified",
+    )
 
 
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):

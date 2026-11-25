@@ -592,27 +592,20 @@ func TestParseFIOResultSkipsLeadingNoise(t *testing.T) {
 	if result.WriteIops == nil || *result.WriteIops != 8000 {
 		t.Fatalf("unexpected write iops: %#v", result.WriteIops)
 	}
-	require.Nil(t, result.LatencyP99Micros)
+	require.Equal(t, ptr.To(int64(4000)), result.LatencyP50Micros)
+	require.Equal(t, ptr.To(int64(5000)), result.LatencyP99Micros)
 	require.Equal(t, ptr.To(float64(6000000)), worstP99)
 }
 
-func TestParseFIOResultCountsEachEmittedReportOnce(t *testing.T) {
-	for _, tc := range []struct {
-		name, jobs string
-		latency    *int64
-	}{
-		{"individual jobs in the same group", `{"groupid":0,"read":{"iops":40.5,"bw_bytes":4096,"clat_ns":{"percentile":{"99.000000":6000}}}},{"groupid":0,"read":{"iops":59.5,"bw_bytes":8192,"clat_ns":{"percentile":{"99.000000":9000}}}}`, nil},
-		{"one grouped report", `{"groupid":0,"job options":{"numjobs":"2","group_reporting":"1"},"read":{"iops":100,"bw_bytes":12288,"clat_ns":{"percentile":{"99.000000":9000}}}}`, ptr.To(int64(9))},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result, worstP99, err := parseFIOResult([]byte(`{"jobs":[` + tc.jobs + `]}`))
-			require.NoError(t, err)
-			require.Equal(t, ptr.To(int64(100)), result.ReadIops)
-			require.Equal(t, ptr.To(int64(12288)), result.ReadBwBytes)
-			require.Equal(t, tc.latency, result.LatencyP99Micros)
-			require.Equal(t, ptr.To(float64(9000)), worstP99)
-		})
-	}
+func TestParseFIOResultPreservesFirstReportForSequentialPhases(t *testing.T) {
+	payload := []byte(`{"jobs":[{"jobname":"phase-1","read":{"iops":60,"bw_bytes":4096,"clat_ns":{"percentile":{"99.000000":6000}}}},{"jobname":"phase-2","job options":{"stonewall":"1"},"read":{"iops":60,"bw_bytes":4096,"clat_ns":{"percentile":{"99.000000":9000}}}}]}`)
+	result, worstP99, err := parseFIOResult(payload)
+	require.NoError(t, err)
+	require.Equal(t, ptr.To(int64(60)), result.ReadIops)
+	require.Equal(t, ptr.To(int64(4096)), result.ReadBwBytes)
+	require.Equal(t, ptr.To(int64(6)), result.LatencyP99Micros)
+	require.Equal(t, ptr.To(float64(9000)), worstP99)
+	require.Contains(t, benchmarkThresholdFailure(result, worstP99, inventoryv1alpha1.BenchmarkThresholds{MinReadIops: ptr.To(int64(100))}), "read IOPS below threshold")
 }
 
 func TestBuildDatastoreStatusCountsPVCsAndClaims(t *testing.T) {
@@ -840,23 +833,6 @@ func TestSyncNodeTopologyLabelPreservesReplacementAndOperatorLabels(t *testing.T
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, observed.Name, metav1.GetOptions{})
 	if err != nil || current.Labels[topologySystemDSLabel] != "0" {
 		t.Fatalf("expected replacement's operator label to survive: %v, %v", current, err)
-	}
-}
-
-func TestDatastoreNameMapHandlesNilPool(t *testing.T) {
-	if got := datastoreNameMap(nil); len(got) != 0 {
-		t.Fatalf("expected empty map for nil pool, got %#v", got)
-	}
-
-	pool := &datastoreSchema.Pool{
-		Datastores: []datastoreSchema.Datastore{
-			{ID: 1, Name: "default"},
-			{ID: 100, Name: "lvm_local_image"},
-		},
-	}
-	got := datastoreNameMap(pool)
-	if got[1] != "default" || got[100] != "lvm_local_image" {
-		t.Fatalf("unexpected datastore name map: %#v", got)
 	}
 }
 

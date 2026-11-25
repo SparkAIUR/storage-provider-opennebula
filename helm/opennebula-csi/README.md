@@ -608,10 +608,11 @@ Benchmark defaults:
 - CephFS datastores default PVC access mode to `ReadWriteMany`
 - all other datastores default PVC access mode to `ReadWriteOnce`
 - benchmark Jobs default `activeDeadlineSeconds` to `900`
-- the p99 limit applies to the worst completion p99 among all active read and write reports in the fio output. A missing active p99 fails the limit. The displayed latency fields are populated when fio reports a single active directional population
+- the p99 limit applies to the worst completion p99 among all active read and write reports in the fio output. A missing active p99 fails the limit. Throughput and displayed read latency come from the first fio report
 - terminal benchmark runs clean up Jobs bound to their controlling Run UID
 - the shipped inventory ServiceAccount can create PVCs. An authorized operator must remove the benchmark PVC after the run reports `Cleanup pending`. Verify the exact claim's controlling owner reference against the Run UID and check for remaining consumers before deleting it
 - a Run keeps its finalizer and waits to advance to a new generation until cleanup is confirmed. Other Runs continue independently. Resources with unverified ownership require operator investigation
+- for an RC4 benchmark Job or PVC without a controlling Run reference, the Run status identifies the blocked resource by name and UID. Keep the resource until its identity and ownership have been independently verified against the original run records
 - `spec.fioArgs` is additive: required fio defaults stay in place unless you override them explicitly
 
 ```bash

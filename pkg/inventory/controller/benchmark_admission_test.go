@@ -346,7 +346,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "maintenance during final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -364,15 +364,31 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				require.NoError(t, batchv1.AddToScheme(scheme))
 				require.NoError(t, storagev1.AddToScheme(scheme))
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds, run).WithObjects(ds, run, class).
-					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
-				ctrl, provider := benchmarkProviderFixture(t)
-				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				var changed bool
 				var replaceErr error
+				classReads := 0
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds, run).WithObjects(ds, run, class).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Create: createBenchmarkFixtureObject,
+						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+							if _, ok := obj.(*storagev1.StorageClass); ok && change == "maintenance during final class read" {
+								classReads++
+								if classReads == 2 {
+									fresh := &inventoryv1alpha1.OpenNebulaDatastore{}
+									require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), fresh))
+									fresh.Spec.MaintenanceMode = true
+									require.NoError(t, c.Update(ctx, fresh))
+									changed = true
+								}
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).Build()
+				ctrl, provider := benchmarkProviderFixture(t)
+				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				provider.mu.Lock()
 				provider.beforeDatastoreRead = func() {
-					if changed {
+					if change == "maintenance during final class read" || changed {
 						return
 					}
 					changed = true
@@ -394,7 +410,10 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				var message string
 				if kind == "manual" {
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
-					require.NoError(t, s.reconcileValidation(ctx, ds))
+					err := s.reconcileValidation(ctx, ds)
+					if change != "maintenance during final class read" || !apierrors.IsConflict(err) {
+						require.NoError(t, err)
+					}
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 					message = ds.Status.Validation.Message
 				} else {
@@ -406,7 +425,12 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				require.True(t, changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
-				if change == "different datastore" {
+				if change == "maintenance during final class read" {
+					require.Equal(t, 2, classReads)
+					if kind == "benchmark" {
+						require.Contains(t, message, "inventory authority rejected datastore 111")
+					}
+				} else if change == "different datastore" {
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
 				} else {
 					require.Contains(t, message, "identity or binding mode changed")
@@ -853,6 +877,66 @@ func createBenchmarkFixtureObject(ctx context.Context, client ctrlclient.WithWat
 	return client.Create(ctx, object, opts...)
 }
 
+func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
+	for _, phase := range []string{"completed job", "generation change", "run deletion"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "legacy", UID: "legacy-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+			}
+			s := &Syncer{namespace: "default"}
+			jobName := benchmarkResourceName(benchmarkJobPrefix, *run)
+			pvcName := benchmarkResourceName(benchmarkPVCPrefix, *run)
+			job := s.buildBenchmarkJob(run, jobName, pvcName)
+			pvc, err := s.buildBenchmarkPVC(run, "local", pvcName)
+			require.NoError(t, err)
+			job.UID, pvc.UID = "legacy-job", "legacy-claim"
+			job.OwnerReferences, pvc.OwnerReferences = nil, nil
+			job.Status.Succeeded = 1
+			run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+				ObservedGeneration: 1, DatastoreID: ptr.To(111), Phase: inventoryv1alpha1.ValidationPhaseRunning,
+				JobName: jobName, PVCName: pvcName, Message: "benchmark job is running",
+			}
+			if phase == "generation change" {
+				run.Generation++
+			}
+			unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "unrelated", UID: "unrelated-run", Generation: 1},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, batchv1.AddToScheme(scheme))
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, unrelated).
+				WithObjects(run, job, pvc, unrelated).Build()
+			s.client, s.apiReader = client, client
+			if phase == "run deletion" {
+				require.NoError(t, client.Delete(ctx, run))
+			}
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Contains(t, run.Finalizers, benchmarkFinalizer)
+			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
+			require.EqualValues(t, 1, run.Status.ObservedGeneration)
+			require.Contains(t, run.Status.Message, fmt.Sprintf("benchmark Job default/%s (UID legacy-job)", jobName))
+			require.Contains(t, run.Status.Message, fmt.Sprintf("benchmark PVC default/%s (UID legacy-claim)", pvcName))
+			require.Contains(t, run.Status.Message, "verify its controlling Run reference against original run records")
+			var jobs batchv1.JobList
+			var claims corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.NoError(t, client.List(ctx, &claims))
+			require.Len(t, jobs.Items, 1)
+			require.Len(t, claims.Items, 1)
+			require.Empty(t, jobs.Items[0].OwnerReferences)
+			require.Empty(t, claims.Items[0].OwnerReferences)
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(unrelated), unrelated))
+			require.Contains(t, unrelated.Status.Message, "no eligible Immediate StorageClass")
+		})
+	}
+}
+
 func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing.T) {
 	for _, owner := range []string{"older Run", "missing", "non-controller"} {
 		for _, deleting := range []bool{false, true} {
@@ -1236,7 +1320,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 				require.Equal(t, tc.log, run.Status.FailureLog)
 			case tc.name == "write-only with inactive read":
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.WriteIops)
-				require.Equal(t, ptr.To(int64(5)), run.Status.Result.LatencyP99Micros)
+				require.Nil(t, run.Status.Result.LatencyP99Micros)
 			case tc.phase == inventoryv1alpha1.ValidationPhaseSucceeded:
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
 			case tc.loseBacking:

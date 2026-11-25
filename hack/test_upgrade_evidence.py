@@ -568,6 +568,9 @@ class SupervisionTest(unittest.TestCase):
         live_pin = ">=0.6.0-rc.1 <0.6.0"
         live_revision = "0.6.0-rc.4"
         deployed_versions = ["0.6.0-rc.4"]
+        resolved_version = "0.6.0-rc.4"
+        chart_drift = ""
+        source_ref = {"kind": "HelmRepository", "name": "opennebula-csi-candidates"}
 
         def output(command, **kwargs):
             calls.append(command)
@@ -580,9 +583,11 @@ class SupervisionTest(unittest.TestCase):
             if "helmrelease" in command:
                 return json.dumps({
                     "kind": "HelmRelease",
-                    "metadata": {"name": "opennebula-csi", "namespace": "kube-system"},
-                    "spec": {"chart": {"spec": {"version": live_pin}}},
+                    "metadata": {"name": "opennebula-csi", "namespace": "kube-system", "generation": 5},
+                    "spec": {"chart": {"spec": {"chart": "opennebula-csi", "version": live_pin, "sourceRef": source_ref}}},
                     "status": {
+                        "helmChart": "kube-system/kube-system-opennebula-csi",
+                        "observedGeneration": 4 if chart_drift == "release generation" else 5,
                         "lastAttemptedRevision": live_revision,
                         "history": [
                             {"status": "deployed", "chartName": "opennebula-csi", "chartVersion": version}
@@ -590,6 +595,31 @@ class SupervisionTest(unittest.TestCase):
                         ] + [
                             {"status": "failed", "chartName": "opennebula-csi", "chartVersion": live_revision}
                         ],
+                    },
+                })
+            if "helmcharts.source.toolkit.fluxcd.io" in command:
+                return json.dumps({
+                    "kind": "HelmChart",
+                    "metadata": {"namespace": "kube-system", "name": "kube-system-opennebula-csi", "generation": 6},
+                    "spec": {
+                        "chart": "opennebula-csi",
+                        "version": "0.6.0-rc.4" if chart_drift == "chart constraint" else live_pin,
+                        "sourceRef": dict(source_ref, name="stale") if chart_drift == "source" else source_ref,
+                    },
+                    "status": {
+                        "observedGeneration": 5 if chart_drift == "chart generation" else 6,
+                        "observedSourceArtifactRevision": "sha256:stale" if chart_drift == "artifact" else "sha256:current",
+                        "artifact": {"revision": resolved_version},
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    },
+                })
+            if "helmrepositories.source.toolkit.fluxcd.io" in command:
+                return json.dumps({
+                    "kind": "HelmRepository",
+                    "metadata": {"namespace": "kube-system", "name": source_ref["name"], "generation": 2},
+                    "status": {
+                        "observedGeneration": 2, "artifact": {"revision": "sha256:current"},
+                        "conditions": [{"type": "Ready", "status": "True"}],
                     },
                 })
             if "pod" in command:
@@ -626,11 +656,15 @@ class SupervisionTest(unittest.TestCase):
                 all("--request-timeout=15s" in command for command in calls)
             )
             rc1 = "0.6.0-rc.1.one.7.4.2"
-            for live_pin, deployed_versions, message in (
-                ("0.6.0-rc.4", [rc1], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
-                (rc1, ["0.6.0-rc.4"], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
-                ("0.6.0-rc.4", [], "deployed Helm chart is unverified"),
-                ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], "deployed Helm chart is unverified"),
+            for live_pin, deployed_versions, resolved_version, chart_drift, message in (
+                ("0.6.0-rc.4", [rc1], rc1, "", "requires hplzdev"),
+                (rc1, ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
+                (f">={rc1} <={rc1}", ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
+                (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "differs from deployed Helm history"),
+                ("0.6.0-rc.4", [], "0.6.0-rc.4", "", "deployed Helm chart is unverified"),
+                ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], rc1, "", "deployed Helm chart is unverified"),
+                *((">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.4", drift, "current Flux")
+                  for drift in ("release generation", "chart generation", "chart constraint", "source", "artifact")),
             ):
                 for execute in ([], ["--execute"]):
                     with (
@@ -690,6 +724,7 @@ class SupervisionTest(unittest.TestCase):
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement unready during final hold read": "node pod changed during replacement",
                 "hold released during replacement authority read": "FUSE consumer controller is not quiesced",
                 "hold released during replacement": "FUSE consumer controller is not quiesced",
                 "node recreated": "node UID differs",
@@ -725,6 +760,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "peer unready during final hold read": "another node unavailable",
                 "hold released during approved authority read": "FUSE consumer controller is not quiesced",
                 "approved chart drifts during hold read": "Flux chart version differs",
                 "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
@@ -811,13 +847,18 @@ class SupervisionTest(unittest.TestCase):
                     peer_drift = False
                     rollout_drift = False
                     hold_released = False
+                    final_hold_phase = None
 
                     def output(command, **kwargs):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
-                        nonlocal rollout_drift, hold_released
+                        nonlocal rollout_drift, hold_released, final_hold_phase
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "fixture-consumers" in command:
                             if "deployment" in command:
+                                if final_hold_phase == "approved" and scenario == "peer unready during final hold read":
+                                    peer_drift = True
+                                if final_hold_phase == "replacement" and scenario == "replacement unready during final hold read":
+                                    pod_drift = True
                                 if last_pod_read and scenario.startswith(last_pod_read + " ") and scenario.endswith("drifts during hold read"):
                                     rollout_drift = True
                                 if last_pod_read == "approved" and scenario == "peer goes unready during hold read":
@@ -875,6 +916,7 @@ class SupervisionTest(unittest.TestCase):
                             return json.dumps(workload)
                         if "helmrelease" in command:
                             phase = "replacement" if mutate.called else "approved"
+                            final_hold_phase = phase
                             if scenario == f"hold released during {phase} authority read":
                                 hold_released = True
                             self.assertEqual(

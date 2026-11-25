@@ -308,14 +308,29 @@ func selectProvisioningDatastore(rows []datastoreAuthorityXML, identifier string
 	return selectDatastoreAuthority(rows, id, true)
 }
 
+func ReadSystemDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(int) (datastoreSchema.Datastore, error), error) {
+	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
+	if err != nil {
+		return nil, err
+	}
+	return func(id int) (datastoreSchema.Datastore, error) {
+		return selectSystemDatastoreAuthority(rows, id)
+	}, nil
+}
+
+func selectSystemDatastoreAuthority(rows []datastoreAuthorityXML, id int) (datastoreSchema.Datastore, error) {
+	system, err := selectDatastoreAuthority(rows, id, false)
+	if err == nil && (normalizeDatastoreCategory(system) != string(datastoreSchema.System) || strings.TrimSpace(system.TMMad) == "") {
+		err = fmt.Errorf("%w: datastore %d lacks system category or transfer driver evidence", ErrConflictingAttachmentEvidence, id)
+	}
+	return system, err
+}
+
 func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datastoreAuthorityXML, declared, required []int) ([]int, error) {
 	var effective []int
 	var conflict error
 	for _, id := range declared {
-		system, err := selectDatastoreAuthority(rows, id, false)
-		if err == nil && (normalizeDatastoreCategory(system) != string(datastoreSchema.System) || strings.TrimSpace(system.TMMad) == "") {
-			err = fmt.Errorf("%w: datastore %d lacks system category or transfer driver evidence", ErrConflictingAttachmentEvidence, id)
-		}
+		system, err := selectSystemDatastoreAuthority(rows, id)
 		if err != nil {
 			if errors.Is(err, ErrConflictingAttachmentEvidence) && slices.Contains(required, id) {
 				conflict = err
