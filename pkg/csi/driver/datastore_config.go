@@ -20,6 +20,10 @@ const (
 )
 
 func (d *Driver) GetDatastoreSelectionConfig(params map[string]string) (opennebula.DatastoreSelectionConfig, error) {
+	return d.datastoreSelectionConfig(params, false)
+}
+
+func (d *Driver) datastoreSelectionConfig(params map[string]string, liveValidation bool) (opennebula.DatastoreSelectionConfig, error) {
 	policy := opennebula.NormalizeDatastoreSelectionPolicy(d.getDefaultDatastorePolicy())
 	if rawPolicy := strings.TrimSpace(params[storageClassParamDatastoreSelectionPolicy]); rawPolicy != "" {
 		policy = opennebula.NormalizeDatastoreSelectionPolicy(rawPolicy)
@@ -34,7 +38,7 @@ func (d *Driver) GetDatastoreSelectionConfig(params map[string]string) (opennebu
 		return opennebula.DatastoreSelectionConfig{}, fmt.Errorf("no datastores configured; set %s or storage class parameter %s", config.DefaultDatastoresVar, storageClassParamDatastoreIDs)
 	}
 
-	if d.inventoryEligibility != nil && d.inventoryEligibility.Enabled() {
+	if !liveValidation && d.inventoryEligibility != nil && d.inventoryEligibility.Enabled() {
 		filtered, err := d.inventoryEligibility.FilterIdentifiers(identifiers)
 		if err != nil {
 			return opennebula.DatastoreSelectionConfig{}, err

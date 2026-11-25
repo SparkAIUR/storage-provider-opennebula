@@ -29,6 +29,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -44,6 +45,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -514,6 +516,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"late run deletion", false, 111, 111, codes.FailedPrecondition},
 		{"late manual nonce", true, 111, 111, codes.FailedPrecondition},
 		{"late maintenance hold", false, 111, 111, codes.Unavailable},
+		{"late maintenance during run read", false, 111, 111, codes.Unavailable},
+		{"late termination during run read", false, 111, 111, codes.Unavailable},
+		{"late duplicate during run read", false, 111, 111, codes.FailedPrecondition},
+		{"released hold still cached", false, 111, 111, codes.OK},
 		{"shared maintenance hold", false, 111, 111, codes.Unavailable},
 		{"reuse authorized", false, 111, 111, codes.OK},
 		{"reuse authority unavailable", false, 111, 111, codes.Unavailable},
@@ -575,7 +581,41 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			case "stale owner UID":
 				run.UID = "replacement-run"
 			}
-			inventory := newInventoryFakeClient(t, ds, run)
+			var mutateOnRunRead atomic.Bool
+			if tc.name == "late termination during run read" {
+				ds.Finalizers = []string{"fixture.test/hold"}
+			}
+			if tc.name == "released hold still cached" {
+				ds.Spec.MaintenanceMode = true
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			inventory := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(ds, run).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, object ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+						if err := c.Get(ctx, key, object, opts...); err != nil {
+							return err
+						}
+						if _, readingRun := object.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); !readingRun || !mutateOnRunRead.CompareAndSwap(true, false) {
+							return nil
+						}
+						current := &inventoryv1alpha1.OpenNebulaDatastore{}
+						if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current); err != nil {
+							return err
+						}
+						switch tc.name {
+						case "late maintenance during run read":
+							current.Spec.MaintenanceMode = true
+							return c.Update(ctx, current)
+						case "late termination during run read":
+							return c.Delete(ctx, current)
+						case "late duplicate during run read":
+							current.Name, current.UID, current.ResourceVersion = "duplicate", "duplicate-uid", ""
+							return c.Create(ctx, current)
+						}
+						return nil
+					},
+				}).Build()
 			volumeName := "pvc-claim-uid"
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			shared := &MockSharedFilesystemProviderTestify{}
@@ -613,6 +653,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
 				create.Run(func(args mock.Arguments) {
 					var changeErr error
+					if strings.HasSuffix(tc.name, "during run read") {
+						mutateOnRunRead.Store(true)
+					}
 					switch tc.name {
 					case "late run edit":
 						run.Generation++
@@ -659,6 +702,18 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					fakeInventoryEligibilityProvider{filtered: []string{"111"}},
 				}
 			}
+			if tc.name == "released hold still cached" {
+				cacheContext, cancel := context.WithCancel(ctx)
+				t.Cleanup(cancel)
+				cached := inventorycache.NewProviderForClient(inventory, inventorycache.AuthorityModeStrict)
+				require.NoError(t, cached.Start(cacheContext))
+				require.NoError(t, inventory.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+				ds.Spec.MaintenanceMode = false
+				require.NoError(t, inventory.Update(ctx, ds))
+				_, cachedErr := cached.FilterIdentifiers([]string{"111"})
+				require.Error(t, cachedErr)
+				controller.driver.inventoryEligibility = cached
+			}
 			controller.driver.kubeRuntime = &KubeRuntime{
 				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
@@ -702,8 +757,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			if tc.name == "reuse authority unavailable" {
 				require.ErrorContains(t, err, "inventory read timeout")
 			}
-			if sharedHold || tc.name == "late maintenance hold" {
-				require.ErrorContains(t, err, "inventory authority rejected validation datastore")
+			if sharedHold || tc.name == "late maintenance hold" || tc.name == "late maintenance during run read" || tc.name == "late termination during run read" {
+				require.ErrorContains(t, err, "inventory authority rejected datastore")
+			}
+			if strings.HasSuffix(tc.name, "during run read") {
+				require.False(t, mutateOnRunRead.Load())
 			}
 			shared.AssertExpectations(t)
 			provider.AssertExpectations(t)

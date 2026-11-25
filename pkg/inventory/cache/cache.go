@@ -12,7 +12,9 @@ import (
 	"time"
 
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +42,7 @@ type DatastoreEligibility struct {
 // or a record whose observed identity contradicts its spec, claims an
 // OpenNebula datastore ID. Callers must refuse rather than pick a record.
 var ErrAmbiguousDatastoreAuthority = errors.New("ambiguous inventory datastore authority")
+var ErrValidationDatastoreHeld = errors.New("validation datastore is held")
 
 // datastoreRecordIDs returns every OpenNebula ID a record is associated with:
 // its spec discovery ID, its observed status ID, the observed provider ID of
@@ -118,6 +121,33 @@ func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id in
 		return nil, true, fmt.Errorf("%w: datastore %d is claimed by %d inventory records", ErrAmbiguousDatastoreAuthority, id, len(names))
 	}
 	return record, record != nil, nil
+}
+
+func ReadValidationDatastore(ctx context.Context, reader ctrlclient.Reader, id int, expected *inventoryv1alpha1.OpenNebulaDatastore) (*inventoryv1alpha1.OpenNebulaDatastore, error) {
+	var list inventoryv1alpha1.OpenNebulaDatastoreList
+	if err := reader.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	record, found, err := ResolveDatastoreRecord(list.Items, id)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, apierrors.NewNotFound(schema.GroupResource{
+			Group: inventoryv1alpha1.SchemeGroupVersion.Group, Resource: "opennebuladatastores",
+		}, strconv.Itoa(id))
+	}
+	if statusOnlyRecord(record, id) || record.Namespace != "" || record.Name == "" ||
+		record.UID == "" || record.Generation < 1 {
+		return nil, fmt.Errorf("%w: datastore %d has no exact inventory identity", ErrAmbiguousDatastoreAuthority, id)
+	}
+	if err := datastoreHold(record.ProvisioningEnabled(), record.Spec.Discovery.Allowed, record.Status.Phase, id); err != nil {
+		return nil, fmt.Errorf("%v: %w", err, ErrValidationDatastoreHeld)
+	}
+	if expected != nil && (record.Name != expected.Name || record.UID != expected.UID || record.Generation != expected.Generation) {
+		return nil, fmt.Errorf("%w: datastore %d inventory authority changed", ErrAmbiguousDatastoreAuthority, id)
+	}
+	return record, nil
 }
 
 // statusOnlyRecord reports whether record names id only through legacy status.

@@ -81,8 +81,10 @@ const (
 )
 
 type validationClaimAuthority struct {
-	datastoreID int
-	request     string
+	datastoreID         int
+	datastoreUID        types.UID
+	datastoreGeneration int64
+	request             string
 }
 
 func validationInventoryReadStatus(err error) error {
@@ -131,21 +133,12 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
 		return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
 	}
-	record, err := r.OpenNebulaDatastoreByID(ctx, id)
-	if err != nil {
-		return nil, validationInventoryReadStatus(err)
-	}
-	if record.Namespace != "" || record.Spec.Discovery.OpenNebulaDatastoreID == nil ||
-		*record.Spec.Discovery.OpenNebulaDatastoreID != id {
-		return nil, fmt.Errorf("inventory identity differs for validation datastore %d", id)
-	}
-	if !record.ProvisioningEnabled() || !record.Spec.Discovery.Allowed {
-		return nil, status.Errorf(codes.Unavailable, "inventory authority rejected validation datastore %d", id)
+	if r.inventoryClient == nil {
+		return nil, status.Error(codes.Unavailable, "inventory runtime is not enabled")
 	}
 
 	var expectedName, expectedClass, requestVersion string
-	switch owner.Kind {
-	case "OpenNebulaDatastoreBenchmarkRun":
+	if owner.Kind == "OpenNebulaDatastoreBenchmarkRun" {
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: owner.Name}, run); err != nil {
 			return nil, validationInventoryReadStatus(fmt.Errorf("read benchmark request: %w", err))
@@ -157,7 +150,12 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		expectedName = inventoryv1alpha1.BenchmarkResourceName(inventoryv1alpha1.BenchmarkClaimNamePrefix, *run)
 		expectedClass = run.Spec.StorageClassName
 		requestVersion = strconv.FormatInt(run.Generation, 10)
-	case "OpenNebulaDatastore":
+	}
+	record, err := inventorycache.ReadValidationDatastore(ctx, r.inventoryClient, id, nil)
+	if err != nil {
+		return nil, validationInventoryReadStatus(err)
+	}
+	if owner.Kind == "OpenNebulaDatastore" {
 		validation := record.Spec.Validation
 		if record.Name != owner.Name || record.UID != owner.UID ||
 			validation.Mode != inventoryv1alpha1.DatastoreValidationModeManual || strings.TrimSpace(validation.RunNonce) == "" {
@@ -174,7 +172,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		(strings.TrimSpace(expectedClass) != "" && *claim.Spec.StorageClassName != expectedClass) {
 		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
 	}
-	return &validationClaimAuthority{datastoreID: id, request: request}, nil
+	return &validationClaimAuthority{
+		datastoreID: id, datastoreUID: record.UID, datastoreGeneration: record.Generation, request: request,
+	}, nil
 }
 
 type PlacementReport struct {

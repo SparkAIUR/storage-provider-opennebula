@@ -60,6 +60,45 @@ func TestLifecycleDeleteLookupFailureCannotSucceed(t *testing.T) {
 	require.Error(t, p.DeleteVolume(context.Background(), "volume-test"))
 }
 
+func TestLifecycleImageNameLookupUsesOnlyMatchingIdentity(t *testing.T) {
+	const matching = `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>unverified</STATE><TEMPLATE><SECRET>row metadata</SECRET></TEMPLATE></IMAGE>`
+	const unrelated = `<IMAGE><ID>unknown</ID><NAME>other</NAME><TEMPLATE><SECRET>unrelated metadata</SECRET></TEMPLATE></IMAGE>`
+	for _, tc := range []struct {
+		name, rows, wantError string
+		notFound              bool
+	}{
+		{name: "unique match", rows: unrelated + matching},
+		{name: "duplicate match", rows: matching + matching, wantError: "duplicate image name"},
+		{name: "ambiguous row identity", rows: `<IMAGE><ID>7</ID><NAME>volume-test</NAME><NAME>other</NAME></IMAGE>`, wantError: "invalid image identity"},
+		{name: "no match", rows: unrelated, notFound: true},
+		{name: "truncated pool", rows: matching + "<IMAGE>", wantError: "XML syntax error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.imagepool.info":
+					return true, "<IMAGE_POOL>" + tc.rows + "</IMAGE_POOL>", 0
+				case "one.image.info":
+					return true, `<IMAGE><ID>7</ID><NAME>volume-test</NAME><SIZE>128</SIZE></IMAGE>`, 0
+				default:
+					return false, "unexpected", 0x800
+				}
+			})
+			id, capacity, err := p.VolumeExists(context.Background(), "volume-test")
+			switch {
+			case tc.notFound:
+				require.ErrorIs(t, err, ErrVolumeNotFound)
+			case tc.wantError != "":
+				require.ErrorContains(t, err, tc.wantError)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, 7, id)
+				require.Equal(t, 128*1024*1024, capacity)
+			}
+		})
+	}
+}
+
 func TestLifecycleDeletionObservationUnknownAndPending(t *testing.T) {
 	t.Run("unknown", func(t *testing.T) {
 		p := lifecycleFixture(t, func(string) (bool, string, int) { return false, "authorization failed", 0x200 })

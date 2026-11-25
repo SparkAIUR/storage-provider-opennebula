@@ -161,7 +161,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if claimAuthority != nil && opennebula.HasStaticSharedFilesystemPath(rawParams) {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims require a dynamically provisioned volume")
 	}
-	selection, err := s.driver.GetDatastoreSelectionConfig(rawParams)
+	selection, err := s.driver.datastoreSelectionConfig(rawParams, claimAuthority != nil)
 	if err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
 		s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())

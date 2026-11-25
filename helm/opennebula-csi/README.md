@@ -584,6 +584,7 @@ For the meaning of datastore display values and provider prerequisite conditions
 ### Inventory Operator Controls
 
 - `OpenNebulaDatastore.spec.maintenanceMode=true` blocks new provisioning for that datastore while leaving attach, detach, and expand for existing volumes alone
+- Validation and provisioning stop admitting new work once their final live inventory check observes maintenance or datastore deletion. Allow already admitted validation and provisioning to drain before treating the datastore as quiescent for maintenance or removal. The inventory read and the subsequent write are separate operations.
 - `OpenNebulaDatastore.status.storageClassDetails` surfaces StorageClass binding and expansion risks, including local `Immediate` warnings
 - `OpenNebulaNode.status.displayState`, `systemDatastoreDisplay`, and hotplug fields make incident triage easier from `kubectl get opennebulanodes`
 

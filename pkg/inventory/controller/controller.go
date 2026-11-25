@@ -1458,7 +1458,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return s.client.Status().Update(ctx, ds)
 	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) error {
-		_, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
+		_, authority, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
 		if err != nil {
 			return err
 		}
@@ -1474,10 +1474,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current); err != nil {
 			return err
 		}
-		if current.UID != ds.UID || current.Generation != ds.Generation || !current.DeletionTimestamp.IsZero() {
+		if current.UID != ds.UID || current.Generation != ds.Generation || !current.DeletionTimestamp.IsZero() ||
+			current.Name != authority.Name || current.UID != authority.UID || current.Generation != authority.Generation {
 			return fmt.Errorf("datastore validation configuration changed")
 		}
-		return nil
+		_, err = inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, authority)
+		return err
 	}
 	jobErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
 	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
@@ -2882,31 +2884,28 @@ func (s *Syncer) cleanupBenchmarkRunChildren(ctx context.Context, run, previous 
 	return s.cleanupUnrecordedBenchmarkResources(ctx, run, children, currentJob, currentPVC)
 }
 
-func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func() error) (opennebula.Datastore, string, error) {
+func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func() error) (opennebula.Datastore, *inventoryv1alpha1.OpenNebulaDatastore, string, error) {
 	datastore, providerErr := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id)
 	if checkClass != nil {
 		if err := checkClass(); err != nil {
-			return opennebula.Datastore{}, "", err
+			return opennebula.Datastore{}, nil, "", err
 		}
 	}
-	var datastores inventoryv1alpha1.OpenNebulaDatastoreList
-	if err := s.apiReader.List(ctx, &datastores); err != nil {
-		return opennebula.Datastore{}, "", err
-	}
-	record, found, err := inventorycache.ResolveDatastoreRecord(datastores.Items, id)
+	record, err := inventorycache.ReadValidationDatastore(ctx, s.apiReader, id, nil)
 	if err != nil {
-		return opennebula.Datastore{}, err.Error(), nil
-	}
-	if !found || record.Spec.Discovery.OpenNebulaDatastoreID == nil {
-		return opennebula.Datastore{}, fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
-	}
-	if !record.ProvisioningEnabled() || !record.Spec.Discovery.Allowed {
-		return opennebula.Datastore{}, fmt.Sprintf("inventory authority rejected datastore %d", id), nil
+		if apierrors.IsNotFound(err) {
+			return opennebula.Datastore{}, nil, fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
+		}
+		if errors.Is(err, inventorycache.ErrAmbiguousDatastoreAuthority) ||
+			errors.Is(err, inventorycache.ErrValidationDatastoreHeld) {
+			return opennebula.Datastore{}, nil, err.Error(), nil
+		}
+		return opennebula.Datastore{}, nil, "", err
 	}
 	if providerErr != nil {
-		return opennebula.Datastore{}, fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified: %v", id, providerErr), nil
+		return opennebula.Datastore{}, nil, fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified: %v", id, providerErr), nil
 	}
-	return datastore, "", nil
+	return datastore, record, "", nil
 }
 
 func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func() error) (opennebula.Datastore, string, error) {
@@ -2914,7 +2913,7 @@ func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1
 	if id < 0 {
 		return opennebula.Datastore{}, "benchmark runs require a nonnegative spec.datastoreID", nil
 	}
-	datastore, message, err := s.verifyValidationDatastore(ctx, id, checkClass)
+	datastore, authority, message, err := s.verifyValidationDatastore(ctx, id, checkClass)
 	if err != nil {
 		return opennebula.Datastore{}, "", err
 	}
@@ -2936,6 +2935,9 @@ func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1
 		}
 	}
 	if err := s.verifyBenchmarkRun(ctx, run); err != nil {
+		return opennebula.Datastore{}, "", err
+	}
+	if _, err := inventorycache.ReadValidationDatastore(ctx, s.apiReader, id, authority); err != nil {
 		return opennebula.Datastore{}, "", err
 	}
 	return datastore, "", nil

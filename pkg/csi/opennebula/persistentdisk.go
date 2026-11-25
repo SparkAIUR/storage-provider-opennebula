@@ -297,7 +297,7 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 	if err != nil {
 		return err
 	}
-	if row != nil {
+	if row != "" {
 		return fmt.Errorf("%w: deleted image is still visible in the provider pool", ErrConflictingAttachmentEvidence)
 	}
 	return ctx.Err()
@@ -360,10 +360,10 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 	if err != nil {
 		return err
 	}
-	if row == nil {
+	if row == "" {
 		return fmt.Errorf("%w: live image is missing from the provider pool", ErrConflictingAttachmentEvidence)
 	}
-	image, err := decodeScopedImageInfo([]byte("<IMAGE>"+row.Body+"</IMAGE>"), "ID", "NAME", "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
+	image, err := decodeScopedImageInfo([]byte(row), "ID", "NAME", "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
 	if err != nil {
 		return err
 	}
@@ -1806,41 +1806,41 @@ var ErrAttachmentNotFound = errors.New("volume attachment not found")
 var errAttachmentOwnershipLag = errors.New("attachment ownership has not converged")
 var ErrConflictingAttachmentEvidence = errors.New("attachment evidence is contradictory or malformed")
 
-func (p *PersistentDiskVolumeProvider) readImagePool(ctx context.Context) ([]imageIdentityXML, error) {
+func (p *PersistentDiskVolumeProvider) readImagePool(ctx context.Context) (string, error) {
 	response, err := p.ctrl.Client.ImagePoolInfo(ctx, parameters.PoolWhoAll, -1, -1)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
+		return "", ctxErr
 	}
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var pool struct {
-		XMLName xml.Name           `xml:"IMAGE_POOL"`
-		Images  []imageIdentityXML `xml:"IMAGE"`
-	}
-	if err := xml.Unmarshal([]byte(response.Body()), &pool); err != nil {
-		return nil, err
-	}
-	return pool.Images, nil
+	return string(response.Body()), nil
 }
 
-func (p *PersistentDiskVolumeProvider) findPinnedImageInPool(ctx context.Context, name string, imageID int) (*imageIdentityXML, error) {
-	rows, err := p.readImagePool(ctx)
+func (p *PersistentDiskVolumeProvider) findPinnedImageInPool(ctx context.Context, name string, imageID int) (string, error) {
+	body, err := p.readImagePool(ctx)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var found *imageIdentityXML
-	for _, row := range rows {
+	var pool struct {
+		XMLName xml.Name                 `xml:"IMAGE_POOL"`
+		Images  []pinnedImageIdentityXML `xml:"IMAGE"`
+	}
+	if err := xml.NewDecoder(strings.NewReader(body)).Decode(&pool); err != nil {
+		return "", err
+	}
+	var found *pinnedImageIdentityXML
+	for _, row := range pool.Images {
 		claimsID := false
 		if len(row.IDs) == 0 || len(row.Names) == 0 || slices.ContainsFunc(row.Names, func(raw string) bool {
 			return strings.TrimSpace(raw) == ""
 		}) {
-			return nil, fmt.Errorf("%w: image pool row lacks identity evidence", ErrConflictingAttachmentEvidence)
+			return "", fmt.Errorf("%w: image pool row lacks identity evidence", ErrConflictingAttachmentEvidence)
 		}
 		for _, raw := range row.IDs {
 			id, err := strconv.Atoi(strings.TrimSpace(raw))
 			if err != nil || id < 0 {
-				return nil, fmt.Errorf("%w: image pool row lacks valid ID evidence", ErrConflictingAttachmentEvidence)
+				return "", fmt.Errorf("%w: image pool row lacks valid ID evidence", ErrConflictingAttachmentEvidence)
 			}
 			claimsID = claimsID || id == imageID
 		}
@@ -1849,20 +1849,31 @@ func (p *PersistentDiskVolumeProvider) findPinnedImageInPool(ctx context.Context
 		}
 		id, valid := row.imageID()
 		if found != nil || !valid || id != imageID || len(row.Names) != 1 || row.Names[0] != name {
-			return nil, fmt.Errorf("%w: image handle or pinned ID is ambiguous in the provider pool", ErrConflictingAttachmentEvidence)
+			return "", fmt.Errorf("%w: image handle or pinned ID is ambiguous in the provider pool", ErrConflictingAttachmentEvidence)
 		}
 		found = &row
 	}
-	return found, nil
+	if found == nil {
+		return "", nil
+	}
+	content := body[found.start:found.end]
+	return "<IMAGE>" + content[:strings.LastIndexByte(content, '<')] + "</IMAGE>", nil
 }
 
 func (p *PersistentDiskVolumeProvider) lookupImageID(ctx context.Context, name string) (int, error) {
-	rows, err := p.readImagePool(ctx)
+	body, err := p.readImagePool(ctx)
 	if err != nil {
 		return -1, err
 	}
+	var pool struct {
+		XMLName xml.Name           `xml:"IMAGE_POOL"`
+		Images  []imageIdentityXML `xml:"IMAGE"`
+	}
+	if err := xml.NewDecoder(strings.NewReader(body)).Decode(&pool); err != nil {
+		return -1, err
+	}
 	found := -1
-	for _, v := range rows {
+	for _, v := range pool.Images {
 		if slices.Contains(v.Names, name) {
 			id, valid := v.imageID()
 			if !valid || len(v.Names) != 1 {
@@ -1883,7 +1894,20 @@ func (p *PersistentDiskVolumeProvider) lookupImageID(ctx context.Context, name s
 type imageIdentityXML struct {
 	IDs   []string `xml:"ID"`
 	Names []string `xml:"NAME"`
-	Body  string   `xml:",innerxml"`
+}
+
+type pinnedImageIdentityXML struct {
+	imageIdentityXML
+	start, end int64
+}
+
+func (row *pinnedImageIdentityXML) UnmarshalXML(decoder *xml.Decoder, element xml.StartElement) error {
+	row.start = decoder.InputOffset()
+	if err := decoder.DecodeElement(&row.imageIdentityXML, &element); err != nil {
+		return err
+	}
+	row.end = decoder.InputOffset()
+	return nil
 }
 
 func (info imageIdentityXML) imageID() (int, bool) {
