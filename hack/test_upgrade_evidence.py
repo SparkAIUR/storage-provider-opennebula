@@ -679,6 +679,7 @@ class SupervisionTest(unittest.TestCase):
                 ("0.6.0-rc.3", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "Flux chart version differs"),
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "release generation", "current Flux HelmRelease generation"),
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "attempted RC1", "attempted chart revision differs"),
+                (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.4", "attempted RC1", "attempted chart revision differs"),
                 (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "differs from deployed Helm history"),
                 ("0.6.0-rc.4", [], "0.6.0-rc.4", "", "deployed Helm chart is unverified"),
                 ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], rc1, "", "deployed Helm chart is unverified"),
@@ -773,6 +774,8 @@ class SupervisionTest(unittest.TestCase):
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
                 "live chart pins RC4": "Flux chart version differs",
+                "live chart attempted RC4": "attempted chart revision differs",
+                "live chart generation unobserved": "current Flux HelmRelease generation",
                 "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
                 "wrong server minor": "unexpected Kubernetes minor",
                 "controller pin drift": "controller workload image pin differs for csi-provisioner",
@@ -961,9 +964,14 @@ class SupervisionTest(unittest.TestCase):
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                             elif rollout_drift and scenario == "approved Flux values change during final hold":
                                 observed["metadata"]["generation"] += 1
+                                observed["status"]["observedGeneration"] = observed["metadata"]["generation"]
                                 observed["spec"]["values"] = {"node": {"enabled": False}}
                             elif scenario == "wrong HelmRelease":
                                 observed["metadata"]["name"] = "other"
+                            elif scenario == "live chart attempted RC4":
+                                observed["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+                            elif scenario == "live chart generation unobserved":
+                                observed["metadata"]["generation"] += 1
                             observed["status"]["conditions"][0]["status"] = "False"
                             return json.dumps(observed)
                         if "ds" in command:

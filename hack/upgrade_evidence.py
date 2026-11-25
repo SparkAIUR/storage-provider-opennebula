@@ -225,7 +225,8 @@ def require_rollout_helm_release(release, candidate, *, lab):
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
         f"unexpected {target} identity",
     )
-    history = release.get("status", {}).get("history")
+    release_status = release.get("status", {})
+    history = release_status.get("history")
     require(
         isinstance(history, list) and all(
             isinstance(entry, dict) and entry.get("status") in (
@@ -257,6 +258,16 @@ def require_rollout_helm_release(release, candidate, *, lab):
         and (version == desired == HPLZDEV_CHART_VERSION if lab else desired_exact in (None, version)),
         "Flux chart version differs",
     )
+    require(
+        type(metadata.get("generation")) is int
+        and type(release_status.get("observedGeneration")) is int
+        and release_status["observedGeneration"] == metadata["generation"],
+        "current Flux HelmRelease generation is unverified",
+    )
+    require(
+        release_status.get("lastAttemptedRevision") == version,
+        "current Flux attempted chart revision differs from deployed Helm history",
+    )
     return version
 
 
@@ -264,17 +275,7 @@ def require_legacy_resolved_chart(release, deployed_version, get):
     release_meta = release["metadata"]
     release_status = release["status"]
     desired = release.get("spec", {}).get("chart", {}).get("spec", {})
-    require(
-        type(release_meta.get("generation")) is int
-        and type(release_status.get("observedGeneration")) is int
-        and release_status["observedGeneration"] == release_meta["generation"],
-        "current Flux HelmRelease generation is unverified",
-    )
     if exact_rollout_chart_pin(desired.get("version")) == deployed_version:
-        require(
-            release_status.get("lastAttemptedRevision") == deployed_version,
-            "current Flux attempted chart revision differs from deployed Helm history",
-        )
         return
     source = desired.get("sourceRef", {})
     namespace = source.get("namespace", release_meta["namespace"])

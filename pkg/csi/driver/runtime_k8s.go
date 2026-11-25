@@ -83,18 +83,11 @@ type validationClaimAuthority struct {
 
 func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
-	provisionerVolume := params[paramPVName] == volumeName && strings.HasPrefix(volumeName, "pvc-")
-	if claimName == "" || namespace == "" {
-		if provisionerVolume {
-			return nil, fmt.Errorf("Kubernetes claim metadata is incomplete")
-		}
+	if r == nil || namespace == "" || namespace != r.inventoryNamespace || !inventoryv1alpha1.IsValidationClaimName(claimName) {
 		return nil, nil
 	}
-	if r == nil || !r.enabled || r.client == nil {
-		if provisionerVolume {
-			return nil, fmt.Errorf("Kubernetes claim identity cannot be verified")
-		}
-		return nil, nil
+	if !r.enabled || r.client == nil {
+		return nil, fmt.Errorf("Kubernetes claim identity cannot be verified")
 	}
 	claim, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
 	if err != nil {
@@ -105,11 +98,11 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		(owner.Kind == "OpenNebulaDatastoreBenchmarkRun" || owner.Kind == "OpenNebulaDatastore")
 	rawID, markedID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
 	request, markedRequest := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
-	if !markedID && !markedRequest && (!inventoryOwner || namespace != r.inventoryNamespace) {
+	if !markedID && !markedRequest && !inventoryOwner {
 		return nil, nil
 	}
 	uid := string(claim.UID)
-	if uid == "" || claim.Name != claimName || claim.Namespace != namespace || namespace != r.inventoryNamespace ||
+	if uid == "" || claim.Name != claimName || claim.Namespace != namespace ||
 		volumeName != "pvc-"+uid || params[paramPVName] != volumeName ||
 		(params[paramPVCUID] != "" && params[paramPVCUID] != uid) || !claim.DeletionTimestamp.IsZero() ||
 		(claim.Status.Phase == corev1.ClaimBound && claim.Spec.VolumeName == "") ||
@@ -142,7 +135,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, fmt.Errorf("read benchmark request: %w", err)
 		}
 		if run.Namespace != "" || run.Name != owner.Name || run.UID != owner.UID ||
-			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID != id {
+			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID == nil || *run.Spec.DatastoreID != id {
 			return nil, fmt.Errorf("benchmark request identity or datastore changed")
 		}
 		expectedName = inventoryv1alpha1.BenchmarkResourceName(inventoryv1alpha1.BenchmarkClaimNamePrefix, *run)
@@ -228,20 +221,20 @@ type KubernetesNodeHealth struct {
 }
 
 func NewKubeRuntime(component string, pluginConfig config.CSIPluginConfig) *KubeRuntime {
+	inventoryNamespace, _ := pluginConfig.GetString(config.InventoryControllerNamespaceVar)
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		klog.V(2).InfoS("Kubernetes runtime disabled", "reason", "not running in cluster", "err", err)
-		return &KubeRuntime{}
+		return &KubeRuntime{inventoryNamespace: inventoryNamespace}
 	}
 	config.ApplyKubeAPIClientRateLimit(cfg, pluginConfig)
 
 	client, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		klog.Warningf("failed to initialize Kubernetes client for runtime integrations: %v", err)
-		return &KubeRuntime{}
+		return &KubeRuntime{inventoryNamespace: inventoryNamespace}
 	}
 	inventoryClient := newInventoryRuntimeClient(cfg)
-	inventoryNamespace, _ := pluginConfig.GetString(config.InventoryControllerNamespaceVar)
 
 	broadcaster := record.NewBroadcaster()
 	broadcaster.StartStructuredLogging(0)
@@ -252,7 +245,7 @@ func NewKubeRuntime(component string, pluginConfig config.CSIPluginConfig) *Kube
 		driverName:         component,
 		client:             client,
 		inventoryClient:    inventoryClient,
-		inventoryNamespace: strings.TrimSpace(inventoryNamespace),
+		inventoryNamespace: inventoryNamespace,
 		recorder:           recorder,
 		enabled:            true,
 		staleVAGrace:       90 * time.Second,

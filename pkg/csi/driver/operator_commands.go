@@ -258,7 +258,7 @@ func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig
 		},
 		ObjectMeta: metav1.ObjectMeta{Name: runName},
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-			DatastoreID:      opts.DatastoreID,
+			DatastoreID:      &opts.DatastoreID,
 			StorageClassName: opts.StorageClass,
 			Size:             opts.Size,
 			AccessModes:      append([]corev1.PersistentVolumeAccessMode(nil), opts.AccessModes...),

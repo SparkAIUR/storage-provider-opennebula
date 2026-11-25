@@ -448,11 +448,11 @@ func TestBenchmarkHelpers(t *testing.T) {
 	}
 	run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 7},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 	}
 	if got := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, run); got == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 8},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 	}) {
 		t.Fatalf("expected benchmark resource names to vary by generation")
 	}
@@ -463,7 +463,7 @@ func TestResolveBenchmarkRunDefaultsCephFSAccessModesAndDeadline(t *testing.T) {
 	item := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "bench", Generation: 2},
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-			DatastoreID: 300,
+			DatastoreID: ptr.To(300),
 		},
 	}
 	resolved := s.resolveBenchmarkRun(item, "cephfs", nil)
@@ -483,7 +483,7 @@ func TestResolveBenchmarkRunAppliesRWXContentionProfile(t *testing.T) {
 	item := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "bench", Generation: 2},
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-			DatastoreID: 300,
+			DatastoreID: ptr.To(300),
 			Profile:     "rwx-contention",
 		},
 	}

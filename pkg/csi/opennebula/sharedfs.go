@@ -132,6 +132,15 @@ func sharedFilesystemPath(params map[string]string) string {
 	return strings.TrimSpace(params[sharedFilesystemPathParam])
 }
 
+func HasStaticSharedFilesystemPath(params map[string]string) bool {
+	return sharedFilesystemPath(params) != ""
+}
+
+func (metadata SharedVolumeMetadata) MatchesDynamicVolume(name string) bool {
+	return metadata.Backend == sharedBackendCephFS && metadata.Mode == SharedVolumeModeDynamic &&
+		strings.TrimSpace(metadata.SubvolumeGroup) != "" && metadata.SubvolumeName == sanitizeSubvolumeName(name)
+}
+
 func sharedFilesystemSubvolumeGroup(params map[string]string) string {
 	return strings.TrimSpace(params[sharedFilesystemGroupParam])
 }

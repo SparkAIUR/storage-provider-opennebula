@@ -997,10 +997,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		previous.Generation = item.Status.ObservedGeneration
 	}
 	if item.Status.DatastoreID != nil {
-		previous.Spec.DatastoreID = *item.Status.DatastoreID
+		previous.Spec.DatastoreID = item.Status.DatastoreID
 	} else if item.Status.ObservedGeneration > 0 {
 		zero := previous
-		zero.Spec.DatastoreID = 0
+		zero.Spec.DatastoreID = ptr.To(0)
 		if item.Status.JobName == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, zero) ||
 			item.Status.PVCName == inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, zero) {
 			previous = zero
@@ -1019,6 +1019,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		return nil
 	}
+	datastoreID := ptr.Deref(item.Spec.DatastoreID, -1)
+	if datastoreID < 0 {
+		return fmt.Errorf("benchmark runs require a nonnegative spec.datastoreID")
+	}
 	if !hasString(current.Finalizers, benchmarkFinalizer) {
 		before := current.DeepCopy()
 		current.Finalizers = append(current.Finalizers, benchmarkFinalizer)
@@ -1027,7 +1031,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		item = *current.DeepCopy()
 	}
-	ds, verified := discovered[item.Spec.DatastoreID]
+	ds, verified := discovered[datastoreID]
 	datastoreName, backend := current.Status.DatastoreName, current.Status.Backend
 	if verified {
 		datastoreName, backend = ds.Name, normalizeDatastoreBackend(ds)
@@ -1077,7 +1081,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 			ObservedGeneration: resolved.Generation,
 			Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-			DatastoreID:        ptr.To(resolved.Spec.DatastoreID),
+			DatastoreID:        ptr.To(datastoreID),
 			DatastoreName:      datastoreName,
 			Backend:            backend,
 			JobName:            jobName,
@@ -1095,15 +1099,15 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	if !pvcExists && !jobExists {
 		automaticClass := strings.TrimSpace(item.Spec.StorageClassName) == ""
 		if automaticClass && resolved.Spec.StorageClassName == "" {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(resolved.Spec.DatastoreID))
+			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(datastoreID))
 		}
-		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID, automaticClass)
+		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, datastoreID, automaticClass)
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		var classErr error
 		admitted, err := admit(nil, func() error {
-			classErr = s.recheckValidationStorageClass(ctx, class, resolved.Spec.DatastoreID, automaticClass)
+			classErr = s.recheckValidationStorageClass(ctx, class, datastoreID, automaticClass)
 			return classErr
 		})
 		if classErr != nil {
@@ -1121,7 +1125,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 				ObservedGeneration: resolved.Generation,
 				Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-				DatastoreID:        ptr.To(resolved.Spec.DatastoreID),
+				DatastoreID:        ptr.To(datastoreID),
 				DatastoreName:      datastoreName,
 				Backend:            backend,
 				JobName:            jobName,
@@ -1141,7 +1145,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !jobExists {
-		backingName, proofErr := s.boundValidationDatastore(ctx, pvc, resolved.Spec.DatastoreID)
+		backingName, proofErr := s.boundValidationDatastore(ctx, pvc, datastoreID)
 		if proofErr != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
@@ -1161,7 +1165,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 			ObservedGeneration: resolved.Generation,
 			Phase:              inventoryv1alpha1.ValidationPhaseRunning,
-			DatastoreID:        ptr.To(resolved.Spec.DatastoreID),
+			DatastoreID:        ptr.To(datastoreID),
 			DatastoreName:      datastoreName,
 			Backend:            backend,
 			JobName:            jobName,
@@ -1169,7 +1173,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			StartedAt:          &now,
 			Message:            "benchmark job created",
 		}
-		current.Status.SelectedDatastoreID = ptr.To(resolved.Spec.DatastoreID)
+		current.Status.SelectedDatastoreID = ptr.To(datastoreID)
 		current.Status.SelectedDatastoreName = backingName
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
@@ -1179,11 +1183,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 
 	nextStatus := current.Status
 	if nextStatus.ObservedGeneration != resolved.Generation || nextStatus.JobName != jobName ||
-		nextStatus.DatastoreID == nil || *nextStatus.DatastoreID != resolved.Spec.DatastoreID {
+		nextStatus.DatastoreID == nil || *nextStatus.DatastoreID != datastoreID {
 		nextStatus = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
 	}
 	nextStatus.ObservedGeneration = resolved.Generation
-	nextStatus.DatastoreID = ptr.To(resolved.Spec.DatastoreID)
+	nextStatus.DatastoreID = ptr.To(datastoreID)
 	nextStatus.DatastoreName = datastoreName
 	nextStatus.SelectedDatastoreID = nil
 	nextStatus.SelectedDatastoreName = ""
@@ -1203,14 +1207,14 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return s.recordBenchmarkBackingWait(ctx, current, &item, fmt.Errorf("successful Job %s does not identify its exact PVC", job.Name))
 		}
 		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil)
-		name, err := s.boundValidationDatastore(ctx, pvc, resolved.Spec.DatastoreID)
+		name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		if err := s.verifyValidationClaim(ctx, pvc); err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		nextStatus.SelectedDatastoreID = ptr.To(resolved.Spec.DatastoreID)
+		nextStatus.SelectedDatastoreID = ptr.To(datastoreID)
 		nextStatus.SelectedDatastoreName = name
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
@@ -1278,8 +1282,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 }
 
 func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
-	message := "auto benchmark runs require spec.datastoreID"
-	if item.Spec.DatastoreID >= 0 {
+	message := "auto benchmark runs require a nonnegative spec.datastoreID"
+	datastoreID := ptr.Deref(item.Spec.DatastoreID, -1)
+	if datastoreID >= 0 {
 		var err error
 		_, message, err = s.admitBenchmarkWrite(ctx, item, nil, nil)
 		if err != nil {
@@ -1291,7 +1296,7 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 			ObservedGeneration: item.Generation,
 			Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-			DatastoreID:        ptr.To(item.Spec.DatastoreID),
+			DatastoreID:        item.Spec.DatastoreID,
 			Message:            message,
 		}
 		if apiequality.Semantic.DeepEqual(item.Status, current.Status) {
@@ -1303,7 +1308,7 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	if strings.TrimSpace(resolved.Spec.Size) == "" {
 		resolved.Spec.Size = "1Gi"
 	}
-	name := benchmarkRunObjectName(resolved.Spec.DatastoreID, time.Now().UTC())
+	name := benchmarkRunObjectName(datastoreID, time.Now().UTC())
 	created := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(),
@@ -1321,8 +1326,8 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, scs []storagev1.StorageClass) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
 	resolved := *item.DeepCopy()
 	applyBenchmarkProfileDefaults(&resolved)
-	if strings.TrimSpace(resolved.Spec.StorageClassName) == "" {
-		resolved.Spec.StorageClassName = defaultBenchmarkStorageClassName(scs, resolved.Spec.DatastoreID)
+	if resolved.Spec.DatastoreID != nil && strings.TrimSpace(resolved.Spec.StorageClassName) == "" {
+		resolved.Spec.StorageClassName = defaultBenchmarkStorageClassName(scs, *resolved.Spec.DatastoreID)
 	}
 	if strings.TrimSpace(resolved.Spec.Size) == "" {
 		resolved.Spec.Size = "1Gi"
@@ -1394,9 +1399,9 @@ func (s *Syncer) loadLatestBenchmarkResults(ctx context.Context) (map[int]*lates
 	for i := range runList.Items {
 		run := runList.Items[i]
 		if run.Status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded ||
-			run.Status.ObservedGeneration != run.Generation || run.Status.DatastoreID == nil ||
-			*run.Status.DatastoreID != run.Spec.DatastoreID ||
-			run.Status.SelectedDatastoreID == nil || *run.Status.SelectedDatastoreID != run.Spec.DatastoreID {
+			run.Status.ObservedGeneration != run.Generation || run.Spec.DatastoreID == nil ||
+			!ptr.Equal(run.Status.DatastoreID, run.Spec.DatastoreID) ||
+			!ptr.Equal(run.Status.SelectedDatastoreID, run.Spec.DatastoreID) {
 			continue
 		}
 		datastoreID := *run.Status.SelectedDatastoreID
@@ -1583,6 +1588,7 @@ func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *
 }
 
 func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alpha1.OpenNebulaDatastore, objects ...ctrlclient.Object) error {
+	var owned []ctrlclient.Object
 	for _, object := range objects {
 		key := ctrlclient.ObjectKeyFromObject(object)
 		if err := s.apiReader.Get(ctx, key, object); err != nil {
@@ -1597,6 +1603,13 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 		if object.GetResourceVersion() == "" {
 			return fmt.Errorf("manual validation resource %s has no resourceVersion for cleanup", key)
 		}
+		if err := s.verifyValidationCleanupBacking(ctx, object); err != nil {
+			return err
+		}
+		owned = append(owned, object)
+	}
+	for _, object := range owned {
+		key := ctrlclient.ObjectKeyFromObject(object)
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
 			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
 				return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify controlling OpenNebulaDatastore %s (UID %s) and remove the exact claim: %w", key, ds.Name, ds.UID, err)
@@ -1656,6 +1669,10 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 }
 
 func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, pvcName string) (*corev1.PersistentVolumeClaim, error) {
+	id := ptr.Deref(run.Spec.DatastoreID, -1)
+	if id < 0 {
+		return nil, fmt.Errorf("benchmark claims require a nonnegative spec.datastoreID")
+	}
 	size := run.Spec.Size
 	if strings.TrimSpace(size) == "" {
 		size = "1Gi"
@@ -1670,7 +1687,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 			Namespace: s.namespace,
 			Labels:    benchmarkResourceLabels(run),
 			Annotations: map[string]string{
-				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(run.Spec.DatastoreID),
+				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(id),
 				inventoryv1alpha1.ValidationClaimRequestAnnotation:   string(run.UID) + "/" + strconv.FormatInt(run.Generation, 10),
 			},
 			OwnerReferences: []metav1.OwnerReference{benchmarkRunOwner(run)},
@@ -2084,8 +2101,8 @@ func benchmarkResourceLabels(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmark
 	}
 	if run != nil {
 		labels[benchmarkLabelRun] = run.Name
-		if run.Spec.DatastoreID >= 0 {
-			labels[benchmarkLabelDatastoreID] = strconv.Itoa(run.Spec.DatastoreID)
+		if run.Spec.DatastoreID != nil && *run.Spec.DatastoreID >= 0 {
+			labels[benchmarkLabelDatastoreID] = strconv.Itoa(*run.Spec.DatastoreID)
 		}
 	}
 	return labels
@@ -2459,6 +2476,7 @@ func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool 
 
 func validationStorageClassSelects(sc *storagev1.StorageClass, datastoreID int) bool {
 	return sc.DeletionTimestamp.IsZero() && sc.Provisioner == validationCSIProvisioner &&
+		!opennebula.HasStaticSharedFilesystemPath(sc.Parameters) &&
 		strings.TrimSpace(sc.Parameters["datastoreIDs"]) == strconv.Itoa(datastoreID)
 }
 
@@ -2480,6 +2498,9 @@ func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, da
 	}
 	if sc.UID == "" {
 		return nil, fmt.Errorf("StorageClass %s has no Kubernetes UID", name)
+	}
+	if opennebula.HasStaticSharedFilesystemPath(sc.Parameters) {
+		return nil, fmt.Errorf("StorageClass %s uses a static CephFS path; validation requires dynamic provisioning", name)
 	}
 	if !validationStorageClassSelects(&sc, datastoreID) {
 		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
@@ -2516,14 +2537,9 @@ func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.Persi
 	if pvc.UID == "" || !pvc.DeletionTimestamp.IsZero() || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
 		return "", fmt.Errorf("PVC %s/%s is waiting for a verified binding to datastore %d before fio can start", pvc.Namespace, pvc.Name, requested)
 	}
-	var pv corev1.PersistentVolume
-	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: pvc.Spec.VolumeName}, &pv); err != nil {
-		return "", fmt.Errorf("cannot verify PV %s for PVC %s/%s: %w", pvc.Spec.VolumeName, pvc.Namespace, pvc.Name, err)
-	}
-	claim := pv.Spec.ClaimRef
-	if pv.UID == "" || !pv.DeletionTimestamp.IsZero() || claim == nil || claim.UID != pvc.UID ||
-		claim.Namespace != pvc.Namespace || claim.Name != pvc.Name {
-		return "", fmt.Errorf("PV %s does not verify its binding to PVC %s/%s", pv.Name, pvc.Namespace, pvc.Name)
+	pv, err := s.readValidationClaimPV(ctx, pvc)
+	if err != nil {
+		return "", err
 	}
 	id, name, ok := selectedDatastoreFromPV(pv)
 	if !ok {
@@ -2532,7 +2548,56 @@ func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.Persi
 	if id != requested {
 		return "", fmt.Errorf("PV %s is backed by datastore %d, expected %d", pv.Name, id, requested)
 	}
+	if err := verifySharedValidationBacking(pvc, pv, id); err != nil {
+		return "", err
+	}
 	return name, nil
+}
+
+func (s *Syncer) readValidationClaimPV(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (corev1.PersistentVolume, error) {
+	var pv corev1.PersistentVolume
+	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: pvc.Spec.VolumeName}, &pv); err != nil {
+		return pv, fmt.Errorf("cannot verify PV %s for PVC %s/%s: %w", pvc.Spec.VolumeName, pvc.Namespace, pvc.Name, err)
+	}
+	claim := pv.Spec.ClaimRef
+	if pvc.UID == "" || pv.UID == "" || !pv.DeletionTimestamp.IsZero() || claim == nil || claim.UID != pvc.UID ||
+		claim.Namespace != pvc.Namespace || claim.Name != pvc.Name {
+		return pv, fmt.Errorf("PV %s does not verify its binding to PVC %s/%s", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	return pv, nil
+}
+
+func verifySharedValidationBacking(pvc *corev1.PersistentVolumeClaim, pv corev1.PersistentVolume, id int) error {
+	csi := pv.Spec.CSI
+	if csi == nil || csi.Driver != validationCSIProvisioner ||
+		(!opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) &&
+			csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] != "cephfs") {
+		return nil
+	}
+	metadata, err := opennebula.DecodeSharedVolumeID(csi.VolumeHandle)
+	if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume("pvc-"+string(pvc.UID)) {
+		return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	return nil
+}
+
+func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) error {
+	pvc, claim := object.(*corev1.PersistentVolumeClaim)
+	if !claim || pvc.Spec.VolumeName == "" {
+		return nil
+	}
+	pv, err := s.readValidationClaimPV(ctx, pvc)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	id, _, ok := selectedDatastoreFromPV(pv)
+	if !ok {
+		id = -1
+	}
+	return verifySharedValidationBacking(pvc, pv, id)
 }
 
 func selectedDatastoreFromPV(pv corev1.PersistentVolume) (int, string, bool) {
@@ -2580,7 +2645,7 @@ func (s *Syncer) recordBenchmarkBackingWait(ctx context.Context, current, before
 		*status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
 	}
 	status.ObservedGeneration = current.Generation
-	status.DatastoreID = ptr.To(current.Spec.DatastoreID)
+	status.DatastoreID = current.Spec.DatastoreID
 	status.SelectedDatastoreID = nil
 	status.SelectedDatastoreName = ""
 	status.Result = inventoryv1alpha1.ValidationResult{}
@@ -2683,6 +2748,11 @@ func (s *Syncer) deleteBenchmarkResources(ctx context.Context, owned []ctrlclien
 		if object.GetUID() == "" || object.GetResourceVersion() == "" {
 			return fmt.Errorf("benchmark resource %s/%s has no UID or resourceVersion for cleanup", object.GetNamespace(), object.GetName())
 		}
+		if err := s.verifyValidationCleanupBacking(ctx, object); err != nil {
+			return err
+		}
+	}
+	for _, object := range owned {
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
 			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
 				return &benchmarkPVCDeleteDenied{claim: ctrlclient.ObjectKeyFromObject(object), cause: err}
@@ -2833,7 +2903,11 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkCla
 }
 
 func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func() error) (opennebula.Datastore, string, error) {
-	datastore, message, err := s.verifyValidationDatastore(ctx, run.Spec.DatastoreID, checkClass)
+	id := ptr.Deref(run.Spec.DatastoreID, -1)
+	if id < 0 {
+		return opennebula.Datastore{}, "benchmark runs require a nonnegative spec.datastoreID", nil
+	}
+	datastore, message, err := s.verifyValidationDatastore(ctx, id, checkClass)
 	if err != nil {
 		return opennebula.Datastore{}, "", err
 	}
@@ -2865,7 +2939,8 @@ func (s *Syncer) verifyBenchmarkRun(ctx context.Context, run *inventoryv1alpha1.
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(run), &current); err != nil {
 		return err
 	}
-	if current.UID == "" || current.UID != run.UID || current.Generation != run.Generation || !current.DeletionTimestamp.IsZero() {
+	if current.UID == "" || current.UID != run.UID || current.Generation != run.Generation || !current.DeletionTimestamp.IsZero() ||
+		!ptr.Equal(current.Spec.DatastoreID, run.Spec.DatastoreID) {
 		return fmt.Errorf("benchmark run %s changed before admission", run.Name)
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -174,7 +175,7 @@ type OpenNebulaDatastoreStatus struct {
 }
 
 type OpenNebulaDatastoreBenchmarkRunSpec struct {
-	DatastoreID             int                                 `json:"datastoreID"`
+	DatastoreID             *int                                `json:"datastoreID,omitempty"`
 	StorageClassName        string                              `json:"storageClassName,omitempty"`
 	Profile                 string                              `json:"profile,omitempty"`
 	Size                    string                              `json:"size,omitempty"`
@@ -364,7 +365,10 @@ type OpenNebulaNodeList struct {
 }
 
 func BenchmarkResourceName(prefix string, run OpenNebulaDatastoreBenchmarkRun) string {
-	return ValidationResourceName(prefix, run.Name, fmt.Sprintf("%d-gen-%d", run.Spec.DatastoreID, run.Generation))
+	if run.Spec.DatastoreID == nil {
+		return ""
+	}
+	return ValidationResourceName(prefix, run.Name, fmt.Sprintf("%d-gen-%d", *run.Spec.DatastoreID, run.Generation))
 }
 
 func ValidationResourceName(prefix, name, nonce string) string {
@@ -380,4 +384,22 @@ func ValidationResourcePrefix(prefix, name string) string {
 	}
 	trimmed = strings.Trim(trimmed, "-")
 	return prefix + trimmed + "-"
+}
+
+func IsValidationClaimName(name string) bool {
+	for _, prefix := range []string{BenchmarkClaimNamePrefix, ValidationClaimNamePrefix} {
+		tail, matches := strings.CutPrefix(name, prefix)
+		if !matches {
+			continue
+		}
+		separator := strings.LastIndexByte(tail, '-')
+		if separator < 1 || separator > 40 || len(tail)-separator != 9 ||
+			len(validation.IsDNS1123Subdomain(tail[:separator])) != 0 {
+			return false
+		}
+		suffix := tail[separator+1:]
+		_, err := hex.DecodeString(suffix)
+		return err == nil && suffix == strings.ToLower(suffix)
+	}
+	return false
 }

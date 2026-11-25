@@ -197,6 +197,10 @@ func (in *OpenNebulaDatastoreValidationStatus) DeepCopyInto(out *OpenNebulaDatas
 
 func (in *OpenNebulaDatastoreBenchmarkRunSpec) DeepCopyInto(out *OpenNebulaDatastoreBenchmarkRunSpec) {
 	*out = *in
+	if in.DatastoreID != nil {
+		value := *in.DatastoreID
+		out.DatastoreID = &value
+	}
 	if in.AccessModes != nil {
 		out.AccessModes = append([]corev1.PersistentVolumeAccessMode(nil), in.AccessModes...)
 	}

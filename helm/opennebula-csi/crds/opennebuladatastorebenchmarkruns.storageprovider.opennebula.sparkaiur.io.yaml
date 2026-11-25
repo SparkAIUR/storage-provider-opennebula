@@ -31,6 +31,8 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
+          required:
+            - spec
           properties:
             apiVersion:
               type: string

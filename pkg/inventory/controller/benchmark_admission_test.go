@@ -13,6 +13,7 @@ import (
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -41,7 +42,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, corev1.AddToScheme(scheme))
 			require.NoError(t, batchv1.AddToScheme(scheme))
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "admission", Generation: 1, UID: "admission-run"}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "admission", Generation: 1, UID: "admission-run"}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
 			node := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, DisplayState: "Ready", ActiveHotplugPressure: 7, Hotplug: inventoryv1alpha1.OpenNebulaNodeHotplugStatus{Ready: true}}}
 			datastore := benchmarkAdmissionDatastore()
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node, datastore, &batchv1.Job{}, &corev1.PersistentVolumeClaim{}).WithObjects(run, node, datastore, benchmarkFixtureClass("local", 111)).WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
@@ -119,7 +120,7 @@ func TestBenchmarkAdmissionRejectsInitialPressureBeforeCreatingResources(t *test
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-	run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Generation: 1, UID: "blocked-run"}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
+	run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Generation: 1, UID: "blocked-run"}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
 	node := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, DisplayState: "Ready", ActiveHotplugPressure: 8, Hotplug: inventoryv1alpha1.OpenNebulaNodeHotplugStatus{Ready: true}}}
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run, node, benchmarkAdmissionDatastore(), benchmarkFixtureClass("local", 111)).Build()
 	s := &Syncer{client: client, apiReader: client, kube: fake.NewSimpleClientset(), namespace: "default"}
@@ -158,7 +159,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "bench", Generation: 1, UID: "bench-run"},
 				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-					DatastoreID: 111, StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"},
+					DatastoreID: ptr.To(111), StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"},
 				},
 			}
 			datastore := benchmarkAdmissionDatastore()
@@ -243,9 +244,12 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 	for _, tc := range []struct {
 		name, selector, message string
 		backing                 *int
+		mode                    opennebula.SharedVolumeMode
 		makeJob                 bool
 	}{
 		{name: "owned bound claim", backing: ptr.To(111), selector: "111", makeJob: true},
+		{name: "static CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
+		{name: "dynamic CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, makeJob: true},
 		{name: "bound to another datastore", backing: ptr.To(222), selector: "111", message: "backed by datastore 222, expected 111"},
 		{name: "exclusive delayed binding", selector: "111", message: "waiting for a verified binding"},
 		{name: "delayed binding permits fallback", selector: "111,222", message: "waiting for a verified binding"},
@@ -254,10 +258,10 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "binding", Generation: 1, UID: "binding-run"},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 			}
 			ctrl, _ := benchmarkProviderFixture(t)
-			s := &Syncer{namespace: "default", ctrl: ctrl}
+			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			claim.UID = "bound-fixture"
@@ -271,7 +275,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
 				WithObjects(run, benchmarkAdmissionDatastore(), class)
 			if tc.backing != nil {
-				builder.WithObjects(benchmarkFixtureBind(claim, *tc.backing))
+				builder.WithObjects(validationBindingFixture(t, claim, *tc.backing, tc.mode))
 			}
 			client := builder.WithObjects(claim).WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 			s.client, s.apiReader = client, client
@@ -283,6 +287,18 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				require.Empty(t, jobs.Items)
 				require.Contains(t, run.Status.Message, tc.message)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+				if tc.mode == opennebula.SharedVolumeModeStatic {
+					job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
+					bindValidationJobClaim(job, claim)
+					job.Status.Succeeded = 1
+					require.NoError(t, client.Create(ctx, job))
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
+					require.Nil(t, run.Status.SelectedDatastoreID)
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+				}
 				return
 			}
 			require.Len(t, jobs.Items, 1)
@@ -299,9 +315,12 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				ctx := context.Background()
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: "class-test-run"},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 				}
 				delayed := benchmarkFixtureClass("a-delayed", 111)
+				static := benchmarkFixtureClass("b-static", 111)
+				static.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+				static.Parameters["sharedFilesystemPath"] = "/application"
 				immediate := benchmarkFixtureClass("z-immediate", 111)
 				immediate.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				if !eligible {
@@ -313,11 +332,11 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				require.NoError(t, storagev1.AddToScheme(scheme))
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
-					WithObjects(run, benchmarkAdmissionDatastore(), delayed, immediate).
+					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, immediate).
 					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 				ctrl, _ := benchmarkProviderFixture(t)
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
-				classes := []storagev1.StorageClass{*delayed, *immediate}
+				classes := []storagev1.StorageClass{*delayed, *static, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				if name == "auto" {
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
@@ -346,7 +365,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "maintenance during final class read", "replacement after final class read"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial static path", "replacement static path", "maintenance during final class read", "replacement after final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -356,9 +375,12 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				ds.Spec.Validation.JobTemplate.StorageClassName = "local"
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: "benchmark", Generation: 1, UID: "benchmark"},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 				}
 				class := benchmarkFixtureClass("local", 111)
+				if change == "initial static path" {
+					class.Parameters["sharedFilesystemPath"] = "/application"
+				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, corev1.AddToScheme(scheme))
 				require.NoError(t, batchv1.AddToScheme(scheme))
@@ -399,7 +421,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				provider.mu.Lock()
 				provider.beforeDatastoreRead = func() {
-					if change == "maintenance during final class read" || change == "replacement after final class read" || changed {
+					if change == "initial static path" || change == "maintenance during final class read" || change == "replacement after final class read" || changed {
 						return
 					}
 					changed = true
@@ -411,6 +433,9 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					replacement.UID, replacement.ResourceVersion = "replacement-class", ""
 					if change == "different datastore" {
 						replacement.Parameters["datastoreIDs"] = "222"
+					}
+					if change == "replacement static path" {
+						replacement.Parameters["sharedFilesystemPath"] = "/application"
 					}
 					if change == "different binding mode" {
 						replacement.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
@@ -433,7 +458,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				require.True(t, changed)
+				require.Equal(t, change != "initial static path", changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
 				if change == "replacement after final class read" {
@@ -457,6 +482,8 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					if kind == "benchmark" {
 						require.Contains(t, message, "inventory authority rejected datastore 111")
 					}
+				} else if change == "initial static path" || change == "replacement static path" {
+					require.Contains(t, message, "static CephFS path")
 				} else if change == "different datastore" {
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
 				} else {
@@ -474,11 +501,14 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		backing *int
+		mode    opennebula.SharedVolumeMode
 		message string
 	}{
 		{name: "unbound singleton class", message: "waiting for a verified binding"},
 		{name: "different datastore", backing: ptr.To(222), message: "backed by datastore 222, expected 111"},
 		{name: "bound delayed claim", backing: ptr.To(111), message: "validation job created"},
+		{name: "static CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
+		{name: "dynamic CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "validation job created"},
 		{name: "competing authority during PV read", backing: ptr.To(111), message: "ambiguous inventory datastore authority"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -489,7 +519,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			ds.Spec.Validation.RunNonce = "fixture"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
 			ctrl, _ := benchmarkProviderFixture(t)
-			s := &Syncer{namespace: "default", ctrl: ctrl}
+			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
 			require.NoError(t, err)
 			claim.UID = "manual-claim"
@@ -500,7 +530,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds)
 			if tc.backing != nil {
-				builder.WithObjects(benchmarkFixtureBind(claim, *tc.backing))
+				builder.WithObjects(validationBindingFixture(t, claim, *tc.backing, tc.mode))
 			}
 			client := builder.WithObjects(ds, claim, benchmarkFixtureClass("local", 111)).
 				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
@@ -517,7 +547,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, s.reconcileValidation(ctx, ds))
 			var jobs batchv1.JobList
 			require.NoError(t, client.List(ctx, &jobs))
-			if tc.name == "bound delayed claim" {
+			if tc.name == "bound delayed claim" || tc.mode == opennebula.SharedVolumeModeDynamic {
 				require.Len(t, jobs.Items, 1)
 			} else {
 				require.Empty(t, jobs.Items)
@@ -525,6 +555,17 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 			require.Contains(t, ds.Status.Validation.Message, tc.message)
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			if tc.mode == opennebula.SharedVolumeModeStatic {
+				job := s.buildValidationJob(ds, inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "fixture"), claim.Name)
+				bindValidationJobClaim(job, claim)
+				job.UID, job.Status.Succeeded = "old-job", 1
+				require.NoError(t, client.Create(ctx, job))
+				require.NoError(t, s.reconcileValidation(ctx, ds))
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, ds.Status.Validation.Phase)
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			}
 		})
 	}
 }
@@ -636,7 +677,7 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 			}
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: "bench-run", Finalizers: []string{benchmarkFinalizer}},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 			}
 			scheme := runtime.NewScheme()
 			require.NoError(t, storagev1.AddToScheme(scheme))
@@ -715,7 +756,7 @@ func TestBenchmarkAdmissionUsesFreshCephFSProfile(t *testing.T) {
 				ctx := context.Background()
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: types.UID(name + "-run")},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "shared"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "shared"},
 				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, storagev1.AddToScheme(scheme))
@@ -797,6 +838,26 @@ func benchmarkFixtureBind(claim *corev1.PersistentVolumeClaim, id int) *corev1.P
 	}
 }
 
+func validationBindingFixture(t *testing.T, claim *corev1.PersistentVolumeClaim, id int, mode opennebula.SharedVolumeMode) *corev1.PersistentVolume {
+	t.Helper()
+	pv := benchmarkFixtureBind(claim, id)
+	if mode == "" {
+		return pv
+	}
+	metadata := opennebula.SharedVolumeMetadata{
+		DatastoreID: id, Backend: "cephfs", FSName: "fixture", Mode: mode, Subpath: "/application",
+	}
+	if mode == opennebula.SharedVolumeModeDynamic {
+		metadata.SubvolumeGroup = "validation"
+		metadata.SubvolumeName = "one-csi-pvc-" + string(claim.UID)
+		metadata.Subpath = "/volumes/validation/" + metadata.SubvolumeName
+	}
+	handle, err := opennebula.EncodeSharedVolumeID(metadata)
+	require.NoError(t, err)
+	pv.Spec.CSI.VolumeHandle = handle
+	return pv
+}
+
 func bindBenchmarkFixtureClaim(t *testing.T, client ctrlclient.Client, name string, id int) {
 	t.Helper()
 	ctx := context.Background()
@@ -829,7 +890,7 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: types.UID(name + "-run")},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 				}
 				datastore := benchmarkAdmissionDatastore()
 				builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).WithObjects(run)
@@ -888,6 +949,73 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 	}
 }
 
+func TestBenchmarkDatastoreIDPresence(t *testing.T) {
+	for _, name := range []string{"direct", "auto"} {
+		for _, document := range []string{`{}`, `{"spec":{}}`, `{"spec":{"datastoreID":0}}`} {
+			t.Run(name+"/"+document, func(t *testing.T) {
+				ctx := context.Background()
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+				require.NoError(t, json.Unmarshal([]byte(document), run))
+				explicit := strings.Contains(document, `"datastoreID"`)
+				copy := run.DeepCopy()
+				var output inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
+				wire, err := json.Marshal(copy)
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(wire, &output))
+				if explicit {
+					require.Equal(t, ptr.To(0), output.Spec.DatastoreID)
+					*copy.Spec.DatastoreID = 111
+					require.Equal(t, ptr.To(0), run.Spec.DatastoreID)
+				} else {
+					require.Nil(t, output.Spec.DatastoreID)
+				}
+				run.ObjectMeta = metav1.ObjectMeta{Name: name, Generation: 1, UID: "presence-run"}
+				class := benchmarkFixtureClass("zero", 0)
+				class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+				datastore := benchmarkAdmissionDatastore()
+				datastore.Spec.Discovery.OpenNebulaDatastoreID, datastore.Status.ID = ptr.To(0), ptr.To(0)
+				scheme := runtime.NewScheme()
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				require.NoError(t, corev1.AddToScheme(scheme))
+				require.NoError(t, batchv1.AddToScheme(scheme))
+				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).
+					WithObjects(run, datastore, class).WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
+				ctrl, provider := benchmarkProviderFixture(t)
+				provider.mu.Lock()
+				provider.datastoreIDs = []int{0}
+				provider.mu.Unlock()
+				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+				classes := []storagev1.StorageClass{*class}
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
+				var claims corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &claims))
+				if explicit {
+					require.Len(t, claims.Items, 1)
+					require.Equal(t, "0", claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
+					bindBenchmarkFixtureClaim(t, client, claims.Items[0].Name, 0)
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
+				} else {
+					require.Empty(t, claims.Items)
+					var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+					require.NoError(t, client.List(ctx, &runs))
+					require.Len(t, runs.Items, 1)
+					require.Equal(t, name, runs.Items[0].Name)
+					require.Nil(t, runs.Items[0].Spec.DatastoreID)
+				}
+				var jobs batchv1.JobList
+				require.NoError(t, client.List(ctx, &jobs))
+				if explicit {
+					require.Len(t, jobs.Items, 1)
+				} else {
+					require.Empty(t, jobs.Items)
+				}
+			})
+		}
+	}
+}
+
 func benchmarkProviderFixture(t *testing.T) (*goca.Controller, *statusWriteProvider) {
 	t.Helper()
 	s, _, provider, _ := statusWriteFixture(t)
@@ -910,7 +1038,7 @@ func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "legacy", UID: "legacy-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 			}
 			s := &Syncer{namespace: "default"}
 			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
@@ -930,7 +1058,7 @@ func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
 			}
 			unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "unrelated", UID: "unrelated-run", Generation: 1},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 			}
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1.AddToScheme(scheme))
@@ -971,7 +1099,7 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 				ctx := context.Background()
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: "same-name", UID: "current-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 				}
 				if deleting {
 					now := metav1.Now()
@@ -1012,7 +1140,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 	ctx := context.Background()
 	previous := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "generation", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 112, StorageClassName: "local"},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(112), StorageClassName: "local"},
 	}
 	ctrl, _ := benchmarkProviderFixture(t)
 	s := &Syncer{namespace: "default", ctrl: ctrl}
@@ -1023,7 +1151,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 	require.NoError(t, err)
 	job.UID, pvc.UID = "prior-job", "prior-pvc"
 	run := previous.DeepCopy()
-	run.Generation, run.Spec.DatastoreID = 2, 111
+	run.Generation, run.Spec.DatastoreID = 2, ptr.To(111)
 	run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 		ObservedGeneration: 1, DatastoreID: ptr.To(112), Phase: inventoryv1alpha1.ValidationPhaseRunning,
 		JobName: jobName, PVCName: pvcName,
@@ -1084,7 +1212,7 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	ctx := context.Background()
 	run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "cleanup", UID: "cleanup-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 	}
 	now := metav1.Now()
 	run.DeletionTimestamp = &now
@@ -1094,6 +1222,9 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	require.NoError(t, err)
 	job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), pvcName)
 	job.UID, pvc.UID = "owned-job", "owned-pvc"
+	run.Status.ObservedGeneration, run.Status.DatastoreID = 1, ptr.To(111)
+	run.Status.JobName, run.Status.PVCName = job.Name, pvc.Name
+	run.Spec.DatastoreID = nil
 	scheme := runtime.NewScheme()
 	require.NoError(t, storagev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
@@ -1139,7 +1270,7 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "unrecorded", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 0, StorageClassName: "local"},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(0), StorageClassName: "local"},
 			}
 			ctrl, provider := benchmarkProviderFixture(t)
 			provider.mu.Lock()
@@ -1167,7 +1298,7 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			priorPV := benchmarkFixtureBind(priorPVC, 0)
 			unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "another-run", UID: "another-uid", Generation: 1},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 222},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(222)},
 			}
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
 				WithObjects(run, datastore, foreign, unrelated, priorPVC, priorPV, benchmarkFixtureClass("local", 0)).
@@ -1259,7 +1390,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "metrics", UID: "metrics-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
 				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-					DatastoreID: 111, Thresholds: inventoryv1alpha1.BenchmarkThresholds{
+					DatastoreID: ptr.To(111), Thresholds: inventoryv1alpha1.BenchmarkThresholds{
 						MinReadIops: ptr.To(int64(100)), MaxLatencyP99Micros: ptr.To(int64(10)),
 					},
 				},
@@ -1370,7 +1501,7 @@ func TestBenchmarkIndexUsesOnlyCurrentRecordedResults(t *testing.T) {
 	run := func(name string, specID, observedID int, observedGeneration int64) *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
 		return &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 2},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: specID},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(specID)},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 				ObservedGeneration: observedGeneration, DatastoreID: ptr.To(observedID), SelectedDatastoreID: ptr.To(observedID), Phase: inventoryv1alpha1.ValidationPhaseSucceeded,
 			},
@@ -1393,7 +1524,7 @@ func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {
 			Name: "a-deleting", Generation: 1, UID: "deleting-run",
 			DeletionTimestamp: &now, Finalizers: []string{benchmarkFinalizer},
 		},
-		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 100},
+		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(100)},
 	}
 	legacy := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "kube-system", Name: inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *deleting), UID: "legacy-job",
@@ -1401,7 +1532,7 @@ func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {
 	}}
 	unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "z-unrelated", Generation: 1, UID: "unrelated-run"},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 222},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(222)},
 	}
 	datastore := benchmarkAdmissionDatastore()
 	datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(100)

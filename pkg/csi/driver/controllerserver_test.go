@@ -501,10 +501,15 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"manual class replaced", true, 111, 222, codes.FailedPrecondition},
 		{"manual exact zero", true, 0, 0, codes.OK},
 		{"benchmark exact datastore", false, 111, 111, codes.OK},
-		{"ordinary lookalike", false, 111, 222, codes.OK},
+		{"ordinary other namespace", false, 111, 222, codes.OK},
+		{"ordinary malformed lookalike", false, 111, 222, codes.OK},
+		{"ordinary scoped lookalike", false, 111, 222, codes.OK},
+		{"scoped lookup unavailable", false, 111, 111, codes.FailedPrecondition},
+		{"benchmark omitted datastore", false, 0, 0, codes.FailedPrecondition},
+		{"benchmark static CephFS path", false, 111, 111, codes.FailedPrecondition},
+		{"manual static CephFS path", true, 111, 111, codes.FailedPrecondition},
 		{"forged association", false, 111, 111, codes.FailedPrecondition},
 		{"stale owner UID", false, 111, 111, codes.FailedPrecondition},
-		{"wrong claim namespace", false, 111, 111, codes.FailedPrecondition},
 		{"late run edit", false, 111, 111, codes.Unavailable},
 		{"late run deletion", false, 111, 111, codes.Unavailable},
 		{"late manual nonce", true, 111, 111, codes.Unavailable},
@@ -530,7 +535,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "run-uid", Generation: 1},
 				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-					DatastoreID: tc.intended, StorageClassName: className,
+					DatastoreID: &tc.intended, StorageClassName: className,
 				},
 			}
 			claimName, ownerKind, ownerUID, request := "one-ds-bench-pvc-fixture-fed9e7e2", "OpenNebulaDatastoreBenchmarkRun", run.UID, "run-uid/1"
@@ -552,14 +557,19 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &className},
 			}
 			switch tc.name {
-			case "ordinary lookalike":
+			case "ordinary other namespace":
 				claim.Namespace, claim.Annotations, claim.OwnerReferences = "application", nil, nil
+			case "ordinary malformed lookalike":
+				claim.Name, claim.Annotations, claim.OwnerReferences = "one-ds-bench-pvc-cache", nil, nil
+			case "ordinary scoped lookalike":
+				claim.Annotations, claim.OwnerReferences = nil, nil
+			case "benchmark omitted datastore":
+				claim.Name = "one-ds-bench-pvc-fixture-5c35eed2"
+				run.Spec.DatastoreID = nil
 			case "forged association":
 				claim.Name = "one-ds-bench-pvc-fixture-00000000"
 			case "stale owner UID":
 				run.UID = "replacement-run"
-			case "wrong claim namespace":
-				claim.Namespace = "application"
 			}
 			inventory := newInventoryFakeClient(t, ds, run)
 			volumeName := "pvc-claim-uid"
@@ -591,7 +601,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						return
 					}
 					selection := args.Get(7).(opennebula.DatastoreSelectionConfig)
-					if tc.name != "ordinary lookalike" && assert.NotNil(t, selection.Authorize) {
+					if !strings.HasPrefix(tc.name, "ordinary ") && assert.NotNil(t, selection.Authorize) {
 						if err := selection.Authorize(ctx, tc.selected); err != nil {
 							create.Return(nil, err)
 							return
@@ -601,11 +611,27 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					allocations.Add(1)
 				})
 			}
+			kube := fake.NewSimpleClientset(claim)
+			skipLookup := tc.name == "ordinary other namespace" || tc.name == "ordinary malformed lookalike"
+			var lookups atomic.Int32
+			if skipLookup || tc.name == "scoped lookup unavailable" {
+				kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+					lookups.Add(1)
+					return true, nil, fmt.Errorf("temporary Kubernetes failure")
+				})
+			}
 			controller := getTestControllerServer(provider)
 			controller.driver.kubeRuntime = &KubeRuntime{
-				client: fake.NewSimpleClientset(claim), inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
+				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
 			client := reviewControllerClient(t, controller)
+			params := map[string]string{
+				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
+				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
+			}
+			if strings.HasSuffix(tc.name, "static CephFS path") {
+				params[storageClassParamSharedFilesystemPath] = "/application"
+			}
 			response, err := client.CreateVolume(ctx, &csi.CreateVolumeRequest{
 				Name:          volumeName,
 				CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
@@ -613,10 +639,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
 				}},
-				Parameters: map[string]string{
-					paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
-					storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
-				},
+				Parameters: params,
 			})
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if tc.code == codes.OK {
@@ -624,6 +647,12 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				require.EqualValues(t, 1, allocations.Load())
 			} else {
 				require.Zero(t, allocations.Load())
+			}
+			if tc.name == "scoped lookup unavailable" {
+				require.EqualValues(t, 1, lookups.Load())
+			}
+			if strings.HasSuffix(tc.name, "static CephFS path") {
+				require.ErrorContains(t, err, "dynamically provisioned")
 			}
 			provider.AssertExpectations(t)
 		})
