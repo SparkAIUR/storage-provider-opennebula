@@ -215,15 +215,31 @@ def require_rollout_helm_release(release, candidate, *, lab):
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
         f"unexpected {target} identity",
     )
-    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
-    pinned = chart.get("version")
-    attempted = release.get("status", {}).get("lastAttemptedRevision")
+    history = release.get("status", {}).get("history")
     require(
-        lab or HPLZDEV_CHART_VERSION not in (pinned, attempted),
+        isinstance(history, list) and all(
+            isinstance(entry, dict) and entry.get("status") in (
+                "deployed", "superseded", "failed", "uninstalled",
+            )
+            for entry in history
+        ),
+        "deployed Helm chart is unverified",
+    )
+    deployed = [entry for entry in history if entry.get("status") == "deployed"]
+    require(
+        len(deployed) == 1 and deployed[0].get("chartName") == "opennebula-csi"
+        and nonempty_text(deployed[0].get("chartVersion")),
+        "deployed Helm chart is unverified",
+    )
+    version = deployed[0]["chartVersion"]
+    require(
+        lab or version != HPLZDEV_CHART_VERSION,
         "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
     )
+    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
     require(
-        nonempty_text(pinned) and pinned == attempted == candidate.get("chartVersion"),
+        version == candidate.get("chartVersion")
+        and (not lab or version == chart.get("version") == HPLZDEV_CHART_VERSION),
         "Flux chart version differs",
     )
 

@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
@@ -15,8 +19,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -579,7 +586,7 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-	refused := errors.New("PVC cleanup unavailable")
+	refused := apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, pvcName, errors.New("inventory ServiceAccount cannot delete PVCs"))
 	denyPVC := true
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run, job, pvc).
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -601,10 +608,180 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	require.Equal(t, []string{benchmarkFinalizer}, run.Finalizers)
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), &batchv1.Job{})))
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc))
+	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+	require.NoError(t, client.Get(ctx, key, run))
+	require.Equal(t, []string{benchmarkFinalizer}, run.Finalizers)
+	require.Contains(t, run.Status.Message, "Cleanup pending")
+	require.Contains(t, run.Status.Message, "authorized operator verify its ownership")
+	require.Contains(t, run.Status.Message, pvcName)
 	denyPVC = false
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, key, run)))
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc)))
+}
+
+func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "unrecorded", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+			}
+			ctrl, _ := benchmarkProviderFixture(t)
+			s := &Syncer{namespace: "default", ctrl: ctrl}
+			scheme := runtime.NewScheme()
+			require.NoError(t, batchv1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			conflict := apierrors.NewConflict(schema.GroupResource{Resource: "opennebuladatastorebenchmarkruns"}, run.Name, errors.New("run changed"))
+			failPatch := true
+			other := run.DeepCopy()
+			other.Generation = 9
+			foreign := s.buildBenchmarkJob(other, benchmarkResourceName(benchmarkJobPrefix, *other), "unrelated")
+			foreign.UID = "unrelated-job"
+			foreign.OwnerReferences[0].UID = "different-run"
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
+				WithObjects(run, benchmarkAdmissionDatastore(), foreign).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: createBenchmarkFixtureObject,
+					SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, resource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
+						if failPatch {
+							return conflict
+						}
+						return c.SubResource(resource).Patch(ctx, obj, patch, opts...)
+					},
+					Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+						if _, run := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); !run {
+							pre := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
+							require.NotNil(t, pre)
+							require.Equal(t, obj.GetUID(), *pre.UID)
+							require.Equal(t, obj.GetResourceVersion(), *pre.ResourceVersion)
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).Build()
+			s.client, s.apiReader = client, client
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			oldJob := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkJobPrefix, *run)}
+			oldPVC := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkPVCPrefix, *run)}
+			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil), conflict)
+			require.NoError(t, client.Get(ctx, oldJob, &batchv1.Job{}))
+			require.NoError(t, client.Get(ctx, oldPVC, &corev1.PersistentVolumeClaim{}))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Empty(t, run.Status.PVCName)
+			require.Empty(t, run.Status.JobName)
+			run.Generation++
+			require.NoError(t, client.Update(ctx, run))
+			if deleting {
+				require.NoError(t, client.Delete(ctx, run))
+			}
+			failPatch = false
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, oldJob, &batchv1.Job{})))
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, oldPVC, &corev1.PersistentVolumeClaim{})))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(foreign), foreign))
+			err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run)
+			if deleting {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
+				require.EqualValues(t, 2, run.Status.ObservedGeneration)
+				require.NotEqual(t, oldPVC.Name, run.Status.PVCName)
+			}
+		})
+	}
+}
+
+func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name, log, phase, message string
+		terminalFailure, retry    bool
+	}{
+		{name: "passing retry", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":5000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseSucceeded},
+		{name: "missing fio output", log: "invalid log from successful attempt", phase: inventoryv1alpha1.ValidationPhaseFailed, message: "metrics are unavailable"},
+		{name: "missing latency", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold"},
+		{name: "terminal failure", terminalFailure: true, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "benchmark failed"},
+		{name: "retry still running", retry: true, phase: inventoryv1alpha1.ValidationPhaseRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "metrics", UID: "metrics-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+					DatastoreID: 111, Thresholds: inventoryv1alpha1.BenchmarkThresholds{
+						MinReadIops: ptr.To(int64(100)), MaxLatencyP99Micros: ptr.To(int64(10)),
+					},
+				},
+			}
+			s := &Syncer{namespace: "default"}
+			jobName := benchmarkResourceName(benchmarkJobPrefix, *run)
+			job := s.buildBenchmarkJob(run, jobName, benchmarkResourceName(benchmarkPVCPrefix, *run))
+			job.UID, job.Status.Failed = "metrics-job", 1
+			switch {
+			case tc.terminalFailure:
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			case !tc.retry:
+				job.Status.Succeeded = 1
+			}
+			owner := metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: job.UID, Controller: ptr.To(true)}
+			pod := func(name string, phase corev1.PodPhase) corev1.Pod {
+				return corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: name, UID: types.UID(name), Namespace: s.namespace, OwnerReferences: []metav1.OwnerReference{owner},
+				}, Status: corev1.PodStatus{Phase: phase}}
+			}
+			foreign := pod("foreign", corev1.PodSucceeded)
+			foreign.OwnerReferences[0].UID = "previous-job"
+			attempts := []corev1.Pod{pod("failed-first", corev1.PodFailed), foreign}
+			if !tc.terminalFailure && !tc.retry {
+				attempts = append(attempts, pod("successful-retry", corev1.PodSucceeded))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/v1/namespaces/default/pods":
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(corev1.PodList{
+						TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: attempts,
+					}); err != nil {
+						t.Error(err)
+					}
+				case strings.HasSuffix(r.URL.Path, "/successful-retry/log") && !tc.terminalFailure && !tc.retry:
+					_, _ = fmt.Fprint(w, tc.log)
+				case strings.HasSuffix(r.URL.Path, "/failed-first/log") && tc.terminalFailure:
+					_, _ = fmt.Fprint(w, "fio failed on the owned attempt")
+				default:
+					t.Errorf("unexpected API request for %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+			var err error
+			s.kube, err = kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+			require.NoError(t, err)
+			scheme := runtime.NewScheme()
+			require.NoError(t, batchv1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run, job).Build()
+			s.client, s.apiReader = client, client
+
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Equal(t, tc.phase, run.Status.Phase)
+			require.Contains(t, run.Status.Message, tc.message)
+			switch {
+			case tc.terminalFailure:
+				require.Equal(t, "fio failed on the owned attempt", run.Status.FailureLog)
+			case tc.name == "missing fio output":
+				require.Equal(t, tc.log, run.Status.FailureLog)
+			case tc.phase == inventoryv1alpha1.ValidationPhaseSucceeded:
+				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
+			case tc.retry:
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+			}
+		})
+	}
 }
 
 func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {

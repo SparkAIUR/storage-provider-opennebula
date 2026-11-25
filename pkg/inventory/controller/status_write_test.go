@@ -220,6 +220,51 @@ func TestDatastoreSyncPersistsOnlyVerifiedSystemTopology(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(200)}, &item)))
 }
 
+func TestDatastoreSyncRefreshesStatusOnlyTopologyWithoutProvisioningAuthority(t *testing.T) {
+	ctx := context.Background()
+	legacy := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-datastore", Generation: 1},
+		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+			Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{Allowed: true},
+		},
+		Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
+			OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
+				ID: ptr.To(100), CompatibleSystemDatastores: []int{99},
+			},
+		},
+	}
+	syncer, client, provider, _ := statusWriteFixture(t, legacy)
+	authority := inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict)
+	const image = `<DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><TOTAL_MB>1000</TOTAL_MB><TEMPLATE><COMPATIBLE_SYS_DS>106</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>`
+	const system = `<DATASTORE><ID>106</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><STATE>0</STATE><TM_MAD>ssh</TM_MAD></DATASTORE>`
+	for _, tc := range []struct {
+		rows string
+		want []int
+	}{
+		{rows: image + system, want: []int{106}},
+		{rows: image + system + system},
+		{rows: image},
+		{rows: ""},
+		{rows: image + system, want: []int{106}},
+	} {
+		provider.mu.Lock()
+		provider.datastorePoolXML = "<DATASTORE_POOL>" + tc.rows + "</DATASTORE_POOL>"
+		provider.mu.Unlock()
+		require.NoError(t, syncer.syncDatastores(ctx))
+		require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(legacy), legacy))
+		require.Equal(t, ptr.To(100), legacy.Status.ID)
+		require.ElementsMatch(t, tc.want, legacy.Status.OpenNebula.CompatibleSystemDatastores)
+		require.Nil(t, legacy.Spec.Discovery.OpenNebulaDatastoreID)
+		require.Error(t, authority.AuthorizeDatastore(ctx, 100))
+		require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: "ds-100"}, &inventoryv1alpha1.OpenNebulaDatastore{})))
+		if tc.want != nil {
+			conditions := conditionsByType(legacy.Status.Conditions)
+			require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningEnabled"].Status)
+			require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningFeasible"].Status)
+		}
+	}
+}
+
 func TestDatastoreSyncRetainsCustomAuthorityAndRejectsUnverifiedRows(t *testing.T) {
 	ctx := context.Background()
 	item := benchmarkAdmissionDatastore()

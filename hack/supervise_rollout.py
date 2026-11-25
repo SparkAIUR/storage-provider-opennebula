@@ -286,6 +286,23 @@ def main():
         )
         return observed
 
+    def validate_consumers_absent():
+        for consumer in receipt["consumerPods"]:
+            pods = get("-n", consumer["namespace"], "get", "pods")["items"]
+            require(
+                all(p["metadata"]["uid"] != consumer["uid"] for p in pods),
+                "consumer still running",
+            )
+            require(
+                all(
+                    p["spec"].get("nodeName") != args.node
+                    or p["metadata"].get("labels", {}).get(consumer["selectorKey"])
+                    != consumer["selectorValue"]
+                    for p in pods
+                ),
+                "consumer replacement on node",
+            )
+
     def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
         observed_ds, pins = lab_authority(expected_ds, phase)
@@ -300,6 +317,7 @@ def main():
                 ),
                 "approved pod missing from final census",
             )
+            validate_consumers_absent()
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -317,21 +335,7 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
-    for consumer in receipt["consumerPods"]:
-        pods = get("-n", consumer["namespace"], "get", "pods")["items"]
-        require(
-            all(p["metadata"]["uid"] != consumer["uid"] for p in pods),
-            "consumer still running",
-        )
-        require(
-            all(
-                p["spec"].get("nodeName") != args.node
-                or p["metadata"].get("labels", {}).get(consumer["selectorKey"])
-                != consumer["selectorValue"]
-                for p in pods
-            ),
-            "consumer replacement on node",
-        )
+    validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
     current_ds, current_pod, _ = live()
     require(
@@ -355,12 +359,17 @@ def main():
         )
         require(pod_ready(pod), "approved pod is no longer Ready")
         require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
+    else:
+        validate_consumers_absent()
+        pod = read_same_pod(current_pod)
+        validate_original_pod(pod, receipt, revision_hash, lab=False)
+        require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")
     validate_drain(
         receipt,
         candidate,
         args.context,
         args.node,
-        pod["metadata"]["uid"] if lab else current_pod["metadata"]["uid"],
+        pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
     options = {

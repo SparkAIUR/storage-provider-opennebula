@@ -54,6 +54,9 @@ def hplzdev_evidence(candidate, bundle):
     release["metadata"].update(name="opennebula-csi", namespace="kube-system")
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+    release["status"]["history"] = [{
+        "status": "deployed", "chartName": "opennebula-csi", "chartVersion": candidate["chartVersion"],
+    }]
     bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
     template = {"spec": {"containers": containers}}
@@ -233,7 +236,7 @@ class EvidenceTest(unittest.TestCase):
 
     def test_hplzdev_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
-        bundle["helmRelease"]["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+        bundle["helmRelease"]["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
         with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
             evaluate(bundle, candidate)
 
@@ -562,7 +565,9 @@ class SupervisionTest(unittest.TestCase):
             "consumerPods": [],
         }
         calls = []
-        live_pin = live_revision = "0.6.0-rc.4"
+        live_pin = ">=0.6.0-rc.1 <0.6.0"
+        live_revision = "0.6.0-rc.4"
+        deployed_versions = ["0.6.0-rc.4"]
 
         def output(command, **kwargs):
             calls.append(command)
@@ -577,8 +582,18 @@ class SupervisionTest(unittest.TestCase):
                     "kind": "HelmRelease",
                     "metadata": {"name": "opennebula-csi", "namespace": "kube-system"},
                     "spec": {"chart": {"spec": {"version": live_pin}}},
-                    "status": {"lastAttemptedRevision": live_revision},
+                    "status": {
+                        "lastAttemptedRevision": live_revision,
+                        "history": [
+                            {"status": "deployed", "chartName": "opennebula-csi", "chartVersion": version}
+                            for version in deployed_versions
+                        ] + [
+                            {"status": "failed", "chartName": "opennebula-csi", "chartVersion": live_revision}
+                        ],
+                    },
                 })
+            if "pod" in command:
+                return json.dumps(pods[0])
             return json.dumps({"items": pods})
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,17 +625,22 @@ class SupervisionTest(unittest.TestCase):
             self.assertTrue(
                 all("--request-timeout=15s" in command for command in calls)
             )
+            live_pin = "0.6.0-rc.4"
             rc1 = "0.6.0-rc.1.one.7.4.2"
-            for live_pin, live_revision in ((rc1, rc1), (rc1, "0.6.0-rc.4"), ("0.6.0-rc.4", rc1)):
+            for deployed_versions, message in (
+                ([rc1], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
+                ([], "deployed Helm chart is unverified"),
+                ([rc1, "0.6.0-rc.4"], "deployed Helm chart is unverified"),
+            ):
                 for execute in ([], ["--execute"]):
                     with (
-                        self.subTest(pinned=live_pin, attempted=live_revision, execute=bool(execute)),
+                        self.subTest(deployed=deployed_versions, execute=bool(execute)),
                         patch("sys.argv", argv + execute),
                         patch("supervise_rollout.subprocess.check_output", side_effect=output),
                         patch("supervise_rollout.subprocess.run") as mutate,
                         redirect_stdout(io.StringIO()) as out,
                     ):
-                        with self.assertRaisesRegex(ValueError, "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"):
+                        with self.assertRaisesRegex(ValueError, message):
                             main()
                         mutate.assert_not_called()
                         self.assertEqual(out.getvalue(), "")
@@ -658,7 +678,11 @@ class SupervisionTest(unittest.TestCase):
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hplzdev/0/approved-0",
             "inspections": dict.fromkeys(("hostMountNamespace", "pluginMountNamespace", "consumerMountNamespaces"), proof),
-            "kernelMountsPreserved": True, "vmAttachmentsPreserved": True, "consumerPods": [],
+            "kernelMountsPreserved": True, "vmAttachmentsPreserved": True,
+            "consumerPods": [{
+                "namespace": "fixture-consumers", "uid": "original-consumer",
+                "selectorKey": "app", "selectorValue": "consumer",
+            }],
         }
         with tempfile.TemporaryDirectory() as tmp:
             c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
@@ -685,7 +709,7 @@ class SupervisionTest(unittest.TestCase):
                 "replacement started terminating during authority read": "node pod changed during replacement",
             }
             live_evidence_errors = {
-                "live chart attempted RC4": "Flux chart version differs",
+                "live chart deployed RC4": "Flux chart version differs",
                 "live chart pins RC4": "Flux chart version differs",
                 "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
                 "wrong server minor": "unexpected Kubernetes minor",
@@ -708,6 +732,8 @@ class SupervisionTest(unittest.TestCase):
                 "final peer pod unready": "another node unavailable",
                 "final peer pod missing": "eligible pod coverage differs",
                 "final peer pod unowned": "unowned node pod",
+                "original consumer returns": "consumer still running",
+                "replacement consumer returns": "consumer replacement on node",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
@@ -764,10 +790,21 @@ class SupervisionTest(unittest.TestCase):
                     template_drift = revision_drift = node_drift = False
                     last_pod_read = None
                     pod_drift = False
+                    consumer_reads = 0
 
                     def output(command, **kwargs):
-                        nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift
+                        nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
+                        if "fixture-consumers" in command:
+                            consumer_reads += 1
+                            if consumer_reads == 2 and scenario in ("original consumer returns", "replacement consumer returns"):
+                                self.assertEqual(last_pod_read, "approved")
+                                uid = "original-consumer" if scenario.startswith("original") else "new-consumer"
+                                return json.dumps({"items": [{
+                                    "metadata": {"uid": uid, "labels": {"app": "consumer"}},
+                                    "spec": {"nodeName": "0"},
+                                }]})
+                            return json.dumps({"items": []})
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if command[5:] == ["version", "-o", "json"]:
@@ -802,8 +839,8 @@ class SupervisionTest(unittest.TestCase):
                             )
                             self.assertFalse(mutate.called)
                             observed = copy.deepcopy(bundle["helmRelease"])
-                            if scenario == "live chart attempted RC4":
-                                observed["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+                            if scenario == "live chart deployed RC4":
+                                observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                             elif scenario == "live chart pins RC4":
                                 observed["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
                             elif scenario == "wrong HelmRelease":
