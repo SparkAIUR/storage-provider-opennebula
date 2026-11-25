@@ -283,7 +283,7 @@ func (p *Provider) refresh(ctx context.Context) error {
 		}
 		entries[id] = DatastoreEligibility{
 			ID:         id,
-			Enabled:    item.Spec.Enabled && !item.Spec.MaintenanceMode,
+			Enabled:    item.ProvisioningEnabled(),
 			Allowed:    item.Spec.Discovery.Allowed,
 			Phase:      item.Status.Phase,
 			StatusOnly: statusOnlyRecord(item, id),
@@ -306,7 +306,7 @@ func (p *Provider) AuthorizeDatastore(ctx context.Context, id int) error {
 		return fmt.Errorf("inventory authority rejected datastore %d: %w", id, err)
 	}
 	if found {
-		if err := datastoreHold(item.Spec.Enabled && !item.Spec.MaintenanceMode, item.Spec.Discovery.Allowed, item.Status.Phase, id); err != nil {
+		if err := datastoreHold(item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Status.Phase, id); err != nil {
 			return err
 		}
 		if !statusOnlyRecord(item, id) {

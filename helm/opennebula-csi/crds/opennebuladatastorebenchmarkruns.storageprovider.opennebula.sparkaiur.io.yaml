@@ -45,6 +45,7 @@ spec:
               properties:
                 datastoreID:
                   type: integer
+                  minimum: 0
                 storageClassName:
                   type: string
                 profile:

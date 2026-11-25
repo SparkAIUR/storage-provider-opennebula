@@ -63,6 +63,29 @@ func TestFreshAuthorityRejectsMaintenanceAndMissing(t *testing.T) {
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 101))
 }
 
+func TestTerminatingDatastoreRetiresLiveAndCachedEligibility(t *testing.T) {
+	ctx := context.Background()
+	terminating := authorityRecord("ds-100", 100, false)
+	terminating.Finalizers = []string{"fixture.test/hold"}
+	p := authorityProvider(t, AuthorityModePermissive, terminating, authorityRecord("ds-101", 101, false))
+	require.NoError(t, p.refresh(ctx))
+	require.NoError(t, p.AuthorizeDatastore(ctx, 100))
+	_, err := p.FilterIdentifiers([]string{"100"})
+	require.NoError(t, err)
+
+	require.NoError(t, p.client.Delete(ctx, terminating))
+	require.NoError(t, p.client.Get(ctx, client.ObjectKeyFromObject(terminating), terminating))
+	require.False(t, terminating.DeletionTimestamp.IsZero())
+	require.Error(t, p.AuthorizeDatastore(ctx, 100))
+	require.NoError(t, p.refresh(ctx))
+	_, err = p.FilterIdentifiers([]string{"100"})
+	require.Error(t, err)
+	eligible, err := p.FilterIdentifiers([]string{"101"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"101"}, eligible)
+	require.NoError(t, p.AuthorizeDatastore(ctx, 101))
+}
+
 func authorityRecord(name string, id int, maintenance bool) *inventory.OpenNebulaDatastore {
 	item := &inventory.OpenNebulaDatastore{}
 	item.Name = name

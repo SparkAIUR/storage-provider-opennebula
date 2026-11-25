@@ -147,6 +147,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 		{"provider-row-disappears-during-pv-read", "unavailable or unverified", true},
 		{"node-pressure-during-pv-read", "node-a", true},
 		{"maintenance-during-class-read", "inventory authority rejected datastore 111", false},
+		{"termination-during-pv-read", "inventory authority rejected datastore 111", true},
 	} {
 		name, want, retained := tc.name, tc.want, tc.retained
 		t.Run(name, func(t *testing.T) {
@@ -163,6 +164,9 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 				},
 			}
 			datastore := benchmarkAdmissionDatastore()
+			if name == "termination-during-pv-read" {
+				datastore.Finalizers = []string{"fixture.test/hold"}
+			}
 			node := &inventoryv1alpha1.OpenNebulaNode{
 				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
 				Status: inventoryv1alpha1.OpenNebulaNodeStatus{
@@ -215,6 +219,8 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 					if _, pv := obj.(*corev1.PersistentVolume); pv && retained {
 						if name == "provider-row-disappears-during-pv-read" {
 							removeProviderRow()
+						} else if name == "termination-during-pv-read" {
+							require.NoError(t, c.Delete(ctx, datastore))
 						} else {
 							require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(node), node))
 							node.Status.ActiveHotplugPressure = 8
@@ -507,6 +513,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 		{name: "unbound singleton class", message: "waiting for a verified binding"},
 		{name: "different datastore", backing: ptr.To(222), message: "backed by datastore 222, expected 111"},
 		{name: "bound delayed claim", backing: ptr.To(111), message: "validation job created"},
+		{name: "terminating datastore", backing: ptr.To(111), message: "inventory authority rejected datastore 111"},
 		{name: "static CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
 		{name: "dynamic CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "validation job created"},
 		{name: "competing authority during PV read", backing: ptr.To(111), message: "ambiguous inventory datastore authority"},
@@ -515,6 +522,11 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			ctx := context.Background()
 			ds := benchmarkAdmissionDatastore()
 			ds.UID = "validated-datastore"
+			if tc.name == "terminating datastore" {
+				now := metav1.Now()
+				ds.DeletionTimestamp = &now
+				ds.Finalizers = []string{"fixture.test/hold"}
+			}
 			ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
 			ds.Spec.Validation.RunNonce = "fixture"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
@@ -880,7 +892,7 @@ func benchmarkAdmissionDatastore() *inventoryv1alpha1.OpenNebulaDatastore {
 
 func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.T) {
 	for _, name := range []string{"direct", "auto"} {
-		for _, state := range []string{"healthy", "repointed", "duplicate", "provider missing"} {
+		for _, state := range []string{"healthy", "repointed", "duplicate", "provider missing", "terminating"} {
 			t.Run(name+"/"+state, func(t *testing.T) {
 				ctx := context.Background()
 				scheme := runtime.NewScheme()
@@ -895,6 +907,10 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 				datastore := benchmarkAdmissionDatastore()
 				builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).WithObjects(run)
 				switch state {
+				case "terminating":
+					now := metav1.Now()
+					datastore.DeletionTimestamp = &now
+					datastore.Finalizers = []string{"fixture.test/hold"}
 				case "repointed":
 					datastore.Status.OpenNebula.ID = ptr.To(0)
 				case "duplicate":
@@ -940,6 +956,8 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 					require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, runs.Items[0].Status.Phase)
 					if state == "provider missing" {
 						require.Contains(t, runs.Items[0].Status.Message, "unavailable or unverified")
+					} else if state == "terminating" {
+						require.Contains(t, runs.Items[0].Status.Message, "inventory authority rejected datastore 111")
 					} else {
 						require.Contains(t, runs.Items[0].Status.Message, "ambiguous inventory datastore authority")
 					}
@@ -1137,75 +1155,99 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 }
 
 func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
-	ctx := context.Background()
-	previous := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "generation", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(112), StorageClassName: "local"},
-	}
-	ctrl, _ := benchmarkProviderFixture(t)
-	s := &Syncer{namespace: "default", ctrl: ctrl}
-	jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *previous)
-	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *previous)
-	job := s.buildBenchmarkJob(previous, jobName, pvcName)
-	pvc, err := s.buildBenchmarkPVC(previous, "local", pvcName)
-	require.NoError(t, err)
-	job.UID, pvc.UID = "prior-job", "prior-pvc"
-	run := previous.DeepCopy()
-	run.Generation, run.Spec.DatastoreID = 2, ptr.To(111)
-	run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-		ObservedGeneration: 1, DatastoreID: ptr.To(112), Phase: inventoryv1alpha1.ValidationPhaseRunning,
-		JobName: jobName, PVCName: pvcName,
-	}
-	scheme := runtime.NewScheme()
-	require.NoError(t, storagev1.AddToScheme(scheme))
-	require.NoError(t, batchv1.AddToScheme(scheme))
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-	pending := errors.New("prior PVC deletion pending")
-	allowPVCDelete := false
-	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).
-		WithObjects(run, job, pvc, benchmarkAdmissionDatastore(), benchmarkFixtureClass("local", 111)).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Create: createBenchmarkFixtureObject,
-			Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
-				pre := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
-				require.NotNil(t, pre)
-				require.Equal(t, obj.GetUID(), *pre.UID)
-				require.Equal(t, obj.GetResourceVersion(), *pre.ResourceVersion)
-				if obj.GetUID() == "prior-pvc" && !allowPVCDelete {
-					return pending
-				}
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).Build()
-	s.client, s.apiReader = client, client
-	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), pending)
-	current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
-	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
-	require.Equal(t, run.Status, current.Status)
-	var jobs batchv1.JobList
-	var pvcs corev1.PersistentVolumeClaimList
-	require.NoError(t, client.List(ctx, &jobs))
-	require.NoError(t, client.List(ctx, &pvcs))
-	require.Empty(t, jobs.Items)
-	require.Len(t, pvcs.Items, 1)
-	require.Equal(t, types.UID("prior-pvc"), pvcs.Items[0].UID)
+	for _, tc := range []struct {
+		name string
+		id   *int
+	}{
+		{"healthy", ptr.To(111)},
+		{"negative", ptr.To(-1)},
+		{"missing", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			previous := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "generation", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(112), StorageClassName: "local"},
+			}
+			ctrl, _ := benchmarkProviderFixture(t)
+			s := &Syncer{namespace: "default", ctrl: ctrl}
+			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *previous)
+			pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *previous)
+			job := s.buildBenchmarkJob(previous, jobName, pvcName)
+			pvc, err := s.buildBenchmarkPVC(previous, "local", pvcName)
+			require.NoError(t, err)
+			job.UID, pvc.UID = "prior-job", "prior-pvc"
+			run := previous.DeepCopy()
+			run.Generation, run.Spec.DatastoreID = 2, tc.id
+			run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+				ObservedGeneration: 1, DatastoreID: ptr.To(112), Phase: inventoryv1alpha1.ValidationPhaseRunning,
+				JobName: jobName, PVCName: pvcName,
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, storagev1.AddToScheme(scheme))
+			require.NoError(t, batchv1.AddToScheme(scheme))
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			pending := errors.New("prior PVC deletion pending")
+			allowPVCDelete := false
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).
+				WithObjects(run, job, pvc, benchmarkAdmissionDatastore(), benchmarkFixtureClass("local", 111)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: createBenchmarkFixtureObject,
+					Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+						pre := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
+						require.NotNil(t, pre)
+						require.Equal(t, obj.GetUID(), *pre.UID)
+						require.Equal(t, obj.GetResourceVersion(), *pre.ResourceVersion)
+						if obj.GetUID() == "prior-pvc" && !allowPVCDelete {
+							return pending
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).Build()
+			s.client, s.apiReader = client, client
+			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), pending)
+			current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
+			require.Equal(t, run.Status, current.Status)
+			var jobs batchv1.JobList
+			var pvcs corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.NoError(t, client.List(ctx, &pvcs))
+			require.Empty(t, jobs.Items)
+			require.Len(t, pvcs.Items, 1)
+			require.Equal(t, types.UID("prior-pvc"), pvcs.Items[0].UID)
 
-	allowPVCDelete = true
-	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-	bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
-	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
-	require.EqualValues(t, 2, current.Status.ObservedGeneration)
-	require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
-	require.NotEqual(t, jobName, current.Status.JobName)
-	require.NotEqual(t, pvcName, current.Status.PVCName)
-	require.NoError(t, client.List(ctx, &jobs))
-	require.NoError(t, client.List(ctx, &pvcs))
-	require.Len(t, jobs.Items, 1)
-	require.Len(t, pvcs.Items, 1)
-	require.Equal(t, current.Status.JobName, jobs.Items[0].Name)
-	require.Equal(t, current.Status.PVCName, pvcs.Items[0].Name)
+			allowPVCDelete = true
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			if tc.name != "healthy" {
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
+				require.EqualValues(t, 2, current.Status.ObservedGeneration)
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, current.Status.Phase)
+				require.Contains(t, current.Status.Message, "spec.datastoreID")
+				require.Empty(t, current.Status.JobName)
+				require.Empty(t, current.Status.PVCName)
+				require.NoError(t, client.List(ctx, &jobs))
+				require.NoError(t, client.List(ctx, &pvcs))
+				require.Empty(t, jobs.Items)
+				require.Empty(t, pvcs.Items)
+				return
+			}
+			bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
+			require.EqualValues(t, 2, current.Status.ObservedGeneration)
+			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
+			require.NotEqual(t, jobName, current.Status.JobName)
+			require.NotEqual(t, pvcName, current.Status.PVCName)
+			require.NoError(t, client.List(ctx, &jobs))
+			require.NoError(t, client.List(ctx, &pvcs))
+			require.Len(t, jobs.Items, 1)
+			require.Len(t, pvcs.Items, 1)
+			require.Equal(t, current.Status.JobName, jobs.Items[0].Name)
+			require.Equal(t, current.Status.PVCName, pvcs.Items[0].Name)
+		})
+	}
 }
 
 func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {

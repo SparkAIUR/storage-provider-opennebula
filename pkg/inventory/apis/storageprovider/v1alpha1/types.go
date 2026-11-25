@@ -239,6 +239,10 @@ type OpenNebulaDatastore struct {
 	Status OpenNebulaDatastoreStatus `json:"status,omitempty"`
 }
 
+func (in *OpenNebulaDatastore) ProvisioningEnabled() bool {
+	return in.DeletionTimestamp.IsZero() && in.Spec.Enabled && !in.Spec.MaintenanceMode
+}
+
 // +kubebuilder:object:root=true
 type OpenNebulaDatastoreList struct {
 	metav1.TypeMeta `json:",inline"`
@@ -365,7 +369,7 @@ type OpenNebulaNodeList struct {
 }
 
 func BenchmarkResourceName(prefix string, run OpenNebulaDatastoreBenchmarkRun) string {
-	if run.Spec.DatastoreID == nil {
+	if run.Spec.DatastoreID == nil || *run.Spec.DatastoreID < 0 {
 		return ""
 	}
 	return ValidationResourceName(prefix, run.Name, fmt.Sprintf("%d-gen-%d", *run.Spec.DatastoreID, run.Generation))

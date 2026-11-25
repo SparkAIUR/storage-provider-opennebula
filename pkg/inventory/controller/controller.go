@@ -1007,7 +1007,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 	}
 	if !item.DeletionTimestamp.IsZero() {
-		if err := s.cleanupDeletingBenchmarkRun(ctx, &item, &previous, children); err != nil {
+		if err := s.cleanupBenchmarkRunChildren(ctx, &item, &previous, children); err != nil {
 			return err
 		}
 		if hasString(current.Finalizers, benchmarkFinalizer) {
@@ -1021,7 +1021,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 	datastoreID := ptr.Deref(item.Spec.DatastoreID, -1)
 	if datastoreID < 0 {
-		return fmt.Errorf("benchmark runs require a nonnegative spec.datastoreID")
+		if err := s.cleanupBenchmarkRunChildren(ctx, &item, &previous, children); err != nil {
+			return err
+		}
+		return s.recordRejectedBenchmark(ctx, &item, "benchmark runs require a nonnegative spec.datastoreID")
 	}
 	if !hasString(current.Finalizers, benchmarkFinalizer) {
 		before := current.DeepCopy()
@@ -1292,17 +1295,7 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		}
 	}
 	if message != "" {
-		current := item.DeepCopy()
-		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-			ObservedGeneration: item.Generation,
-			Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-			DatastoreID:        item.Spec.DatastoreID,
-			Message:            message,
-		}
-		if apiequality.Semantic.DeepEqual(item.Status, current.Status) {
-			return nil
-		}
-		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{}))
+		return s.recordRejectedBenchmark(ctx, item, message)
 	}
 	resolved := item.DeepCopy()
 	if strings.TrimSpace(resolved.Spec.Size) == "" {
@@ -1321,6 +1314,20 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		return err
 	}
 	return s.client.Delete(ctx, item, ctrlclient.Preconditions{UID: &item.UID, ResourceVersion: &item.ResourceVersion})
+}
+
+func (s *Syncer) recordRejectedBenchmark(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, message string) error {
+	current := item.DeepCopy()
+	current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+		ObservedGeneration: item.Generation,
+		Phase:              inventoryv1alpha1.ValidationPhaseFailed,
+		DatastoreID:        item.Spec.DatastoreID,
+		Message:            message,
+	}
+	if apiequality.Semantic.DeepEqual(item.Status, current.Status) {
+		return nil
+	}
+	return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item, ctrlclient.MergeFromWithOptimisticLock{}))
 }
 
 func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, scs []storagev1.StorageClass) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
@@ -2863,7 +2870,7 @@ func (s *Syncer) cleanupUnrecordedBenchmarkResources(ctx context.Context, run *i
 	return s.deleteBenchmarkResources(ctx, owned)
 }
 
-func (s *Syncer) cleanupDeletingBenchmarkRun(ctx context.Context, run, previous *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, children []ctrlclient.Object) error {
+func (s *Syncer) cleanupBenchmarkRunChildren(ctx context.Context, run, previous *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, children []ctrlclient.Object) error {
 	currentJob := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
 	currentPVC := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
 	if err := s.cleanupBenchmarkResources(ctx, run, currentJob, currentPVC); err != nil {
@@ -2893,7 +2900,7 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkCla
 	if !found || record.Spec.Discovery.OpenNebulaDatastoreID == nil {
 		return opennebula.Datastore{}, fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
 	}
-	if !record.Spec.Enabled || !record.Spec.Discovery.Allowed || record.Spec.MaintenanceMode {
+	if !record.ProvisioningEnabled() || !record.Spec.Discovery.Allowed {
 		return opennebula.Datastore{}, fmt.Sprintf("inventory authority rejected datastore %d", id), nil
 	}
 	if providerErr != nil {

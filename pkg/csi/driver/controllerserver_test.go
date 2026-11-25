@@ -504,16 +504,20 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"ordinary other namespace", false, 111, 222, codes.OK},
 		{"ordinary malformed lookalike", false, 111, 222, codes.OK},
 		{"ordinary scoped lookalike", false, 111, 222, codes.OK},
-		{"scoped lookup unavailable", false, 111, 111, codes.FailedPrecondition},
+		{"scoped lookup unavailable", false, 111, 111, codes.Unavailable},
 		{"benchmark omitted datastore", false, 0, 0, codes.FailedPrecondition},
 		{"benchmark static CephFS path", false, 111, 111, codes.FailedPrecondition},
 		{"manual static CephFS path", true, 111, 111, codes.FailedPrecondition},
 		{"forged association", false, 111, 111, codes.FailedPrecondition},
 		{"stale owner UID", false, 111, 111, codes.FailedPrecondition},
-		{"late run edit", false, 111, 111, codes.Unavailable},
-		{"late run deletion", false, 111, 111, codes.Unavailable},
-		{"late manual nonce", true, 111, 111, codes.Unavailable},
+		{"late run edit", false, 111, 111, codes.FailedPrecondition},
+		{"late run deletion", false, 111, 111, codes.FailedPrecondition},
+		{"late manual nonce", true, 111, 111, codes.FailedPrecondition},
 		{"late maintenance hold", false, 111, 111, codes.Unavailable},
+		{"shared maintenance hold", false, 111, 111, codes.Unavailable},
+		{"reuse authorized", false, 111, 111, codes.OK},
+		{"reuse authority unavailable", false, 111, 111, codes.Unavailable},
+		{"reuse wrong datastore", false, 111, 111, codes.FailedPrecondition},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -574,10 +578,36 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			inventory := newInventoryFakeClient(t, ds, run)
 			volumeName := "pvc-claim-uid"
 			provider := &MockOpenNebulaVolumeProviderTestify{}
+			shared := &MockSharedFilesystemProviderTestify{}
+			reuse := strings.HasPrefix(tc.name, "reuse ")
+			sharedHold := tc.name == "shared maintenance hold"
 			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local"}
+			if sharedHold {
+				datastore.Type, datastore.Backend = "cephfs", "cephfs"
+			}
 			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil).Maybe()
 			var allocations atomic.Int32
-			if tc.code != codes.FailedPrecondition {
+			if reuse {
+				existing := datastore
+				if tc.name == "reuse wrong datastore" {
+					existing.ID = 222
+				}
+				provider.On("VolumeExists", mock.Anything, volumeName).Return(7, volumeSize, nil).Once()
+				provider.On("VolumeReadyWithTimeout", 7).Return(true, nil).Once()
+				provider.On("InspectVolumeDatastore", mock.Anything, volumeName, 7).Return(existing, nil).Once()
+			} else if sharedHold {
+				create := shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return(nil, nil).Once()
+				create.Run(func(args mock.Arguments) {
+					ds.Spec.MaintenanceMode = true
+					changeErr := inventory.Update(ctx, ds)
+					if !assert.NoError(t, changeErr) {
+						create.Return(nil, changeErr)
+						return
+					}
+					request := args.Get(1).(opennebula.SharedVolumeRequest)
+					create.Return(nil, request.Selection.Authorize(ctx, datastore.ID))
+				})
+			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
 				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
 					Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
@@ -620,7 +650,15 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					return true, nil, fmt.Errorf("temporary Kubernetes failure")
 				})
 			}
-			controller := getTestControllerServer(provider)
+			controller := getTestControllerServerWithAllowedTypes(provider, shared, "local,cephfs")
+			if reuse {
+				controller.volumeProvider = staleAttachmentTestProvider{provider}
+			}
+			if tc.name == "reuse authority unavailable" {
+				controller.driver.inventoryEligibility = &unavailableValidationAuthority{
+					fakeInventoryEligibilityProvider{filtered: []string{"111"}},
+				}
+			}
 			controller.driver.kubeRuntime = &KubeRuntime{
 				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
@@ -628,6 +666,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			params := map[string]string{
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
 				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
+			}
+			if sharedHold {
+				params["driver"] = "cephfs"
 			}
 			if strings.HasSuffix(tc.name, "static CephFS path") {
 				params[storageClassParamSharedFilesystemPath] = "/application"
@@ -644,7 +685,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if tc.code == codes.OK {
 				require.Equal(t, volumeName, response.GetVolume().GetVolumeId())
-				require.EqualValues(t, 1, allocations.Load())
+				if reuse {
+					require.Zero(t, allocations.Load())
+				} else {
+					require.EqualValues(t, 1, allocations.Load())
+				}
 			} else {
 				require.Zero(t, allocations.Load())
 			}
@@ -654,9 +699,24 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			if strings.HasSuffix(tc.name, "static CephFS path") {
 				require.ErrorContains(t, err, "dynamically provisioned")
 			}
+			if tc.name == "reuse authority unavailable" {
+				require.ErrorContains(t, err, "inventory read timeout")
+			}
+			if sharedHold || tc.name == "late maintenance hold" {
+				require.ErrorContains(t, err, "inventory authority rejected validation datastore")
+			}
+			shared.AssertExpectations(t)
 			provider.AssertExpectations(t)
 		})
 	}
+}
+
+type unavailableValidationAuthority struct {
+	fakeInventoryEligibilityProvider
+}
+
+func (*unavailableValidationAuthority) AuthorizeDatastore(context.Context, int) error {
+	return errors.New("inventory read timeout")
 }
 
 func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {

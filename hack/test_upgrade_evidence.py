@@ -54,8 +54,14 @@ def hplzdev_evidence(candidate, bundle):
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+    release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
+    release["status"]["conditions"] = [{
+        "type": "Ready", "status": "True", "reason": "UpgradeSucceeded",
+        "observedGeneration": release["metadata"]["generation"],
+    }]
     release["status"]["history"] = [{
         "status": "deployed", "chartName": "opennebula-csi", "chartVersion": candidate["chartVersion"],
+        "version": 4, "configDigest": "sha256:" + "a" * 64,
     }]
     bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
@@ -238,6 +244,14 @@ class EvidenceTest(unittest.TestCase):
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
         with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
+            evaluate(bundle, candidate)
+
+    def test_hplzdev_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
+        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        self.assertTrue(evaluate(bundle, candidate)["ready"])
+        history = bundle["helmRelease"]["status"]["history"]
+        history.insert(0, dict(history[0], status="failed", version=5))
+        with self.assertRaisesRegex(ValueError, "latest Helm history entry is not the deployed revision"):
             evaluate(bundle, candidate)
 
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
@@ -591,11 +605,20 @@ class SupervisionTest(unittest.TestCase):
                         "lastAttemptedRevision": (
                             "0.6.0-rc.1.one.7.4.2" if chart_drift == "attempted RC1" else live_revision
                         ),
+                        "lastAttemptedConfigDigest": "sha256:" + ("b" if chart_drift == "failed preflight" else "a") * 64,
+                        "conditions": [{
+                            "type": "Ready", "status": "False" if chart_drift == "failed preflight" else "True",
+                            "reason": "UpgradeFailed" if chart_drift == "failed preflight" else "UpgradeSucceeded",
+                            "observedGeneration": 5,
+                        }],
                         "history": [
-                            {"status": "deployed", "chartName": "opennebula-csi", "chartVersion": version}
-                            for version in deployed_versions
+                            {"status": "deployed", "chartName": "opennebula-csi", "chartVersion": version,
+                             "version": index, "configDigest": "sha256:" + "a" * 64}
+                            for index, version in enumerate(deployed_versions, start=2)
                         ] + [
-                            {"status": "failed", "chartName": "opennebula-csi", "chartVersion": live_revision}
+                            {"status": "failed", "chartName": "opennebula-csi", "chartVersion": live_revision,
+                             "version": 10 if chart_drift == "newer failed revision" else 1,
+                             "configDigest": "sha256:" + "a" * 64}
                         ],
                     },
                 })
@@ -680,6 +703,8 @@ class SupervisionTest(unittest.TestCase):
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "release generation", "current Flux HelmRelease generation"),
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "attempted RC1", "attempted chart revision differs"),
                 (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.4", "attempted RC1", "attempted chart revision differs"),
+                ("0.6.0-rc.4", ["0.6.0-rc.4"], "0.6.0-rc.4", "failed preflight", "attempted configuration differs"),
+                (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.4", "newer failed revision", "latest Helm history entry"),
                 (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "differs from deployed Helm history"),
                 ("0.6.0-rc.4", [], "0.6.0-rc.4", "", "deployed Helm chart is unverified"),
                 ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], rc1, "", "deployed Helm chart is unverified"),
@@ -776,6 +801,8 @@ class SupervisionTest(unittest.TestCase):
                 "live chart pins RC4": "Flux chart version differs",
                 "live chart attempted RC4": "attempted chart revision differs",
                 "live chart generation unobserved": "current Flux HelmRelease generation",
+                "same-version preflight failed": "current Flux HelmRelease attempt failed",
+                "same-version attempt stalled": "current Flux HelmRelease attempt failed",
                 "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
                 "wrong server minor": "unexpected Kubernetes minor",
                 "controller pin drift": "controller workload image pin differs for csi-provisioner",
@@ -972,7 +999,23 @@ class SupervisionTest(unittest.TestCase):
                                 observed["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
                             elif scenario == "live chart generation unobserved":
                                 observed["metadata"]["generation"] += 1
-                            observed["status"]["conditions"][0]["status"] = "False"
+                            generation = observed["status"]["observedGeneration"]
+                            observed["status"]["conditions"] = [
+                                {"type": "Ready", "status": "Unknown", "reason": "Progressing",
+                                 "observedGeneration": generation},
+                                {"type": "Reconciling", "status": "True", "reason": "Progressing",
+                                 "observedGeneration": generation},
+                            ]
+                            if scenario == "same-version preflight failed":
+                                observed["status"]["conditions"].append(
+                                    {"type": "Released", "status": "False", "reason": "UpgradeFailed",
+                                     "observedGeneration": generation}
+                                )
+                            if scenario == "same-version attempt stalled":
+                                observed["status"]["conditions"].append(
+                                    {"type": "Stalled", "status": "True", "reason": "RetriesExceeded",
+                                     "observedGeneration": generation}
+                                )
                             return json.dumps(observed)
                         if "ds" in command:
                             readback = copy.deepcopy(ds)

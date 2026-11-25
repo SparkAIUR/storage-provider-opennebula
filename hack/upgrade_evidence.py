@@ -268,6 +268,48 @@ def require_rollout_helm_release(release, candidate, *, lab):
         release_status.get("lastAttemptedRevision") == version,
         "current Flux attempted chart revision differs from deployed Helm history",
     )
+    config_digest = release_status.get("lastAttemptedConfigDigest")
+    require(
+        isinstance(config_digest, str) and OCI_DIGEST.fullmatch(config_digest)
+        and deployed[0].get("configDigest") == config_digest,
+        "current Flux attempted configuration differs from deployed Helm history",
+    )
+    revisions = [entry.get("version") for entry in history]
+    require(
+        all(type(revision) is int and revision > 0 for revision in revisions)
+        and len(set(revisions)) == len(revisions) and deployed[0]["version"] == max(revisions),
+        "latest Helm history entry is not the deployed revision",
+    )
+    conditions = release_status.get("conditions")
+    require(isinstance(conditions, list), "current Flux HelmRelease conditions are unverified")
+    current = {}
+    for condition in conditions:
+        require(isinstance(condition, dict) and nonempty_text(condition.get("type")),
+                "current Flux HelmRelease conditions are unverified")
+        kind = condition["type"]
+        if kind not in ("Ready", "Reconciling", "Stalled", "Released", "TestSuccess", "Remediated"):
+            continue
+        generation = condition.get("observedGeneration")
+        require(type(generation) is int and 0 < generation <= metadata["generation"],
+                "current Flux HelmRelease conditions are unverified")
+        if generation != metadata["generation"]:
+            continue
+        require(kind not in current and condition.get("status") in ("True", "False", "Unknown"),
+                "current Flux HelmRelease conditions are unverified")
+        current[kind] = condition
+    ready_condition = current.get("Ready", {})
+    reconciling = current.get("Reconciling", {})
+    progressing = reconciling.get("status") == "True" and reconciling.get("reason") == "Progressing"
+    require(
+        current.get("Stalled", {}).get("status") != "True"
+        and (reconciling.get("status") != "True" or progressing)
+        and all(current.get(kind, {}).get("status") != "False"
+                for kind in ("Released", "TestSuccess", "Remediated"))
+        and ((ready_condition.get("status") == "True" and reconciling.get("status") != "True")
+             or (progressing and ready_condition.get("status") in ("False", "Unknown")
+                 and ready_condition.get("reason") == "Progressing")),
+        "current Flux HelmRelease attempt failed, stalled, or is unverified",
+    )
     return version
 
 

@@ -112,7 +112,17 @@ func provisioningConflictStatus(err error) error {
 	if errors.Is(err, opennebula.ErrCloneTargetCollision) {
 		return status.Error(codes.AlreadyExists, "the existing CephFS target is bound to a different source")
 	}
-	return status.Error(codes.AlreadyExists, "the existing image does not match the requested clone")
+	if errors.Is(err, opennebula.ErrCloneConflict) {
+		return status.Error(codes.AlreadyExists, "the existing image does not match the requested clone")
+	}
+	return status.Error(codes.Internal, "could not verify provider storage evidence")
+}
+
+func validationClaimStatus(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.FailedPrecondition, err.Error())
 }
 
 func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
@@ -143,7 +153,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
 	claimAuthority, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
 	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return nil, validationClaimStatus(err)
 	}
 	if claimAuthority != nil && req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
@@ -195,14 +205,20 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		authorize := selection.Authorize
 		selection.Authorize = func(ctx context.Context, id int) error {
+			if id != claimAuthority.datastoreID {
+				return status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
+			}
 			if authorize != nil {
 				if err := authorize(ctx, id); err != nil {
-					return err
+					return validationInventoryReadStatus(fmt.Errorf("inventory denied validation datastore %d: %w", id, err))
 				}
 			}
 			current, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
-			if err != nil || current == nil || *current != *claimAuthority || id != claimAuthority.datastoreID {
-				return fmt.Errorf("%w: validation claim identity or authorized datastore changed", opennebula.ErrConflictingAttachmentEvidence)
+			if err != nil {
+				return validationClaimStatus(err)
+			}
+			if current == nil || *current != *claimAuthority {
+				return status.Error(codes.FailedPrecondition, "validation claim identity or authorized datastore changed")
 			}
 			return nil
 		}
@@ -348,6 +364,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		})
 		if sharedErr != nil {
 			switch {
+			case claimAuthority != nil && status.Code(sharedErr) == codes.FailedPrecondition:
+				s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
+				return nil, sharedErr
+			case claimAuthority != nil && status.Code(sharedErr) == codes.Unavailable:
+				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+				return nil, sharedErr
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, provisioningConflictStatus(sharedErr)
@@ -500,7 +522,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			}
 			if claimAuthority != nil {
 				if err := selection.Authorize(ctx, datastore.ID); err != nil {
-					return nil, provisioningConflictStatus(err)
+					return nil, err
 				}
 			}
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, "")
@@ -521,6 +543,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	result, err := s.volumeProvider.CreateVolume(ctx, name, requiredBytes, DefaultDriverName, immutableVolume, fsType, params, selection)
 	if err != nil {
 		switch {
+		case claimAuthority != nil && status.Code(err) == codes.FailedPrecondition:
+			s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
+			return nil, err
+		case claimAuthority != nil && status.Code(err) == codes.Unavailable:
+			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+			return nil, err
 		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 			return nil, provisioningConflictStatus(err)

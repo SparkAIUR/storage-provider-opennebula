@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,10 +17,13 @@ import (
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -81,17 +85,27 @@ type validationClaimAuthority struct {
 	request     string
 }
 
+func validationInventoryReadStatus(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if errors.IsNotFound(err) || stderrors.Is(err, inventorycache.ErrAmbiguousDatastoreAuthority) {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
+
 func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
 	if r == nil || namespace == "" || namespace != r.inventoryNamespace || !inventoryv1alpha1.IsValidationClaimName(claimName) {
 		return nil, nil
 	}
 	if !r.enabled || r.client == nil {
-		return nil, fmt.Errorf("Kubernetes claim identity cannot be verified")
+		return nil, status.Error(codes.Unavailable, "Kubernetes claim identity cannot be verified")
 	}
 	claim, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("read provisioner claim: %w", err)
+		return nil, validationInventoryReadStatus(fmt.Errorf("read provisioner claim: %w", err))
 	}
 	owner := metav1.GetControllerOfNoCopy(claim)
 	inventoryOwner := owner != nil && owner.APIVersion == inventoryv1alpha1.SchemeGroupVersion.String() &&
@@ -119,12 +133,14 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	}
 	record, err := r.OpenNebulaDatastoreByID(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, validationInventoryReadStatus(err)
 	}
-	if !record.DeletionTimestamp.IsZero() || record.Namespace != "" || record.Spec.Discovery.OpenNebulaDatastoreID == nil ||
-		*record.Spec.Discovery.OpenNebulaDatastoreID != id || !record.Spec.Enabled || !record.Spec.Discovery.Allowed ||
-		record.Spec.MaintenanceMode {
-		return nil, fmt.Errorf("inventory authority rejected validation datastore %d", id)
+	if record.Namespace != "" || record.Spec.Discovery.OpenNebulaDatastoreID == nil ||
+		*record.Spec.Discovery.OpenNebulaDatastoreID != id {
+		return nil, fmt.Errorf("inventory identity differs for validation datastore %d", id)
+	}
+	if !record.ProvisioningEnabled() || !record.Spec.Discovery.Allowed {
+		return nil, status.Errorf(codes.Unavailable, "inventory authority rejected validation datastore %d", id)
 	}
 
 	var expectedName, expectedClass, requestVersion string
@@ -132,7 +148,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	case "OpenNebulaDatastoreBenchmarkRun":
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: owner.Name}, run); err != nil {
-			return nil, fmt.Errorf("read benchmark request: %w", err)
+			return nil, validationInventoryReadStatus(fmt.Errorf("read benchmark request: %w", err))
 		}
 		if run.Namespace != "" || run.Name != owner.Name || run.UID != owner.UID ||
 			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID == nil || *run.Spec.DatastoreID != id {
@@ -819,7 +835,9 @@ func (r *KubeRuntime) OpenNebulaDatastoreByID(ctx context.Context, datastoreID i
 	if found {
 		return item.DeepCopy(), nil
 	}
-	return nil, fmt.Errorf("opennebula datastore %d was not found in inventory", datastoreID)
+	return nil, errors.NewNotFound(schema.GroupResource{
+		Group: inventoryv1alpha1.SchemeGroupVersion.Group, Resource: "opennebuladatastores",
+	}, strconv.Itoa(datastoreID))
 }
 
 func (r *KubeRuntime) VolumeDesiredOnNode(ctx context.Context, volumeHandle, nodeName string) (bool, string, error) {
