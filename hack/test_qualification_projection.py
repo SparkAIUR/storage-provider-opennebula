@@ -1311,7 +1311,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         git(self.checkout, "commit", "-qm", "fixture")
         self.sha = git(self.checkout, "rev-parse", "HEAD")
         tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.restricted_candidate, _ = self.build_restricted(self.sha, tree)
+        self.restricted_candidate, self.restricted_receipt = self.build_restricted(self.sha, tree)
         self.approval = self.project_files(self.root / "public")
         self.restricted_hash = self.approval["restricted_evidence_sha256"]
         self.public = self.root / "public"
@@ -1459,6 +1459,34 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.checkout / "qualification").exists(), accepted)
                 self.assertEqual((self.checkout / "qualification-summary.json").exists(), accepted)
+
+    def test_valid_small_rc1_qualification_cannot_reach_stable_publication(self):
+        workspace, payload = ProjectionTest.realistic_dispatch_fixture(self, 1, snapshotter=False)
+        self.assertLessEqual(len(json.dumps(payload, separators=(",", ":"))), 65535)
+        result = self.qualification_step(
+            payload["inputs"]["candidate_json"], payload["inputs"]["qualification_json"],
+            payload["inputs"]["restricted_evidence_sha256"], payload["inputs"]["projection_sha256"],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data, download = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
+        result = self.promotion_download({
+            name: (workspace / "public" / name).read_bytes()
+            for name in ("candidate.json", "native-projection.json")
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        steps = data["jobs"]["promote"]["steps"]
+        reached_login = False
+        for step in steps[steps.index(download) + 1:]:
+            if step.get("uses", "").startswith("docker/login-action@"):
+                reached_login = True
+                break
+            if "run" in step:
+                result = self.run_step(step["run"], {})
+                if result.returncode:
+                    break
+        self.assertFalse(reached_login)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stable publication is on hold for the OpenNebula 7.4.2 RC1 candidate", result.stderr)
 
     def test_promotion_requires_exact_artifact_and_publishes_only_the_summary(self):
         result = self.qualification_step(

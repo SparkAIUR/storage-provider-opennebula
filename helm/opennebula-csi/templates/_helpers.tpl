@@ -385,13 +385,38 @@ Create chart name and version as used by the chart label.
 {{- end }}
 
 {{- define "opennebula-csi.preflightCensusEnv" -}}
+{{- $providerSettings := dict "ONE_XMLRPC" "oneApiEndpoint" "ONE_AUTH" "credentials" "ONE_CSI_CEPH_BRIDGE_IDENTITIES" "driver.cephBridgeIdentities" -}}
+{{- $sharedProviderEnv := dict -}}
+{{- range $env := include "opennebula-csi.driverCommonEnv" . | fromYamlArray -}}
+  {{- with $setting := get $providerSettings $env.name -}}
+    {{- $value := get $env "value" -}}
+    {{- if kindIs "invalid" $value -}}{{- $value = "" -}}{{- end -}}
+    {{- $ref := get $env "valueFrom" -}}
+    {{- $keyRef := and (kindIs "map" $ref) (eq (len $ref) 1) (or (get $ref "secretKeyRef") (get $ref "configMapKeyRef")) -}}
+    {{- $invalidSource := and (hasKey $env "valueFrom") (not (kindIs "invalid" $ref)) (or (not $keyRef) $value) -}}
+    {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) -}}
+      {{- fail (printf "mandatory preflight needs a shared literal or Secret or ConfigMap key reference for %s. Use %s or driver.env" $env.name $setting) -}}
+    {{- end -}}
+    {{- $_ := set $sharedProviderEnv $env.name $env -}}
+  {{- end -}}
+{{- end -}}
 {{- $settings := dict
   "ONE_CSI_DEFAULT_DATASTORES" "driver.defaultDatastores"
   "ONE_CSI_ALLOWED_DATASTORE_TYPES" "driver.allowedDatastoreTypes"
   "ONE_CSI_DATASTORE_SELECTION_POLICY" "driver.datastoreSelectionPolicy" -}}
 {{- $census := list -}}
 {{- range $source, $entries := dict "driver.env" .Values.driver.env "controller.extraEnv" .Values.controller.extraEnv -}}
+  {{- $seenProviderEnv := dict -}}
   {{- range $env := $entries -}}
+    {{- if hasKey $providerSettings $env.name -}}
+      {{- if hasKey $seenProviderEnv $env.name -}}
+        {{- fail (printf "mandatory preflight rejects duplicate %s in %s" $env.name $source) -}}
+      {{- end -}}
+      {{- $_ := set $seenProviderEnv $env.name true -}}
+      {{- if and (eq $source "controller.extraEnv") (not (deepEqual $env (get $sharedProviderEnv $env.name))) -}}
+        {{- fail (printf "mandatory preflight requires the same %s in the controller and hook; use %s or driver.env" $env.name (get $providerSettings $env.name)) -}}
+      {{- end -}}
+    {{- end -}}
     {{- $original := replace "ONE_CSI_PREFLIGHT_CENSUS_" "ONE_CSI_" $env.name -}}
     {{- if and (ne $original $env.name) (hasKey $settings $original) -}}
       {{- fail (printf "mandatory preflight reserves %s in %s" $env.name $source) -}}

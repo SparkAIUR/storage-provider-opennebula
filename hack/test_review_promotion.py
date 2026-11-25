@@ -34,6 +34,65 @@ class SnapshotterRenderTest(unittest.TestCase):
                 self.assertEqual(node["spec"]["updateStrategy"], {"type": "OnDelete"})
 
 
+class MandatoryPreflightProviderRenderTest(unittest.TestCase):
+    def test_controller_and_mandatory_hook_use_the_same_provider_inputs(self):
+        chart = Path(__file__).resolve().parents[1] / "helm/opennebula-csi"
+        endpoint = {"name": "ONE_XMLRPC", "value": "https://fixture.example/RPC2"}
+        auth = {"name": "ONE_AUTH", "valueFrom": {"secretKeyRef": {"name": "shared-auth", "key": "one"}}}
+        bridge = {"name": "ONE_CSI_CEPH_BRIDGE_IDENTITIES", "valueFrom": {
+            "configMapKeyRef": {"name": "bridge", "key": "identities"},
+        }}
+        different_endpoint = dict(endpoint, value="https://fixture-mismatch.invalid/RPC2")
+        different_auth = dict(auth, valueFrom={"secretKeyRef": {"name": "fixture-mismatch", "key": "one"}})
+        different_bridge = dict(bridge, value="fixture-mismatch")
+        for mode, shared, extra, rejected_field in (
+            ("mandatory", [], [different_endpoint], "ONE_XMLRPC"),
+            ("mandatory", [endpoint, auth, bridge], [endpoint, auth, bridge, {"name": "UNRELATED", "value": "ok"}], None),
+            ("mandatory", [endpoint, auth], [different_auth], "ONE_AUTH"),
+            ("mandatory", [bridge], [different_bridge], "ONE_CSI_CEPH_BRIDGE_IDENTITIES"),
+            ("mandatory", [endpoint, endpoint], [], "ONE_XMLRPC"),
+            ("mandatory", [auth], [auth, auth], "ONE_AUTH"),
+            ("mandatory", [dict(endpoint, value="$(UNRELATED)")], [], "ONE_XMLRPC"),
+            ("advisory", [endpoint], [different_endpoint], None),
+            ("disabled", [endpoint], [different_endpoint], None),
+        ):
+            with self.subTest(mode=mode, shared=shared, extra=extra):
+                values = {
+                    "credentials": {"existingSecret": {"name": "fixture"}},
+                    "driver": {"env": shared}, "controller": {"extraEnv": extra},
+                    "preflight": {"enabled": mode != "disabled", "failReleaseOnError": mode == "mandatory"},
+                }
+                with tempfile.TemporaryDirectory() as tmp:
+                    overrides = Path(tmp) / "values.yaml"
+                    overrides.write_text(yaml.safe_dump(values))
+                    rendered = subprocess.run(
+                        ["helm", "template", "fixture", str(chart), "-f", str(overrides)],
+                        capture_output=True, text=True,
+                    )
+                if rejected_field:
+                    self.assertNotEqual(rendered.returncode, 0)
+                    self.assertIn(rejected_field, rendered.stderr)
+                    self.assertNotIn("fixture-mismatch", rendered.stderr + rendered.stdout)
+                    continue
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                objects = [o for o in yaml.safe_load_all(rendered.stdout) if o]
+                controller = next(o for o in objects if o["kind"] == "StatefulSet")
+                hook = next((o for o in objects if o["kind"] == "Job"
+                             and o["metadata"]["labels"].get("app.kubernetes.io/component") == "preflight"), None)
+                controller_env = {e["name"]: e for e in next(
+                    c for c in controller["spec"]["template"]["spec"]["containers"] if c["name"] == "opennebula-csi"
+                )["env"]}
+                if mode == "mandatory":
+                    hook_env = {e["name"]: e for e in hook["spec"]["template"]["spec"]["containers"][0]["env"]}
+                    for expected in (endpoint, auth, bridge):
+                        self.assertEqual(controller_env[expected["name"]], expected)
+                        self.assertEqual(hook_env[expected["name"]], expected)
+                    self.assertEqual(controller_env["UNRELATED"]["value"], "ok")
+                else:
+                    self.assertEqual(controller_env["ONE_XMLRPC"], different_endpoint)
+                    self.assertEqual(hook is None, mode == "disabled")
+
+
 HACK = Path(__file__).resolve().parent
 BUILDX = json.loads((HACK / "testdata/buildx-0.31.1-imagetools-inspect.json").read_text())
 QUALIFIED_DIGEST = "sha256:" + "a" * 64

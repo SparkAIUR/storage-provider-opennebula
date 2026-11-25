@@ -207,6 +207,15 @@ def control_workload_images(workload, key, images):
     return pins
 
 
+def exact_rollout_chart_pin(desired):
+    if not isinstance(desired, str):
+        return None
+    normalized = desired.strip().removeprefix("=").strip().removeprefix("v")
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", normalized):
+        return normalized
+    return None
+
+
 def require_rollout_helm_release(release, candidate, *, lab):
     metadata = release.get("metadata", {})
     target = "hplzdev HelmRelease" if lab else "rollout HelmRelease"
@@ -234,7 +243,7 @@ def require_rollout_helm_release(release, candidate, *, lab):
     version = deployed[0]["chartVersion"]
     chart = release.get("spec", {}).get("chart", {}).get("spec", {})
     desired = chart.get("version")
-    desired_exact = desired.strip().removeprefix("=").strip().removeprefix("v") if isinstance(desired, str) else None
+    desired_exact = exact_rollout_chart_pin(desired)
     require(
         lab or (
             version != HPLZDEV_CHART_VERSION
@@ -244,7 +253,7 @@ def require_rollout_helm_release(release, candidate, *, lab):
     )
     require(
         version == candidate.get("chartVersion")
-        and (not lab or version == desired == HPLZDEV_CHART_VERSION),
+        and (version == desired == HPLZDEV_CHART_VERSION if lab else desired_exact in (None, version)),
         "Flux chart version differs",
     )
     return version
@@ -254,6 +263,8 @@ def require_legacy_resolved_chart(release, deployed_version, get):
     release_meta = release["metadata"]
     release_status = release["status"]
     desired = release.get("spec", {}).get("chart", {}).get("spec", {})
+    if exact_rollout_chart_pin(desired.get("version")) == deployed_version:
+        return
     source = desired.get("sourceRef", {})
     namespace = source.get("namespace", release_meta["namespace"])
     source_name = source.get("name")

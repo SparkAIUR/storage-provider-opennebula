@@ -141,6 +141,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
+	claimDatastore, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if claimDatastore != nil && req.GetVolumeContentSource() != nil {
+		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
+	}
 	selection, err := s.driver.GetDatastoreSelectionConfig(rawParams)
 	if err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
@@ -173,6 +180,29 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
 		klog.V(0).ErrorS(err, "Invalid datastore candidates", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if claimDatastore != nil {
+		if len(candidates) == 0 {
+			return nil, status.Error(codes.FailedPrecondition, "validation claim has no verified datastore candidate")
+		}
+		for _, candidate := range candidates {
+			if candidate.ID != *claimDatastore {
+				return nil, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
+			}
+		}
+		authorize := selection.Authorize
+		selection.Authorize = func(ctx context.Context, id int) error {
+			if authorize != nil {
+				if err := authorize(ctx, id); err != nil {
+					return err
+				}
+			}
+			current, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
+			if err != nil || current == nil || *current != *claimDatastore || id != *claimDatastore {
+				return fmt.Errorf("%w: validation claim identity or authorized datastore changed", opennebula.ErrConflictingAttachmentEvidence)
+			}
+			return nil
+		}
 	}
 
 	accessMode := volumeCapabilities[0].GetAccessMode()
@@ -464,6 +494,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if err != nil {
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, err
+			}
+			if claimDatastore != nil {
+				if err := selection.Authorize(ctx, datastore.ID); err != nil {
+					return nil, provisioningConflictStatus(err)
+				}
 			}
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, "")
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))

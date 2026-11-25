@@ -45,9 +45,9 @@ import (
 
 const (
 	validationNamespace                                      = "kube-system"
-	validationPVCPrefix                                      = "one-ds-validate-pvc-"
+	validationPVCPrefix                                      = inventoryv1alpha1.ValidationClaimNamePrefix
 	validationJobPrefix                                      = "one-ds-validate-job-"
-	benchmarkPVCPrefix                                       = "one-ds-bench-pvc-"
+	benchmarkPVCPrefix                                       = inventoryv1alpha1.BenchmarkClaimNamePrefix
 	benchmarkJobPrefix                                       = "one-ds-bench-job-"
 	benchmarkFinalizer                                       = "storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"
 	benchmarkLabelComponent                                  = "app.kubernetes.io/component"
@@ -1622,6 +1622,10 @@ func validationDatastoreOwner(ds *inventoryv1alpha1.OpenNebulaDatastore) metav1.
 }
 
 func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, pvcName string) (*corev1.PersistentVolumeClaim, error) {
+	id := ds.Spec.Discovery.OpenNebulaDatastoreID
+	if id == nil || *id < 0 {
+		return nil, fmt.Errorf("validation claim requires a verified OpenNebula datastore ID")
+	}
 	size := ds.Spec.Validation.JobTemplate.Size
 	if strings.TrimSpace(size) == "" {
 		size = "4Gi"
@@ -1635,6 +1639,9 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 			Name:            pvcName,
 			Namespace:       s.namespace,
 			OwnerReferences: []metav1.OwnerReference{validationDatastoreOwner(ds)},
+			Annotations: map[string]string{
+				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(*id),
+			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      accessModes,
@@ -1659,9 +1666,12 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 	}
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            pvcName,
-			Namespace:       s.namespace,
-			Labels:          benchmarkResourceLabels(run),
+			Name:      pvcName,
+			Namespace: s.namespace,
+			Labels:    benchmarkResourceLabels(run),
+			Annotations: map[string]string{
+				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(run.Spec.DatastoreID),
+			},
 			OwnerReferences: []metav1.OwnerReference{benchmarkRunOwner(run)},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{

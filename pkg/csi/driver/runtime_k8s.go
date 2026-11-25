@@ -76,6 +76,44 @@ const (
 	topologySystemDSLabel = "topology.opennebula.sparkaiur.io/system-ds"
 )
 
+func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*int, error) {
+	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
+	var ownerKind string
+	switch {
+	case strings.HasPrefix(claimName, inventoryv1alpha1.BenchmarkClaimNamePrefix):
+		ownerKind = "OpenNebulaDatastoreBenchmarkRun"
+	case strings.HasPrefix(claimName, inventoryv1alpha1.ValidationClaimNamePrefix):
+		ownerKind = "OpenNebulaDatastore"
+	default:
+		return nil, nil
+	}
+	if r == nil || !r.enabled || r.client == nil || namespace == "" || params[paramPVName] != volumeName {
+		return nil, fmt.Errorf("validation claim provisioner identity is unverified")
+	}
+	claim, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("read validation claim: %w", err)
+	}
+	uid := string(claim.UID)
+	if uid == "" || claim.Name != claimName || claim.Namespace != namespace || volumeName != "pvc-"+uid ||
+		(params[paramPVCUID] != "" && params[paramPVCUID] != uid) || !claim.DeletionTimestamp.IsZero() ||
+		(claim.Status.Phase == corev1.ClaimBound && claim.Spec.VolumeName == "") ||
+		(claim.Spec.VolumeName != "" && claim.Spec.VolumeName != volumeName) {
+		return nil, fmt.Errorf("validation claim identity or volume binding differs")
+	}
+	owner := metav1.GetControllerOfNoCopy(claim)
+	if owner == nil || owner.Kind != ownerKind || owner.APIVersion != inventoryv1alpha1.SchemeGroupVersion.String() ||
+		owner.Name == "" || owner.UID == "" {
+		return nil, fmt.Errorf("validation claim controlling owner is unverified")
+	}
+	raw := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
+	id, err := strconv.Atoi(raw)
+	if err != nil || id < 0 || strconv.Itoa(id) != raw {
+		return nil, fmt.Errorf("validation claim intended datastore is unverified")
+	}
+	return &id, nil
+}
+
 type PlacementReport struct {
 	Backend                     string `json:"backend"`
 	DatastoreID                 int    `json:"datastoreID"`

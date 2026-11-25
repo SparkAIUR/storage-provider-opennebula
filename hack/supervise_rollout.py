@@ -73,6 +73,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         "named FUSE consumer inventory missing",
     )
     if lab:
+        require(receipt.get("rolloutInputsFrozen") is True, "operator rollout input freeze confirmation missing")
         for consumer in receipt["consumerPods"]:
             control = consumer.get("controller") if isinstance(consumer, dict) else None
             require(
@@ -278,7 +279,7 @@ def main():
         observed, pins = daemonset_evidence()
         require(
             observed["metadata"]["uid"] == expected_ds["metadata"]["uid"]
-            and observed["spec"]["template"] == expected_ds["spec"]["template"]
+            and observed["spec"] == expected_ds["spec"]
             and observed["status"].get("observedGeneration") == observed["metadata"]["generation"],
             f"daemonset changed during {phase}",
         )
@@ -289,11 +290,30 @@ def main():
         validate_approved_node(node, receipt, lab=True)
         return observed, pins
 
+    frozen_authority = None
+
     def lab_authority(expected_ds, phase):
+        nonlocal frozen_authority
+        inputs = []
         for key, query in CSI_CONTROL_WORKLOADS.items():
-            control_workload_images(get(*query), key, candidate["images"])
-        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=True)
-        return lab_node_authority(expected_ds, phase)
+            workload = get(*query)
+            control_workload_images(workload, key, candidate["images"])
+            inputs.append(workload)
+        release = get(*CSI_HELM_RELEASE)
+        require_rollout_helm_release(release, candidate, lab=True)
+        observed_ds, pins = lab_node_authority(expected_ds, phase)
+        inputs.extend((release, observed_ds))
+        authority = []
+        for resource in inputs:
+            metadata = resource["metadata"]
+            uid, generation = metadata.get("uid"), metadata.get("generation")
+            require(nonempty_text(uid) and type(generation) is int and not metadata.get("deletionTimestamp"),
+                    f"rollout input identity is unverified during {phase}")
+            authority.append((uid, generation, resource["spec"]))
+        if frozen_authority is None:
+            frozen_authority = authority
+        require(authority == frozen_authority, f"rollout inputs changed during {phase}")
+        return observed_ds, pins
 
     def read_same_pod(previous):
         name = previous["metadata"]["name"]
@@ -376,9 +396,11 @@ def main():
             observed_ds, _ = lab_node_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before)
             validate_consumers_absent()
-        verify_consumer_holds()
+        if holds:
+            verify_consumer_holds()
+            lab_authority(expected_ds, phase)
+            verify_consumer_holds()
         observed_ds, pins = lab_authority(expected_ds, phase)
-        verify_consumer_holds()
         if check_peers:
             require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
         pod = read_same_pod(before)

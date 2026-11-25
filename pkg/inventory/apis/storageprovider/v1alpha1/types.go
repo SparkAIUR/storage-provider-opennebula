@@ -9,6 +9,10 @@ const (
 	DatastoreValidationModeDisabled = "Disabled"
 	DatastoreValidationModeManual   = "Manual"
 
+	BenchmarkClaimNamePrefix           = "one-ds-bench-pvc-"
+	ValidationClaimNamePrefix          = "one-ds-validate-pvc-"
+	ValidationClaimDatastoreAnnotation = "storage-provider.opennebula.sparkaiur.io/validation-datastore-id"
+
 	DatastorePhaseEnabled     = "Enabled"
 	DatastorePhaseAvailable   = "Available"
 	DatastorePhaseDisabled    = "Disabled"

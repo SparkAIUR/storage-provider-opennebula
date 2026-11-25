@@ -489,6 +489,70 @@ func selectConflictingTopologyNode(cs *ControllerServer) map[string]string {
 	return map[string]string{storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name}
 }
 
+func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, owner, intended string
+		selected                      int
+		code                          codes.Code
+	}{
+		{"benchmark class replaced", "one-ds-bench-pvc-", "OpenNebulaDatastoreBenchmarkRun", "111", 222, codes.FailedPrecondition},
+		{"manual class replaced", "one-ds-validate-pvc-", "OpenNebulaDatastore", "111", 222, codes.FailedPrecondition},
+		{"manual exact zero", "one-ds-validate-pvc-", "OpenNebulaDatastore", "0", 0, codes.OK},
+		{"benchmark exact datastore", "one-ds-bench-pvc-", "OpenNebulaDatastoreBenchmarkRun", "111", 111, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			controlling := true
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default", Name: tc.prefix + "fixture-aabbccdd", UID: "claim-uid",
+				Annotations: map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: tc.intended},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(), Kind: tc.owner,
+					Name: "fixture", UID: "owner-uid", Controller: &controlling,
+				}},
+			}}
+			volumeName := "pvc-claim-uid"
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local"}
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil).Once()
+			if tc.code == codes.OK {
+				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
+				provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
+					Run(func(args mock.Arguments) {
+						selection := args.Get(7).(opennebula.DatastoreSelectionConfig)
+						if assert.NotNil(t, selection.Authorize) {
+							assert.NoError(t, selection.Authorize(ctx, tc.selected))
+							assert.Error(t, selection.Authorize(ctx, tc.selected+1))
+						}
+					}).Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
+			}
+			controller := getTestControllerServer(provider)
+			controller.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(claim), enabled: true}
+			client := reviewControllerClient(t, controller)
+			response, err := client.CreateVolume(ctx, &csi.CreateVolumeRequest{
+				Name:          volumeName,
+				CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
+				VolumeCapabilities: []*csi.VolumeCapability{{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+				}},
+				Parameters: map[string]string{
+					paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
+					storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
+				},
+			})
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.code == codes.OK {
+				require.Equal(t, volumeName, response.GetVolume().GetVolumeId())
+			} else {
+				require.ErrorContains(t, err, "selected datastore differs from validation claim expectation")
+				provider.AssertNotCalled(t, "CreateVolume", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+			provider.AssertExpectations(t)
+		})
+	}
+}
+
 func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
 	provider := &MockOpenNebulaVolumeProviderTestify{}
 	cs := getTestControllerServerWithAllowedTypes(provider, nil, "local,cephfs")

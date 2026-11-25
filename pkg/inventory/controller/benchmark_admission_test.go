@@ -346,7 +346,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "maintenance during final class read"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "maintenance during final class read", "replacement after final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -371,13 +371,24 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					WithInterceptorFuncs(interceptor.Funcs{
 						Create: createBenchmarkFixtureObject,
 						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-							if _, ok := obj.(*storagev1.StorageClass); ok && change == "maintenance during final class read" {
+							if _, ok := obj.(*storagev1.StorageClass); ok {
 								classReads++
-								if classReads == 2 {
+								if classReads == 2 && change == "maintenance during final class read" {
 									fresh := &inventoryv1alpha1.OpenNebulaDatastore{}
 									require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), fresh))
 									fresh.Spec.MaintenanceMode = true
 									require.NoError(t, c.Update(ctx, fresh))
+									changed = true
+								}
+							}
+							if change == "replacement after final class read" && classReads == 2 && !changed {
+								_, benchmark := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun)
+								_, manual := obj.(*inventoryv1alpha1.OpenNebulaDatastore)
+								if (kind == "benchmark" && benchmark) || (kind == "manual" && manual) {
+									require.NoError(t, c.Delete(ctx, class))
+									replacement := benchmarkFixtureClass("local", 222)
+									replacement.UID = "replacement-class"
+									require.NoError(t, c.Create(ctx, replacement))
 									changed = true
 								}
 							}
@@ -388,7 +399,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				provider.mu.Lock()
 				provider.beforeDatastoreRead = func() {
-					if change == "maintenance during final class read" || changed {
+					if change == "maintenance during final class read" || change == "replacement after final class read" || changed {
 						return
 					}
 					changed = true
@@ -425,6 +436,17 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 				require.True(t, changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
+				if change == "replacement after final class read" {
+					var claims corev1.PersistentVolumeClaimList
+					require.NoError(t, client.List(ctx, &claims))
+					require.Len(t, claims.Items, 1)
+					require.Equal(t, "111", claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
+					require.Equal(t, "local", ptr.Deref(claims.Items[0].Spec.StorageClassName, ""))
+					var jobs batchv1.JobList
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Empty(t, jobs.Items)
+					return
+				}
 				if change == "maintenance during final class read" {
 					require.Equal(t, 2, classReads)
 					if kind == "benchmark" {

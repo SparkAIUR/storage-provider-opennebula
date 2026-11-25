@@ -51,7 +51,7 @@ def hplzdev_evidence(candidate, bundle):
     bundle.update(cluster="hplzdev", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
     release = copy.deepcopy(bundle["helmRelease"])
     release["kind"] = "HelmRelease"
-    release["metadata"].update(name="opennebula-csi", namespace="kube-system")
+    release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["history"] = [{
@@ -655,11 +655,26 @@ class SupervisionTest(unittest.TestCase):
             self.assertTrue(
                 all("--request-timeout=15s" in command for command in calls)
             )
+            calls.clear()
+            live_pin = "0.6.0-rc.4"
+            with (
+                patch("sys.argv", argv),
+                patch("supervise_rollout.subprocess.check_output", side_effect=output),
+                patch("supervise_rollout.subprocess.run") as mutate,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                main()
+                mutate.assert_not_called()
+                self.assertFalse(json.loads(out.getvalue())["executed"])
+            self.assertFalse(any(
+                arg.startswith(("helmcharts.", "helmrepositories.")) for command in calls for arg in command
+            ))
             rc1 = "0.6.0-rc.1.one.7.4.2"
             for live_pin, deployed_versions, resolved_version, chart_drift, message in (
                 ("0.6.0-rc.4", [rc1], rc1, "", "requires hplzdev"),
                 (rc1, ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
                 (f">={rc1} <={rc1}", ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
+                ("0.6.0-rc.3", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "Flux chart version differs"),
                 (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "differs from deployed Helm history"),
                 ("0.6.0-rc.4", [], "0.6.0-rc.4", "", "deployed Helm chart is unverified"),
                 ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], rc1, "", "deployed Helm chart is unverified"),
@@ -711,6 +726,7 @@ class SupervisionTest(unittest.TestCase):
             "candidateSHA256": bundle["candidateSHA256"],
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hplzdev/0/approved-0",
+            "rolloutInputsFrozen": True,
             "inspections": dict.fromkeys(("hostMountNamespace", "pluginMountNamespace", "consumerMountNamespaces"), proof),
             "kernelMountsPreserved": True, "vmAttachmentsPreserved": True,
             "consumerPods": [{
@@ -724,6 +740,7 @@ class SupervisionTest(unittest.TestCase):
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement daemonset changes during final hold": "does not match current daemonset template",
                 "replacement unready during final hold read": "node pod changed during replacement",
                 "hold released during replacement authority read": "FUSE consumer controller is not quiesced",
                 "hold released during replacement": "FUSE consumer controller is not quiesced",
@@ -760,6 +777,8 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "missing rollout freeze": "operator rollout input freeze confirmation missing",
+                "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "hold released during approved authority read": "FUSE consumer controller is not quiesced",
                 "approved chart drifts during hold read": "Flux chart version differs",
@@ -835,6 +854,8 @@ class SupervisionTest(unittest.TestCase):
                     c.write_text(json.dumps(frozen))
                     if scenario == "wrong approval":
                         approved["operatorApproval"] = "replace hplzdev/0/another-pod"
+                    if scenario == "missing rollout freeze":
+                        del approved["rolloutInputsFrozen"]
                     if scenario == "malformed mount namespace":
                         approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
@@ -859,6 +880,10 @@ class SupervisionTest(unittest.TestCase):
                                     peer_drift = True
                                 if final_hold_phase == "replacement" and scenario == "replacement unready during final hold read":
                                     pod_drift = True
+                                if final_hold_phase == "approved" and scenario == "approved Flux values change during final hold":
+                                    rollout_drift = True
+                                if final_hold_phase == "replacement" and scenario == "replacement daemonset changes during final hold":
+                                    template_drift = True
                                 if last_pod_read and scenario.startswith(last_pod_read + " ") and scenario.endswith("drifts during hold read"):
                                     rollout_drift = True
                                 if last_pod_read == "approved" and scenario == "peer goes unready during hold read":
@@ -930,6 +955,9 @@ class SupervisionTest(unittest.TestCase):
                                 observed["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
                             elif rollout_drift and scenario == "replacement chart drifts during hold read":
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
+                            elif rollout_drift and scenario == "approved Flux values change during final hold":
+                                observed["metadata"]["generation"] += 1
+                                observed["spec"]["values"] = {"node": {"enabled": False}}
                             elif scenario == "wrong HelmRelease":
                                 observed["metadata"]["name"] = "other"
                             observed["status"]["conditions"][0]["status"] = "False"
