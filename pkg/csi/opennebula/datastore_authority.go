@@ -141,6 +141,21 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 	if rootCategory != "" && templateCategory != "" && rootCategory != templateCategory {
 		return datastore, fmt.Errorf("%w: datastore %d has contradictory categories", ErrConflictingAttachmentEvidence, datastoreID)
 	}
+	category := normalizeDatastoreCategory(datastore)
+	if (category == string(datastoreSchema.Image) || category == string(datastoreSchema.System)) &&
+		(strings.EqualFold(strings.TrimSpace(datastore.DSMad), datastoreTypeCeph) ||
+			strings.EqualFold(strings.TrimSpace(datastore.TMMad), datastoreTypeCeph)) {
+		rootType := strings.ToUpper(strings.TrimSpace(datastore.DiskType))
+		templateRaw, _ := datastore.Template.GetStr(cephAttrDiskType)
+		templateType := strings.ToUpper(strings.TrimSpace(templateRaw))
+		if (rootType != "" && rootType != "3" && rootType != cephDiskTypeRBD) ||
+			(templateType != "" && templateType != cephDiskTypeRBD) {
+			return datastore, fmt.Errorf("%w: datastore %d lacks consistent Ceph RBD disk type", ErrConflictingAttachmentEvidence, datastoreID)
+		}
+		if rootType != "" || templateType != "" {
+			datastore.DiskType = cephDiskTypeRBD
+		}
+	}
 	return datastore, nil
 }
 

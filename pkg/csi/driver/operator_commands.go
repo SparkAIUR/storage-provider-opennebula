@@ -18,6 +18,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -538,11 +539,12 @@ func findDatastoreByID(ctx context.Context, client ctrlclient.Client, datastoreI
 	if err := client.List(ctx, &list); err != nil {
 		return nil, err
 	}
-	for idx := range list.Items {
-		item := &list.Items[idx]
-		if id := item.Spec.Discovery.OpenNebulaDatastoreID; id != nil && *id == datastoreID {
-			return item, nil
-		}
+	record, found, err := inventorycache.ResolveDatastoreRecord(list.Items, datastoreID)
+	if err != nil {
+		return nil, err
+	}
+	if found && record.Spec.Discovery.OpenNebulaDatastoreID != nil {
+		return record, nil
 	}
 	return nil, fmt.Errorf("opennebuladatastore with ID %d was not found", datastoreID)
 }

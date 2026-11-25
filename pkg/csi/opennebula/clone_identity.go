@@ -104,7 +104,7 @@ func (p *PersistentDiskVolumeProvider) writeImageIdentity(ctx context.Context, i
 	return current, nil
 }
 
-func (p *PersistentDiskVolumeProvider) verifyCloneTarget(ctx context.Context, target *img.Image, sourceID int) error {
+func (p *PersistentDiskVolumeProvider) verifyCloneTarget(ctx context.Context, target *img.Image, sourceID int, authorize func(context.Context, int) error) error {
 	if target.ID == sourceID {
 		return ErrCloneConflict
 	}
@@ -144,6 +144,11 @@ func (p *PersistentDiskVolumeProvider) verifyCloneTarget(ctx context.Context, ta
 	capacity, err := nativeCloneCapacity(current)
 	if err != nil {
 		return err
+	}
+	if authorize != nil {
+		if err := authorize(ctx, *current.DatastoreID); err != nil {
+			return err
+		}
 	}
 	_, err = p.writeImageIdentity(ctx, current, sourceID, capacity)
 	return err

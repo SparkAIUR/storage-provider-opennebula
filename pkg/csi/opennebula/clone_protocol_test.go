@@ -191,7 +191,7 @@ func TestCloneProvenanceRejectsNameOnlyWithoutMutation(t *testing.T) {
 	p := lifecycleFixture(t, func(string) (bool, string, int) { mutations++; return false, "unexpected", 0x800 })
 	var target img.Image
 	require.NoError(t, xml.Unmarshal([]byte(`<IMAGE><ID>8</ID><NAME>child</NAME><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`), &target))
-	err := p.verifyCloneTarget(context.Background(), &target, 0)
+	err := p.verifyCloneTarget(context.Background(), &target, 0, nil)
 	require.ErrorIs(t, err, ErrCloneConflict)
 	require.Zero(t, mutations)
 }

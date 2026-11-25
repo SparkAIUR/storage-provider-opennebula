@@ -15,6 +15,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +44,23 @@ func TestBenchmarkSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 	}
 	if got := benchmarkSummaryForCommand(status); got != "R:12k W:8k p99:4ms" {
 		t.Fatalf("unexpected benchmark summary: %q", got)
+	}
+}
+
+func TestInventoryBenchmarkDatastoreLookupRejectsConflictingRecords(t *testing.T) {
+	ctx := context.Background()
+	healthy := topologyRecord("ds-101", 101, 101)
+	runtime := topologyRuntime(t, healthy)
+	record, err := findDatastoreByID(ctx, runtime.inventoryClient, 101)
+	require.NoError(t, err)
+	require.Equal(t, healthy.Name, record.Name)
+	for _, other := range []*inventoryv1alpha1.OpenNebulaDatastore{
+		topologyRecord("duplicate", 101, 101),
+		topologyRecord("repointed", 101, 0),
+	} {
+		runtime := topologyRuntime(t, healthy, other)
+		_, err := findDatastoreByID(ctx, runtime.inventoryClient, 101)
+		require.ErrorIs(t, err, inventorycache.ErrAmbiguousDatastoreAuthority)
 	}
 }
 

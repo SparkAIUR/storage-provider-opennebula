@@ -434,7 +434,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
-				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, selection.Authorize); e != nil {
 					return nil, e
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
@@ -518,7 +518,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID); e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, selection.Authorize); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -3061,16 +3061,8 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 		if observed.Backend != backend || (observed.TMMad != "" && !attachmentTransferMatchesBackend(observed.TMMad, backend)) {
 			return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d drivers disagree with backend %q", datastoreID, observed.Backend)}
 		}
-		if backend == "ceph" {
-			rootType := strings.ToUpper(strings.TrimSpace(datastore.DiskType))
-			templateRaw, _ := datastore.Template.GetStr(cephAttrDiskType)
-			templateType := strings.ToUpper(strings.TrimSpace(templateRaw))
-			if observed.TMMad != "ceph" ||
-				(rootType == "" && templateType == "") ||
-				(rootType != "" && rootType != "3" && rootType != cephDiskTypeRBD) ||
-				(templateType != "" && templateType != cephDiskTypeRBD) {
-				return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d lacks consistent Ceph RBD evidence", datastoreID)}
-			}
+		if backend == "ceph" && (observed.TMMad != "ceph" || datastore.DiskType != cephDiskTypeRBD) {
+			return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d lacks consistent Ceph RBD evidence", datastoreID)}
 		}
 		return observed, nil
 	default:

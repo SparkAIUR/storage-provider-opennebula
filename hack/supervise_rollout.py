@@ -110,6 +110,26 @@ def validate_approved_node(node, receipt, *, lab):
     )
 
 
+def pod_owned_by(pod, uid):
+    return any(
+        o.get("uid") == uid and o.get("controller") is True
+        for o in pod["metadata"].get("ownerReferences", [])
+    )
+
+
+def validate_original_pod(pod, receipt, revision, *, lab):
+    require(
+        (not lab or nonempty_text(pod["metadata"]["uid"]))
+        and pod["metadata"]["uid"] == receipt["nodePodUID"]
+        and pod["spec"]["nodeName"] == receipt["node"],
+        "node pod changed",
+    )
+    old_revision = pod["metadata"]["labels"].get("controller-revision-hash")
+    if lab:
+        require(nonempty_text(old_revision), "old node revision missing")
+    require(old_revision != revision, "node already upgraded")
+
+
 def validate_live(ds, pods, node, receipt, candidate, context):
     count = ROLLOUT_TARGETS[context][0]
     lab = context == "hplzdev"
@@ -146,24 +166,11 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         require(
             pod_ready(pod), "another node unavailable or incomplete container readiness"
         )
-        require(
-            any(
-                o.get("uid") == ds["metadata"]["uid"] and o.get("controller") is True
-                for o in pod["metadata"].get("ownerReferences", [])
-            ),
-            "unowned node pod",
-        )
+        require(pod_owned_by(pod, ds["metadata"]["uid"]), "unowned node pod")
     matching = [p for p in pods if p["spec"]["nodeName"] == node["metadata"]["name"]]
     require(len(matching) == 1, "node pod ambiguous")
     pod = matching[0]
-    require(
-        (not lab or nonempty_text(pod["metadata"]["uid"])) and pod["metadata"]["uid"] == receipt["nodePodUID"],
-        "node pod changed",
-    )
-    old_revision = pod["metadata"]["labels"].get("controller-revision-hash")
-    if lab:
-        require(nonempty_text(old_revision), "old node revision missing")
-    require(old_revision != candidate["nodeRevisions"][context], "node already upgraded")
+    validate_original_pod(pod, receipt, candidate["nodeRevisions"][context], lab=lab)
     return pod
 
 
@@ -172,13 +179,7 @@ def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate, node_pin
     matching = [p for p in pods if p["spec"]["nodeName"] == node]
     require(len(matching) == 1 and pod_ready(matching[0]), "replacement not ready")
     pod = matching[0]
-    require(
-        any(
-            o.get("uid") == ds_uid and o.get("controller") is True
-            for o in pod["metadata"].get("ownerReferences", [])
-        ),
-        "replacement unowned",
-    )
+    require(pod_owned_by(pod, ds_uid), "replacement unowned")
     require(
         pod["metadata"]["labels"].get("controller-revision-hash") == revision,
         "replacement revision differs",
@@ -190,7 +191,7 @@ def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate, node_pin
     uid = pod["metadata"]["uid"]
     if node_pins is not None:
         require(observed == node_pins and nonempty_text(uid), "replacement template or UID differs")
-    return uid
+    return pod
 
 
 def main():
@@ -249,6 +250,16 @@ def main():
         node = get("get", "node", args.node)
         return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
 
+    def read_same_pod(previous):
+        name = previous["metadata"]["name"]
+        observed = get("-n", "kube-system", "get", "pod", name)
+        require(
+            observed["metadata"]["name"] == name
+            and observed["metadata"]["uid"] == previous["metadata"]["uid"],
+            "node pod changed during final read",
+        )
+        return observed
+
     ds, pod, node_pins = live()
     validate_drain(
         receipt,
@@ -281,18 +292,28 @@ def main():
         == ds["metadata"]["resourceVersion"],
         "daemonset changed during drain validation",
     )
+    if lab:
+        pod = read_same_pod(current_pod)
+        validate_original_pod(pod, receipt, revision_hash, lab=True)
+        require(
+            pod["metadata"]["labels"]["controller-revision-hash"]
+            == current_pod["metadata"]["labels"]["controller-revision-hash"],
+            "approved pod revision changed",
+        )
+        require(pod_ready(pod), "approved pod is no longer Ready")
+        require(pod_owned_by(pod, ds["metadata"]["uid"]), "unowned node pod")
     validate_drain(
         receipt,
         candidate,
         args.context,
         args.node,
-        current_pod["metadata"]["uid"],
+        pod["metadata"]["uid"] if lab else current_pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
     options = {
         "apiVersion": "v1",
         "kind": "DeleteOptions",
-        "preconditions": {"uid": pod["metadata"]["uid"]},
+        "preconditions": {"uid": receipt["nodePodUID"]},
         "gracePeriodSeconds": 30,
     }
     action = {
@@ -337,7 +358,7 @@ def main():
                     raise EvidenceError("cannot verify approved node after replacement") from None
                 validate_approved_node(node, receipt, lab=True)
             try:
-                action["replacementUID"] = replacement_ready(
+                replacement = replacement_ready(
                     pods,
                     pod["metadata"]["uid"],
                     ds["metadata"]["uid"],
@@ -346,13 +367,21 @@ def main():
                     candidate,
                     node_pins,
                 )
-                break
             except ValueError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         "replacement not verified within 30m; stop and retain evidence"
                     )
                 time.sleep(5)
+                continue
+            if lab:
+                replacement = replacement_ready(
+                    [read_same_pod(replacement)],
+                    receipt["nodePodUID"], ds["metadata"]["uid"], args.node,
+                    revision_hash, candidate, node_pins,
+                )
+            action["replacementUID"] = replacement["metadata"]["uid"]
+            break
         action["nextGate"] = (
             "Verify mount ownership, CSI registration and disposable read/write; restore only named consumers, then obtain approval for the next node."
         )

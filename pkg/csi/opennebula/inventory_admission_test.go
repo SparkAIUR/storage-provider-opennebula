@@ -294,10 +294,10 @@ func TestInventoryAdmissionMultiIDClaimOnDefaultIsRefused(t *testing.T) {
 
 // diskCloneProvenanceFixture acknowledges a clone of image 7 into target 8.
 // The target inherits the source's CSI_IMAGE_ID and needs provenance.
-func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) (*PersistentDiskVolumeProvider, *int, *bool, *string) {
+func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func() error, onTargetRead func(int)) (*PersistentDiskVolumeProvider, *int, *bool, *string) {
 	source := `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
 	var args []fixtureParam
-	cloned, updates := false, 0
+	cloned, updates, targetReads := false, 0, 0
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		switch method {
 		case "one.imagepool.info":
@@ -308,6 +308,10 @@ func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) 
 			return true, "<IMAGE_POOL>" + body + "</IMAGE_POOL>", 0
 		case "one.image.info":
 			if args[1].number() == 8 {
+				targetReads++
+				if onTargetRead != nil {
+					onTargetRead(targetReads)
+				}
 				return true, targetXML, 0
 			}
 			return true, source, 0
@@ -315,7 +319,11 @@ func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) 
 			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
 		case "one.image.clone":
 			cloned = true
-			onClone()
+			if onClone != nil {
+				if err := onClone(); err != nil {
+					return false, err.Error(), 0x800
+				}
+			}
 			return true, "8", 0
 		case "one.image.update":
 			updates++
@@ -351,7 +359,7 @@ const diskCloneTargetXML = `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><
 
 func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 	held := false
-	p, updates, cloned, _ := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() { held = true })
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() error { held = true; return nil }, nil)
 	denied := fmt.Errorf("datastore 100 entered maintenance")
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize: func(context.Context, int) error {
@@ -369,8 +377,49 @@ func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 	require.Zero(t, *updates, "the new target's provenance is not written under a hold")
 }
 
+func TestDiskCloneRechecksDatastoreAfterTargetAuthorityRead(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost-acknowledgement=%t", retry), func(t *testing.T) {
+			ctx := context.Background()
+			held := false
+			lost := fmt.Errorf("clone acknowledgement lost")
+			denied := fmt.Errorf("datastore 100 entered maintenance")
+			p, updates, cloned, _ := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() error {
+				if retry {
+					return lost
+				}
+				return nil
+			}, func(read int) {
+				if read == 3 {
+					held = true
+				}
+			})
+			selection := DatastoreSelectionConfig{
+				Identifiers: []string{"100"}, AllowedTypes: []string{"local"},
+				Authorize: func(_ context.Context, id int) error {
+					require.Equal(t, 100, id)
+					if held {
+						return denied
+					}
+					return nil
+				},
+			}
+			if retry {
+				_, err := p.CloneVolume(ctx, "child", "source", selection)
+				require.ErrorContains(t, err, lost.Error())
+				require.False(t, held)
+			}
+			_, err := p.CloneVolume(ctx, "child", "source", selection)
+			require.ErrorIs(t, err, denied)
+			require.True(t, held)
+			require.True(t, *cloned)
+			require.Zero(t, *updates)
+		})
+	}
+}
+
 func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
-	p, updates, cloned, target := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() {})
+	p, updates, cloned, target := diskCloneProvenanceFixture(t, diskCloneTargetXML, nil, nil)
 	result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
@@ -387,7 +436,7 @@ func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
 
 func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID><DATASTORE_ID>100</DATASTORE_ID>", 1)
-	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, nil, nil)
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
@@ -504,7 +553,7 @@ func TestInventoryAdmissionValidatesRawStateBeforeSelection(t *testing.T) {
 
 func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
-	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, func() {})
+	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, nil, nil)
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Authorize:          func(context.Context, int) error { return nil },
 		Identifiers:        []string{"100"},
@@ -529,6 +578,53 @@ func TestProvisioningRejectsContradictoryImageCategories(t *testing.T) {
 			mutations, err = createThroughAdmission(t, allowed, selection)
 			require.NoError(t, err)
 			require.Equal(t, 1, mutations)
+		})
+	}
+}
+
+func TestStrictCephDiskTypeAuthorityForProvisioningAndAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, template string
+		conflict             bool
+	}{
+		{"different numeric root", "<DISK_TYPE>0</DISK_TYPE>", "<DISK_TYPE>RBD</DISK_TYPE>", true},
+		{"different textual root", "<DISK_TYPE>FILE</DISK_TYPE>", "<DISK_TYPE>RBD</DISK_TYPE>", true},
+		{"different template", "<DISK_TYPE>3</DISK_TYPE>", "<DISK_TYPE>FILE</DISK_TYPE>", true},
+		{"numeric root and textual template", "<DISK_TYPE>3</DISK_TYPE>", "<DISK_TYPE>rbd</DISK_TYPE>", false},
+		{"numeric root only", "<DISK_TYPE>3</DISK_TYPE>", "", false},
+		{"template only", "", "<DISK_TYPE>RBD</DISK_TYPE>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const attrs = "<BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>mon</CEPH_HOST><POOL_NAME>one</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>"
+			image := "<DATASTORE><ID>42</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD>" +
+				tc.root + "<TEMPLATE>" + tc.template + attrs + "<COMPATIBLE_SYS_DS>0,9</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>"
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				require.Equal(t, "one.datastorepool.info", method)
+				return true, "<DATASTORE_POOL>" + image +
+					"<DATASTORE><ID>0</ID><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><DISK_TYPE>3</DISK_TYPE><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE>" +
+					"<DATASTORE><ID>9</ID><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><DISK_TYPE>0</DISK_TYPE><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>", 0
+			})
+			ctx := context.Background()
+			for _, selector := range []string{"42", "default"} {
+				result, err := p.ResolveProvisioningDatastores(ctx, DatastoreSelectionConfig{
+					Identifiers: []string{selector}, AllowedTypes: []string{"ceph"},
+				})
+				if tc.conflict {
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				} else {
+					require.NoError(t, err)
+					require.Len(t, result, 1)
+					require.Equal(t, "RBD", result[0].DiskType)
+					require.Equal(t, []int{0}, result[0].CompatibleSystemDatastores)
+				}
+			}
+			attachment, err := p.attachmentDatastore(ctx, 42)
+			if tc.conflict {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "RBD", attachment.DiskType)
+			}
 		})
 	}
 }

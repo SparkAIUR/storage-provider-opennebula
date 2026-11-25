@@ -20,6 +20,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -284,6 +285,9 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			continue
 		}
 		datastoreID := *item.Spec.Discovery.OpenNebulaDatastoreID
+		if _, _, err := inventorycache.ResolveDatastoreRecord([]inventoryv1alpha1.OpenNebulaDatastore{item}, datastoreID); err != nil {
+			continue
+		}
 		ds, ok := discoveredIDs[datastoreID]
 		base := item.DeepCopy()
 		status := item.DeepCopy()
@@ -317,7 +321,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				"phase", status.Status.Phase,
 				"health", status.Status.Health,
 			)
-			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
+			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
 				return err
 			}
@@ -354,7 +358,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				"phase", nextStatus.Phase,
 				"health", nextStatus.Health,
 			)
-			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
+			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
 				return err
 			}

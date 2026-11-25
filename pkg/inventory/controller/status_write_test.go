@@ -15,8 +15,10 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,17 +30,19 @@ import (
 )
 
 type statusWriteProvider struct {
-	mu             sync.Mutex
-	datastoreState int
-	freeMB         int
-	vmLCMState     int
+	mu                sync.Mutex
+	datastoreState    int
+	freeMB            int
+	vmLCMState        int
+	datastoreIDs      []int
+	beforeStatusPatch func(context.Context, ctrlclient.Client, ctrlclient.Object)
 }
 
 // statusWriteFixture runs the real datastore and node sync against an XML-RPC
 // provider and counts every status subresource write the controller sends.
 func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ctrlclient.Client, *statusWriteProvider, *int) {
 	t.Helper()
-	provider := &statusWriteProvider{freeMB: 10000, vmLCMState: 3}
+	provider := &statusWriteProvider{freeMB: 10000, vmLCMState: 3, datastoreIDs: []int{100}}
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call struct {
 			Method string `xml:"methodName"`
@@ -50,7 +54,11 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/></VM>`, provider.vmLCMState)
 		switch call.Method {
 		case "one.datastorepool.info":
-			body = fmt.Sprintf(`<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><BRIDGE_LIST>bridge</BRIDGE_LIST></TEMPLATE></DATASTORE></DATASTORE_POOL>`, provider.datastoreState, provider.freeMB)
+			body = "<DATASTORE_POOL>"
+			for _, id := range provider.datastoreIDs {
+				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><BRIDGE_LIST>bridge</BRIDGE_LIST></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
+			}
+			body += "</DATASTORE_POOL>"
 		case "one.hostpool.info":
 			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 		case "one.vmpool.info":
@@ -76,6 +84,9 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
 				statusWrites++
+				if provider.beforeStatusPatch != nil {
+					provider.beforeStatusPatch(ctx, c, obj)
+				}
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			},
 			SubResourceUpdate: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
@@ -173,6 +184,85 @@ func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
 		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", conditionType)
 	}
 	require.Positive(t, transitioned)
+}
+
+func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {
+	for _, from := range []int{0, 101} {
+		for _, present := range []bool{false, true} {
+			t.Run(fmt.Sprintf("from=%d/destination-present=%t", from, present), func(t *testing.T) {
+				ctx := context.Background()
+				to := 101 - from
+				item := &inventoryv1alpha1.OpenNebulaDatastore{ObjectMeta: metav1.ObjectMeta{Name: "custom-maintenance"}}
+				item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(from)
+				item.Spec.Enabled, item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode = true, true, true
+				syncer, client, provider, _ := statusWriteFixture(t, item)
+				provider.mu.Lock()
+				provider.datastoreIDs = []int{from, to}
+				provider.mu.Unlock()
+				require.NoError(t, syncer.syncDatastores(ctx))
+				key := ctrlclient.ObjectKeyFromObject(item)
+				require.NoError(t, client.Get(ctx, key, item))
+				require.Equal(t, ptr.To(from), item.Status.ID)
+				require.Equal(t, ptr.To(from), item.Status.OpenNebula.ID)
+				item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(to)
+				require.NoError(t, client.Update(ctx, item))
+				before := item.DeepCopy()
+				if !present {
+					provider.mu.Lock()
+					provider.datastoreIDs = []int{from}
+					provider.mu.Unlock()
+				}
+				require.NoError(t, syncer.syncDatastores(ctx))
+				require.NoError(t, client.Get(ctx, key, item))
+				require.Equal(t, before.Status, item.Status)
+				require.Equal(t, before.ResourceVersion, item.ResourceVersion)
+
+				authority := inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict)
+				for _, id := range []int{from, to} {
+					require.ErrorIs(t, authority.AuthorizeDatastore(ctx, id), inventorycache.ErrAmbiguousDatastoreAuthority)
+				}
+			})
+		}
+	}
+}
+
+func TestDatastoreSyncRejectsStatusWriteRacingRepoint(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("provider-present=%t", present), func(t *testing.T) {
+			ctx := context.Background()
+			item := &inventoryv1alpha1.OpenNebulaDatastore{ObjectMeta: metav1.ObjectMeta{Name: "custom-maintenance"}}
+			item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(100)
+			item.Spec.Enabled, item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode = true, true, true
+			syncer, client, provider, _ := statusWriteFixture(t, item)
+			require.NoError(t, syncer.syncDatastores(ctx))
+			key := ctrlclient.ObjectKeyFromObject(item)
+			require.NoError(t, client.Get(ctx, key, item))
+			before := item.DeepCopy()
+			provider.mu.Lock()
+			if present {
+				provider.freeMB--
+			} else {
+				provider.datastoreIDs = nil
+			}
+			provider.mu.Unlock()
+			repointed := false
+			provider.beforeStatusPatch = func(ctx context.Context, c ctrlclient.Client, obj ctrlclient.Object) {
+				if obj.GetName() != item.Name {
+					return
+				}
+				live := &inventoryv1alpha1.OpenNebulaDatastore{}
+				require.NoError(t, c.Get(ctx, key, live))
+				live.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(0)
+				require.NoError(t, c.Update(ctx, live))
+				repointed = true
+			}
+			require.True(t, apierrors.IsConflict(syncer.syncDatastores(ctx)))
+			require.True(t, repointed)
+			require.NoError(t, client.Get(ctx, key, item))
+			require.Equal(t, ptr.To(0), item.Spec.Discovery.OpenNebulaDatastoreID)
+			require.Equal(t, before.Status, item.Status)
+		})
+	}
 }
 
 func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing.T) {

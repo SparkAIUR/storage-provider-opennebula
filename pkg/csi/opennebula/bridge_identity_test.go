@@ -354,6 +354,7 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 				retry := strings.HasPrefix(operation, "retry-")
 				self := map[int]int{7: 7, 8: 7}
 				parent := map[int]int{}
+				capacity := map[int]int{}
 				if operation == "new-legacy" {
 					delete(self, 7)
 				}
@@ -362,6 +363,7 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 				}
 				if operation == "retry-normalized" {
 					self[8], parent[8] = 8, 7
+					capacity[8] = 268435456
 				}
 				if scenario == "invalid-origin" {
 					self[8], parent[8] = 8, 6
@@ -384,6 +386,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 					}
 					if parent[id] > 0 {
 						markers += fmt.Sprintf(`<CSI_CLONE_SOURCE_IMAGE_ID>%d</CSI_CLONE_SOURCE_IMAGE_ID>`, parent[id])
+					}
+					if capacity[id] > 0 {
+						markers += fmt.Sprintf(`<CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES>`, capacity[id])
 					}
 					return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>%d</DATASTORE_ID><TEMPLATE><OWNER>%s</OWNER>%s</TEMPLATE></IMAGE>`, id, name, datastore, owner, markers)
 				}
@@ -433,6 +438,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 								self[id] = number
 							case cloneParentTag:
 								parent[id] = number
+							case requestedSizeTag:
+								require.Equal(t, 8, id)
+								capacity[id] = number
 							default:
 								t.Errorf("unexpected identity field %q", key)
 							}
@@ -492,18 +500,32 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 					}
 					return
 				}
+				if operation == "new-inherited" {
+					require.ErrorIs(t, err, ErrCloneConflict)
+					require.Nil(t, result)
+					require.Zero(t, updates.Load())
+					require.Zero(t, clones.Load())
+					require.Equal(t, 6, self[7])
+					return
+				}
 				require.NoError(t, err)
 				require.EqualValues(t, 128*sizeConversion, result.CapacityBytes)
 				require.Equal(t, 8, self[8])
 				require.Equal(t, 7, parent[8])
 				require.EqualValues(t, 1, hostReads.Load())
-				// A fresh clone rechecks destination authority at dispatch and
-				// before normalizing the new target's provenance.
-				expectedAuthorizations := int32(3)
+				expectedAuthorizations := int32(4)
 				if retry {
-					expectedAuthorizations = 1
+					expectedAuthorizations = 2
+					if operation == "retry-normalized" {
+						expectedAuthorizations = 1
+					}
 				}
 				require.EqualValues(t, expectedAuthorizations, authorizations.Load())
+				if operation == "retry-normalized" {
+					require.Equal(t, 268435456, capacity[8])
+				} else {
+					require.Equal(t, 134217728, capacity[8])
+				}
 				if retry {
 					require.Zero(t, clones.Load())
 					expectedUpdates := int32(1)
@@ -519,9 +541,6 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 						expectedUpdates = 1
 					}
 					require.Equal(t, expectedUpdates, updates.Load())
-					if operation == "new-inherited" {
-						require.Equal(t, 6, parent[7])
-					}
 				}
 			})
 		}

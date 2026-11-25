@@ -625,14 +625,31 @@ class SupervisionTest(unittest.TestCase):
                 "strategy changed": "wrong live update strategy",
                 "revision owner changed": "candidate revision not owned",
                 "daemonset replaced": "daemonset changed during replacement",
+                "replacement became unready": "replacement not ready",
+                "replacement started terminating": "replacement not ready",
+                "replacement UID changed": "node pod changed during final read",
+                "replacement owner changed": "replacement unowned",
+                "replacement revision changed": "replacement revision differs",
+                "replacement runtime digest changed": "not ready at candidate digest",
+            }
+            before_delete_errors = {
+                "approved pod became unready": "approved pod is no longer Ready",
+                "approved pod started terminating": "approved pod is no longer Ready",
+                "approved pod UID changed": "node pod changed during final read",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
                 "null quarantine baseline": "recorded quarantine inventories are required",
+                "missing chart version": "invalid candidate chartVersion",
+                "stable chart version": "invalid candidate chartVersion",
+                "invalid source commit": "invalid candidate sourceCommit",
+                "missing source tree": "invalid candidate sourceTree",
+                "missing resizer pin": "invalid candidate image pin for csi-resizer",
+                "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
                 "dry run", "execute", "foreign revision", "wrong approval",
-                "malformed mount namespace", *post_delete_errors, *bad_candidates,
+                "malformed mount namespace", *before_delete_errors, *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
@@ -641,6 +658,18 @@ class SupervisionTest(unittest.TestCase):
                         frozen["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
                     if scenario == "null quarantine baseline":
                         frozen["quarantineExceptions"]["hplzdev"] = None
+                    if scenario == "missing chart version":
+                        del frozen["chartVersion"]
+                    if scenario == "stable chart version":
+                        frozen["chartVersion"] = "0.6.0"
+                    if scenario == "invalid source commit":
+                        frozen["sourceCommit"] = "main"
+                    if scenario == "missing source tree":
+                        del frozen["sourceTree"]
+                    if scenario == "missing resizer pin":
+                        del frozen["images"]["csi-resizer"]
+                    if scenario == "unpinned registrar":
+                        frozen["images"]["csi-node-driver-registrar"] = "registry/registrar:mutable"
                     approved["candidateSHA256"] = hashlib.sha256(
                         json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()
                     ).hexdigest()
@@ -651,7 +680,10 @@ class SupervisionTest(unittest.TestCase):
                         approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
 
+                    node_reads = 0
+
                     def output(command, **kwargs):
+                        nonlocal node_reads
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
@@ -674,6 +706,7 @@ class SupervisionTest(unittest.TestCase):
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "new-ds"
                             return json.dumps(revision)
                         if "node" in command:
+                            node_reads += 1
                             observed = copy.deepcopy(node)
                             if mutate.called:
                                 if scenario == "node recreated":
@@ -685,6 +718,25 @@ class SupervisionTest(unittest.TestCase):
                                 elif scenario == "node terminating":
                                     observed["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             return json.dumps(observed)
+                        if "pod" in command:
+                            self.assertIn("plugin-0", command)
+                            self.assertGreaterEqual(node_reads, 3 if mutate.called else 2)
+                            observed = copy.deepcopy(replacement[0] if mutate.called else old[0])
+                            phase = "replacement" if mutate.called else "approved pod"
+                            if scenario == f"{phase} became unready":
+                                observed["status"]["conditions"][0]["status"] = "False"
+                            if scenario == f"{phase} started terminating":
+                                observed["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
+                            if scenario == f"{phase} UID changed":
+                                observed["metadata"]["uid"] = "unexpected-pod"
+                            if mutate.called and scenario == "replacement owner changed":
+                                observed["metadata"]["ownerReferences"][0]["uid"] = "other"
+                            if mutate.called and scenario == "replacement revision changed":
+                                observed["metadata"]["labels"]["controller-revision-hash"] = "other"
+                            if mutate.called and scenario == "replacement runtime digest changed":
+                                observed["status"]["containerStatuses"][0]["imageID"] = "registry/driver@sha256:" + "1" * 64
+                            return json.dumps(observed)
+                        self.assertIn("pods", command)
                         return json.dumps({"items": replacement if mutate.called else old})
 
                     with (
@@ -705,6 +757,12 @@ class SupervisionTest(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "not owned|approval missing|mount/process inspection malformed"):
                                 main()
                             mutate.assert_not_called()
+                            continue
+                        if scenario in before_delete_errors:
+                            with self.assertRaisesRegex(ValueError, before_delete_errors[scenario]):
+                                main()
+                            mutate.assert_not_called()
+                            self.assertEqual(out.getvalue(), "")
                             continue
                         if scenario in post_delete_errors:
                             with self.assertRaisesRegex(ValueError, post_delete_errors[scenario]):

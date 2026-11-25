@@ -161,13 +161,20 @@ def recorded_quarantine(candidate, cluster):
 
 
 def validate_hplzdev_candidate(candidate):
-    images = candidate["images"]
+    for field in ("sourceCommit", "sourceTree"):
+        value = candidate.get(field)
+        require(isinstance(value, str) and SHA.fullmatch(value), f"invalid candidate {field}")
+    try:
+        parse_candidate_chart_version(candidate.get("chartVersion"))
+    except ValueError:
+        raise EvidenceError("invalid candidate chartVersion") from None
+    images = candidate.get("images")
+    required = REQUIRED_NODE_CONTAINERS.union(*REQUIRED_CONTROL_CONTAINERS.values())
+    require(isinstance(images, dict), "candidate image pins are required")
+    for name in sorted(required):
+        pin = images.get(name)
+        require(isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin), f"invalid candidate image pin for {name}")
     require_shared_driver_image(images)
-    pin = images.get("inventory-controller")
-    require(
-        isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin),
-        "hplzdev requires an explicit digest-pinned inventory controller image",
-    )
     return recorded_quarantine(candidate, "hplzdev")
 
 
@@ -202,11 +209,10 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     require(
         bundle["clusterUID"] == candidate["clusterUIDs"][cluster], "cluster UID differs"
     )
-    require(
-        SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit"
-    )
-    images = candidate["images"]
     expected_quarantine = validate_hplzdev_candidate(candidate) if lab else None
+    if not lab:
+        require(SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit")
+    images = candidate["images"]
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
