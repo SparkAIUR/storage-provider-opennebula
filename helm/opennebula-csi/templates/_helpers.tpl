@@ -384,11 +384,30 @@ Create chart name and version as used by the chart label.
 {{- end }}
 {{- end }}
 
+{{- define "opennebula-csi.preflightProviderEnv" -}}
+{{- $env := deepCopy . -}}
+{{- range $field := list "value" "valueFrom" -}}
+  {{- if kindIs "invalid" (get $env $field) -}}
+    {{- $_ := unset $env $field -}}
+  {{- end -}}
+{{- end -}}
+{{- $ref := get $env "valueFrom" -}}
+{{- if kindIs "map" $ref -}}
+  {{- range $name, $source := $ref -}}
+    {{- if kindIs "invalid" $source -}}
+      {{- $_ := unset $ref $name -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $env -}}
+{{- end -}}
+
 {{- define "opennebula-csi.preflightCensusEnv" -}}
 {{- $providerSettings := dict "ONE_XMLRPC" "oneApiEndpoint" "ONE_AUTH" "credentials" "ONE_CSI_CEPH_BRIDGE_IDENTITIES" "driver.cephBridgeIdentities" -}}
 {{- $sharedProviderEnv := dict -}}
 {{- range $env := include "opennebula-csi.driverCommonEnv" . | fromYamlArray -}}
   {{- with $setting := get $providerSettings $env.name -}}
+    {{- $env = include "opennebula-csi.preflightProviderEnv" $env | fromYaml -}}
     {{- $value := get $env "value" -}}
     {{- if kindIs "invalid" $value -}}{{- $value = "" -}}{{- end -}}
     {{- $ref := get $env "valueFrom" -}}
@@ -413,7 +432,7 @@ Create chart name and version as used by the chart label.
         {{- fail (printf "mandatory preflight rejects duplicate %s in %s" $env.name $source) -}}
       {{- end -}}
       {{- $_ := set $seenProviderEnv $env.name true -}}
-      {{- if and (eq $source "controller.extraEnv") (not (deepEqual $env (get $sharedProviderEnv $env.name))) -}}
+      {{- if and (eq $source "controller.extraEnv") (not (deepEqual (include "opennebula-csi.preflightProviderEnv" $env | fromYaml) (get $sharedProviderEnv $env.name))) -}}
         {{- fail (printf "mandatory preflight requires the same %s in the controller and hook; use %s or driver.env" $env.name (get $providerSettings $env.name)) -}}
       {{- end -}}
     {{- end -}}

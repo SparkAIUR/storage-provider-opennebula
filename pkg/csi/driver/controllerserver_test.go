@@ -701,6 +701,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			if skipLookup || tc.name == "scoped lookup unavailable" {
 				kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
 					lookups.Add(1)
+					if skipLookup {
+						assert.EqualValues(t, 1, allocations.Load(), "unscoped claim read before allocation")
+					}
 					return true, nil, fmt.Errorf("temporary Kubernetes failure")
 				})
 			}
@@ -764,11 +767,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			} else {
 				require.Zero(t, allocations.Load())
 			}
-			if tc.name == "scoped lookup unavailable" {
+			if skipLookup || tc.name == "scoped lookup unavailable" {
 				require.EqualValues(t, 1, lookups.Load())
-			}
-			if skipLookup {
-				require.Zero(t, lookups.Load())
 			}
 			if sharedValidation || strings.HasSuffix(tc.name, "static CephFS path") {
 				require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
@@ -1605,11 +1605,22 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
-	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
-	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
-	require.ErrorContains(t, err, "validation claim authority is unreadable")
 	shared.AssertNotCalled(t, "PublishSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 	shared.AssertNotCalled(t, "DeleteSharedVolume", mock.Anything, mock.Anything, mock.Anything)
+
+	ordinary := claim.DeepCopy()
+	ordinary.Annotations = nil
+	_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	shared.On("PublishSharedVolume", mock.Anything, sharedFilesystemTestVolumeID, false).
+		Return(map[string]string{"shareBackend": "cephfs"}, nil).Once()
+	_, err = controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
+	require.NoError(t, err)
+	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+	shared.On("DeleteSharedVolume", mock.Anything, sharedFilesystemTestVolumeID, mock.Anything).Return(nil).Once()
+	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
+	require.NoError(t, err)
+	shared.AssertExpectations(t)
 }
 
 func TestControllerPublishVolumeReturnsSharedFilesystemPublishContext(t *testing.T) {

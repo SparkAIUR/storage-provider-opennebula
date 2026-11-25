@@ -57,7 +57,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
-			jobName, pvcName := current.Status.JobName, current.Status.PVCName
+			jobName := current.Status.JobName
 			if restartAt != "running" {
 				current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
 				require.NoError(t, client.Status().Update(ctx, current))
@@ -99,7 +99,6 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: jobName, Namespace: "default"}, job))
 			job.Status.Succeeded = 1
 			require.NoError(t, client.Status().Update(ctx, job))
-			s.ctrl = nil
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, current.Status.Phase)
@@ -792,7 +791,9 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 		{"benchmark Job", "termination", "inventory authority rejected datastore", false, true},
 		{"benchmark Job claim read", "maintenance", "inventory authority rejected datastore", false, true},
 		{"auto", "duplicate", "ambiguous inventory datastore authority", false, false},
+		{"auto", "termination", "inventory authority rejected datastore", false, false},
 		{"manual PVC", "duplicate", "ambiguous inventory datastore authority", true, false},
+		{"manual PVC", "termination", "inventory authority rejected datastore", true, false},
 		{"manual Job", "duplicate", "ambiguous inventory datastore authority", true, true},
 		{"benchmark datastore edited", "generation", "inventory authority changed", false, false},
 	} {
@@ -895,9 +896,16 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 			armed = true
 			if tc.manual {
-				require.NoError(t, s.reconcileValidation(ctx, ds))
-				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
-				require.Contains(t, ds.Status.Validation.Message, tc.message)
+				err := s.reconcileValidation(ctx, ds)
+				if tc.drift == "termination" {
+					require.True(t, apierrors.IsConflict(err), "%v", err)
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.False(t, ds.DeletionTimestamp.IsZero())
+				} else {
+					require.NoError(t, err)
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.Contains(t, ds.Status.Validation.Message, tc.message)
+				}
 			} else {
 				require.ErrorContains(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), tc.message)
 			}
@@ -911,6 +919,105 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 			} else {
 				require.Empty(t, claims.Items)
 			}
+		})
+	}
+}
+
+func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
+	for _, scenario := range []string{"metadata conflict", "ambiguous create", "conflicting child"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			request := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "auto", UID: "operator-auto", Generation: 1},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+					DatastoreID: ptr.To(111), StorageClassName: "local",
+				},
+			}
+			ctrl, provider := benchmarkProviderFixture(t)
+			scheme := rc4FixtureScheme(t)
+			require.NoError(t, storagev1.AddToScheme(scheme))
+			deleteAttempts := 0
+			ambiguous := errors.New("benchmark child create response lost")
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(request, &corev1.PersistentVolumeClaim{}).
+				WithObjects(request, benchmarkAdmissionDatastore(), benchmarkFixtureClass("local", 111)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+						err := createBenchmarkFixtureObject(ctx, c, obj, opts...)
+						if err == nil && scenario == "ambiguous create" {
+							if _, child := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); child {
+								return ambiguous
+							}
+						}
+						return err
+					},
+					Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+						if obj.GetName() != "auto" {
+							return c.Delete(ctx, obj, opts...)
+						}
+						preconditions := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
+						require.NotNil(t, preconditions)
+						require.Equal(t, request.UID, *preconditions.UID)
+						require.Equal(t, obj.GetResourceVersion(), *preconditions.ResourceVersion)
+						deleteAttempts++
+						if deleteAttempts != 1 || scenario == "ambiguous create" {
+							return c.Delete(ctx, obj, opts...)
+						}
+						edit := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+						require.NoError(t, c.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, edit))
+						edit.Annotations = map[string]string{"fixture.test/note": "metadata changed"}
+						require.NoError(t, c.Update(ctx, edit))
+						return apierrors.NewConflict(schema.GroupResource{Resource: "opennebuladatastorebenchmarkruns"}, "auto", errors.New("stale resourceVersion"))
+					},
+				}).Build()
+			s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
+			err := s.reconcileBenchmarkRun(ctx, *request, nil, nil, nil)
+			if scenario == "ambiguous create" {
+				require.ErrorIs(t, err, ambiguous)
+			} else {
+				require.True(t, apierrors.IsConflict(err), "%v", err)
+			}
+			var before inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+			require.NoError(t, client.List(ctx, &before))
+			require.Len(t, before.Items, 2)
+			var child inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
+			for _, run := range before.Items {
+				if run.Name != "auto" {
+					child = run
+				}
+			}
+			require.True(t, strings.HasPrefix(child.Name, "ds-111-"))
+			require.Equal(t, "1Gi", child.Spec.Size)
+			require.Empty(t, child.OwnerReferences)
+			if scenario == "conflicting child" {
+				child.Spec.Size = "2Gi"
+				require.NoError(t, client.Update(ctx, &child))
+			}
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
+			err = s.reconcileBenchmarkRun(ctx, *request, nil, nil, nil)
+			var after inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+			require.NoError(t, client.List(ctx, &after))
+			if scenario == "conflicting child" {
+				require.ErrorContains(t, err, "both resources retained")
+				require.Len(t, after.Items, 2)
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&child), &child))
+				require.Equal(t, "2Gi", child.Spec.Size)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, after.Items, 1)
+			require.Equal(t, child.UID, after.Items[0].UID)
+			require.Equal(t, child.Name, after.Items[0].Name)
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			var claims corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &claims))
+			require.Len(t, claims.Items, 1)
+			bindBenchmarkFixtureClaim(t, provider, client, claims.Items[0].Name, 111)
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			var jobs batchv1.JobList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.Len(t, jobs.Items, 1)
 		})
 	}
 }
@@ -1676,6 +1783,54 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 			require.Len(t, pvcs.Items, 1)
 			require.Equal(t, current.Status.JobName, jobs.Items[0].Name)
 			require.Equal(t, current.Status.PVCName, pvcs.Items[0].Name)
+		})
+	}
+}
+
+func TestBenchmarkPriorZeroCleanupRequiresExplicitIdentity(t *testing.T) {
+	for _, missing := range []string{"status datastore", "child label", ""} {
+		t.Run("missing "+missing, func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "modern-zero", UID: "modern-run", Generation: 1,
+					Finalizers: []string{benchmarkFinalizer}},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(0), StorageClassName: "local"},
+			}
+			s := &Syncer{namespace: "default"}
+			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
+			claimName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
+			job := s.buildBenchmarkJob(run, jobName, claimName)
+			claim, err := s.buildBenchmarkPVC(run, "local", claimName)
+			require.NoError(t, err)
+			job.UID, claim.UID = "modern-job", "modern-claim"
+			run.Generation++
+			run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+				ObservedGeneration: 1, DatastoreID: ptr.To(0), JobName: jobName, PVCName: claimName,
+			}
+			if missing == "status datastore" {
+				run.Status.DatastoreID = nil
+			}
+			if missing == "child label" {
+				delete(claim.Labels, benchmarkLabelDatastoreID)
+			}
+			scheme := rc4FixtureScheme(t)
+			require.NoError(t, storagev1.AddToScheme(scheme))
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(run, job, claim).Build()
+			s.client, s.apiReader = client, client
+			require.NoError(t, client.Delete(ctx, run))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			err = s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil)
+			if missing == "" {
+				require.NoError(t, err)
+				require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)))
+				require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)))
+				return
+			}
+			require.Error(t, err)
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Contains(t, run.Finalizers, benchmarkFinalizer)
 		})
 	}
 }

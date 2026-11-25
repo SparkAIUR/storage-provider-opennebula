@@ -45,10 +45,16 @@ func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID s
 		}
 		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
 	}
+	uid := volumeContext[paramPVCUID]
+	if uid == "" {
+		if candidate, dynamic := strings.CutPrefix(volumeContext[paramPVName], "pvc-"); dynamic {
+			uid = candidate
+		}
+	}
 	return ns.Driver.kubeRuntime.checkSharedValidationClaimReference(ctx, &corev1.ObjectReference{
 		Namespace: volumeContext[paramPVCNamespace],
 		Name:      volumeContext[paramPVCName],
-		UID:       types.UID(volumeContext[paramPVCUID]),
+		UID:       types.UID(uid),
 	})
 }
 

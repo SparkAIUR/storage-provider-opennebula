@@ -21,6 +21,158 @@ from upgrade_evidence import (
 )
 
 
+INVENTORY_FIO_JOBS = {
+    "one-ds-validate-job-": "one-ds-validate-pvc-",
+    "one-ds-bench-job-": "one-ds-bench-pvc-",
+}
+
+
+def validate_inventory_fio_receipt(receipt, candidate, now):
+    proof = receipt.get("rc4InventoryFio")
+    digest = hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
+    require(
+        receipt.get("cluster") == "hplzdev"
+        and receipt.get("clusterUID") == candidate["clusterUIDs"]["hplzdev"]
+        and receipt.get("candidateSHA256") == digest
+        and isinstance(proof, dict)
+        and all(proof.get(field) is True for field in (
+            "startsPrevented", "retryHoldsFrozen", "mountsAndProcessesClear",
+        ))
+        and isinstance(proof.get("evidenceSHA256"), str)
+        and SHA256_HEX.fullmatch(proof["evidenceSHA256"]),
+        "RC4 inventory fio quiescence evidence missing or unverified",
+    )
+    stamp = dt.datetime.fromisoformat(receipt["verifiedAt"])
+    require(stamp.tzinfo and 0 <= (now - stamp).total_seconds() <= 300,
+            "RC4 inventory fio quiescence evidence expired")
+
+
+def inventory_fio_claims(pod_spec):
+    return {
+        claim for volume in pod_spec.get("volumes", [])
+        if (claim := volume.get("persistentVolumeClaim", {}).get("claimName"))
+    }
+
+
+def inventory_fio_uses_bound_disk(get, namespace, claim_name):
+    try:
+        claim = get("-n", namespace, "get", "pvc", claim_name)
+        volume_name = claim["spec"].get("volumeName")
+        if not nonempty_text(volume_name):
+            return False
+        volume = get("get", "pv", volume_name)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+    cm, vm = claim["metadata"], volume["metadata"]
+    uid = cm.get("uid")
+    spec = volume["spec"]
+    ref, csi = spec.get("claimRef", {}), spec.get("csi", {})
+    backend = csi.get("volumeAttributes", {}).get("storage-provider.opennebula.sparkaiur.io/backend")
+    return (
+        nonempty_text(uid) and nonempty_text(vm.get("uid"))
+        and (cm.get("namespace"), cm.get("name")) == (namespace, claim_name)
+        and vm.get("name") == volume_name == "pvc-" + uid
+        and not (cm.get("deletionTimestamp") or vm.get("deletionTimestamp"))
+        and claim.get("status", {}).get("phase") == volume.get("status", {}).get("phase") == "Bound"
+        and (ref.get("namespace"), ref.get("name"), ref.get("uid")) == (namespace, claim_name, uid)
+        and csi.get("driver") == "csi.opennebula.io" and csi.get("volumeHandle") == volume_name
+        and backend in ("local", "ceph", "ceph-rbd")
+        and vm.get("annotations", {}).get("storage-provider.opennebula.sparkaiur.io/backend", backend) == backend
+    )
+
+
+def require_inventory_fio_quiescent(get, jobs, pods):
+    def job_prefix(name):
+        return next((prefix for prefix in INVENTORY_FIO_JOBS if name.startswith(prefix)), None)
+
+    def benchmark_label(meta):
+        return meta.get("labels", {}).get("app.kubernetes.io/component") == "datastore-benchmark"
+
+    known = {}
+    for job in jobs:
+        meta = job["metadata"]
+        name = meta["name"]
+        prefix = job_prefix(name)
+        if not prefix and not benchmark_label(meta):
+            continue
+        namespace, uid = meta.get("namespace"), meta.get("uid")
+        identity = (namespace, name)
+        template = job["spec"]["template"]["spec"]
+        claims = inventory_fio_claims(template)
+        require(
+            prefix and nonempty_text(namespace) and nonempty_text(uid) and identity not in known
+            and job.get("apiVersion") == "batch/v1" and job.get("kind") == "Job"
+            and claims == {INVENTORY_FIO_JOBS[prefix] + name[len(prefix):]}
+            and any(c.get("name") == "fio" for c in template["containers"]),
+            "cannot attribute a possible RC4 inventory fio Job",
+        )
+        status = job.get("status", {})
+        conditions = {c.get("type") for c in status.get("conditions", []) if c.get("status") == "True"}
+        terminal = conditions & {"Complete", "Failed"}
+        job_quiescent = (
+            not meta.get("deletionTimestamp")
+            and all(type(status.get(field, 0)) is int and status.get(field, 0) == 0
+                    for field in ("active", "ready", "terminating"))
+            and (len(terminal) == 1
+                 or (not terminal and job["spec"].get("suspend") is True and "Suspended" in conditions))
+        )
+        disk = not job_quiescent and inventory_fio_uses_bound_disk(get, namespace, next(iter(claims)))
+        require(job_quiescent or disk, f"inventory fio Job {namespace}/{name} can still run or retry")
+        known[identity] = (uid, claims, disk)
+
+    for pod in pods:
+        meta, spec = pod["metadata"], pod["spec"]
+        namespace, name = meta.get("namespace"), meta["name"]
+        owners = [owner for owner in meta.get("ownerReferences", []) if owner.get("controller") is True]
+        claims = inventory_fio_claims(spec)
+        possibly_inventory = (
+            job_prefix(name) or benchmark_label(meta)
+            or any(job_prefix(owner.get("name", "")) or (namespace, owner.get("name")) in known for owner in owners)
+            or (any(c.get("name") == "fio" for c in spec.get("containers", []))
+                and any(claim.startswith(tuple(INVENTORY_FIO_JOBS.values())) for claim in claims))
+        )
+        if not possibly_inventory:
+            continue
+        require(len(owners) == 1, "cannot attribute a possible RC4 inventory fio Pod")
+        owner = owners[0]
+        match = known.get((namespace, owner.get("name")))
+        require(
+            nonempty_text(meta.get("uid")) and match is not None
+            and owner.get("apiVersion") == "batch/v1" and owner.get("kind") == "Job"
+            and (owner.get("uid"), claims) == match[:2],
+            "cannot attribute a possible RC4 inventory fio Pod",
+        )
+        if not meta.get("deletionTimestamp") and pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
+            continue
+        require(match[2] or inventory_fio_uses_bound_disk(get, namespace, next(iter(claims))),
+                f"inventory fio Pod {namespace}/{name} can still run")
+
+
+def require_legacy_inventory_stopped(workload, pods):
+    meta, spec, status = workload["metadata"], workload["spec"], workload.get("status", {})
+    require(
+        workload.get("kind") == "Deployment" and workload.get("apiVersion") == "apps/v1"
+        and meta.get("namespace") == "kube-system" and meta.get("name") == "opennebula-csi-inventory"
+        and nonempty_text(meta.get("uid")) and not meta.get("deletionTimestamp")
+        and type(meta.get("generation")) is int and status.get("observedGeneration") == meta["generation"]
+        and type(spec.get("replicas")) is int and spec["replicas"] == 0
+        and all(type(status.get(key, 0)) is int and status.get(key, 0) == 0
+                for key in ("replicas", "readyReplicas", "availableReplicas", "terminatingReplicas")),
+        "RC4 inventory controller is not stopped",
+    )
+    require(
+        not any(
+            (pod["metadata"].get("namespace") == meta["namespace"]
+             and (pod["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "inventory-controller"
+                  or any(c.get("name") == "inventory-controller" for c in pod["spec"].get("containers", []))))
+            and (pod.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+                 or pod["metadata"].get("deletionTimestamp"))
+            for pod in pods
+        ),
+        "an RC4 inventory controller Pod can still start fio",
+    )
+
+
 def validate_drain(receipt, candidate, context, node, uid, now):
     lab = context == "hplzdev"
     require(receipt["kind"] == "OpenNebulaFuseDrain/v1", "wrong drain receipt")
@@ -73,6 +225,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         "named FUSE consumer inventory missing",
     )
     if lab:
+        validate_inventory_fio_receipt(receipt, candidate, now)
         require(receipt.get("rolloutInputsFrozen") is True, "operator rollout input freeze confirmation missing")
         for consumer in receipt["consumerPods"]:
             control = consumer.get("controller") if isinstance(consumer, dict) else None
@@ -218,11 +371,16 @@ def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate, node_pin
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--context", choices=ROLLOUT_TARGETS, required=True)
-    p.add_argument("--node", required=True)
+    p.add_argument("--node")
+    p.add_argument("--check-inventory-fio", action="store_true")
     p.add_argument("--candidate", type=Path, required=True)
     p.add_argument("--drain", type=Path, required=True)
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
+    if args.check_inventory_fio:
+        require(args.context == "hplzdev" and not args.execute, "inventory fio check is read-only and hplzdev-only")
+    else:
+        require(nonempty_text(args.node), "--node is required for node supervision")
     candidate = strict_json_loads(args.candidate.read_bytes())
     lab = args.context == "hplzdev"
     require(
@@ -250,6 +408,27 @@ def main():
         and ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
         "wrong live cluster",
     )
+    def complete_census(resource):
+        response = get("get", resource, "-A")
+        require(isinstance(response.get("items"), list) and not response.get("metadata", {}).get("continue"),
+                f"incomplete inventory fio {resource} census")
+        return response["items"]
+
+    def inventory_fio_quiescent(*, before_activation=False):
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
+        jobs, pods = complete_census("jobs"), complete_census("pods")
+        if before_activation:
+            release = get(*CSI_HELM_RELEASE)
+            require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
+            require_legacy_resolved_chart(release, "0.6.0-rc.4", get)
+            require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods)
+        require_inventory_fio_quiescent(get, jobs, pods)
+
+    if args.check_inventory_fio:
+        inventory_fio_quiescent(before_activation=True)
+        print(json.dumps({"rc4InventoryFioQuiescent": True, "executed": False}))
+        return
+
     selector = (
         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi"
     )
@@ -431,6 +610,7 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
+        inventory_fio_quiescent()
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
         validate_original_pod(pod, receipt, revision_hash, lab=True)

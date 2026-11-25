@@ -110,42 +110,26 @@ func hasValidationClaimContract(claim *corev1.PersistentVolumeClaim) bool {
 	return datastore || request || inventoryValidationOwner(metav1.GetControllerOfNoCopy(claim))
 }
 
-func (r *KubeRuntime) validationClaimReference(ctx context.Context, ref *corev1.ObjectReference, requireIdentity bool) (bool, error) {
-	if r == nil || ref == nil || ref.Namespace == "" || ref.Namespace != r.inventoryNamespace ||
-		!inventoryv1alpha1.IsValidationClaimName(ref.Name) {
-		return false, nil
-	}
-	if !r.enabled || r.client == nil {
-		if requireIdentity {
-			return false, attachmentEvidenceUnavailable("validation claim authority is unreadable", nil)
-		}
-		return false, nil
+func (r *KubeRuntime) readScopedValidationClaim(ctx context.Context, ref *corev1.ObjectReference) (*corev1.PersistentVolumeClaim, error) {
+	if r == nil || !r.enabled || r.client == nil || ref == nil || ref.Namespace == "" || ref.Namespace != r.inventoryNamespace ||
+		ref.UID == "" || !inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+		return nil, nil
 	}
 	claim, err := r.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-	if errors.IsNotFound(err) && !requireIdentity {
-		return false, nil
+	if errors.IsNotFound(err) {
+		return nil, nil
 	}
 	if err != nil {
-		return false, attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
+		return nil, err
 	}
-	if requireIdentity {
-		if claim.UID == "" || (ref.UID != "" && claim.UID != ref.UID) {
-			return false, attachmentEvidenceUnavailable("validation claim UID is unverified", nil)
-		}
-		return hasValidationClaimContract(claim) ||
-			(strings.HasPrefix(claim.Name, inventoryv1alpha1.BenchmarkClaimNamePrefix) &&
-				claim.Labels["app.kubernetes.io/component"] == "datastore-benchmark" &&
-				claim.Labels["storage-provider.opennebula.sparkaiur.io/benchmark-run"] != ""), nil
+	if claim.UID != ref.UID || !hasValidationClaimContract(claim) {
+		return nil, nil
 	}
-	return claim.UID == ref.UID && hasValidationClaimContract(claim), nil
+	return claim, nil
 }
 
 func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference) error {
-	enrolled, err := r.validationClaimReference(ctx, ref, true)
-	if err != nil {
-		return err
-	}
-	if enrolled {
+	if claim, _ := r.readScopedValidationClaim(ctx, ref); claim != nil {
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	return nil

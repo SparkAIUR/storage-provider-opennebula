@@ -788,7 +788,10 @@ func (r *PreflightRunner) validateCephFSKernelMounterRuntime() error {
 	return nil
 }
 
-func validationSupportForBackend(_ string) string {
+func validationSupportForBackend(backend string) string {
+	if backend == "cephfs" {
+		return "inventory-fio-disabled"
+	}
 	return "manual"
 }
 

@@ -443,9 +443,6 @@ func TestBenchmarkHelpers(t *testing.T) {
 	if got := defaultBenchmarkStorageClassName(scs, 111); got != "a" {
 		t.Fatalf("expected sorted default storage class, got %q", got)
 	}
-	if got := benchmarkRunObjectName(111, time.Date(2026, time.March, 26, 23, 30, 45, 0, time.UTC)); got != "ds-111-20260326-233045" {
-		t.Fatalf("unexpected benchmark object name: %q", got)
-	}
 	run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 7},
 		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},

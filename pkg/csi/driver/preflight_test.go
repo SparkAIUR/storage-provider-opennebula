@@ -203,6 +203,7 @@ func TestInspectStorageClassesUsesStandardCephFSSecretRefs(t *testing.T) {
 
 	assert.Len(t, summaries, 1)
 	assert.Equal(t, "cephfs", summaries[0].Backend)
+	assert.Equal(t, "inventory-fio-disabled", summaries[0].ValidationSupport)
 	assert.NotContains(t, summaries[0].Warnings, "cephfs provisioner secret refs incomplete")
 	assert.NotContains(t, summaries[0].Warnings, "cephfs node-stage secret refs incomplete")
 	assert.NotContains(t, summaries[0].Warnings, "cephfs controller-expand secret refs incomplete")

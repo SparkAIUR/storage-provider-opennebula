@@ -538,7 +538,11 @@ func (s *ControllerServer) validationPVImagePin(ctx context.Context, pv *corev1.
 }
 
 func (s *ControllerServer) pvHasValidationClaimContract(ctx context.Context, pv *corev1.PersistentVolume) (bool, error) {
-	return s.driver.kubeRuntime.validationClaimReference(ctx, pv.Spec.ClaimRef, false)
+	claim, err := s.driver.kubeRuntime.readScopedValidationClaim(ctx, pv.Spec.ClaimRef)
+	if err != nil {
+		return false, attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
+	}
+	return claim != nil, nil
 }
 
 func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volumeID string) error {

@@ -9,6 +9,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 	"strings"
 	"testing"
@@ -96,6 +97,47 @@ func TestMandatoryPreflightRejectsUnbootstrappableInlineSecret(t *testing.T) {
 	_, err := renderUpgradeChart(t, map[string]interface{}{"credentials": map[string]interface{}{"inlineAuth": "fixture:fixture", "existingSecret": map[string]interface{}{"name": ""}}, "preflight": map[string]interface{}{"enabled": true, "failReleaseOnError": true}})
 	require.ErrorContains(t, err, "mandatory preflight requires")
 }
+func TestMandatoryPreflightNormalizesNullProviderSources(t *testing.T) {
+	for _, name := range []string{"ONE_AUTH", "ONE_XMLRPC", "ONE_CSI_CEPH_BRIDGE_IDENTITIES"} {
+		for _, multiple := range []bool{false, true} {
+			label := name + "/single"
+			if multiple {
+				label = name + "/multiple"
+			}
+			t.Run(label, func(t *testing.T) {
+				secret := map[string]any{"name": "fixture-secret", "key": "provider"}
+				refs := map[string]any{"secretKeyRef": secret, "configMapKeyRef": nil, "fieldRef": nil, "resourceFieldRef": nil}
+				if multiple {
+					refs["configMapKeyRef"] = map[string]any{"name": "fixture-config", "key": "provider"}
+				}
+				output, err := renderUpgradeChart(t, map[string]any{
+					"preflight": map[string]any{"enabled": true, "failReleaseOnError": true},
+					"driver":    map[string]any{"env": []any{map[string]any{"name": name, "valueFrom": refs}}},
+					"controller": map[string]any{"extraEnv": []any{map[string]any{
+						"name": name, "valueFrom": map[string]any{"secretKeyRef": secret},
+					}}},
+				})
+				if multiple {
+					require.ErrorContains(t, err, "mandatory preflight needs a shared literal or Secret or ConfigMap key reference for "+name)
+					return
+				}
+				require.NoError(t, err)
+				var job batchv1.Job
+				require.NoError(t, yaml.Unmarshal([]byte(output["opennebula-csi/templates/preflight-job.yaml"]), &job))
+				var effective corev1.EnvVar
+				for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+					if env.Name == name {
+						effective = env
+					}
+				}
+				require.Equal(t, &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "fixture-secret"}, Key: "provider",
+				}}, effective.ValueFrom)
+			})
+		}
+	}
+}
+
 func TestUpgradeWebhookExcludesOwnInfrastructure(t *testing.T) {
 	output, err := renderUpgradeChart(t, map[string]interface{}{})
 	require.NoError(t, err)

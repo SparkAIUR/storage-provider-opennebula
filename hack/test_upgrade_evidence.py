@@ -724,6 +724,129 @@ class SupervisionTest(unittest.TestCase):
                         mutate.assert_not_called()
                         self.assertEqual(out.getvalue(), "")
 
+    def test_pre_activation_rejects_rc4_fio_attempts_and_unknown_owners(self):
+        import io
+        from contextlib import redirect_stdout
+        from supervise_rollout import main
+
+        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        receipt = {
+            "cluster": "hplzdev", "clusterUID": candidate["clusterUIDs"]["hplzdev"],
+            "candidateSHA256": bundle["candidateSHA256"],
+            "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "rc4InventoryFio": {
+                "startsPrevented": True, "retryHoldsFrozen": True,
+                "mountsAndProcessesClear": True, "evidenceSHA256": "b" * 64,
+            },
+        }
+        release = copy.deepcopy(bundle["helmRelease"])
+        release["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+        release["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
+        release["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+        inventory = {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "opennebula-csi-inventory", "namespace": "kube-system",
+                         "uid": "rc4-inventory", "generation": 4},
+            "spec": {"replicas": 0}, "status": {"observedGeneration": 4},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
+            c.write_text(json.dumps(candidate))
+            r.write_text(json.dumps(receipt))
+            argv = ["supervise_rollout.py", "--context", "hplzdev", "--check-inventory-fio",
+                    "--candidate", str(c), "--drain", str(r)]
+            for name, claim, labels in (
+                ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
+                ("one-ds-bench-job-legacy-69f2c525", "one-ds-bench-pvc-legacy-69f2c525",
+                 {"app.kubernetes.io/component": "datastore-benchmark",
+                  "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy"}),
+            ):
+                for scenario, error in (
+                    ("complete", ""), ("suspended", ""), ("retry", "can still run or retry"),
+                    ("running pod", "can still run"), ("proven native disk running", ""),
+                    ("foreign owner", "cannot attribute"),
+                    ("old inventory controller", "controller Pod can still start"),
+                    ("unfrozen inventory deployment", "controller is not stopped"),
+                ):
+                    with self.subTest(name=name, scenario=scenario):
+                        template = {"containers": [{"name": "fio", "image": "fixture/fio",
+                                                    "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+                                    "restartPolicy": "Never", "volumes": [{"name": "data",
+                                        "persistentVolumeClaim": {"claimName": claim}}]}
+                        job = {
+                            "apiVersion": "batch/v1", "kind": "Job",
+                            "metadata": {"name": name, "namespace": "inventory",
+                                         "uid": "legacy-job", "labels": labels},
+                            "spec": {"template": {"spec": template}},
+                            "status": {"conditions": [{"type": "Complete", "status": "True"}]},
+                        }
+                        pods = [{
+                            "metadata": {"name": name + "-x2f9h", "namespace": "inventory", "uid": "legacy-pod",
+                                         "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "controller": True,
+                                                              "name": name, "uid": "legacy-job"}]},
+                            "spec": template, "status": {"phase": "Succeeded"},
+                        }]
+                        workload = copy.deepcopy(inventory)
+                        if scenario == "retry":
+                            # A failed attempt alone does not make the Job terminal.
+                            job["status"] = {"failed": 1}
+                        if scenario == "suspended":
+                            job["spec"]["suspend"] = True
+                            job["status"]["conditions"][0]["type"] = "Suspended"
+                        if scenario in ("running pod", "proven native disk running"):
+                            pods[0]["status"]["phase"] = "Running"
+                        if scenario == "proven native disk running":
+                            job["status"] = {"active": 1}
+                        if scenario == "foreign owner":
+                            pods[0]["metadata"]["ownerReferences"][0]["uid"] = "foreign-job"
+                        if scenario == "unfrozen inventory deployment":
+                            workload["spec"]["replicas"] = 1
+                        if scenario == "old inventory controller":
+                            pods.append({"metadata": {"name": "inventory-old", "namespace": "kube-system"},
+                                         "spec": {"containers": [{"name": "inventory-controller"}]},
+                                         "status": {"phase": "Running"}})
+                        pods.append({"metadata": {"name": "application", "namespace": "inventory"},
+                                     "spec": {"containers": [{"name": "application"}],
+                                              "volumes": [{"persistentVolumeClaim": {
+                                                  "claimName": "one-ds-bench-pvc-unrelated-01234567"}}]},
+                                     "status": {"phase": "Running"}})
+
+                        def output(command, **kwargs):
+                            query = command[5:]
+                            if query == ["get", "ns", "kube-system", "-o", "json"]:
+                                return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
+                            if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
+                                return json.dumps(release)
+                            if query == ["get", "jobs", "-A", "-o", "json"]:
+                                return json.dumps({"items": [job]})
+                            if query == ["get", "pods", "-A", "-o", "json"]:
+                                return json.dumps({"items": pods})
+                            if query == ["-n", "inventory", "get", "pvc", claim, "-o", "json"]:
+                                return json.dumps({"metadata": {"name": claim, "namespace": "inventory", "uid": "claimed"},
+                                                   "spec": {"volumeName": "pvc-claimed"}, "status": {"phase": "Bound"}})
+                            if query == ["get", "pv", "pvc-claimed", "-o", "json"]:
+                                is_disk = scenario == "proven native disk running"
+                                return json.dumps({"metadata": {"name": "pvc-claimed", "uid": "backing-pv"},
+                                                   "spec": {"claimRef": {"name": claim, "namespace": "inventory", "uid": "claimed"},
+                                                            "csi": {"driver": "csi.opennebula.io",
+                                                                    "volumeHandle": "pvc-claimed" if is_disk else "cephfs:fixture",
+                                                                    "volumeAttributes": {"storage-provider.opennebula.sparkaiur.io/backend":
+                                                                                         "ceph-rbd" if is_disk else "cephfs"}}},
+                                                   "status": {"phase": "Bound"}})
+                            self.assertEqual(query, ["-n", "kube-system", "get", "deployment",
+                                                     "opennebula-csi-inventory", "-o", "json"])
+                            return json.dumps(workload)
+
+                        with (patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output", side_effect=output),
+                              patch("supervise_rollout.subprocess.run") as mutate, redirect_stdout(io.StringIO()) as out):
+                            if error:
+                                with self.assertRaisesRegex(ValueError, error):
+                                    main()
+                            else:
+                                main()
+                                self.assertEqual(json.loads(out.getvalue()), {"rc4InventoryFioQuiescent": True, "executed": False})
+                            mutate.assert_not_called()
+
     def test_hplzdev_replaces_only_the_approved_pod_at_the_current_revision(self):
         import io
         from contextlib import redirect_stdout
@@ -757,6 +880,10 @@ class SupervisionTest(unittest.TestCase):
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hplzdev/0/approved-0",
             "rolloutInputsFrozen": True,
+            "rc4InventoryFio": {
+                "startsPrevented": True, "retryHoldsFrozen": True,
+                "mountsAndProcessesClear": True, "evidenceSHA256": "b" * 64,
+            },
             "inspections": dict.fromkeys(("hostMountNamespace", "pluginMountNamespace", "consumerMountNamespaces"), proof),
             "kernelMountsPreserved": True, "vmAttachmentsPreserved": True,
             "consumerPods": [{
@@ -811,6 +938,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "missing inventory fio proof": "RC4 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
@@ -888,6 +1016,8 @@ class SupervisionTest(unittest.TestCase):
                     c.write_text(json.dumps(frozen))
                     if scenario == "wrong approval":
                         approved["operatorApproval"] = "replace hplzdev/0/another-pod"
+                    if scenario == "missing inventory fio proof":
+                        del approved["rc4InventoryFio"]
                     if scenario == "missing rollout freeze":
                         del approved["rolloutInputsFrozen"]
                     if scenario == "malformed mount namespace":
@@ -908,6 +1038,8 @@ class SupervisionTest(unittest.TestCase):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         nonlocal rollout_drift, hold_released, final_hold_phase
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
+                        if command[5:] in (["get", "jobs", "-A", "-o", "json"], ["get", "pods", "-A", "-o", "json"]):
+                            return json.dumps({"items": []})
                         if "fixture-consumers" in command:
                             if "deployment" in command:
                                 if final_hold_phase == "approved" and scenario == "peer unready during final hold read":

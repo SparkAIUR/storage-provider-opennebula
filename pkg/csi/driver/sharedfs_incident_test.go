@@ -698,4 +698,12 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Empty(t, session.PublishedTargets)
+	ordinary := claim.DeepCopy()
+	ordinary.Annotations = nil
+	_, err = ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = ns.NodeStageVolume(ctx, reqStage)
+	require.NoError(t, err)
+	_, err = ns.NodePublishVolume(ctx, reqPublish)
+	require.NoError(t, err)
 }
