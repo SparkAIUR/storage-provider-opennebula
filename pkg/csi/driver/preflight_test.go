@@ -174,27 +174,40 @@ func TestInspectStorageClassesWarnsOnMixedBackends(t *testing.T) {
 	assert.Contains(t, summaries[0].Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 }
 
-func TestPreflightReportsManualValidationOnlyForVerifiedSelection(t *testing.T) {
+func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
+	cephFS := map[string]string{
+		"SPARKAI_CSI_SHARE_BACKEND":          "cephfs",
+		"SPARKAI_CSI_CEPHFS_FS_NAME":         "cephfs-prod",
+		"SPARKAI_CSI_CEPHFS_ROOT_PATH":       "/kubernetes",
+		"SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP": "csi",
+		"CEPH_HOST":                          "mon1,mon2",
+	}
 	for _, tc := range []struct {
-		selector, verdict string
+		name, selector, driver, backend, verdict string
 	}{
-		{"100", "manual"},
-		{"", "unverified"},
-		{"default", "unverified"},
-		{"999", "unverified"},
-		{"100,101", "unverified"},
+		{"verified disk", "100", "", "local", "manual"},
+		{"implicit disk", "", "", "local", "unverified"},
+		{"disk alias", "default", "", "local", "unverified"},
+		{"unresolved", "999", "", "unknown", "unverified"},
+		{"multiple disks", "100,101", "", "local", "unverified"},
+		{"mixed", "100,300", "", "mixed", "unverified"},
+		{"all CephFS", "300,301", "", "cephfs", "inventory-fio-disabled"},
+		{"explicit CephFS unresolved", "999", "cephfs", "cephfs", "inventory-fio-disabled"},
+		{"explicit CephFS mixed", "100,300", "CephFS", "mixed", "inventory-fio-disabled"},
 	} {
-		t.Run("datastore="+tc.selector, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.LoadConfiguration()
 			cfg.OverrideVal(config.DefaultDatastoresVar, "100")
 			client := fake.NewSimpleClientset(&storagev1.StorageClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "validation-class"}, Provisioner: DefaultDriverName,
-				Parameters: map[string]string{storageClassParamDatastoreIDs: tc.selector},
+				Parameters: map[string]string{storageClassParamDatastoreIDs: tc.selector, "driver": tc.driver},
 			})
 			runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
 			summaries, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 				newPreflightDatastore(100, "default", "fs", "local", "IMAGE", nil),
 				newPreflightDatastore(101, "other", "fs", "local", "IMAGE", nil),
+				newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", cephFS),
+				newPreflightDatastore(301, "cephfs-b", "fs", "shared", "FILE", cephFS),
 			})
 			require.Equal(t, "pass", checks["storageclass_audit"].Outcome)
 			report := PreflightReport{Passed: true, StorageClasses: summaries}
@@ -204,9 +217,12 @@ func TestPreflightReportsManualValidationOnlyForVerifiedSelection(t *testing.T) 
 			require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
 			require.Len(t, decoded.StorageClasses, 1)
 			require.Equal(t, tc.verdict, decoded.StorageClasses[0].ValidationSupport)
+			require.Equal(t, tc.backend, decoded.StorageClasses[0].Backend)
 			out.Reset()
 			require.NoError(t, writePreflightReport(report, "text", &out))
-			require.Contains(t, strings.Fields(out.String()), "validation="+tc.verdict)
+			fields := strings.Fields(out.String())
+			require.Contains(t, fields, "validation="+tc.verdict)
+			require.Contains(t, fields, "backend="+tc.backend)
 		})
 	}
 }

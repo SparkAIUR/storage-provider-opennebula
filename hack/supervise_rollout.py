@@ -493,7 +493,8 @@ def main():
         fio_claims = require_inventory_fio_quiescent(get, jobs, pods)
         require_inventory_reclaim_resolved(complete_census("pv"), complete_census("pvc"), fio_claims)
         if before_activation:
-            require(require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods) == hold,
+            workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
+            require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
                     "RC4 inventory controller hold changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
 
@@ -648,6 +649,7 @@ def main():
             observed_ds, _ = lab_node_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before)
             validate_consumers_absent()
+            inventory_fio_quiescent()
         if holds:
             verify_consumer_holds()
             lab_authority(expected_ds, phase)
@@ -655,7 +657,6 @@ def main():
         observed_ds, pins = lab_authority(expected_ds, phase)
         if check_peers:
             require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
-            inventory_fio_quiescent()
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -710,6 +711,8 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
+    if lab:
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
     options = {
         "apiVersion": "v1",
         "kind": "DeleteOptions",

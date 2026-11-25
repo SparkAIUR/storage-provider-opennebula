@@ -61,8 +61,8 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, para
 	if err != nil {
 		return 0, false, fmt.Errorf("cannot verify selected node topology: %w", err)
 	}
-	id, err := strconv.Atoi(systemDS)
-	if err != nil || id < 0 || strconv.Itoa(id) != systemDS {
+	id, ok := parseSystemDatastoreTopologyID(systemDS)
+	if !ok {
 		return 0, false, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
 	}
 	return id, true, nil
@@ -79,9 +79,8 @@ func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {
 		if len(segments) != 1 {
 			continue
 		}
-		raw := segments[topologySystemDSLabel]
-		id, err := strconv.Atoi(raw)
-		if err != nil || id < 0 || strconv.Itoa(id) != raw {
+		id, ok := parseSystemDatastoreTopologyID(segments[topologySystemDSLabel])
+		if !ok {
 			continue
 		}
 		if _, ok := seen[id]; ok {
@@ -109,7 +108,7 @@ func (d *Driver) nodeAccessibleTopology(ctx context.Context) []*csi.Topology {
 		}
 	}
 	if value, ok := d.PluginConfig.GetString(config.NodeTopologySystemDSVar); ok {
-		if topology := topologyForSystemDatastore(strings.TrimSpace(value)); topology != nil {
+		if topology := topologyForSystemDatastore(value); topology != nil {
 			return []*csi.Topology{topology}
 		}
 	}
@@ -142,15 +141,19 @@ func accessibleTopologyForDatastore(datastore opennebula.Datastore) []*csi.Topol
 	return topologies
 }
 
+func parseSystemDatastoreTopologyID(value string) (int, bool) {
+	id, err := strconv.Atoi(value)
+	return id, err == nil && id >= 0 && strconv.Itoa(id) == value
+}
+
 func topologyForSystemDatastore(value string) *csi.Topology {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	if _, ok := parseSystemDatastoreTopologyID(value); !ok {
 		return nil
 	}
 
 	return &csi.Topology{
 		Segments: map[string]string{
-			topologySystemDSLabel: trimmed,
+			topologySystemDSLabel: value,
 		},
 	}
 }

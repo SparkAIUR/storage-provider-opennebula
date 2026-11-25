@@ -56,8 +56,10 @@ func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 	ctx := context.Background()
 	pv, pvc := newLocalPVAndPVC("volume-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationDatastoreID: "111"})
 	node := newReadyNode("conflicting-node", true)
-	node.Labels[topologySystemDSLabel] = "104"
-	node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel] = "true"
+	node.Labels = map[string]string{
+		topologySystemDSLabel:                              "104",
+		inventoryv1alpha1.NodeSystemDatastoreConflictLabel: "true",
+	}
 	pvc.Annotations[annotationSelectedNode] = node.Name
 	pvc.Spec.VolumeName = pv.Name
 	driver := newWebhookTestDriver(pv, pvc, node)

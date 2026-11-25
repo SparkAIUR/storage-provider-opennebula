@@ -733,7 +733,7 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 			Mounter:              mounter,
 			VolumeBindingMode:    mode,
 			AllowVolumeExpansion: allowExpansion,
-			ValidationSupport:    entry.validationSupport(),
+			ValidationSupport:    entry.validationSupport(backend),
 		}
 		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
@@ -792,14 +792,15 @@ func (r *PreflightRunner) validateCephFSKernelMounterRuntime() error {
 	return nil
 }
 
-func (entry preflightStorageClass) validationSupport() string {
+func (entry preflightStorageClass) validationSupport(backend string) string {
+	driverName := entry.class.Parameters[preflightBackendDriverParameter]
+	if backend == "cephfs" || strings.EqualFold(strings.TrimSpace(driverName), "cephfs") {
+		return "inventory-fio-disabled"
+	}
 	if len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() {
 		return "unverified"
 	}
 	datastore := entry.datastores[0]
-	if datastore.Backend == "cephfs" {
-		return "inventory-fio-disabled"
-	}
 	if (datastore.Backend == "local" || datastore.Backend == "ceph") &&
 		!storageClassRequestsSharedFilesystem(entry.class.Parameters) &&
 		strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreIDs]) == strconv.Itoa(datastore.ID) {

@@ -822,6 +822,69 @@ func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
 	provider.AssertExpectations(t)
 }
 
+func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
+	for _, tc := range []struct {
+		name, label, override, want string
+		requiredID                  int
+		disabled                    bool
+	}{
+		{name: "canonical label", label: "104", want: "104", requiredID: 104},
+		{name: "exact zero override", label: "104", override: "0", want: "0"},
+		{name: "noncanonical label", label: "0104"},
+		{name: "noncanonical override", override: "0104"},
+		{name: "whitespace is not canonical", override: " 104 "},
+		{name: "valid label with invalid override", label: "104", override: "104.0", want: "104", requiredID: 104},
+		{name: "topology disabled", label: "104", override: "0", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			node := newReadyNode("worker", true)
+			node.Labels = map[string]string{topologySystemDSLabel: tc.label}
+			ns := getTestNodeServer(nil)
+			ns.Driver.nodeID = node.Name
+			ns.Driver.featureGates.TopologyAccessibility = !tc.disabled
+			ns.Driver.PluginConfig.OverrideVal(config.NodeTopologySystemDSVar, tc.override)
+			ns.Driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node), enabled: true}
+			info, err := ns.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+			require.NoError(t, err)
+			topology := info.GetAccessibleTopology()
+			if tc.want == "" {
+				require.Nil(t, topology)
+				return
+			}
+			require.Equal(t, map[string]string{topologySystemDSLabel: tc.want}, topology.GetSegments())
+
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			cs := getTestControllerServerWithAllowedTypes(provider, nil, "local")
+			cs.driver.featureGates.TopologyAccessibility = true
+			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{tc.requiredID}}
+			selection := mock.MatchedBy(func(cfg opennebula.DatastoreSelectionConfig) bool {
+				return reflect.DeepEqual([]int{tc.requiredID}, cfg.RequiredSystemDatastores) &&
+					reflect.DeepEqual([]int{tc.requiredID}, cfg.PreferredSystemDatastores)
+			})
+			const name = "advertised-topology"
+			provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil).Once()
+			provider.On("VolumeExists", mock.Anything, name).Return(-1, -1, nil).Once()
+			provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
+				Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+			created, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
+				Name: name, Parameters: map[string]string{storageClassParamDatastoreIDs: "100"},
+				AccessibilityRequirements: &csi.TopologyRequirement{
+					Requisite: []*csi.Topology{topology},
+					Preferred: []*csi.Topology{topology},
+				},
+				VolumeCapabilities: []*csi.VolumeCapability{{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+				}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, []*csi.Topology{topology}, created.GetVolume().GetAccessibleTopology())
+			provider.AssertExpectations(t)
+		})
+	}
+}
+
 func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 	malformed := &csi.Topology{Segments: map[string]string{topologySystemDSLabel: "104.0"}}
 	compound := &csi.Topology{Segments: map[string]string{topologySystemDSLabel: "104", "fixture.example/zone": "east"}}

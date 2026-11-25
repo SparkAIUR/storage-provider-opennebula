@@ -333,7 +333,10 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
 		return "", fmt.Errorf("node %s: %w", nodeName, errNodeSystemDatastoreConflict)
 	}
-	if value := strings.TrimSpace(node.Labels[topologySystemDSLabel]); value != "" {
+	if value := node.Labels[topologySystemDSLabel]; value != "" {
+		if _, ok := parseSystemDatastoreTopologyID(value); !ok {
+			return "", fmt.Errorf("node %s reports an invalid system datastore label", nodeName)
+		}
 		return value, nil
 	}
 	if r.inventoryClient == nil {
@@ -349,7 +352,10 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if uid := openNebulaNode.Status.Kubernetes.UID; uid == "" || uid != string(node.UID) || !openNebulaNode.DeletionTimestamp.IsZero() {
 		return "", fmt.Errorf("inventory topology for node %s does not match its current UID", nodeName)
 	}
-	if value := strings.TrimSpace(openNebulaNode.Status.Storage.TopologySystemDatastore); value != "" {
+	if value := openNebulaNode.Status.Storage.TopologySystemDatastore; value != "" {
+		if _, ok := parseSystemDatastoreTopologyID(value); !ok {
+			return "", fmt.Errorf("inventory for node %s reports an invalid system datastore topology value", nodeName)
+		}
 		return value, nil
 	}
 	if id := openNebulaNode.Status.OpenNebula.SystemDatastoreID; id != nil && *id >= 0 {

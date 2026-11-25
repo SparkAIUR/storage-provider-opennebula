@@ -770,6 +770,7 @@ class SupervisionTest(unittest.TestCase):
                     ("old inventory controller", "controller Pod can still start"),
                     ("unfrozen inventory deployment", "controller is not stopped"),
                     ("controller restarted after Jobs read", "hold changed during census"),
+                    ("inventory Pod appears during reclaim census", "controller Pod can still start"),
                     ("receipt expired during census", "quiescence evidence expired"),
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
@@ -917,6 +918,10 @@ class SupervisionTest(unittest.TestCase):
                             if query == ["get", "pvc", "-A", "-o", "json"]:
                                 if scenario == "receipt expired during census":
                                     now = verified_at + dt.timedelta(seconds=301)
+                                if scenario == "inventory Pod appears during reclaim census":
+                                    pods.append({"metadata": {"name": "inventory-late", "namespace": "kube-system"},
+                                                 "spec": {"containers": [{"name": "inventory-controller"}]},
+                                                 "status": {"phase": "Pending"}})
                                 snapshot = json.dumps({"items": claims})
                                 if scenario == "bound Delete then claim disappears":
                                     claims.clear()
@@ -1054,6 +1059,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
+                "peer unready during inventory census": "another node unavailable",
                 "hold released during approved authority read": "FUSE consumer controller is not quiesced",
                 "approved chart drifts during hold read": "Flux chart version differs",
                 "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
@@ -1163,6 +1169,8 @@ class SupervisionTest(unittest.TestCase):
                             }] if scenario == "bound legacy Delete PV after chart" else []
                             return json.dumps({"items": volumes})
                         if command[5:] == ["get", "pvc", "-A", "-o", "json"]:
+                            if scenario == "peer unready during inventory census":
+                                peer_drift = True
                             claims = [{
                                 "metadata": {"namespace": "inventory", "name": "one-ds-bench-pvc-legacy-69f2c525",
                                              "uid": "legacy-claim", "labels": {
