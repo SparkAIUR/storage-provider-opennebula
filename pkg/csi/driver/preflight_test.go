@@ -183,24 +183,30 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 		"CEPH_HOST":                          "mon1,mon2",
 	}
 	for _, tc := range []struct {
-		name, selector, driver, backend, verdict string
+		name, selector, parameter, value, backend, verdict string
 	}{
-		{"verified disk", "100", "", "local", "manual"},
-		{"implicit disk", "", "", "local", "unverified"},
-		{"disk alias", "default", "", "local", "unverified"},
-		{"unresolved", "999", "", "unknown", "unverified"},
-		{"multiple disks", "100,101", "", "local", "unverified"},
-		{"mixed", "100,300", "", "mixed", "unverified"},
-		{"all CephFS", "300,301", "", "cephfs", "inventory-fio-disabled"},
-		{"explicit CephFS unresolved", "999", "cephfs", "cephfs", "inventory-fio-disabled"},
-		{"explicit CephFS mixed", "100,300", "CephFS", "mixed", "inventory-fio-disabled"},
+		{"verified disk", "100", "", "", "local", "manual"},
+		{"implicit disk", "", "", "", "local", "unverified"},
+		{"disk alias", "default", "", "", "local", "unverified"},
+		{"unresolved", "999", "", "", "unknown", "unverified"},
+		{"multiple disks", "100,101", "", "", "local", "unverified"},
+		{"mixed", "100,300", "", "", "mixed", "unverified"},
+		{"all CephFS", "300,301", "", "", "cephfs", "inventory-fio-disabled"},
+		{"explicit CephFS unresolved", "999", "driver", "cephfs", "cephfs", "inventory-fio-disabled"},
+		{"explicit CephFS mixed", "100,300", "driver", "CephFS", "mixed", "inventory-fio-disabled"},
+		{"CephFS path unresolved", "999", "sharedFilesystemPath", "/application", "unknown", "inventory-fio-disabled"},
+		{"CephFS group unresolved", "999", "sharedFilesystemSubvolumeGroup", "application", "unknown", "inventory-fio-disabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.LoadConfiguration()
 			cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+			parameters := map[string]string{storageClassParamDatastoreIDs: tc.selector}
+			if tc.parameter != "" {
+				parameters[tc.parameter] = tc.value
+			}
 			client := fake.NewSimpleClientset(&storagev1.StorageClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "validation-class"}, Provisioner: DefaultDriverName,
-				Parameters: map[string]string{storageClassParamDatastoreIDs: tc.selector, "driver": tc.driver},
+				Parameters: parameters,
 			})
 			runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
 			summaries, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{

@@ -711,8 +711,6 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
-    if lab:
-        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
     options = {
         "apiVersion": "v1",
         "kind": "DeleteOptions",

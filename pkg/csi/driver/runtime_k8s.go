@@ -165,9 +165,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	if err != nil {
 		return nil, validationInventoryReadStatus(fmt.Errorf("read provisioner claim: %w", err))
 	}
-	owner := metav1.GetControllerOfNoCopy(claim)
 	rawID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
-	request, markedRequest := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
+	marker := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
+	request, markedRequest := inventoryv1alpha1.ParseValidationRequestIdentity(marker)
 	if !hasValidationClaimContract(claim) {
 		return nil, nil
 	}
@@ -179,11 +179,8 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		(claim.Spec.VolumeName != "" && claim.Spec.VolumeName != volumeName) {
 		return nil, fmt.Errorf("validation claim identity or volume binding differs")
 	}
-	if !inventoryValidationOwner(owner) || owner.Name == "" || owner.UID == "" {
-		return nil, fmt.Errorf("validation claim controlling owner is unverified")
-	}
 	id, err := strconv.Atoi(rawID)
-	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest ||
+	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest || len(claim.OwnerReferences) != 0 ||
 		claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
 		return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
 	}
@@ -192,15 +189,15 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	}
 
 	var expectedName, expectedClass, requestVersion string
-	if owner.Kind == "OpenNebulaDatastoreBenchmarkRun" {
+	if request.Kind == inventoryv1alpha1.ValidationBenchmarkKind {
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
-		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: owner.Name}, run); err != nil {
+		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: request.Name}, run); err != nil {
 			if errors.IsNotFound(err) {
 				return nil, status.Error(codes.FailedPrecondition, "benchmark request no longer exists")
 			}
 			return nil, status.Error(codes.Unavailable, "benchmark request authority could not be read")
 		}
-		if run.Namespace != "" || run.Name != owner.Name || run.UID != owner.UID ||
+		if run.Namespace != "" || run.Name != request.Name || run.UID != request.UID ||
 			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID == nil || *run.Spec.DatastoreID != id {
 			return nil, fmt.Errorf("benchmark request identity or datastore changed")
 		}
@@ -212,9 +209,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	if err != nil {
 		return nil, validationInventoryReadStatus(err)
 	}
-	if owner.Kind == "OpenNebulaDatastore" {
+	if request.Kind == inventoryv1alpha1.ValidationDatastoreKind {
 		validation := record.Spec.Validation
-		if record.Name != owner.Name || record.UID != owner.UID ||
+		if record.Name != request.Name || record.UID != request.UID ||
 			validation.Mode != inventoryv1alpha1.DatastoreValidationModeManual || strings.TrimSpace(validation.RunNonce) == "" {
 			return nil, fmt.Errorf("manual validation request identity or mode changed")
 		}
@@ -225,12 +222,12 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, fmt.Errorf("manual validation request has no StorageClass")
 		}
 	}
-	if claimName != expectedName || request != string(owner.UID)+"/"+requestVersion ||
+	if claimName != expectedName || request.Version != requestVersion ||
 		(strings.TrimSpace(expectedClass) != "" && *claim.Spec.StorageClassName != expectedClass) {
 		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
 	}
 	return &validationClaimAuthority{
-		claimUID: uid, datastoreID: id, datastoreUID: record.UID, datastoreGeneration: record.Generation, request: request,
+		claimUID: uid, datastoreID: id, datastoreUID: record.UID, datastoreGeneration: record.Generation, request: marker,
 	}, nil
 }
 

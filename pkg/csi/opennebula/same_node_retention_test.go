@@ -294,17 +294,17 @@ func TestVerifyAttachmentBackendRequiresPositiveDatastoreAndDiskFacts(t *testing
 		{name: "qcow2 disk conflicts with shared datastore", datastore: "fs", datastoreTransfer: "shared", transfer: "qcow2", expected: "local", failure: "disk transfer driver"},
 		{name: "shared disk conflicts with qcow2 datastore", datastore: "fs", datastoreTransfer: "qcow2", transfer: "shared", expected: "local", failure: "disk transfer driver"},
 		{name: "Ceph", datastore: "ceph", datastoreTransfer: "ceph", transfer: "ceph", expected: "ceph"},
-		{name: "Ceph without datastore transfer", datastore: "ceph", transfer: "ceph", expected: "ceph", failure: "lacks consistent Ceph RBD evidence"},
+		{name: "Ceph without datastore transfer", datastore: "ceph", transfer: "ceph", expected: "ceph", failure: "inconsistent or unsupported image drivers"},
 		{name: "ambiguous ssh", datastore: "fs", transfer: "ssh", expected: "local", failedRead: true, failure: "cannot inspect attachment datastore"},
 		{name: "missing declared datastore", datastore: "fs", transfer: "ssh", expected: "local", missingDatastore: true, failure: "was not found"},
 		{name: "undeclared datastore", transfer: "ssh", expected: "local", failure: "required image field DATASTORE_ID is missing"},
-		{name: "unknown datastore", datastore: "unknown", transfer: "ssh", expected: "local", failure: "unsupported attachment backend"},
+		{name: "unknown datastore", datastore: "unknown", transfer: "ssh", expected: "local", failure: "inconsistent or unsupported image drivers"},
 		{name: "unknown transfer driver", datastore: "fs", transfer: "custom", expected: "local", failure: "transfer driver"},
 		{name: "blank transfer driver", datastore: "fs", expected: "local", failure: "transfer driver"},
 		{name: "NFS is not a CSI backend", datastore: "fs", datastoreTransfer: "shared", transfer: "shared", expected: "nfs", failure: "differs from"},
-		{name: "no NFS datastore driver alias", datastore: "nfs", datastoreTransfer: "shared", transfer: "shared", expected: "local", failure: "unsupported attachment backend"},
-		{name: "no NAS datastore driver alias", datastore: "nas", datastoreTransfer: "shared", transfer: "shared", expected: "local", failure: "unsupported attachment backend"},
-		{name: "conflicting filesystem datastore drivers", datastore: "fs", datastoreTransfer: "ceph", transfer: "shared", expected: "local", failure: "drivers disagree"},
+		{name: "no NFS datastore driver alias", datastore: "nfs", datastoreTransfer: "shared", transfer: "shared", expected: "local", failure: "inconsistent or unsupported image drivers"},
+		{name: "no NAS datastore driver alias", datastore: "nas", datastoreTransfer: "shared", transfer: "shared", expected: "local", failure: "inconsistent or unsupported image drivers"},
+		{name: "conflicting filesystem datastore drivers", datastore: "fs", datastoreTransfer: "ceph", transfer: "shared", expected: "local", failure: "inconsistent or unsupported image drivers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, mutations := retentionProtocolFixture(t, func(c *retentionProtocolCase) {
@@ -319,6 +319,9 @@ func TestVerifyAttachmentBackendRequiresPositiveDatastoreAndDiskFacts(t *testing
 			err := p.VerifyAttachmentBackend(context.Background(), "volume-test", "node-test", 7, 11, tc.expected)
 			if tc.failure != "" {
 				require.ErrorContains(t, err, tc.failure)
+				if tc.failure == "inconsistent or unsupported image drivers" {
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				}
 			} else {
 				require.NoError(t, err)
 			}

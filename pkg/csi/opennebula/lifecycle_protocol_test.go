@@ -37,7 +37,7 @@ func lifecycleFixture(t *testing.T, reply func(string) (bool, string, int), insp
 			b = 1
 		}
 		w.Header().Set("Content-Type", "text/xml")
-		if ok && call.Method == "one.image.clone" {
+		if ok && (call.Method == "one.image.clone" || call.Method == "one.image.allocate") {
 			_, err := fmt.Fprintf(w, `<?xml version="1.0"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><int>%s</int></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`, body)
 			require.NoError(t, err)
 			return

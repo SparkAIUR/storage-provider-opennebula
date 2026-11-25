@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -15,6 +16,8 @@ const (
 	DatastoreValidationModeDisabled = "Disabled"
 	DatastoreValidationModeManual   = "Manual"
 
+	ValidationDatastoreKind            = "OpenNebulaDatastore"
+	ValidationBenchmarkKind            = "OpenNebulaDatastoreBenchmarkRun"
 	BenchmarkClaimNamePrefix           = "one-ds-bench-pvc-"
 	ValidationClaimNamePrefix          = "one-ds-validate-pvc-"
 	ValidationClaimRequestAnnotation   = "storage-provider.opennebula.sparkaiur.io/validation-request"
@@ -388,6 +391,25 @@ func ValidationResourcePrefix(prefix, name string) string {
 	}
 	trimmed = strings.Trim(trimmed, "-")
 	return prefix + trimmed + "-"
+}
+
+type ValidationRequestIdentity struct {
+	Kind, Name string
+	UID        types.UID
+	Version    string
+}
+
+func (r ValidationRequestIdentity) String() string {
+	return r.Kind + "/" + r.Name + "/" + string(r.UID) + "/" + r.Version
+}
+
+func ParseValidationRequestIdentity(value string) (ValidationRequestIdentity, bool) {
+	parts := strings.SplitN(value, "/", 4)
+	if len(parts) != 4 || (parts[0] != ValidationDatastoreKind && parts[0] != ValidationBenchmarkKind) ||
+		len(validation.IsDNS1123Subdomain(parts[1])) != 0 || parts[2] == "" || strings.TrimSpace(parts[3]) == "" {
+		return ValidationRequestIdentity{}, false
+	}
+	return ValidationRequestIdentity{Kind: parts[0], Name: parts[1], UID: types.UID(parts[2]), Version: parts[3]}, true
 }
 
 func IsValidationClaimName(name string) bool {

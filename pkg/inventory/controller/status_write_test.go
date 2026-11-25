@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -110,6 +111,7 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, storagev1.AddToScheme(scheme))
 	statusWrites := 0
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&inventoryv1alpha1.OpenNebulaDatastore{}, &inventoryv1alpha1.OpenNebulaNode{},
@@ -291,7 +293,7 @@ func TestDatastoreSyncRetainsCustomAuthorityAndRejectsUnverifiedRows(t *testing.
 	ctx := context.Background()
 	item := benchmarkAdmissionDatastore()
 	item.Spec.Enabled, item.Spec.Discovery.Allowed = true, true
-	syncer, client, provider, _ := statusWriteFixture(t, item)
+	syncer, client, provider, _ := statusWriteFixture(t, item, benchmarkFixtureClass("local", 111))
 	local := func(id int, name, state string) string {
 		return fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>%s</NAME><TYPE>IMAGE</TYPE>%s<DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><FREE_MB>1000</FREE_MB><TOTAL_MB>2000</TOTAL_MB></DATASTORE>`, id, name, state)
 	}

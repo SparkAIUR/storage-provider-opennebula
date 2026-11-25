@@ -1606,6 +1606,13 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 }
 
 func manualValidationOwnsResource(ds *inventoryv1alpha1.OpenNebulaDatastore, object ctrlclient.Object) bool {
+	if claim, ok := object.(*corev1.PersistentVolumeClaim); ok {
+		nonce := ds.Spec.Validation.RunNonce
+		return ds.Spec.Discovery.OpenNebulaDatastoreID != nil &&
+			validationClaimMatches(claim, manualValidationRequest(ds), *ds.Spec.Discovery.OpenNebulaDatastoreID,
+				inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, nonce)) &&
+			ptr.Deref(claim.Spec.StorageClassName, "") == ds.Spec.Validation.JobTemplate.StorageClassName
+	}
 	owner := validationDatastoreOwner(ds)
 	ref := metav1.GetControllerOfNoCopy(object)
 	return object.GetUID() != "" && ref != nil && ref.UID == owner.UID &&
@@ -1711,10 +1718,10 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 	}
 	for _, object := range owned {
 		key := ctrlclient.ObjectKeyFromObject(object)
+		if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+			return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify its request attribution to OpenNebulaDatastore %s (UID %s) and remove the exact claim", key, ds.Name, ds.UID)
+		}
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
-			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
-				return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify controlling OpenNebulaDatastore %s (UID %s) and remove the exact claim: %w", key, ds.Name, ds.UID, err)
-			}
 			return fmt.Errorf("cleanup manual validation resource %s: %w", key, err)
 		}
 		if err := s.apiReader.Get(ctx, key, object); !apierrors.IsNotFound(err) {
@@ -1725,6 +1732,24 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 		}
 	}
 	return nil
+}
+
+func manualValidationRequest(ds *inventoryv1alpha1.OpenNebulaDatastore) inventoryv1alpha1.ValidationRequestIdentity {
+	return inventoryv1alpha1.ValidationRequestIdentity{
+		Kind: inventoryv1alpha1.ValidationDatastoreKind, Name: ds.Name, UID: ds.UID, Version: ds.Spec.Validation.RunNonce,
+	}
+}
+
+func benchmarkValidationRequest(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) inventoryv1alpha1.ValidationRequestIdentity {
+	return inventoryv1alpha1.ValidationRequestIdentity{
+		Kind: inventoryv1alpha1.ValidationBenchmarkKind, Name: run.Name, UID: run.UID, Version: strconv.FormatInt(run.Generation, 10),
+	}
+}
+
+func validationClaimMatches(claim *corev1.PersistentVolumeClaim, request inventoryv1alpha1.ValidationRequestIdentity, datastore int, name string) bool {
+	return claim.UID != "" && len(claim.OwnerReferences) == 0 && request.UID != "" && datastore >= 0 &&
+		claim.Name == name && claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation] == request.String() &&
+		claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation] == strconv.Itoa(datastore)
 }
 
 func validationDatastoreOwner(ds *inventoryv1alpha1.OpenNebulaDatastore) metav1.OwnerReference {
@@ -1749,12 +1774,11 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 	}
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            pvcName,
-			Namespace:       s.namespace,
-			OwnerReferences: []metav1.OwnerReference{validationDatastoreOwner(ds)},
+			Name:      pvcName,
+			Namespace: s.namespace,
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(*id),
-				inventoryv1alpha1.ValidationClaimRequestAnnotation:   string(ds.UID) + "/" + ds.Spec.Validation.RunNonce,
+				inventoryv1alpha1.ValidationClaimRequestAnnotation:   manualValidationRequest(ds).String(),
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -1789,9 +1813,8 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 			Labels:    benchmarkResourceLabels(run),
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(id),
-				inventoryv1alpha1.ValidationClaimRequestAnnotation:   string(run.UID) + "/" + strconv.FormatInt(run.Generation, 10),
+				inventoryv1alpha1.ValidationClaimRequestAnnotation:   benchmarkValidationRequest(run).String(),
 			},
-			OwnerReferences: []metav1.OwnerReference{benchmarkRunOwner(run)},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      accessModes,
@@ -2800,21 +2823,15 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 	if !claim {
 		return nil
 	}
-	if pvc.Spec.VolumeName == "" {
+	if pvc.Spec.VolumeName == "" && pvc.Status.Phase != corev1.ClaimBound && pvc.Status.Phase != corev1.ClaimLost {
 		return s.checkExistingValidationBacking(ctx, pvc)
 	}
-	pv, err := s.readValidationClaimPV(ctx, pvc)
-	if apierrors.IsNotFound(err) {
-		return s.checkExistingValidationBacking(ctx, pvc)
+	id, err := strconv.Atoi(pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
+	if err != nil || id < 0 {
+		return fmt.Errorf("PVC %s/%s has no verified datastore for cleanup; resources retained", pvc.Namespace, pvc.Name)
 	}
-	if err != nil {
-		return err
-	}
-	id, _, ok := selectedDatastoreFromPV(pv)
-	if !ok {
-		id = -1
-	}
-	return s.verifyDisposableValidationBacking(ctx, pvc, pv, id)
+	_, err = s.boundValidationDatastore(ctx, pvc, id)
+	return err
 }
 
 func selectedDatastoreFromPV(pv corev1.PersistentVolume) (int, string, bool) {
@@ -2907,15 +2924,20 @@ func (s *Syncer) readBenchmarkResource(ctx context.Context, run *inventoryv1alph
 }
 
 func verifyBenchmarkResourceOwner(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, object ctrlclient.Object) error {
-	expected := benchmarkRunOwner(run)
-	controller := metav1.GetControllerOfNoCopy(object)
-	if controller != nil && expected.UID != "" && controller.UID == expected.UID &&
-		controller.Name == expected.Name && controller.Kind == expected.Kind && controller.APIVersion == expected.APIVersion {
-		return nil
-	}
 	kind := "Job"
-	if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+	if claim, ok := object.(*corev1.PersistentVolumeClaim); ok {
 		kind = "PVC"
+		if run.Generation > 0 && validationClaimMatches(claim, benchmarkValidationRequest(run), ptr.Deref(run.Spec.DatastoreID, -1),
+			inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)) {
+			return nil
+		}
+	} else {
+		expected := benchmarkRunOwner(run)
+		controller := metav1.GetControllerOfNoCopy(object)
+		if controller != nil && expected.UID != "" && controller.UID == expected.UID &&
+			controller.Name == expected.Name && controller.Kind == expected.Kind && controller.APIVersion == expected.APIVersion {
+			return nil
+		}
 	}
 	return &benchmarkOwnershipUnverified{kind: kind, key: ctrlclient.ObjectKeyFromObject(object),
 		resourceUID: object.GetUID(), runName: run.Name, runUID: run.UID}
@@ -2930,7 +2952,7 @@ type benchmarkOwnershipUnverified struct {
 }
 
 func (e *benchmarkOwnershipUnverified) Error() string {
-	return fmt.Sprintf("benchmark %s %s (UID %s) is not bound to run %s (UID %s); verify its controlling Run reference against original run records before manual cleanup",
+	return fmt.Sprintf("benchmark %s %s (UID %s) is not bound to run %s (UID %s); verify its Run attribution against original run records before manual cleanup",
 		e.kind, e.key, e.resourceUID, e.runName, e.runUID)
 }
 
@@ -2990,7 +3012,7 @@ type benchmarkPVCDeleteDenied struct {
 }
 
 func (e *benchmarkPVCDeleteDenied) Error() string {
-	return fmt.Sprintf("manual cleanup required for benchmark PVC %s; have an authorized operator verify the controlling Run UID and remove the exact claim", e.claim)
+	return fmt.Sprintf("manual cleanup required for benchmark PVC %s; have an authorized operator verify the request attribution against the Run UID and remove the exact claim", e.claim)
 }
 
 func (e *benchmarkPVCDeleteDenied) Unwrap() error { return e.cause }
@@ -3048,19 +3070,37 @@ func (s *Syncer) listBenchmarkChildren(ctx context.Context) (map[string][]ctrlcl
 func (s *Syncer) cleanupUnrecordedBenchmarkResources(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, children []ctrlclient.Object, currentJob, currentPVC string) error {
 	var owned []ctrlclient.Object
 	for _, object := range children {
-		prefix, current, recorded := benchmarkJobPrefix, currentJob, run.Status.JobName
-		if _, pvc := object.(*corev1.PersistentVolumeClaim); pvc {
-			prefix, current, recorded = benchmarkPVCPrefix, currentPVC, run.Status.PVCName
+		id := object.GetLabels()[benchmarkLabelDatastoreID]
+		datastore, idErr := strconv.Atoi(id)
+		if idErr != nil || datastore < 0 || strconv.Itoa(datastore) != id {
+			continue
 		}
-		if object.GetName() == current || object.GetName() == recorded ||
+		if claim, ok := object.(*corev1.PersistentVolumeClaim); ok {
+			if claim.Name == currentPVC || claim.Name == run.Status.PVCName {
+				continue
+			}
+			request, ok := inventoryv1alpha1.ParseValidationRequestIdentity(claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation])
+			if !ok {
+				continue
+			}
+			generation, err := strconv.ParseInt(request.Version, 10, 64)
+			if err != nil || generation < 1 || generation >= run.Generation {
+				continue
+			}
+			prior := *run
+			prior.Generation, prior.Spec.DatastoreID = generation, &datastore
+			if verifyBenchmarkResourceOwner(&prior, claim) == nil {
+				owned = append(owned, claim)
+			}
+			continue
+		}
+		if object.GetName() == currentJob || object.GetName() == run.Status.JobName ||
 			verifyBenchmarkResourceOwner(run, object) != nil {
 			continue
 		}
-		suffix, named := strings.CutPrefix(object.GetName(), inventoryv1alpha1.ValidationResourcePrefix(prefix, run.Name))
+		suffix, named := strings.CutPrefix(object.GetName(), inventoryv1alpha1.ValidationResourcePrefix(benchmarkJobPrefix, run.Name))
 		_, hashErr := hex.DecodeString(suffix)
-		id := object.GetLabels()[benchmarkLabelDatastoreID]
-		datastore, idErr := strconv.Atoi(id)
-		if named && len(suffix) == 8 && hashErr == nil && idErr == nil && datastore >= 0 && strconv.Itoa(datastore) == id {
+		if named && len(suffix) == 8 && hashErr == nil {
 			owned = append(owned, object)
 		}
 	}

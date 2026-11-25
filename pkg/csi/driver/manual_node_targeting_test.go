@@ -22,6 +22,7 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 	})
 	pvc.Annotations[annotationSelectedNode] = "node-zero"
 	node := newReadyNode("node-zero", true)
+	node.UID = "node-zero-uid"
 	delete(node.Labels, topologySystemDSLabel)
 	driver := newWebhookTestDriver(pv, pvc, node)
 	driver.featureGates.TopologyAccessibility = true
@@ -31,6 +32,7 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: node.Name},
 			Status: inventoryv1alpha1.OpenNebulaNodeStatus{
 				Phase:      inventoryv1alpha1.NodePhaseReady,
+				Kubernetes: inventoryv1alpha1.OpenNebulaNodeKubernetesStatus{UID: string(node.UID)},
 				OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(0)},
 			},
 		},

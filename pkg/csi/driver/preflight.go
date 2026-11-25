@@ -793,8 +793,7 @@ func (r *PreflightRunner) validateCephFSKernelMounterRuntime() error {
 }
 
 func (entry preflightStorageClass) validationSupport(backend string) string {
-	driverName := entry.class.Parameters[preflightBackendDriverParameter]
-	if backend == "cephfs" || strings.EqualFold(strings.TrimSpace(driverName), "cephfs") {
+	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
 	if len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() {
@@ -802,7 +801,6 @@ func (entry preflightStorageClass) validationSupport(backend string) string {
 	}
 	datastore := entry.datastores[0]
 	if (datastore.Backend == "local" || datastore.Backend == "ceph") &&
-		!storageClassRequestsSharedFilesystem(entry.class.Parameters) &&
 		strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreIDs]) == strconv.Itoa(datastore.ID) {
 		return "manual"
 	}

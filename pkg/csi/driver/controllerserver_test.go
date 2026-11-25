@@ -518,6 +518,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"benchmark static CephFS path", false, 111, 111, codes.FailedPrecondition},
 		{"manual static CephFS path", true, 111, 111, codes.FailedPrecondition},
 		{"forged association", false, 111, 111, codes.FailedPrecondition},
+		{"copied request generation", false, 111, 111, codes.FailedPrecondition},
+		{"copied manual nonce", true, 111, 111, codes.FailedPrecondition},
 		{"stale owner UID", false, 111, 111, codes.FailedPrecondition},
 		{"late run edit", false, 111, 111, codes.FailedPrecondition},
 		{"late run deletion", false, 111, 111, codes.FailedPrecondition},
@@ -537,7 +539,6 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			controlling := true
 			className := "validation"
 			ds := &inventoryv1alpha1.OpenNebulaDatastore{
 				ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "datastore-uid", Generation: 1},
@@ -558,9 +559,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					DatastoreID: &tc.intended, StorageClassName: className,
 				},
 			}
-			claimName, ownerKind, ownerUID, request := "one-ds-bench-pvc-fixture-fed9e7e2", "OpenNebulaDatastoreBenchmarkRun", run.UID, "run-uid/1"
+			claimName, request := "one-ds-bench-pvc-fixture-fed9e7e2", "OpenNebulaDatastoreBenchmarkRun/fixture/run-uid/1"
 			if tc.manual {
-				claimName, ownerKind, ownerUID, request = "one-ds-validate-pvc-fixture-5b59e95b", "OpenNebulaDatastore", ds.UID, "datastore-uid/nonce-1"
+				claimName, request = "one-ds-validate-pvc-fixture-5b59e95b", "OpenNebulaDatastore/fixture/datastore-uid/nonce-1"
 			}
 			claim := &corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -569,10 +570,6 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						inventoryv1alpha1.ValidationClaimDatastoreAnnotation: fmt.Sprint(tc.intended),
 						inventoryv1alpha1.ValidationClaimRequestAnnotation:   request,
 					},
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(), Kind: ownerKind,
-						Name: "fixture", UID: ownerUID, Controller: &controlling,
-					}},
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &className},
 			}
@@ -588,6 +585,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				run.Spec.DatastoreID = nil
 			case "forged association":
 				claim.Name = "one-ds-bench-pvc-fixture-00000000"
+			case "copied request generation":
+				claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation] = "OpenNebulaDatastoreBenchmarkRun/fixture/run-uid/2"
+			case "copied manual nonce":
+				claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation] = "OpenNebulaDatastore/fixture/datastore-uid/nonce-2"
 			case "stale owner UID":
 				run.UID = "replacement-run"
 			}
@@ -826,10 +827,11 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 	for _, tc := range []struct {
 		name, label, override, want string
 		requiredID                  int
-		disabled                    bool
+		disabled, conflict          bool
 	}{
 		{name: "canonical label", label: "104", want: "104", requiredID: 104},
-		{name: "exact zero override", label: "104", override: "0", want: "0"},
+		{name: "exact zero agreement", label: "0", override: "0", want: "0"},
+		{name: "override conflicts with selection", label: "104", override: "0", want: "0", requiredID: 104, conflict: true},
 		{name: "noncanonical label", label: "0104"},
 		{name: "noncanonical override", override: "0104"},
 		{name: "whitespace is not canonical", override: " 104 "},
@@ -857,18 +859,31 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			cs := getTestControllerServerWithAllowedTypes(provider, nil, "local")
 			cs.driver.featureGates.TopologyAccessibility = true
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "application", Namespace: "default", UID: "selected-claim",
+				Annotations: map[string]string{annotationSelectedNode: info.GetNodeId()},
+			}}
+			cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
 			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{tc.requiredID}}
 			selection := mock.MatchedBy(func(cfg opennebula.DatastoreSelectionConfig) bool {
+				if tc.conflict {
+					return len(cfg.RequiredSystemDatastores) == 0
+				}
 				return reflect.DeepEqual([]int{tc.requiredID}, cfg.RequiredSystemDatastores) &&
-					reflect.DeepEqual([]int{tc.requiredID}, cfg.PreferredSystemDatastores)
+					len(cfg.PreferredSystemDatastores) == 0
 			})
-			const name = "advertised-topology"
+			const name = "pvc-selected-claim"
 			provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil).Once()
-			provider.On("VolumeExists", mock.Anything, name).Return(-1, -1, nil).Once()
-			provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
-				Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+			if !tc.conflict {
+				provider.On("VolumeExists", mock.Anything, name).Return(-1, -1, nil).Once()
+				provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
+					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+			}
 			created, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
-				Name: name, Parameters: map[string]string{storageClassParamDatastoreIDs: "100"},
+				Name: name, Parameters: map[string]string{
+					storageClassParamDatastoreIDs: "100", paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace,
+					paramPVCUID: string(claim.UID), paramPVName: name,
+				},
 				AccessibilityRequirements: &csi.TopologyRequirement{
 					Requisite: []*csi.Topology{topology},
 					Preferred: []*csi.Topology{topology},
@@ -878,8 +893,15 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
 				}},
 			})
-			require.NoError(t, err)
-			require.Equal(t, []*csi.Topology{topology}, created.GetVolume().GetAccessibleTopology())
+			if tc.conflict {
+				require.Equal(t, codes.Unavailable, status.Code(err))
+				require.ErrorContains(t, err, "outside CSI requisite")
+				require.Nil(t, created)
+				provider.AssertNotCalled(t, "CreateVolume")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []*csi.Topology{topology}, created.GetVolume().GetAccessibleTopology())
+			}
 			provider.AssertExpectations(t)
 		})
 	}

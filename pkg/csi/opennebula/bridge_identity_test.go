@@ -349,6 +349,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 		if strings.HasPrefix(operation, "retry-") {
 			scenarios = append(scenarios, "outside-selection", "invalid-origin", "foreign-owner")
 		}
+		if operation == "retry-normalized" {
+			scenarios = append(scenarios, "unverified legacy capacity")
+		}
 		for _, scenario := range scenarios {
 			t.Run(operation+"/"+scenario, func(t *testing.T) {
 				retry := strings.HasPrefix(operation, "retry-")
@@ -363,7 +366,10 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 				}
 				if operation == "retry-normalized" {
 					self[8], parent[8] = 8, 7
-					capacity[8] = 268435456
+					capacity[8] = 128 * sizeConversion
+					if scenario == "unverified legacy capacity" {
+						capacity[8] = 256 * sizeConversion
+					}
 				}
 				if scenario == "invalid-origin" {
 					self[8], parent[8] = 8, 6
@@ -493,6 +499,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 						require.ErrorIs(t, err, ErrCloneConflict)
 					case "foreign-owner":
 						require.ErrorContains(t, err, "not owned by this CSI driver")
+					case "unverified legacy capacity":
+						require.ErrorIs(t, err, ErrCloneCapacity)
+						require.ErrorContains(t, err, "has no independent target capacity proof")
 					}
 					if scenario == "authorization-denied" {
 						require.ErrorContains(t, err, "datastore authorization denied")
@@ -514,6 +523,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 				require.Equal(t, 7, parent[8])
 				require.EqualValues(t, 1, hostReads.Load())
 				expectedAuthorizations := int32(4)
+				if operation == "new-legacy" {
+					expectedAuthorizations = 5
+				}
 				if retry {
 					expectedAuthorizations = 2
 					if operation == "retry-normalized" {
@@ -521,11 +533,7 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 					}
 				}
 				require.EqualValues(t, expectedAuthorizations, authorizations.Load())
-				if operation == "retry-normalized" {
-					require.Equal(t, 268435456, capacity[8])
-				} else {
-					require.Equal(t, 134217728, capacity[8])
-				}
+				require.Equal(t, 128*sizeConversion, capacity[8])
 				if retry {
 					require.Zero(t, clones.Load())
 					expectedUpdates := int32(1)

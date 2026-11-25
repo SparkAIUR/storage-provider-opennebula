@@ -52,7 +52,8 @@ func TestResolveDatastoresRejectsSystemDatastoreForProvisioning(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, IsDatastoreConfigError(err))
-	assert.Contains(t, err.Error(), "IMAGE or FILE datastore")
+	assert.Contains(t, err.Error(), "cannot be used for CSI provisioning")
+	assert.Contains(t, err.Error(), "IMAGE datastore or a FILE datastore configured for CephFS")
 }
 
 func TestResolveDatastoresAcceptsNumericImageDatastoreCategoryFromOpenNebula(t *testing.T) {

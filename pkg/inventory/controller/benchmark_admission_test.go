@@ -500,9 +500,10 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					require.NoError(t, client.List(ctx, &claims))
 					require.Len(t, claims.Items, 1)
 					require.Equal(t, "111", claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
-					request := "benchmark/1"
+					require.Empty(t, claims.Items[0].OwnerReferences)
+					request := "OpenNebulaDatastoreBenchmarkRun/benchmark/benchmark/1"
 					if kind == "manual" {
-						request = "datastore/fixture"
+						request = "OpenNebulaDatastore/" + ds.Name + "/datastore/fixture"
 					}
 					require.Equal(t, request, claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation])
 					require.Equal(t, "local", ptr.Deref(claims.Items[0].Spec.StorageClassName, ""))
@@ -665,16 +666,17 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
-	denyClaim := true
+	require.Empty(t, claim.OwnerReferences)
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds).WithObjects(ds, claim, job, pv).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+			if _, deletingDatastore := obj.(*inventoryv1alpha1.OpenNebulaDatastore); deletingDatastore {
+				return c.Delete(ctx, obj, opts...)
+			}
 			preconditions := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
 			require.NotNil(t, preconditions)
 			require.Equal(t, obj.GetUID(), *preconditions.UID)
 			require.Equal(t, obj.GetResourceVersion(), *preconditions.ResourceVersion)
-			if _, isClaim := obj.(*corev1.PersistentVolumeClaim); isClaim && denyClaim {
-				return apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, obj.GetName(), errors.New("denied"))
-			}
+			require.IsType(t, &batchv1.Job{}, obj)
 			return c.Delete(ctx, obj, opts...)
 		}}).Build()
 	s.client, s.apiReader = client, client
@@ -682,12 +684,15 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	require.NoError(t, client.Get(ctx, key, ds))
 	err = s.reconcileValidation(ctx, ds)
 	require.NoError(t, client.Get(ctx, key, ds))
-	require.ErrorContains(t, err, "controlling OpenNebulaDatastore")
+	require.ErrorContains(t, err, "verify its request attribution to OpenNebulaDatastore")
 	require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, ds.Status.Validation.Phase)
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Namespace: "default", Name: jobName}, job)))
-	denyClaim = false
-	require.NoError(t, s.reconcileValidation(ctx, ds))
-	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Namespace: "default", Name: pvcName}, claim)))
+	require.ErrorContains(t, s.reconcileValidation(ctx, ds), "manual cleanup required")
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+	require.NoError(t, client.Delete(ctx, ds))
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+	require.Empty(t, claim.OwnerReferences)
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
 }
 
 func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
@@ -1494,6 +1499,9 @@ func benchmarkProviderFixture(t *testing.T) (*goca.Controller, *statusWriteProvi
 }
 
 func createBenchmarkFixtureObject(ctx context.Context, client ctrlclient.WithWatch, object ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+	if run, ok := object.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); ok && run.Generation == 0 {
+		run.Generation = 1
+	}
 	if object.GetUID() == "" {
 		object.SetUID(types.UID("fixture-" + object.GetName()))
 	}
@@ -1796,7 +1804,7 @@ func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
 			require.EqualValues(t, 1, run.Status.ObservedGeneration)
 			require.Contains(t, run.Status.Message, fmt.Sprintf("benchmark Job default/%s (UID legacy-job)", jobName))
 			require.Contains(t, run.Status.Message, fmt.Sprintf("benchmark PVC default/%s (UID legacy-claim)", pvcName))
-			require.Contains(t, run.Status.Message, "verify its controlling Run reference against original run records")
+			require.Contains(t, run.Status.Message, "verify its Run attribution against original run records")
 			var jobs batchv1.JobList
 			var claims corev1.PersistentVolumeClaimList
 			require.NoError(t, client.List(ctx, &jobs))
@@ -2047,7 +2055,7 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	require.NoError(t, client.Get(ctx, key, run))
 	require.Equal(t, []string{benchmarkFinalizer}, run.Finalizers)
 	require.Contains(t, run.Status.Message, "Cleanup pending")
-	require.Contains(t, run.Status.Message, "authorized operator verify the controlling Run UID")
+	require.Contains(t, run.Status.Message, "verify the request attribution against the Run UID")
 	require.Contains(t, run.Status.Message, pvcName)
 	denyPVC = false
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
@@ -2324,12 +2332,12 @@ func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {
 	}}
 	unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "z-unrelated", Generation: 1, UID: "unrelated-run"},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(222)},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(222), StorageClassName: "for-222"},
 	}
 	datastore := benchmarkAdmissionDatastore()
 	datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(100)
 	datastore.Status.ID = ptr.To(100)
-	s, client, _, _ := statusWriteFixture(t, deleting, legacy, unrelated, datastore)
+	s, client, _, _ := statusWriteFixture(t, deleting, legacy, unrelated, datastore, benchmarkFixtureClass("for-222", 222))
 
 	require.NoError(t, s.syncDatastores(ctx))
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(deleting), deleting))
@@ -2339,6 +2347,62 @@ func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(unrelated), unrelated))
 	require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, unrelated.Status.Phase)
 	require.Contains(t, unrelated.Status.Message, "ID 222 was not found")
+	var jobs batchv1.JobList
+	var claims corev1.PersistentVolumeClaimList
+	require.NoError(t, client.List(ctx, &jobs))
+	require.NoError(t, client.List(ctx, &claims))
+	require.Len(t, jobs.Items, 1)
+	require.Equal(t, legacy.UID, jobs.Items[0].UID)
+	require.Empty(t, claims.Items)
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(datastore), datastore))
 	require.Equal(t, "ceph", datastore.Status.OpenNebula.Name)
+}
+
+func TestBenchmarkParentDeletionRequiresExplicitVerifiedPVCCleanup(t *testing.T) {
+	for _, propagation := range []metav1.DeletionPropagation{"", metav1.DeletePropagationForeground} {
+		t.Run(fmt.Sprintf("propagation=%q", propagation), func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "reclaim", UID: "run-uid", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+			}
+			s, client, provider, _ := statusWriteFixture(t, run)
+			name := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
+			claim, err := s.buildBenchmarkPVC(run, "local", name)
+			require.NoError(t, err)
+			claim.UID = "bound-claim"
+			pv := benchmarkFixtureBind(provider, claim, 111)
+			require.NoError(t, client.Create(ctx, claim))
+
+			var deleteOptions []ctrlclient.DeleteOption
+			if propagation != "" {
+				deleteOptions = append(deleteOptions, ctrlclient.PropagationPolicy(propagation))
+			}
+			require.NoError(t, client.Delete(ctx, run, deleteOptions...))
+			key := ctrlclient.ObjectKeyFromObject(run)
+			require.NoError(t, client.Get(ctx, key, run))
+			require.NotNil(t, run.DeletionTimestamp)
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			require.Empty(t, claim.OwnerReferences)
+
+			require.ErrorContains(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), "cannot verify PV")
+			require.NoError(t, client.Get(ctx, key, run))
+			require.Contains(t, run.Finalizers, benchmarkFinalizer)
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+
+			require.NoError(t, client.Create(ctx, pv))
+			const requestKey = "storage-provider.opennebula.sparkaiur.io/validation-request"
+			original := claim.Annotations[requestKey]
+			claim.Annotations[requestKey] = "OpenNebulaDatastoreBenchmarkRun/reclaim/previous-run/1"
+			require.NoError(t, client.Update(ctx, claim))
+			require.ErrorContains(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), "is not bound to run")
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+
+			claim.Annotations[requestKey] = original
+			require.NoError(t, client.Update(ctx, claim))
+			require.NoError(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil))
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)))
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, key, run)))
+		})
+	}
 }
