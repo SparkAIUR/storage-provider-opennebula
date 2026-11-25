@@ -232,14 +232,19 @@ def require_rollout_helm_release(release, candidate, *, lab):
         "deployed Helm chart is unverified",
     )
     version = deployed[0]["chartVersion"]
+    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
+    desired = chart.get("version")
+    desired_exact = desired.strip().removeprefix("=").strip().removeprefix("v") if isinstance(desired, str) else None
     require(
-        lab or version != HPLZDEV_CHART_VERSION,
+        lab or (
+            version != HPLZDEV_CHART_VERSION
+            and desired_exact != HPLZDEV_CHART_VERSION
+        ),
         "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
     )
-    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
     require(
         version == candidate.get("chartVersion")
-        and (not lab or version == chart.get("version") == HPLZDEV_CHART_VERSION),
+        and (not lab or version == desired == HPLZDEV_CHART_VERSION),
         "Flux chart version differs",
     )
 

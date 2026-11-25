@@ -319,7 +319,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				classes := []storagev1.StorageClass{*delayed, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
-				if name == "auto" && eligible {
+				if name == "auto" {
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				}
 				var claims corev1.PersistentVolumeClaimList
@@ -329,12 +329,91 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 					require.Equal(t, ptr.To("z-immediate"), claims.Items[0].Spec.StorageClassName)
 				} else {
 					require.Empty(t, claims.Items)
-					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
-					require.Contains(t, run.Status.Message, "no eligible Immediate StorageClass selects OpenNebula datastore 111")
+					var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+					require.NoError(t, client.List(ctx, &runs))
+					require.Len(t, runs.Items, 1)
+					require.NotEqual(t, "auto", runs.Items[0].Name)
+					require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, runs.Items[0].Status.Phase)
+					require.Contains(t, runs.Items[0].Status.Message, "no eligible Immediate StorageClass selects OpenNebula datastore 111")
 				}
 				var jobs batchv1.JobList
 				require.NoError(t, client.List(ctx, &jobs))
 				require.Empty(t, jobs.Items)
+			})
+		}
+	}
+}
+
+func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
+	for _, kind := range []string{"benchmark", "manual"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode"} {
+			t.Run(kind+"/"+change, func(t *testing.T) {
+				ctx := context.Background()
+				ds := benchmarkAdmissionDatastore()
+				ds.UID = "datastore"
+				ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+				ds.Spec.Validation.RunNonce = "fixture"
+				ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: "benchmark", Generation: 1, UID: "benchmark"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+				}
+				class := benchmarkFixtureClass("local", 111)
+				scheme := runtime.NewScheme()
+				require.NoError(t, corev1.AddToScheme(scheme))
+				require.NoError(t, batchv1.AddToScheme(scheme))
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds, run).WithObjects(ds, run, class).
+					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
+				ctrl, provider := benchmarkProviderFixture(t)
+				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+				var changed bool
+				var replaceErr error
+				provider.mu.Lock()
+				provider.beforeDatastoreRead = func() {
+					if changed {
+						return
+					}
+					changed = true
+					replaceErr = client.Delete(ctx, class)
+					if replaceErr != nil {
+						return
+					}
+					replacement := class.DeepCopy()
+					replacement.UID, replacement.ResourceVersion = "replacement-class", ""
+					if change == "different datastore" {
+						replacement.Parameters["datastoreIDs"] = "222"
+					}
+					if change == "different binding mode" {
+						replacement.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+					}
+					replaceErr = client.Create(ctx, replacement)
+				}
+				provider.mu.Unlock()
+				var message string
+				if kind == "manual" {
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.NoError(t, s.reconcileValidation(ctx, ds))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					message = ds.Status.Validation.Message
+				} else {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					message = run.Status.Message
+				}
+				provider.mu.Lock()
+				require.True(t, changed)
+				require.NoError(t, replaceErr)
+				provider.mu.Unlock()
+				if change == "different datastore" {
+					require.Contains(t, message, "must select only OpenNebula datastore 111")
+				} else {
+					require.Contains(t, message, "identity or binding mode changed")
+				}
+				var claims corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &claims))
+				require.Empty(t, claims.Items)
 			})
 		}
 	}
@@ -1055,6 +1134,11 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 		{name: "missing fio output", log: "invalid log from successful attempt", phase: inventoryv1alpha1.ValidationPhaseFailed, message: "metrics are unavailable"},
 		{name: "missing latency", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
 		{name: "fraction over threshold", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":10490}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 10.49 us"},
+		{name: "write-only with inactive read", log: `{"jobs":[{"read":{"iops":0,"total_ios":0},"write":{"iops":120,"clat_ns":{"percentile":{"99.000000":5000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseSucceeded},
+		{name: "slow write direction", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"iops":120,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 30 us"},
+		{name: "slow later job", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}}},{"read":{"iops":20,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 30 us"},
+		{name: "missing active write latency", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"total_ios":12}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
+		{name: "null active write latency", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"total_ios":12,"clat_ns":{"percentile":{"99.000000":null}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
 		{name: "terminal failure", terminalFailure: true, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "benchmark failed"},
 		{name: "could not verify backing at completion", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseRunning, message: "cannot verify PV", loseBacking: true},
 		{name: "retry still running", retry: true, phase: inventoryv1alpha1.ValidationPhaseRunning},
@@ -1068,6 +1152,9 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 						MinReadIops: ptr.To(int64(100)), MaxLatencyP99Micros: ptr.To(int64(10)),
 					},
 				},
+			}
+			if tc.name == "write-only with inactive read" {
+				run.Spec.Thresholds.MinReadIops = nil
 			}
 			if tc.retry {
 				run.Generation++
@@ -1147,6 +1234,9 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 				require.Equal(t, "fio failed on the owned attempt", run.Status.FailureLog)
 			case tc.name == "missing fio output":
 				require.Equal(t, tc.log, run.Status.FailureLog)
+			case tc.name == "write-only with inactive read":
+				require.Equal(t, ptr.To(int64(120)), run.Status.Result.WriteIops)
+				require.Equal(t, ptr.To(int64(5)), run.Status.Result.LatencyP99Micros)
 			case tc.phase == inventoryv1alpha1.ValidationPhaseSucceeded:
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
 			case tc.loseBacking:

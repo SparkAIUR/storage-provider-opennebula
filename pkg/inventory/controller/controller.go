@@ -987,7 +987,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 
 func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass, children []ctrlclient.Object) error {
 	if strings.EqualFold(item.Name, "auto") {
-		return s.expandAutoBenchmarkRun(ctx, &item, scs)
+		return s.expandAutoBenchmarkRun(ctx, &item)
 	}
 	if item.UID == "" {
 		return fmt.Errorf("benchmark run %s has no Kubernetes UID", item.Name)
@@ -1099,7 +1099,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if automaticClass && resolved.Spec.StorageClassName == "" {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(resolved.Spec.DatastoreID))
 		}
-		if err := s.verifyValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID, automaticClass); err != nil {
+		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID, automaticClass)
+		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		admitted, err := admit(nil)
@@ -1127,6 +1128,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return err
 			}
 			return nil
+		}
+		if err := s.recheckValidationStorageClass(ctx, class, resolved.Spec.DatastoreID, automaticClass); err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
 			return err
@@ -1271,17 +1275,13 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	return nil
 }
 
-func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, scs []storagev1.StorageClass) error {
+func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
 	message := "auto benchmark runs require spec.datastoreID"
 	if item.Spec.DatastoreID >= 0 {
 		var err error
 		_, message, err = s.admitBenchmarkWrite(ctx, item, nil)
 		if err != nil {
 			return err
-		}
-		if message == "" && strings.TrimSpace(item.Spec.StorageClassName) == "" &&
-			defaultBenchmarkStorageClassName(scs, item.Spec.DatastoreID) == "" {
-			message = noImmediateBenchmarkClass(item.Spec.DatastoreID).Error()
 		}
 	}
 	if message != "" {
@@ -1477,10 +1477,14 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if err := s.verifyValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id, false); err != nil {
+		class, err := s.readValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id, false)
+		if err != nil {
 			return recordWait(err)
 		}
 		if err := admit(nil); err != nil {
+			return recordWait(err)
+		}
+		if err := s.recheckValidationStorageClass(ctx, class, *id, false); err != nil {
 			return recordWait(err)
 		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
@@ -1874,20 +1878,8 @@ func parseFIOResult(payload []byte) (inventoryv1alpha1.ValidationResult, *float6
 	}
 	var decoded struct {
 		Jobs []struct {
-			Read struct {
-				IOPS    *float64 `json:"iops"`
-				BWBytes *int64   `json:"bw_bytes"`
-				ClatNS  struct {
-					Percentile map[string]float64 `json:"percentile"`
-				} `json:"clat_ns"`
-			} `json:"read"`
-			Write struct {
-				IOPS    *float64 `json:"iops"`
-				BWBytes *int64   `json:"bw_bytes"`
-				ClatNS  struct {
-					Percentile map[string]float64 `json:"percentile"`
-				} `json:"clat_ns"`
-			} `json:"write"`
+			Read  fioDirectionReport `json:"read"`
+			Write fioDirectionReport `json:"write"`
 		} `json:"jobs"`
 	}
 	if err := json.Unmarshal([]byte(trimmed[start:end+1]), &decoded); err != nil {
@@ -1896,30 +1888,89 @@ func parseFIOResult(payload []byte) (inventoryv1alpha1.ValidationResult, *float6
 	if len(decoded.Jobs) == 0 {
 		return inventoryv1alpha1.ValidationResult{}, nil, fmt.Errorf("fio result did not include jobs")
 	}
-	job := decoded.Jobs[0]
-	result := inventoryv1alpha1.ValidationResult{
-		ReadIops:         fioIOPS(job.Read.IOPS),
-		WriteIops:        fioIOPS(job.Write.IOPS),
-		ReadBwBytes:      job.Read.BWBytes,
-		WriteBwBytes:     job.Write.BWBytes,
-		LatencyP50Micros: percentileMicros(job.Read.ClatNS.Percentile, "50.000000"),
-		LatencyP99Micros: percentileMicros(job.Read.ClatNS.Percentile, "99.000000"),
+	var reads, writes []fioDirectionReport
+	var activeCount int
+	var singlePercentiles map[string]*float64
+	var worstP99 *float64
+	completeP99 := true
+	for _, job := range decoded.Jobs {
+		reads = append(reads, job.Read)
+		writes = append(writes, job.Write)
+		for _, direction := range []fioDirectionReport{job.Read, job.Write} {
+			if !direction.active() {
+				continue
+			}
+			activeCount++
+			singlePercentiles = direction.ClatNS.Percentile
+			p99 := singlePercentiles["99.000000"]
+			if p99 == nil || *p99 < 0 {
+				completeP99 = false
+			} else if worstP99 == nil || *p99 > *worstP99 {
+				worstP99 = p99
+			}
+		}
 	}
-	if result == (inventoryv1alpha1.ValidationResult{}) {
+	readIOPS, readBandwidth := sumFIOThroughput(reads)
+	writeIOPS, writeBandwidth := sumFIOThroughput(writes)
+	result := inventoryv1alpha1.ValidationResult{
+		ReadIops: readIOPS, ReadBwBytes: readBandwidth, WriteIops: writeIOPS, WriteBwBytes: writeBandwidth,
+	}
+	if activeCount == 1 {
+		result.LatencyP50Micros = percentileMicros(singlePercentiles, "50.000000")
+		result.LatencyP99Micros = percentileMicros(singlePercentiles, "99.000000")
+	}
+	if result == (inventoryv1alpha1.ValidationResult{}) && worstP99 == nil {
 		return result, nil, fmt.Errorf("fio result did not include metrics")
 	}
-	var p99Nanoseconds *float64
-	if result.LatencyP99Micros != nil {
-		p99Nanoseconds = ptr.To(job.Read.ClatNS.Percentile["99.000000"])
+	if !completeP99 {
+		worstP99 = nil
 	}
-	return result, p99Nanoseconds, nil
+	return result, worstP99, nil
 }
 
-func fioIOPS(value *float64) *int64 {
-	if value == nil || *value < 0 || *value >= math.MaxInt64 {
-		return nil
+type fioDirectionReport struct {
+	IOPS     *float64 `json:"iops"`
+	BWBytes  *int64   `json:"bw_bytes"`
+	TotalIOs int64    `json:"total_ios"`
+	IOBytes  int64    `json:"io_bytes"`
+	ClatNS   struct {
+		Samples    int64               `json:"N"`
+		Percentile map[string]*float64 `json:"percentile"`
+	} `json:"clat_ns"`
+}
+
+func (r fioDirectionReport) active() bool {
+	return r.TotalIOs > 0 || r.IOBytes > 0 || ptr.Deref(r.IOPS, 0) > 0 || ptr.Deref(r.BWBytes, 0) > 0 ||
+		r.ClatNS.Samples > 0 || len(r.ClatNS.Percentile) != 0
+}
+
+func sumFIOThroughput(reports []fioDirectionReport) (*int64, *int64) {
+	var iops float64
+	var bandwidth int64
+	var hasIOPS, hasBandwidth, missingIOPS, missingBandwidth bool
+	for _, report := range reports {
+		active := report.active()
+		if report.IOPS != nil && *report.IOPS >= 0 {
+			iops += *report.IOPS
+			hasIOPS = true
+		} else if active {
+			missingIOPS = true
+		}
+		if report.BWBytes != nil && *report.BWBytes >= 0 && *report.BWBytes <= math.MaxInt64-bandwidth {
+			bandwidth += *report.BWBytes
+			hasBandwidth = true
+		} else if active {
+			missingBandwidth = true
+		}
 	}
-	return ptr.To(int64(*value))
+	var iopsResult, bandwidthResult *int64
+	if hasIOPS && !missingIOPS && iops < math.MaxInt64 {
+		iopsResult = ptr.To(int64(iops))
+	}
+	if hasBandwidth && !missingBandwidth {
+		bandwidthResult = ptr.To(bandwidth)
+	}
+	return iopsResult, bandwidthResult
 }
 
 func buildValidationCommand(args []string) string {
@@ -2353,7 +2404,7 @@ func benchmarkRunObjectName(datastoreID int, ts time.Time) string {
 func defaultBenchmarkStorageClassName(scs []storagev1.StorageClass, datastoreID int) string {
 	names := make([]string, 0)
 	for _, sc := range scs {
-		if validationStorageClassSelects(&sc, datastoreID) && validationStorageClassImmediate(&sc) {
+		if validationStorageClassSelects(&sc, datastoreID) && volumeBindingMode(&sc) == storagev1.VolumeBindingImmediate {
 			names = append(names, sc.Name)
 		}
 	}
@@ -2450,23 +2501,37 @@ func noImmediateBenchmarkClass(datastoreID int) error {
 	return fmt.Errorf("no eligible Immediate StorageClass selects OpenNebula datastore %d; provide an explicit suitable spec.storageClassName or make a matching Immediate class available", datastoreID)
 }
 
-func validationStorageClassImmediate(sc *storagev1.StorageClass) bool {
-	return ptr.Deref(sc.VolumeBindingMode, storagev1.VolumeBindingImmediate) == storagev1.VolumeBindingImmediate
+func volumeBindingMode(sc *storagev1.StorageClass) storagev1.VolumeBindingMode {
+	return ptr.Deref(sc.VolumeBindingMode, storagev1.VolumeBindingImmediate)
 }
 
-func (s *Syncer) verifyValidationStorageClass(ctx context.Context, name string, datastoreID int, requireImmediate bool) error {
+func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, datastoreID int, requireImmediate bool) (*storagev1.StorageClass, error) {
 	if name == "" {
-		return fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
+		return nil, fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
 	}
 	var sc storagev1.StorageClass
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: name}, &sc); err != nil {
-		return fmt.Errorf("cannot read StorageClass %s: %w", name, err)
+		return nil, fmt.Errorf("cannot read StorageClass %s: %w", name, err)
+	}
+	if sc.UID == "" {
+		return nil, fmt.Errorf("StorageClass %s has no Kubernetes UID", name)
 	}
 	if !validationStorageClassSelects(&sc, datastoreID) {
-		return fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
+		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
 	}
-	if requireImmediate && !validationStorageClassImmediate(&sc) {
-		return noImmediateBenchmarkClass(datastoreID)
+	if requireImmediate && volumeBindingMode(&sc) != storagev1.VolumeBindingImmediate {
+		return nil, noImmediateBenchmarkClass(datastoreID)
+	}
+	return &sc, nil
+}
+
+func (s *Syncer) recheckValidationStorageClass(ctx context.Context, admitted *storagev1.StorageClass, datastoreID int, requireImmediate bool) error {
+	current, err := s.readValidationStorageClass(ctx, admitted.Name, datastoreID, requireImmediate)
+	if err != nil {
+		return err
+	}
+	if current.UID != admitted.UID || volumeBindingMode(current) != volumeBindingMode(admitted) {
+		return fmt.Errorf("StorageClass %s identity or binding mode changed before claim creation", admitted.Name)
 	}
 	return nil
 }
@@ -3282,12 +3347,12 @@ func persistentDiskIDFromVM(vmInfo *vmSchema.VM, volumeHandle string) int {
 	return 0
 }
 
-func percentileMicros(values map[string]float64, key string) *int64 {
-	value, found := values[key]
-	if !found || value < 0 || value/1000 >= math.MaxInt64 {
+func percentileMicros(values map[string]*float64, key string) *int64 {
+	value := values[key]
+	if value == nil || *value < 0 || *value/1000 >= math.MaxInt64 {
 		return nil
 	}
-	return ptr.To(int64(math.Round(value / 1000)))
+	return ptr.To(int64(math.Round(*value / 1000)))
 }
 
 func stringPtr(value string) *string {

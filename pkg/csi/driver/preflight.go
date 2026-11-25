@@ -364,6 +364,11 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		parameters := make(map[string]string, len(record.Parameters))
 		for key, value := range record.Parameters {
 			switch key {
+			case storageClassParamSharedFilesystemPath, storageClassParamSharedFilesystemGroup:
+				if value == nil || *value != "present" {
+					return nil, fmt.Errorf("pending StorageClass at index %d has an invalid shared-filesystem presence marker", index)
+				}
+				parameters[key] = *value
 			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
 				preflightBackendDriverParameter, storageClassParamCephFSMounter,
 				preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter,
@@ -627,7 +632,7 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 	}
 	driver := &Driver{PluginConfig: censusConfig}
-	var unresolved, mixed []string
+	var unresolved, mixed, incompatibleSharedFilesystem []string
 	for i := range census {
 		entry := &census[i]
 		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
@@ -639,6 +644,8 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 			unresolved = append(unresolved, name)
 		} else if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			mixed = append(mixed, name)
+		} else if storageClassRequestsSharedFilesystem(entry.class.Parameters) && !anyCandidateBackend(entry.datastores, "cephfs") {
+			incompatibleSharedFilesystem = append(incompatibleSharedFilesystem, name)
 		}
 	}
 	if r.Options.RequirePendingStorageClasses {
@@ -648,6 +655,9 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 		if len(mixed) > 0 {
 			failures = append(failures, "StorageClasses mix CephFS and disk datastores: "+strings.Join(mixed, ", "))
+		}
+		if len(incompatibleSharedFilesystem) > 0 {
+			failures = append(failures, "StorageClasses request CephFS but do not resolve to CephFS datastores: "+strings.Join(incompatibleSharedFilesystem, ", "))
 		}
 		if len(failures) != 0 {
 			appendResult("storageclass_datastore_resolution", "fail", strings.Join(failures, "; "))

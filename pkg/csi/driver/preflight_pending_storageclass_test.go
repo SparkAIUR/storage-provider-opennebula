@@ -954,27 +954,39 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 	sharedFilesystemProcFilesystemsPath = procFile
 	t.Cleanup(func() { sharedFilesystemProcFilesystemsPath = oldProc })
 
-	cases := []struct{ name, ids, backend, mounter, local, kernel string }{
+	cases := []struct {
+		name, ids, backend, mounter, local, kernel string
+		selector, selection                        string
+		mismatch                                   bool
+	}{
 		{name: "local", ids: "100", backend: "local", local: "fail", kernel: "skip"},
 		{name: "rbd", ids: "200", backend: "ceph-rbd", local: "pass", kernel: "skip"},
 		{name: "fuse", ids: "300", backend: "cephfs", mounter: "fuse", local: "pass", kernel: "skip"},
 		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass"},
+		{name: "kernel-with-group", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass", selector: storageClassParamSharedFilesystemGroup, selection: "fixture-subvolume-group"},
+		{name: "disk-with-driver", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: preflightBackendDriverParameter, selection: "cephfs"},
+		{name: "disk-with-path", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: storageClassParamSharedFilesystemPath, selection: "/fixture/nonprojected/path"},
+		{name: "disk-with-group", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: storageClassParamSharedFilesystemGroup, selection: "fixture-subvolume-group"},
 		{name: "local-and-cephfs", ids: "100,300", backend: "mixed", local: "pass", kernel: "skip"},
 		{name: "local-and-rbd", ids: "100,200", backend: "mixed", local: "fail", kernel: "skip"},
 	}
 	classes := make([]any, 0, len(cases))
 	for _, tc := range cases {
 		bindingMode := storagev1.VolumeBindingImmediate
-		if tc.name == "local-and-cephfs" {
+		if tc.name == "local-and-cephfs" || tc.mismatch {
 			bindingMode = storagev1.VolumeBindingWaitForFirstConsumer
+		}
+		params := map[string]any{storageClassParamDatastoreIDs: tc.ids, storageClassParamCephFSMounter: tc.mounter}
+		if tc.mismatch {
+			params[storageClassParamCephFSMounter] = "kernel"
+		}
+		if tc.selector != "" {
+			params[tc.selector] = tc.selection
 		}
 		classes = append(classes, map[string]any{
 			"name":              tc.name,
 			"volumeBindingMode": string(bindingMode),
-			"parameters": map[string]any{
-				storageClassParamDatastoreIDs:  tc.ids,
-				storageClassParamCephFSMounter: tc.mounter,
-			},
+			"parameters":        params,
 		})
 	}
 	rendered, err := renderMandatoryPreflightClasses(t, classes...)
@@ -1000,6 +1012,10 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 			pendingClass := projected[index]
 			require.Equal(t, tc.name, pendingClass.Name)
 			require.Equal(t, tc.name, liveClass.Name)
+			if tc.selector == storageClassParamSharedFilesystemPath || tc.selector == storageClassParamSharedFilesystemGroup {
+				require.Equal(t, tc.selection, liveClass.Parameters[tc.selector])
+				require.Equal(t, "present", pendingClass.Parameters[tc.selector])
+			}
 			liveRunner := NewPreflightRunner(cfg, exec, PreflightOptions{})
 			live, liveChecks := runPreflightStorageClassAudit(liveRunner, fake.NewSimpleClientset(&liveClass), pool)
 			pendingRunner := NewPreflightRunner(cfg, exec, PreflightOptions{
@@ -1027,6 +1043,12 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 					require.Contains(t, result.Message, "StorageClasses mix CephFS and disk datastores")
 				}
 				require.NotContains(t, liveChecks, "storageclass_datastore_resolution")
+			} else if tc.mismatch {
+				for _, checks := range []map[string]PreflightCheckResult{pendingChecks, mandatoryLiveChecks} {
+					result := checks["storageclass_datastore_resolution"]
+					require.Equal(t, "fail", result.Outcome)
+					require.Contains(t, result.Message, "request CephFS but do not resolve to CephFS datastores")
+				}
 			} else {
 				require.NotContains(t, pending[0].Warnings, cephFSDiskWarning)
 				require.Equal(t, "pass", pendingChecks["storageclass_datastore_resolution"].Outcome)

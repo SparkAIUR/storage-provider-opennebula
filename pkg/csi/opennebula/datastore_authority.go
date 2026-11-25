@@ -124,12 +124,14 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 		len(fields.States) > 1 || len(fields.FreeMB) > 1 || len(fields.TotalMB) > 1 {
 		return datastore, fmt.Errorf("%w: datastore %d has repeated authority fields", ErrConflictingAttachmentEvidence, datastoreID)
 	}
-	if requireState {
-		if len(fields.States) != 1 {
-			return datastore, fmt.Errorf("%w: datastore %d has no explicit state", ErrConflictingAttachmentEvidence, datastoreID)
-		}
+	if requireState && len(fields.States) == 0 {
+		return datastore, fmt.Errorf("%w: datastore %d has no explicit state", ErrConflictingAttachmentEvidence, datastoreID)
+	}
+	var invalidState bool
+	if len(fields.States) == 1 {
 		state, err := strconv.Atoi(strings.TrimSpace(fields.States[0].Value))
-		if err != nil || len(fields.States[0].Children) != 0 || (state != datastoreSchema.Ready && state != datastoreSchema.Disable) {
+		invalidState = err != nil || len(fields.States[0].Children) != 0 || (state != datastoreSchema.Ready && state != datastoreSchema.Disable)
+		if requireState && invalidState {
 			return datastore, fmt.Errorf("%w: datastore %d has invalid state", ErrConflictingAttachmentEvidence, datastoreID)
 		}
 	}
@@ -158,6 +160,9 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 		return datastore, fmt.Errorf("%w: datastore %d has contradictory categories", ErrConflictingAttachmentEvidence, datastoreID)
 	}
 	category := normalizeDatastoreCategory(datastore)
+	if category == string(datastoreSchema.System) && invalidState {
+		return datastore, fmt.Errorf("%w: datastore %d has invalid state", ErrConflictingAttachmentEvidence, datastoreID)
+	}
 	if category == string(datastoreSchema.Image) {
 		if err := validateImageDatastoreDrivers(datastore); err != nil {
 			return datastore, err

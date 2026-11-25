@@ -90,6 +90,7 @@ spec:
             {{- $pending := list }}
             {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
             {{- $presenceParameters := list
+              "sharedFilesystemPath" "sharedFilesystemSubvolumeGroup"
               "csi.storage.k8s.io/provisioner-secret-name" "csi.storage.k8s.io/provisioner-secret-namespace"
               "csi.storage.k8s.io/node-stage-secret-name" "csi.storage.k8s.io/node-stage-secret-namespace"
               "csi.storage.k8s.io/controller-expand-secret-name" "csi.storage.k8s.io/controller-expand-secret-namespace" }}

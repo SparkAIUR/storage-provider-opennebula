@@ -10,6 +10,7 @@ import (
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -581,7 +582,7 @@ func TestBuildValidationCommandSupportsSeparateValueOverrides(t *testing.T) {
 
 func TestParseFIOResultSkipsLeadingNoise(t *testing.T) {
 	payload := []byte("note: queue depth will be capped at 1\n{\"jobs\":[{\"read\":{\"iops\":12000,\"bw_bytes\":4096,\"clat_ns\":{\"percentile\":{\"50.000000\":4000000,\"99.000000\":5000000}}},\"write\":{\"iops\":8000,\"bw_bytes\":2048,\"clat_ns\":{\"percentile\":{\"99.000000\":6000000}}}}]}")
-	result, _, err := parseFIOResult(payload)
+	result, worstP99, err := parseFIOResult(payload)
 	if err != nil {
 		t.Fatalf("expected fio payload with warning prefix to parse, got %v", err)
 	}
@@ -591,8 +592,26 @@ func TestParseFIOResultSkipsLeadingNoise(t *testing.T) {
 	if result.WriteIops == nil || *result.WriteIops != 8000 {
 		t.Fatalf("unexpected write iops: %#v", result.WriteIops)
 	}
-	if result.LatencyP99Micros == nil || *result.LatencyP99Micros != 5000 {
-		t.Fatalf("unexpected p99 latency: %#v", result.LatencyP99Micros)
+	require.Nil(t, result.LatencyP99Micros)
+	require.Equal(t, ptr.To(float64(6000000)), worstP99)
+}
+
+func TestParseFIOResultCountsEachEmittedReportOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name, jobs string
+		latency    *int64
+	}{
+		{"individual jobs in the same group", `{"groupid":0,"read":{"iops":40.5,"bw_bytes":4096,"clat_ns":{"percentile":{"99.000000":6000}}}},{"groupid":0,"read":{"iops":59.5,"bw_bytes":8192,"clat_ns":{"percentile":{"99.000000":9000}}}}`, nil},
+		{"one grouped report", `{"groupid":0,"job options":{"numjobs":"2","group_reporting":"1"},"read":{"iops":100,"bw_bytes":12288,"clat_ns":{"percentile":{"99.000000":9000}}}}`, ptr.To(int64(9))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, worstP99, err := parseFIOResult([]byte(`{"jobs":[` + tc.jobs + `]}`))
+			require.NoError(t, err)
+			require.Equal(t, ptr.To(int64(100)), result.ReadIops)
+			require.Equal(t, ptr.To(int64(12288)), result.ReadBwBytes)
+			require.Equal(t, tc.latency, result.LatencyP99Micros)
+			require.Equal(t, ptr.To(float64(9000)), worstP99)
+		})
 	}
 }
 

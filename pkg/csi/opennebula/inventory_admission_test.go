@@ -647,6 +647,43 @@ func TestProvisioningAndInventoryRejectMalformedTopologyDeclaration(t *testing.T
 	require.Empty(t, inventory.Topology[100])
 }
 
+func TestSystemDatastoreTopologyRequiresValidExplicitState(t *testing.T) {
+	image := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
+	for _, tc := range []struct {
+		state   string
+		allowed bool
+	}{
+		{"", true},
+		{"<STATE>0</STATE>", true},
+		{"<STATE>1</STATE>", true},
+		{"<STATE>9</STATE>", false},
+		{"<STATE/>", false},
+		{"<STATE>0<INVALID/></STATE>", false},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			rows := image + "<DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD>" + tc.state + "</DATASTORE>"
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				require.Equal(t, "one.datastorepool.info", method)
+				return true, "<DATASTORE_POOL>" + rows + "</DATASTORE_POOL>", 0
+			})
+			cfg := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredSystemDatastores: []int{104}}
+			resolved, err := p.ResolveProvisioningDatastores(context.Background(), cfg)
+			inventory, inventoryErr := ReadDatastoreInventory(context.Background(), p.ctrl)
+			require.NoError(t, inventoryErr)
+			if tc.allowed {
+				require.NoError(t, err)
+				require.Len(t, resolved, 1)
+				require.Equal(t, []int{104}, resolved[0].CompatibleSystemDatastores)
+				require.Equal(t, []int{104}, inventory.Topology[100])
+			} else {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Empty(t, inventory.Topology[100])
+			}
+		})
+	}
+}
+
 func TestInventoryAdmissionValidatesRawStateBeforeSelection(t *testing.T) {
 	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
 	for _, state := range []string{

@@ -625,16 +625,16 @@ class SupervisionTest(unittest.TestCase):
             self.assertTrue(
                 all("--request-timeout=15s" in command for command in calls)
             )
-            live_pin = "0.6.0-rc.4"
             rc1 = "0.6.0-rc.1.one.7.4.2"
-            for deployed_versions, message in (
-                ([rc1], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
-                ([], "deployed Helm chart is unverified"),
-                ([rc1, "0.6.0-rc.4"], "deployed Helm chart is unverified"),
+            for live_pin, deployed_versions, message in (
+                ("0.6.0-rc.4", [rc1], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
+                (rc1, ["0.6.0-rc.4"], "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"),
+                ("0.6.0-rc.4", [], "deployed Helm chart is unverified"),
+                ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], "deployed Helm chart is unverified"),
             ):
                 for execute in ([], ["--execute"]):
                     with (
-                        self.subTest(deployed=deployed_versions, execute=bool(execute)),
+                        self.subTest(desired=live_pin, deployed=deployed_versions, execute=bool(execute)),
                         patch("sys.argv", argv + execute),
                         patch("supervise_rollout.subprocess.check_output", side_effect=output),
                         patch("supervise_rollout.subprocess.run") as mutate,
@@ -690,6 +690,7 @@ class SupervisionTest(unittest.TestCase):
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "hold released during replacement authority read": "FUSE consumer controller is not quiesced",
                 "hold released during replacement": "FUSE consumer controller is not quiesced",
                 "node recreated": "node UID differs",
                 "node missing": "cannot verify approved node",
@@ -724,6 +725,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "hold released during approved authority read": "FUSE consumer controller is not quiesced",
                 "approved chart drifts during hold read": "Flux chart version differs",
                 "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
                 "peer goes unready during hold read": "another node unavailable",
@@ -808,10 +810,11 @@ class SupervisionTest(unittest.TestCase):
                     consumer_reads = 0
                     peer_drift = False
                     rollout_drift = False
+                    hold_released = False
 
                     def output(command, **kwargs):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
-                        nonlocal rollout_drift
+                        nonlocal rollout_drift, hold_released
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "fixture-consumers" in command:
                             if "deployment" in command:
@@ -821,7 +824,7 @@ class SupervisionTest(unittest.TestCase):
                                     peer_drift = True
                                 if last_pod_read == "replacement" and scenario == "replacement revision drifts during hold read":
                                     revision_drift = True
-                                released = (consumer_reads >= 2 and scenario == "hold released after namespace census") or (
+                                released = hold_released or (consumer_reads >= 2 and scenario == "hold released after namespace census") or (
                                     mutate.called and scenario == "hold released during replacement"
                                 )
                                 returned = consumer_reads >= 2 and scenario == "consumer returns after namespace census"
@@ -871,6 +874,9 @@ class SupervisionTest(unittest.TestCase):
                                 containers[:] = [container for container in containers if container["name"] != "csi-resizer"]
                             return json.dumps(workload)
                         if "helmrelease" in command:
+                            phase = "replacement" if mutate.called else "approved"
+                            if scenario == f"hold released during {phase} authority read":
+                                hold_released = True
                             self.assertEqual(
                                 command[4:],
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],

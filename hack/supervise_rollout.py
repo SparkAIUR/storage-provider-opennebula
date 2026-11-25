@@ -386,6 +386,7 @@ def main():
             nonempty_text(version) and pod == before,
             f"node pod changed during {phase}",
         )
+        verify_consumer_holds()
         return pod, observed_ds, pins
 
     ds, pod, node_pins = live()
@@ -419,8 +420,8 @@ def main():
         require(pod_ready(pod), "approved pod is no longer Ready")
         require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
     else:
-        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=False)
         validate_consumers_absent()
+        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=False)
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)
         require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")
