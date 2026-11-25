@@ -3,6 +3,7 @@ package opennebula
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -52,16 +53,16 @@ type CephFSDatastoreAttributes struct {
 	OptionalCephConf string
 }
 
+var ErrCephFSInventoryValidationDisabled = errors.New("CephFS inventory fio is disabled in RC1. Use an eligible native-disk datastore for new validation. Existing CephFS resources are retained for review")
+
 type SharedVolumeMetadata struct {
-	DatastoreID        int              `json:"datastoreID"`
-	Mode               SharedVolumeMode `json:"mode"`
-	FSName             string           `json:"fsName"`
-	SubvolumeGroup     string           `json:"subvolumeGroup,omitempty"`
-	Subpath            string           `json:"subpath"`
-	Backend            string           `json:"backend"`
-	SubvolumeName      string           `json:"subvolumeName,omitempty"`
-	ValidationClaimUID string           `json:"validationClaimUID,omitempty"`
-	ValidationBacking  string           `json:"validationBacking,omitempty"`
+	DatastoreID    int              `json:"datastoreID"`
+	Mode           SharedVolumeMode `json:"mode"`
+	FSName         string           `json:"fsName"`
+	SubvolumeGroup string           `json:"subvolumeGroup,omitempty"`
+	Subpath        string           `json:"subpath"`
+	Backend        string           `json:"backend"`
+	SubvolumeName  string           `json:"subvolumeName,omitempty"`
 }
 
 type SharedVolumeRequest struct {
@@ -116,10 +117,18 @@ func DecodeSharedVolumeID(volumeID string) (SharedVolumeMetadata, error) {
 		return SharedVolumeMetadata{}, &datastoreConfigError{message: fmt.Sprintf("failed to decode shared volume ID %q: %v", volumeID, err)}
 	}
 
-	var metadata SharedVolumeMetadata
-	if err := json.Unmarshal(payload, &metadata); err != nil {
+	var wire struct {
+		SharedVolumeMetadata
+		ValidationClaimUID json.RawMessage `json:"validationClaimUID"`
+		ValidationBacking  json.RawMessage `json:"validationBacking"`
+	}
+	if err := json.Unmarshal(payload, &wire); err != nil {
 		return SharedVolumeMetadata{}, &datastoreConfigError{message: fmt.Sprintf("failed to parse shared volume metadata from %q: %v", volumeID, err)}
 	}
+	if wire.ValidationClaimUID != nil || wire.ValidationBacking != nil {
+		return SharedVolumeMetadata{}, ErrCephFSInventoryValidationDisabled
+	}
+	metadata := wire.SharedVolumeMetadata
 	if metadata.Backend == "" {
 		metadata.Backend = sharedBackendCephFS
 	}
@@ -132,19 +141,6 @@ func DecodeSharedVolumeID(volumeID string) (SharedVolumeMetadata, error) {
 
 func sharedFilesystemPath(params map[string]string) string {
 	return strings.TrimSpace(params[sharedFilesystemPathParam])
-}
-
-func HasStaticSharedFilesystemPath(params map[string]string) bool {
-	return sharedFilesystemPath(params) != ""
-}
-
-func (metadata SharedVolumeMetadata) HasValidationBinding() bool {
-	return metadata.ValidationClaimUID != "" || metadata.ValidationBacking != ""
-}
-
-func (metadata SharedVolumeMetadata) MatchesDynamicVolume(name string) bool {
-	return metadata.Backend == sharedBackendCephFS && metadata.Mode == SharedVolumeModeDynamic &&
-		strings.TrimSpace(metadata.SubvolumeGroup) != "" && metadata.SubvolumeName == sanitizeSubvolumeName(name)
 }
 
 func sharedFilesystemSubvolumeGroup(params map[string]string) string {

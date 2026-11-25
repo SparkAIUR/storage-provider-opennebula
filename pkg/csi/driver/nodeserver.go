@@ -91,7 +91,6 @@ type NodeServer struct {
 	mounter                  *mount.SafeFormatAndMount
 	deviceResolver           *NodeDeviceResolver
 	sharedFilesystemRecovery *sharedFilesystemRecoveryManager
-	sharedValidation         opennebula.ValidationSharedVolumeVerifier
 	sharedFS                 *sharedFilesystemRuntime
 	localDiskSessions        *localDiskSessionStore
 	csi.UnimplementedNodeServer

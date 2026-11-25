@@ -33,7 +33,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	utilexec "k8s.io/utils/exec"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -92,7 +91,6 @@ type Syncer struct {
 	kube                   kubernetes.Interface
 	ctrl                   *goca.Controller
 	bridgeIdentities       opennebula.CephBridgeIdentities
-	sharedValidation       opennebula.ValidationSharedVolumeVerifier
 	namespace              string
 	resyncDatastores       time.Duration
 	resyncNodes            time.Duration
@@ -156,10 +154,6 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	}
 
 	providerClient := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
-	sharedValidation, err := opennebula.NewCephFSVolumeProvider(providerClient, utilexec.New())
-	if err != nil {
-		return err
-	}
 	syncer := &Syncer{
 		client:                 mgr.GetClient(),
 		bridgeIdentities:       bridgeIdentities,
@@ -167,7 +161,6 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 		scheme:                 scheme,
 		kube:                   kube,
 		ctrl:                   goca.NewController(providerClient.Client),
-		sharedValidation:       sharedValidation,
 		namespace:              options.Namespace,
 		resyncDatastores:       time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
 		resyncNodes:            time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
@@ -978,7 +971,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		}
 		var pending *benchmarkPVCDeleteDenied
 		var ownership *benchmarkOwnershipUnverified
-		if errors.As(err, &pending) || errors.As(err, &ownership) {
+		if errors.As(err, &pending) || errors.As(err, &ownership) || errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			err = errors.Join(err, s.setBenchmarkCleanupMessage(ctx, &item, err.Error()))
 		} else if err == nil && strings.Contains(item.Status.Message, benchmarkCleanupPendingSeparator) {
 			err = s.setBenchmarkCleanupMessage(ctx, &item, "")
@@ -1002,14 +995,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	if item.Status.ObservedGeneration > 0 {
 		previous.Generation = item.Status.ObservedGeneration
 	}
-	if item.Status.DatastoreID != nil {
-		previous.Spec.DatastoreID = item.Status.DatastoreID
-	} else if item.Status.ObservedGeneration > 0 {
-		zero := previous
-		zero.Spec.DatastoreID = ptr.To(0)
-		if item.Status.JobName == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, zero) ||
-			item.Status.PVCName == inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, zero) {
-			previous = zero
+	if item.Status.ObservedGeneration != item.Generation || !item.DeletionTimestamp.IsZero() || ptr.Deref(item.Spec.DatastoreID, -1) < 0 {
+		if err := s.resolveRecordedBenchmarkDatastore(ctx, &previous); err != nil {
+			return err
 		}
 	}
 	if !item.DeletionTimestamp.IsZero() {
@@ -1084,6 +1072,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkClass)
+		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
+			return false, s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1117,6 +1108,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	if !pvcExists && !jobExists {
 		automaticClass := strings.TrimSpace(item.Spec.StorageClassName) == ""
 		if automaticClass && resolved.Spec.StorageClassName == "" {
+			if backend == "cephfs" {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, opennebula.ErrCephFSInventoryValidationDisabled)
+			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(datastoreID))
 		}
 		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, datastoreID, automaticClass)
@@ -1199,9 +1193,14 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		return nil
 	}
 
+	if historicalClaim == nil && pvcExists && job.Status.Succeeded == 0 {
+		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
+	}
 	nextStatus := current.Status
-	if nextStatus.ObservedGeneration != resolved.Generation || nextStatus.JobName != jobName ||
-		nextStatus.DatastoreID == nil || *nextStatus.DatastoreID != datastoreID {
+	if historicalClaim == nil && (nextStatus.ObservedGeneration != resolved.Generation || nextStatus.JobName != jobName ||
+		nextStatus.DatastoreID == nil || *nextStatus.DatastoreID != datastoreID) {
 		nextStatus = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
 	}
 	nextStatus.ObservedGeneration = resolved.Generation
@@ -1328,6 +1327,9 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	if datastoreID >= 0 {
 		var err error
 		_, message, err = s.admitBenchmarkWrite(ctx, item, nil, nil)
+		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
+			return s.recordRejectedBenchmark(ctx, item, err.Error())
+		}
 		if err != nil {
 			return err
 		}
@@ -1570,6 +1572,11 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	if !(owned && validationJobOwnsClaimBinding(job, pvc)) && !legacy {
 		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run; resources retained for operator verification", job.Name, pvc.Name))
 	}
+	if !legacy && job.Status.Succeeded == 0 {
+		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
+			return recordWait(err)
+		}
+	}
 	if job.Status.Succeeded == 0 && !validationJobFailed(job) {
 		return nil
 	}
@@ -1680,11 +1687,41 @@ func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *
 		legacyValidationPair(ds.CreationTimestamp, status.LastRunTime, job, pvc)
 }
 
+func (s *Syncer) resolveRecordedBenchmarkDatastore(ctx context.Context, previous *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
+	if previous.Status.DatastoreID != nil {
+		previous.Spec.DatastoreID = previous.Status.DatastoreID
+		return nil
+	}
+	if previous.Status.ObservedGeneration > 0 && ptr.Deref(previous.Spec.DatastoreID, -1) == 0 &&
+		previous.Status.JobName == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *previous) &&
+		previous.Status.PVCName == inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *previous) {
+		job := &batchv1.Job{}
+		pvc := &corev1.PersistentVolumeClaim{}
+		for _, record := range []struct {
+			name   string
+			object ctrlclient.Object
+		}{{previous.Status.JobName, job}, {previous.Status.PVCName, pvc}} {
+			if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Namespace: s.namespace, Name: record.name}, record.object); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		if legacyBenchmarkPair(previous, job, pvc) {
+			return s.verifyLegacyValidationBinding(ctx, pvc, 0)
+		}
+	}
+	previous.Spec.DatastoreID = nil
+	return nil
+}
+
 func legacyBenchmarkPair(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
 	status := run.Status
-	if status.ObservedGeneration != run.Generation || status.Phase != inventoryv1alpha1.ValidationPhaseRunning ||
+	id := ptr.Deref(run.Spec.DatastoreID, -1)
+	if id < 0 || status.ObservedGeneration <= 0 || status.ObservedGeneration != run.Generation ||
+		status.Phase != inventoryv1alpha1.ValidationPhaseRunning ||
 		status.JobName != job.Name || status.PVCName != pvc.Name ||
-		!ptr.Equal(status.DatastoreID, run.Spec.DatastoreID) ||
+		job.Name != inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run) ||
+		pvc.Name != inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run) ||
+		(!ptr.Equal(status.DatastoreID, run.Spec.DatastoreID) && !(status.DatastoreID == nil && id == 0)) ||
 		!legacyValidationPair(run.CreationTimestamp, status.StartedAt, job, pvc) {
 		return false
 	}
@@ -2651,7 +2688,7 @@ func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool 
 
 func validationStorageClassSelects(sc *storagev1.StorageClass, datastoreID int) bool {
 	return sc.DeletionTimestamp.IsZero() && sc.Provisioner == validationCSIProvisioner &&
-		!opennebula.HasStaticSharedFilesystemPath(sc.Parameters) &&
+		!storageClassSignalsCephFS(*sc) &&
 		strings.TrimSpace(sc.Parameters["datastoreIDs"]) == strconv.Itoa(datastoreID)
 }
 
@@ -2674,8 +2711,8 @@ func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, da
 	if sc.UID == "" {
 		return nil, fmt.Errorf("StorageClass %s has no Kubernetes UID", name)
 	}
-	if opennebula.HasStaticSharedFilesystemPath(sc.Parameters) {
-		return nil, fmt.Errorf("StorageClass %s uses a static CephFS path; validation requires dynamic provisioning", name)
+	if storageClassSignalsCephFS(sc) {
+		return nil, fmt.Errorf("StorageClass %s: %w", name, opennebula.ErrCephFSInventoryValidationDisabled)
 	}
 	if !validationStorageClassSelects(&sc, datastoreID) {
 		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
@@ -2724,8 +2761,11 @@ func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.
 	if err != nil {
 		return err
 	}
-	if metadata, err := opennebula.DecodeSharedVolumeID(pv.Spec.CSI.VolumeHandle); err == nil && metadata.HasValidationBinding() {
-		return fmt.Errorf("PV %s carries a CephFS validation binding and requires current validation ownership proof", pv.Name)
+	if opennebula.IsSharedFilesystemVolumeID(pv.Spec.CSI.VolumeHandle) {
+		metadata, err := opennebula.DecodeSharedVolumeID(pv.Spec.CSI.VolumeHandle)
+		if err != nil || metadata.DatastoreID != requested {
+			return fmt.Errorf("PV %s has no corroborating historical CephFS datastore identity", pv.Name)
+		}
 	}
 	if _, pinned := pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]; pinned {
 		return fmt.Errorf("PV %s carries an image pin and requires current validation ownership proof", pv.Name)
@@ -2770,21 +2810,8 @@ func (s *Syncer) verifyDisposableValidationBacking(ctx context.Context, pvc *cor
 		return fmt.Errorf("PV %s has no verified OpenNebula backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
 	}
 	volumeName := "pvc-" + string(pvc.UID)
-	if opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) ||
-		csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] == "cephfs" {
-		metadata, err := opennebula.DecodeSharedVolumeID(csi.VolumeHandle)
-		if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume(volumeName) ||
-			metadata.ValidationClaimUID != string(pvc.UID) || pv.Name != volumeName ||
-			pv.Annotations["pv.kubernetes.io/provisioned-by"] != validationCSIProvisioner || metadata.ValidationBacking == "" {
-			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s. Resources retained", pv.Name, pvc.Namespace, pvc.Name)
-		}
-		if s.sharedValidation == nil {
-			return fmt.Errorf("PV %s has no authorized CephFS validation readback. Resources retained", pv.Name)
-		}
-		if _, err := s.sharedValidation.VerifyValidationSharedVolume(ctx, csi.VolumeHandle, string(pvc.UID), nil); err != nil {
-			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing. Resources retained: %w", pv.Name, err)
-		}
-		return nil
+	if err := checkValidationPVBackend(pv); err != nil {
+		return err
 	}
 
 	rawImageID := csi.VolumeAttributes[opennebula.ValidationImageIDAttribute]
@@ -2800,14 +2827,50 @@ func (s *Syncer) verifyDisposableValidationBacking(ctx context.Context, pvc *cor
 	return nil
 }
 
+func checkValidationPVBackend(pv corev1.PersistentVolume) error {
+	csi := pv.Spec.CSI
+	if csi != nil && (opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) ||
+		csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] == "cephfs") {
+		return fmt.Errorf("PV %s: %w", pv.Name, opennebula.ErrCephFSInventoryValidationDisabled)
+	}
+	return nil
+}
+
+func (s *Syncer) checkExistingValidationBacking(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	if pvc.Spec.VolumeName != "" {
+		pv, err := s.readValidationClaimPV(ctx, pvc)
+		if err == nil {
+			return checkValidationPVBackend(pv)
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	name := ptr.Deref(pvc.Spec.StorageClassName, "")
+	if name == "" {
+		return nil
+	}
+	var class storagev1.StorageClass
+	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: name}, &class); err != nil {
+		return ctrlclient.IgnoreNotFound(err)
+	}
+	if storageClassSignalsCephFS(class) {
+		return fmt.Errorf("StorageClass %s: %w", name, opennebula.ErrCephFSInventoryValidationDisabled)
+	}
+	return nil
+}
+
 func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) error {
 	pvc, claim := object.(*corev1.PersistentVolumeClaim)
-	if !claim || pvc.Spec.VolumeName == "" {
+	if !claim {
 		return nil
+	}
+	if pvc.Spec.VolumeName == "" {
+		return s.checkExistingValidationBacking(ctx, pvc)
 	}
 	pv, err := s.readValidationClaimPV(ctx, pvc)
 	if apierrors.IsNotFound(err) {
-		return nil
+		return s.checkExistingValidationBacking(ctx, pvc)
 	}
 	if err != nil {
 		return err
@@ -2895,6 +2958,9 @@ func (s *Syncer) readBenchmarkResource(ctx context.Context, run *inventoryv1alph
 	}
 	if object.GetUID() == "" {
 		return false, fmt.Errorf("benchmark resource %s/%s has no Kubernetes UID", object.GetNamespace(), object.GetName())
+	}
+	if run.Spec.DatastoreID == nil {
+		return false, fmt.Errorf("benchmark resource %s has no recorded datastore identity; resources retained", key)
 	}
 	for name, value := range benchmarkResourceLabels(run) {
 		actual, present := object.GetLabels()[name]
@@ -3118,6 +3184,9 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkCla
 	}
 	if providerErr != nil {
 		return opennebula.Datastore{}, nil, fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified: %v", id, providerErr), nil
+	}
+	if datastore.Backend == "cephfs" {
+		return opennebula.Datastore{}, nil, "", opennebula.ErrCephFSInventoryValidationDisabled
 	}
 	return datastore, record, "", nil
 }

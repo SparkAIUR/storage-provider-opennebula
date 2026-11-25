@@ -24,6 +24,7 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 	node := newReadyNode("node-zero", true)
 	delete(node.Labels, topologySystemDSLabel)
 	driver := newWebhookTestDriver(pv, pvc, node)
+	driver.featureGates.TopologyAccessibility = true
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		topologyRecord("ds-111", 111, 111, 0),
 		&inventoryv1alpha1.OpenNebulaNode{

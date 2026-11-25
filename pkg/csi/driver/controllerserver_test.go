@@ -485,6 +485,7 @@ func TestNodeDeviceDiscoveryTimeoutCapsToHotplugTimeout(t *testing.T) {
 }
 
 func selectConflictingTopologyNode(cs *ControllerServer) map[string]string {
+	cs.driver.featureGates.TopologyAccessibility = true
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "selected-topology-node", Labels: map[string]string{
 		topologySystemDSLabel: "104", inventoryv1alpha1.NodeSystemDatastoreConflictLabel: "true",
 	}}}
@@ -525,7 +526,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"late termination during run read", false, 111, 111, codes.Unavailable},
 		{"late duplicate during run read", false, 111, 111, codes.FailedPrecondition},
 		{"released hold still cached", false, 111, 111, codes.OK},
-		{"shared maintenance hold", false, 111, 111, codes.Unavailable},
+		{"benchmark dynamic CephFS", false, 111, 111, codes.FailedPrecondition},
+		{"manual dynamic CephFS", true, 111, 111, codes.FailedPrecondition},
 		{"reuse authorized", false, 111, 111, codes.OK},
 		{"reuse foreign disk", false, 111, 111, codes.FailedPrecondition},
 		{"reuse authority unavailable", false, 111, 111, codes.Unavailable},
@@ -633,9 +635,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			shared := &MockSharedFilesystemProviderTestify{}
 			reuse := strings.HasPrefix(tc.name, "reuse ")
-			sharedHold := tc.name == "shared maintenance hold"
+			sharedValidation := strings.HasSuffix(tc.name, "dynamic CephFS")
 			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local"}
-			if sharedHold {
+			if sharedValidation {
 				datastore.Type, datastore.Backend = "cephfs", "cephfs"
 			}
 			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil).Maybe()
@@ -653,18 +655,6 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					proofErr = status.Error(codes.FailedPrecondition, "no disposable image ownership")
 				}
 				provider.On("VerifyValidationDisk", mock.Anything, 7, existing.ID, "claim-uid").Return(proofErr).Once()
-			} else if sharedHold {
-				create := shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return(nil, nil).Once()
-				create.Run(func(args mock.Arguments) {
-					ds.Spec.MaintenanceMode = true
-					changeErr := inventory.Update(ctx, ds)
-					if !assert.NoError(t, changeErr) {
-						create.Return(nil, changeErr)
-						return
-					}
-					request := args.Get(1).(opennebula.SharedVolumeRequest)
-					create.Return(nil, request.Selection.Authorize(ctx, datastore.ID))
-				})
 			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
 				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
@@ -710,9 +700,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			var lookups atomic.Int32
 			if skipLookup || tc.name == "scoped lookup unavailable" {
 				kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
-					if lookups.Add(1) == 1 && skipLookup {
-						return false, nil, nil
-					}
+					lookups.Add(1)
 					return true, nil, fmt.Errorf("temporary Kubernetes failure")
 				})
 			}
@@ -745,7 +733,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
 				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
 			}
-			if sharedHold {
+			if tc.name == "manual dynamic CephFS" {
 				params["driver"] = "cephfs"
 			}
 			if strings.HasSuffix(tc.name, "static CephFS path") {
@@ -776,11 +764,15 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			} else {
 				require.Zero(t, allocations.Load())
 			}
-			if tc.name == "scoped lookup unavailable" || skipLookup {
+			if tc.name == "scoped lookup unavailable" {
 				require.EqualValues(t, 1, lookups.Load())
 			}
-			if strings.HasSuffix(tc.name, "static CephFS path") {
-				require.ErrorContains(t, err, "dynamically provisioned")
+			if skipLookup {
+				require.Zero(t, lookups.Load())
+			}
+			if sharedValidation || strings.HasSuffix(tc.name, "static CephFS path") {
+				require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+				shared.AssertNotCalled(t, "CreateSharedVolume", mock.Anything, mock.Anything)
 			}
 			if tc.name == "reuse authority unavailable" {
 				require.ErrorContains(t, err, "inventory read timeout")
@@ -789,7 +781,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				require.ErrorContains(t, err, "benchmark request authority could not be read")
 				require.NotContains(t, err.Error(), "private diagnostic fixture")
 			}
-			if sharedHold || tc.name == "late maintenance hold" || tc.name == "late maintenance during run read" || tc.name == "late termination during run read" {
+			if tc.name == "late maintenance hold" || tc.name == "late maintenance during run read" || tc.name == "late termination during run read" {
 				require.ErrorContains(t, err, "inventory authority rejected datastore")
 			}
 			if strings.HasSuffix(tc.name, "during run read") {
@@ -834,6 +826,7 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 		requisite, preferred       []*csi.Topology
 		required, ranking          []int
 		clone, reuse, wrongBacking bool
+		disabled                   bool
 		code                       codes.Code
 	}{
 		{name: "selected zero drift before create", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, code: codes.Unavailable},
@@ -850,14 +843,21 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 		{name: "selected zero without requisite", selected: "0", required: []int{0}},
 		{name: "zero requisite without selected node", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true},
 		{name: "existing disk outside requisite", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true, wrongBacking: true, code: codes.Unavailable},
+		{name: "disabled creates on unlabeled selected node", selected: "unlabeled", disabled: true},
+		{name: "disabled clones on unlabeled selected node", selected: "unlabeled", clone: true, disabled: true},
+		{name: "disabled reuses on unlabeled selected node", selected: "unlabeled", reuse: true, disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			cs := getTestControllerServerWithAllowedTypes(provider, nil, "local")
+			cs.driver.featureGates.TopologyAccessibility = !tc.disabled
 			const volume = "topology-volume"
 			params := map[string]string{storageClassParamDatastoreIDs: "100"}
 			if tc.selected != "" {
 				node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{topologySystemDSLabel: tc.selected}}}
+				if tc.selected == "unlabeled" {
+					node.Labels = nil
+				}
 				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default", Name: "claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
 				}}
@@ -924,6 +924,9 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 			}
 			_, err := cs.CreateVolume(context.Background(), req)
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.disabled {
+				require.Empty(t, cs.driver.kubeRuntime.client.(*fake.Clientset).Actions())
+			}
 			provider.AssertExpectations(t)
 		})
 	}
@@ -1573,6 +1576,40 @@ func TestControllerPublishVolumeIncludesAttachFailureDetailInInternalError(t *te
 	assert.Equal(t, codes.Internal, status.Code(err))
 	assert.Contains(t, err.Error(), "attachdisk: target already in use")
 	mockProvider.AssertExpectations(t)
+}
+
+func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
+	ctx := context.Background()
+	shared := &MockSharedFilesystemProviderTestify{}
+	controller := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, shared, "cephfs")
+	claim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "one-ds-bench-pvc-run-00000000", Namespace: "inventory", UID: "validation-claim",
+			Annotations: map[string]string{inventoryv1alpha1.ValidationClaimRequestAnnotation: "benchmark/1"},
+		},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-cephfs", UID: "existing-pv"},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Name: claim.Name, Namespace: claim.Namespace, UID: claim.UID},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+				Driver: controller.driver.name, VolumeHandle: sharedFilesystemTestVolumeID,
+			}},
+		},
+	}
+	kube := fake.NewSimpleClientset(claim, pv)
+	controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: claim.Namespace}
+	_, err := controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
+	require.ErrorContains(t, err, "validation claim authority is unreadable")
+	shared.AssertNotCalled(t, "PublishSharedVolume", mock.Anything, mock.Anything, mock.Anything)
+	shared.AssertNotCalled(t, "DeleteSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestControllerPublishVolumeReturnsSharedFilesystemPublishContext(t *testing.T) {

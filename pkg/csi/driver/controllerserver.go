@@ -158,8 +158,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if claimAuthority != nil && req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
 	}
-	if claimAuthority != nil && opennebula.HasStaticSharedFilesystemPath(rawParams) {
-		return nil, status.Error(codes.FailedPrecondition, "validation claims require a dynamically provisioned volume")
+	if claimAuthority != nil && storageClassRequestsSharedFilesystem(rawParams) {
+		return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	selection, err := s.driver.datastoreSelectionConfig(rawParams, claimAuthority != nil)
 	if err != nil {
@@ -208,6 +208,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		for _, candidate := range candidates {
 			if candidate.ID != claimAuthority.datastoreID {
 				return nil, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
+			}
+			if strings.EqualFold(candidate.Backend, "cephfs") {
+				return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 			}
 		}
 		selection.ValidationClaimUID = claimAuthority.claimUID
@@ -267,6 +270,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	if volumeAccessModel == opennebula.VolumeAccessModelSharedFS {
+		if claimAuthority != nil {
+			return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
+		}
 		if s.sharedFilesystemProvider == nil {
 			s.driver.metrics.RecordOperation("create_volume", "cephfs", "failed_precondition", time.Since(started))
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")

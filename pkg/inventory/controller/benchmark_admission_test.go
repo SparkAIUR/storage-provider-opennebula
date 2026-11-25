@@ -258,9 +258,9 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 		{name: "unverifiable legacy disk", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
 		{name: "wrong disk handle", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
 		{name: "wrong provider disk owner", backing: ptr.To(111), selector: "111", message: "does not prove disposable native disk backing"},
-		{name: "static CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
-		{name: "forged CephFS path", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, message: "does not prove disposable dynamic CephFS backing"},
-		{name: "dynamic CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, makeJob: true},
+		{name: "static CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeStatic, message: "CephFS inventory fio is disabled in RC1"},
+		{name: "forged CephFS path", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, message: "CephFS inventory fio is disabled in RC1"},
+		{name: "dynamic CephFS binding", backing: ptr.To(111), selector: "111", mode: opennebula.SharedVolumeModeDynamic, message: "CephFS inventory fio is disabled in RC1"},
 		{name: "bound to another datastore", backing: ptr.To(222), selector: "111", message: "backed by datastore 222, expected 111"},
 		{name: "exclusive delayed binding", selector: "111", message: "waiting for a verified binding"},
 		{name: "delayed binding permits fallback", selector: "111,222", message: "waiting for a verified binding"},
@@ -272,7 +272,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 			}
 			ctrl, provider := benchmarkProviderFixture(t)
-			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset(), sharedValidation: validationCephFSReadbackFixture{}}
+			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			claim.UID = "bound-fixture"
@@ -310,7 +310,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				require.Empty(t, jobs.Items)
 				require.Contains(t, run.Status.Message, tc.message)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-				if tc.mode == opennebula.SharedVolumeModeStatic || foreignDisk {
+				if tc.mode != "" || foreignDisk {
 					job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
 					bindValidationJobClaim(job, claim)
 					job.Status.Succeeded = 1
@@ -321,7 +321,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 					require.Nil(t, run.Status.SelectedDatastoreID)
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-					if foreignDisk {
+					if tc.mode != "" || foreignDisk {
 						run.Status.Phase = inventoryv1alpha1.ValidationPhaseFailed
 						run.Status.ObservedGeneration = run.Generation
 						require.NoError(t, client.Status().Update(ctx, run))
@@ -353,6 +353,9 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				static := benchmarkFixtureClass("b-static", 111)
 				static.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				static.Parameters["sharedFilesystemPath"] = "/application"
+				dynamic := benchmarkFixtureClass("c-dynamic", 111)
+				dynamic.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+				dynamic.Parameters["driver"] = "cephfs"
 				immediate := benchmarkFixtureClass("z-immediate", 111)
 				immediate.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				if !eligible {
@@ -364,11 +367,11 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				require.NoError(t, storagev1.AddToScheme(scheme))
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
-					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, immediate).
+					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, dynamic, immediate).
 					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 				ctrl, _ := benchmarkProviderFixture(t)
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
-				classes := []storagev1.StorageClass{*delayed, *static, *immediate}
+				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				if name == "auto" {
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
@@ -515,7 +518,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 						require.Contains(t, message, "inventory authority rejected datastore 111")
 					}
 				} else if change == "initial static path" || change == "replacement static path" {
-					require.Contains(t, message, "static CephFS path")
+					require.Contains(t, message, "CephFS inventory fio is disabled in RC1")
 				} else if change == "different datastore" {
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
 				} else {
@@ -544,9 +547,9 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 		{name: "unverifiable legacy disk", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
 		{name: "wrong disk handle", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
 		{name: "wrong provider disk owner", backing: ptr.To(111), message: "does not prove disposable native disk backing"},
-		{name: "static CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeStatic, message: "does not prove disposable dynamic CephFS backing"},
-		{name: "forged CephFS path", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "does not prove disposable dynamic CephFS backing"},
-		{name: "dynamic CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "validation job created"},
+		{name: "static CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeStatic, message: "CephFS inventory fio is disabled in RC1"},
+		{name: "forged CephFS path", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "CephFS inventory fio is disabled in RC1"},
+		{name: "dynamic CephFS binding", backing: ptr.To(111), mode: opennebula.SharedVolumeModeDynamic, message: "CephFS inventory fio is disabled in RC1"},
 		{name: "competing authority during PV read", backing: ptr.To(111), message: "ambiguous inventory datastore authority"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -562,7 +565,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			ds.Spec.Validation.RunNonce = "fixture"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
 			ctrl, provider := benchmarkProviderFixture(t)
-			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset(), sharedValidation: validationCephFSReadbackFixture{}}
+			s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
 			claim, err := s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
 			require.NoError(t, err)
 			claim.UID = "manual-claim"
@@ -602,7 +605,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, s.reconcileValidation(ctx, ds))
 			var jobs batchv1.JobList
 			require.NoError(t, client.List(ctx, &jobs))
-			if tc.name == "bound delayed claim" || tc.name == "dynamic CephFS binding" {
+			if tc.name == "bound delayed claim" {
 				require.Len(t, jobs.Items, 1)
 			} else {
 				require.Empty(t, jobs.Items)
@@ -610,7 +613,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 			require.Contains(t, ds.Status.Validation.Message, tc.message)
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-			if tc.mode == opennebula.SharedVolumeModeStatic || foreignDisk {
+			if tc.mode != "" || foreignDisk {
 				job := s.buildValidationJob(ds, inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "fixture"), claim.Name)
 				bindValidationJobClaim(job, claim)
 				job.UID, job.Status.Succeeded = "old-job", 1
@@ -620,7 +623,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, ds.Status.Validation.Phase)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-				if foreignDisk {
+				if tc.mode != "" || foreignDisk {
 					ds.Status.Validation.Phase = inventoryv1alpha1.ValidationPhaseFailed
 					require.NoError(t, client.Status().Update(ctx, ds))
 					require.ErrorContains(t, s.reconcileValidation(ctx, ds), "retained")
@@ -912,7 +915,7 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 	}
 }
 
-func TestBenchmarkAdmissionUsesFreshCephFSProfile(t *testing.T) {
+func TestBenchmarkAdmissionRejectsFreshCephFSProfile(t *testing.T) {
 	for _, name := range []string{"direct", "auto"} {
 		for _, valid := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/profile-valid-%t", name, valid), func(t *testing.T) {
@@ -941,16 +944,6 @@ func TestBenchmarkAdmissionUsesFreshCephFSProfile(t *testing.T) {
 				provider.mu.Unlock()
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-				if name == "auto" && valid {
-					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-				}
-				if valid {
-					var claims corev1.PersistentVolumeClaimList
-					require.NoError(t, client.List(ctx, &claims))
-					require.Len(t, claims.Items, 1)
-					bindBenchmarkFixtureClaim(t, provider, client, claims.Items[0].Name, 111)
-					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-				}
 				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
 				var jobs batchv1.JobList
 				var pvcs corev1.PersistentVolumeClaimList
@@ -958,20 +951,15 @@ func TestBenchmarkAdmissionUsesFreshCephFSProfile(t *testing.T) {
 				require.NoError(t, client.List(ctx, &jobs))
 				require.NoError(t, client.List(ctx, &pvcs))
 				require.Len(t, runs.Items, 1)
-				if !valid {
-					require.Equal(t, name, runs.Items[0].Name)
+				require.Equal(t, name, runs.Items[0].Name)
+				require.Empty(t, jobs.Items)
+				require.Empty(t, pvcs.Items)
+				if valid {
+					require.Contains(t, runs.Items[0].Status.Message, "CephFS inventory fio is disabled in RC1")
+				} else {
 					require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, runs.Items[0].Status.Phase)
 					require.Contains(t, runs.Items[0].Status.Message, "SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP")
-					require.Empty(t, jobs.Items)
-					require.Empty(t, pvcs.Items)
-					return
 				}
-				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, runs.Items[0].Status.Phase)
-				require.Equal(t, "fresh-shared", runs.Items[0].Status.DatastoreName)
-				require.Equal(t, "cephfs", runs.Items[0].Status.Backend)
-				require.Len(t, jobs.Items, 1)
-				require.Len(t, pvcs.Items, 1)
-				require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, pvcs.Items[0].Spec.AccessModes)
 			})
 		}
 	}
@@ -1040,19 +1028,6 @@ func alterValidationDiskBinding(provider *statusWriteProvider, claim *corev1.Per
 	return true
 }
 
-type validationCephFSReadbackFixture struct{}
-
-func (validationCephFSReadbackFixture) VerifyValidationSharedVolume(_ context.Context, handle, uid string, _ map[string]string) (opennebula.Datastore, error) {
-	metadata, err := opennebula.DecodeSharedVolumeID(handle)
-	if err != nil {
-		return opennebula.Datastore{}, err
-	}
-	if metadata.Subpath != "/volumes/validation/one-csi-pvc-"+uid {
-		return opennebula.Datastore{}, fmt.Errorf("live CephFS path differs from the handle")
-	}
-	return opennebula.Datastore{ID: 111}, nil
-}
-
 func validationBindingFixture(t *testing.T, provider *statusWriteProvider, claim *corev1.PersistentVolumeClaim, id int, mode opennebula.SharedVolumeMode) *corev1.PersistentVolume {
 	t.Helper()
 	pv := benchmarkFixtureBind(provider, claim, id)
@@ -1064,8 +1039,6 @@ func validationBindingFixture(t *testing.T, provider *statusWriteProvider, claim
 	}
 	if mode == opennebula.SharedVolumeModeDynamic {
 		delete(pv.Spec.CSI.VolumeAttributes, opennebula.ValidationImageIDAttribute)
-		metadata.ValidationClaimUID = string(claim.UID)
-		metadata.ValidationBacking = "fixture-provider-binding"
 		metadata.SubvolumeGroup = "validation"
 		metadata.SubvolumeName = "one-csi-pvc-" + string(claim.UID)
 		metadata.Subpath = "/volumes/validation/" + metadata.SubvolumeName
@@ -1450,19 +1423,24 @@ func TestManualRecordsAttributableHistoricalRC4Results(t *testing.T) {
 }
 
 func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "foreign result", "ambiguous result", "replacement claim"} {
+	for _, mode := range []string{"matching", "failure", "foreign result", "ambiguous result", "replacement claim", "wrong datastore"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
-			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
-				ObjectMeta: metav1.ObjectMeta{Name: "legacy", UID: "legacy-run", Generation: 1, CreationTimestamp: rc4Time(0),
-					Finalizers: []string{"storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"}},
-				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(0)},
-				Status: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-					ObservedGeneration: 1, DatastoreID: ptr.To(0), Phase: "Running",
-					JobName: rc4ZeroJob, PVCName: rc4ZeroClaim, StartedAt: ptr.To(rc4Time(3)),
-				},
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+			const rc4Wire = `{
+				"apiVersion":"storageprovider.opennebula.sparkaiur.io/v1alpha1",
+				"kind":"OpenNebulaDatastoreBenchmarkRun",
+				"metadata":{"name":"legacy","uid":"legacy-run","generation":1,"creationTimestamp":"2026-11-01T00:00:00Z","finalizers":["storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"]},
+				"spec":{"datastoreID":0},
+				"status":{"observedGeneration":1,"phase":"Running","jobName":"one-ds-bench-job-legacy-69f2c525","pvcName":"one-ds-bench-pvc-legacy-69f2c525","startedAt":"2026-11-01T00:03:00Z"}
+			}`
+			require.NoError(t, json.Unmarshal([]byte(rc4Wire), run))
+			require.Nil(t, run.Status.DatastoreID)
+			backing := "0"
+			if mode == "wrong datastore" {
+				backing = "1"
 			}
-			job, claim, pv := rc4StorageObjects(rc4ZeroJob, rc4ZeroClaim, mode, "0", map[string]string{
+			job, claim, pv := rc4StorageObjects(rc4ZeroJob, rc4ZeroClaim, mode, backing, map[string]string{
 				"app.kubernetes.io/component": "datastore-benchmark", "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
 			})
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(run).
@@ -1482,6 +1460,8 @@ func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 					require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
 				}
 				require.Equal(t, phase, run.Status.Phase)
+				require.Equal(t, ptr.To(0), run.Status.DatastoreID)
+				require.True(t, run.Status.StartedAt.Equal(ptr.To(rc4Time(3))))
 				require.True(t, run.Status.CompletedAt.Equal(ptr.To(rc4Time(5))))
 				require.Contains(t, run.Status.Summary, "Historical "+phase)
 				require.Contains(t, run.Status.Message, "without claim-specific backing proof")

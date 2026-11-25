@@ -47,6 +47,9 @@ func NewCephFSVolumeProvider(client *OpenNebulaClient, exec utilexec.Interface) 
 }
 
 func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req SharedVolumeRequest) (*SharedVolumeCreateResult, error) {
+	if req.Selection.ValidationClaimUID != "" {
+		return nil, ErrCephFSInventoryValidationDisabled
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, fmt.Errorf("shared volume name cannot be empty")
 	}
@@ -86,9 +89,6 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			// Static registration does not mutate Ceph, but the resolved
 			// datastore must pass the same authority as a numeric identifier
 			// so an alias cannot bypass a maintenance hold.
-			if req.Selection.ValidationClaimUID != "" {
-				return nil, &datastoreConfigError{message: "validation CephFS volumes require dynamic provisioning"}
-			}
 			if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore); err != nil {
 				return nil, err
 			}
@@ -122,9 +122,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		metadata.SubvolumeName = sanitizeSubvolumeName(req.Name)
 
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
-		if req.Selection.ValidationClaimUID != "" {
-			err = p.createValidationSharedVolume(ctx, req, datastore, &metadata)
-		} else if err = p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore); err == nil {
+		if err = p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore); err == nil {
 			err = p.ensureSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
 		}
 		finishAttempt()
@@ -137,13 +135,11 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			return nil, err
 		}
 
-		if !metadata.HasValidationBinding() {
-			subpath, err := p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)
-			if err != nil {
-				return nil, err
-			}
-			metadata.Subpath = cleanSharedPath(subpath)
+		subpath, err := p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)
+		if err != nil {
+			return nil, err
 		}
+		metadata.Subpath = cleanSharedPath(subpath)
 
 		volumeID, err := EncodeSharedVolumeID(metadata)
 		if err != nil {
@@ -175,15 +171,6 @@ func (p *CephFSVolumeProvider) DeleteSharedVolume(ctx context.Context, volumeID 
 		return err
 	}
 
-	if metadata.HasValidationBinding() {
-		datastore, err = p.VerifyValidationSharedVolume(ctx, volumeID, metadata.ValidationClaimUID, secrets)
-		if errors.Is(err, ErrVolumeNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 	if metadata.Mode == SharedVolumeModeStatic {
 		return nil
 	}
@@ -213,12 +200,6 @@ func (p *CephFSVolumeProvider) PublishSharedVolume(ctx context.Context, volumeID
 		return nil, err
 	}
 
-	if metadata.HasValidationBinding() {
-		datastore, err = p.validationCephFSBacking(ctx, metadata)
-		if err != nil {
-			return nil, err
-		}
-	}
 	publishContext := map[string]string{
 		publishContextShareBackend:   sharedBackendCephFS,
 		publishContextCephFSMonitors: strings.Join(datastore.CephFS.Monitors, ","),
@@ -246,12 +227,7 @@ func (p *CephFSVolumeProvider) ExpandSharedVolume(ctx context.Context, volumeID 
 		return 0, &datastoreConfigError{message: fmt.Sprintf("shared volume %q is static and cannot be expanded", volumeID)}
 	}
 
-	if metadata.HasValidationBinding() {
-		datastore, err = p.VerifyValidationSharedVolume(ctx, volumeID, metadata.ValidationClaimUID, secrets)
-		if err != nil {
-			return 0, err
-		}
-	} else if err := p.authorizeCephFSWrite(ctx, nil, datastore); err != nil {
+	if err := p.authorizeCephFSWrite(ctx, nil, datastore); err != nil {
 		return 0, err
 	}
 	return p.expandDynamicSubvolume(ctx, datastore, metadata, sizeBytes, secrets)
@@ -562,7 +538,7 @@ func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Da
 
 	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
 	if err != nil {
-		if isCephAlreadyExistsError(err, output) && !metadata.HasValidationBinding() {
+		if isCephAlreadyExistsError(err, output) {
 			return nil
 		}
 		return err
@@ -707,15 +683,7 @@ func (p *CephFSVolumeProvider) getCloneStatus(ctx context.Context, datastore Dat
 // errCephCommandNotDispatched marks a Ceph command that never started.
 var errCephCommandNotDispatched = errors.New("ceph command was not dispatched")
 
-func (p *CephFSVolumeProvider) runCephReadback(ctx context.Context, datastore Datastore, secrets map[string]string, args ...string) ([]byte, error) {
-	return p.runCephCommandWithConfig(ctx, datastore, secrets, len(secrets) == 0, args...)
-}
-
 func (p *CephFSVolumeProvider) runCephCommand(ctx context.Context, datastore Datastore, secrets map[string]string, args ...string) ([]byte, error) {
-	return p.runCephCommandWithConfig(ctx, datastore, secrets, false, args...)
-}
-
-func (p *CephFSVolumeProvider) runCephCommandWithConfig(ctx context.Context, datastore Datastore, secrets map[string]string, configuredReadback bool, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errCephCommandNotDispatched, err)
 	}
@@ -727,13 +695,13 @@ func (p *CephFSVolumeProvider) runCephCommandWithConfig(ctx context.Context, dat
 	adminKey := strings.TrimSpace(secrets[cephProvisionerSecretAdminKeyKey])
 	cephConfPath := strings.TrimSpace(datastore.CephFS.OptionalCephConf)
 	commandArgs := make([]string, 0, len(args)+8)
-	if !configuredReadback && (adminID == "" || adminKey == "") {
+	if adminID == "" || adminKey == "" {
 		return nil, &datastoreConfigError{message: fmt.Sprintf("CephFS provisioning requires secret keys %q and %q", cephProvisionerSecretAdminIDKey, cephProvisionerSecretAdminKeyKey)}
 	}
 
 	if cephConfPath != "" {
 		if _, err := os.Stat(cephConfPath); err != nil {
-			if configuredReadback || !errors.Is(err, os.ErrNotExist) {
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("configured Ceph config file is unavailable: %w", err)
 			}
 			klog.V(2).InfoS("Configured Ceph config file is not present inside the controller container, falling back to an empty config", "datastoreID", datastore.ID, "path", cephConfPath)
@@ -741,26 +709,21 @@ func (p *CephFSVolumeProvider) runCephCommandWithConfig(ctx context.Context, dat
 		}
 	}
 	if cephConfPath == "" {
-		if configuredReadback {
-			return nil, &datastoreConfigError{message: "CephFS validation readback requires an existing Ceph configuration or credentials"}
-		}
 		cephConfPath = "/dev/null"
 	}
 	commandArgs = append(commandArgs, "-c", cephConfPath, "-m", strings.Join(datastore.CephFS.Monitors, ","))
-	if !configuredReadback {
-		keyFile, err := os.CreateTemp("", "cephfs-admin-key-*")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create temporary CephFS key file: %w", err)
-		}
-		keyFilePath := keyFile.Name()
-		defer os.Remove(keyFilePath)
-		_, err = keyFile.WriteString(adminKey)
-		closeErr := keyFile.Close()
-		if err != nil || closeErr != nil {
-			return nil, fmt.Errorf("failed to write temporary CephFS key file: %w", errors.Join(err, closeErr))
-		}
-		commandArgs = append(commandArgs, "--id", adminID, "--keyfile", keyFilePath)
+	keyFile, err := os.CreateTemp("", "cephfs-admin-key-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary CephFS key file: %w", err)
 	}
+	keyFilePath := keyFile.Name()
+	defer os.Remove(keyFilePath)
+	_, err = keyFile.WriteString(adminKey)
+	closeErr := keyFile.Close()
+	if err != nil || closeErr != nil {
+		return nil, fmt.Errorf("failed to write temporary CephFS key file: %w", errors.Join(err, closeErr))
+	}
+	commandArgs = append(commandArgs, "--id", adminID, "--keyfile", keyFilePath)
 	commandArgs = append(commandArgs, args...)
 
 	commandCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)

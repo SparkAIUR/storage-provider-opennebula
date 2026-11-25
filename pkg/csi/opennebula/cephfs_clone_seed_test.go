@@ -3,6 +3,7 @@ package opennebula
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -918,55 +919,51 @@ func TestCephFSCloneRefusesRepeatedBackendFieldsOnSelectedRow(t *testing.T) {
 	require.Empty(t, model.commands)
 }
 
-func TestCephFSValidationRejectsForgedPathBeforeReclaim(t *testing.T) {
+func TestCephFSInventoryValidationDoesNotCreateAdoptOrReclaim(t *testing.T) {
 	ctx := context.Background()
 	model := newCephModel()
 	p := cephFSCloneFixture(t, model)
-	const volume = "one-csi-pvc-validation-claim"
-	const realPath = "/volumes/csi/one-csi-pvc-validation-claim/managed-data"
-	const getPath = "fs subvolume getpath cephfs-prod " + volume + " --group_name csi"
-	const create = "fs subvolume create cephfs-prod " + volume + " --group_name csi --size 1024"
-	const markerGet = "fs subvolume metadata get cephfs-prod " + volume + " one_csi_validation_binding --group_name csi"
-	var created bool
-	model.hook(getPath, func(context.Context) ([]byte, error, bool) {
-		if !created {
-			return []byte("ENOENT: subvolume does not exist"), errCephENOENT, true
-		}
-		return []byte(realPath), nil, true
-	})
-	model.hook(create, func(context.Context) ([]byte, error, bool) {
-		created = true
-		return nil, nil, true
-	})
-	model.hook(markerGet, func(context.Context) ([]byte, error, bool) {
-		writes := model.mentioning("fs subvolume metadata set ")
-		require.Len(t, writes, 1)
-		return []byte(strings.Fields(writes[0])[7]), nil, true
-	})
 	secrets := map[string]string{"adminID": "fixture-admin", "adminKey": "fixture-key"}
-	req := SharedVolumeRequest{Name: "pvc-validation-claim", SizeBytes: 1024, Secrets: secrets,
-		Selection: DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
-			Policy: DatastoreSelectionPolicyOrdered, ValidationClaimUID: "validation-claim"}}
-	result, err := p.CreateSharedVolume(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, realPath, result.Metadata.Subpath)
-	_, err = p.VerifyValidationSharedVolume(ctx, result.VolumeID, "validation-claim", secrets)
-	require.NoError(t, err)
-	retry, err := p.CreateSharedVolume(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, result.VolumeID, retry.VolumeID)
-	require.Equal(t, 1, model.count(create))
+	selection := DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
+		Policy: DatastoreSelectionPolicyOrdered, ValidationClaimUID: "validation-claim"}
+	for _, params := range []map[string]string{nil, {"sharedFilesystemPath": "/kubernetes/application"}} {
+		result, err := p.CreateSharedVolume(ctx, SharedVolumeRequest{
+			Name: "pvc-validation-claim", SizeBytes: 1024, Secrets: secrets, Selection: selection, Parameters: params,
+		})
+		require.ErrorIs(t, err, ErrCephFSInventoryValidationDisabled)
+		require.Nil(t, result)
+	}
+	clone := cephFSCloneRequest(t, nil)
+	clone.Selection = selection
+	result, err := p.CloneSharedVolume(ctx, clone)
+	require.ErrorIs(t, err, ErrCephFSInventoryValidationDisabled)
+	require.Nil(t, result)
 
-	forged := result.Metadata
-	forged.Subpath = "/volumes/application"
-	forgedID, err := EncodeSharedVolumeID(forged)
+	wire := `{"datastoreID":300,"mode":"dynamic","backend":"cephfs","fsName":"cephfs-prod","subvolumeGroup":"csi","subvolumeName":"previous","subpath":"/volumes/csi/previous/data","validationClaimUID":"validation-claim","validationBacking":"old"}`
+	handle := "cephfs:" + base64.RawURLEncoding.EncodeToString([]byte(wire))
+	require.ErrorIs(t, p.DeleteSharedVolume(ctx, handle, secrets), ErrCephFSInventoryValidationDisabled)
+	require.Empty(t, model.commands)
+}
+
+func TestCephFSRegistrationAcceptsMonitorMembershipReordering(t *testing.T) {
+	model := newCephModel()
+	p := cephFSCloneFixture(t, model)
+	req := SharedVolumeRequest{
+		Name: "application", Parameters: map[string]string{"sharedFilesystemPath": "/kubernetes/application"},
+		Selection: DatastoreSelectionConfig{
+			Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, Policy: DatastoreSelectionPolicyOrdered,
+			Authorize: func(context.Context, int) error {
+				model.mu.Lock()
+				defer model.mu.Unlock()
+				model.pool = strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300), "mon1,mon2", "mon2,mon1,mon1", 1)
+				return nil
+			},
+		},
+	}
+	result, err := p.CreateSharedVolume(context.Background(), req)
 	require.NoError(t, err)
-	_, err = p.VerifyValidationSharedVolume(ctx, forgedID, "validation-claim", secrets)
-	require.ErrorContains(t, err, "path could not be verified")
-	require.Error(t, p.DeleteSharedVolume(ctx, forgedID, secrets))
-	require.Empty(t, model.mentioning("fs subvolume rm"))
-	require.NoError(t, p.DeleteSharedVolume(ctx, result.VolumeID, secrets))
-	require.Len(t, model.mentioning("fs subvolume rm"), 1)
+	require.Equal(t, "/kubernetes/application", result.Metadata.Subpath)
+	require.Empty(t, model.commands)
 }
 
 func TestCephFSClonePreservesSeedWhenProviderBackingChangesBeforeResize(t *testing.T) {

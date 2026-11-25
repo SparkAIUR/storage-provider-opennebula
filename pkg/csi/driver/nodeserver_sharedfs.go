@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -14,6 +13,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 )
@@ -37,6 +38,20 @@ func isSharedFilesystemRequest(volumeID string, publishContext map[string]string
 	return opennebula.IsSharedFilesystemVolumeID(volumeID) || strings.TrimSpace(publishContext[sharedPublishContextShareBackend]) != ""
 }
 
+func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID string, volumeContext map[string]string) error {
+	if _, err := opennebula.DecodeSharedVolumeID(volumeID); err != nil {
+		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		}
+		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
+	}
+	return ns.Driver.kubeRuntime.checkSharedValidationClaimReference(ctx, &corev1.ObjectReference{
+		Namespace: volumeContext[paramPVCNamespace],
+		Name:      volumeContext[paramPVCName],
+		UID:       types.UID(volumeContext[paramPVCUID]),
+	})
+}
+
 func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, sharedFilesystemAttemptTimeout)
 	defer cancel()
@@ -45,6 +60,10 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		return nil, lockErr
 	}
 	defer release()
+
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
+		return nil, err
+	}
 
 	volumeCapability := req.GetVolumeCapability()
 	if volumeCapability == nil {
@@ -116,9 +135,6 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if mounted {
-		if err := ns.verifyValidationSharedMount(ctx, session); err != nil {
-			return nil, err
-		}
 		if err := ns.sharedFS.probe(ctx, stagingTargetPath); err == nil {
 			// Restaging must not discard bind targets recorded by prior publishes.
 			if old, ok, loadErr := ns.sharedFilesystemRecovery.store.Load(session.VolumeID); loadErr != nil {
@@ -231,6 +247,10 @@ func (ns *NodeServer) handleSharedFilesystemPublish(ctx context.Context, req *cs
 	}
 	defer release()
 
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
+		return nil, err
+	}
+
 	volumeCapability := req.GetVolumeCapability()
 	if volumeCapability == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
@@ -287,12 +307,8 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 	if err := ns.verifySharedFilesystemStage(volumeID, stagingTargetPath); err != nil {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
-	session, err := ns.ensureSharedFilesystemSessionForPublish(ctx, req)
-	if err != nil {
+	if err := ns.ensureSharedFilesystemSessionForPublish(ctx, req); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "cannot validate shared filesystem session before publish: %v", err)
-	}
-	if err := ns.verifyValidationSharedMount(ctx, session); err != nil {
-		return err
 	}
 
 	stageCheck, err := ns.checkMountPoint("", stagingTargetPath, nil)
@@ -400,49 +416,8 @@ func (ns *NodeServer) publishSharedFilesystemTarget(ctx context.Context, staging
 	return ns.sharedFS.probe(ctx, targetPath)
 }
 
-func (ns *NodeServer) verifyValidationSharedMount(ctx context.Context, session sharedFilesystemSession) error {
-	metadata, err := opennebula.DecodeSharedVolumeID(session.VolumeID)
-	if err != nil {
-		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
-	}
-	if !metadata.HasValidationBinding() {
-		return nil
-	}
-	if ns.sharedValidation == nil || session.SecretFilePath != sharedCephFSSecretPath(session.StagingTargetPath) ||
-		session.FSName != metadata.FSName || session.Subpath != metadata.Subpath {
-		return status.Error(codes.FailedPrecondition, "validation CephFS mount binding is unverified")
-	}
-	for _, option := range session.StageMountOptions {
-		switch option {
-		case "ro", "rw", "defaults", "_netdev", "nosuid", "suid", "nodev", "dev", "noexec", "exec",
-			"noatime", "atime", "nodiratime", "diratime", "relatime", "strictatime", "sync", "async", "dirsync", "acl", "noacl":
-		default:
-			return status.Error(codes.FailedPrecondition, "validation CephFS mount has an unverified mount option")
-		}
-	}
-	file, err := os.Lstat(session.SecretFilePath)
-	if err != nil || !file.Mode().IsRegular() {
-		return status.Error(codes.FailedPrecondition, "validation CephFS node credentials are unavailable")
-	}
-	key, err := os.ReadFile(session.SecretFilePath)
-	if err != nil || len(key) == 0 || session.UserID == "" {
-		return status.Error(codes.FailedPrecondition, "validation CephFS node credentials are unavailable")
-	}
-	datastore, err := ns.sharedValidation.VerifyValidationSharedVolume(ctx, session.VolumeID, metadata.ValidationClaimUID, map[string]string{
-		"adminID": session.UserID, "adminKey": string(key),
-	})
-	if err != nil || datastore.CephFS == nil ||
-		!slices.Equal(session.Monitors, datastore.CephFS.Monitors) {
-		return status.Error(codes.FailedPrecondition, "validation CephFS mount path or monitors could not be verified")
-	}
-	return nil
-}
-
 func (ns *NodeServer) mountSharedFilesystemSession(ctx context.Context, session sharedFilesystemSession) error {
 	if err := ns.verifySharedFilesystemStage(session.VolumeID, session.StagingTargetPath); err != nil {
-		return err
-	}
-	if err := ns.verifyValidationSharedMount(ctx, session); err != nil {
 		return err
 	}
 	if err := ns.sharedFS.mkdir(ctx, session.StagingTargetPath); err != nil {

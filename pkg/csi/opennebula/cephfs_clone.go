@@ -45,6 +45,9 @@ func legacyCephFSSeedName(target string) string {
 }
 
 func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req SharedVolumeCloneRequest) (*SharedVolumeCreateResult, error) {
+	if req.Selection.ValidationClaimUID != "" {
+		return nil, ErrCephFSInventoryValidationDisabled
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, fmt.Errorf("shared volume name cannot be empty")
 	}

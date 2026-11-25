@@ -17,7 +17,7 @@ import (
 var errNodeSystemDatastoreConflict = errors.New("node system datastore label conflicts with verified OpenNebula topology")
 
 func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, selection opennebula.DatastoreSelectionConfig, params map[string]string, requirements *csi.TopologyRequirement) (opennebula.DatastoreSelectionConfig, error) {
-	if s == nil || s.driver == nil {
+	if s == nil || s.driver == nil || !s.driver.featureGates.TopologyAccessibility {
 		return selection, nil
 	}
 	required := systemDatastoresFromTopologies(requirements.GetRequisite())

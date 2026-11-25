@@ -487,6 +487,9 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	if session.Unstaging {
 		return m.ns.finishSharedFilesystemUnstage(ctx, session)
 	}
+	if _, err := opennebula.DecodeSharedVolumeID(session.VolumeID); err != nil {
+		return err
+	}
 	if err := m.ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
 		return err
 	}
@@ -502,6 +505,9 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		runtimeContext, err := runtime.ResolveVolumeRuntimeContext(ctx, session.VolumeID)
 		if err != nil {
 			return fmt.Errorf("cannot confirm recovery PV ownership: %w", err)
+		}
+		if err := runtime.checkSharedValidationClaimReference(ctx, runtimeContext.pvClaimRef); err != nil {
+			return err
 		}
 		for _, target := range session.PublishedTargets {
 			if filepath.Base(filepath.Dir(target.TargetPath)) != runtimeContext.PVName {
@@ -778,47 +784,44 @@ func (ns *NodeServer) deleteSharedFilesystemSession(volumeID string) error {
 	return ns.sharedFilesystemRecovery.store.Delete(volumeID)
 }
 
-func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Context, req *csi.NodePublishVolumeRequest) (sharedFilesystemSession, error) {
+func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Context, req *csi.NodePublishVolumeRequest) error {
 	if ns == nil || ns.sharedFilesystemRecovery == nil || req == nil {
-		return sharedFilesystemSession{}, nil
+		return nil
 	}
 	volumeID := strings.TrimSpace(req.GetVolumeId())
 	if volumeID == "" {
-		return sharedFilesystemSession{}, nil
+		return nil
 	}
 
 	session, exists, err := ns.sharedFilesystemRecovery.store.Load(volumeID)
 	if err != nil {
-		return sharedFilesystemSession{}, err
+		return err
 	}
 	if exists {
 		if session.Unstaging {
-			return session, fmt.Errorf("volume is being unstaged")
+			return fmt.Errorf("volume is being unstaged")
 		}
 		if session.StagingTargetPath != req.GetStagingTargetPath() {
-			return session, fmt.Errorf("staging path differs from persisted session")
+			return fmt.Errorf("staging path differs from persisted session")
 		}
-		return session, nil
+		return nil
 	}
 
 	session, ok, err := ns.sharedFilesystemSessionFromPublishRequest(req)
 	if err != nil {
-		return session, err
+		return err
 	}
 	if !ok {
-		return session, fmt.Errorf("cannot reconstruct session from publish request")
+		return fmt.Errorf("cannot reconstruct session from publish request")
 	}
 	session.PublishedTargets, err = ns.discoverSharedFilesystemTargets(volumeID, session.StagingTargetPath)
 	if err != nil {
-		return session, err
+		return err
 	}
 	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
-		return session, err
+		return err
 	}
-	if err := ns.sharedFilesystemRecovery.store.Save(session); err != nil {
-		return sharedFilesystemSession{}, err
-	}
-	return session, nil
+	return ns.sharedFilesystemRecovery.store.Save(session)
 }
 
 func (ns *NodeServer) sharedFilesystemSessionFromPublishRequest(req *csi.NodePublishVolumeRequest) (sharedFilesystemSession, bool, error) {

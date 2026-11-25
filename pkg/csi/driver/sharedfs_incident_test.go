@@ -6,9 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
-	"k8s.io/client-go/kubernetes/fake"
-	mount "k8s.io/mount-utils"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,10 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	mount "k8s.io/mount-utils"
 )
 
 func TestSharedFilesystemStalePublishDoesNotReenterVolumeLock(t *testing.T) {
@@ -652,52 +654,48 @@ func TestSharedFilesystemAbsentStagesRejectUnprovenRetainedBinds(t *testing.T) {
 	}
 }
 
-type validationMountReadbackFixture struct{}
-
-func (validationMountReadbackFixture) VerifyValidationSharedVolume(_ context.Context, handle, uid string, _ map[string]string) (opennebula.Datastore, error) {
-	metadata, err := opennebula.DecodeSharedVolumeID(handle)
-	if err != nil || uid != "validation-claim" || metadata.Subpath != "/volumes/csi/validation/managed-data" {
-		return opennebula.Datastore{}, fmt.Errorf("provider returned a different validation path")
+func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	ctx := context.Background()
+	ns := getTestNodeServer(nil)
+	id, stage, target := stageSharedFilesystemFixture(t, ns, "existing-application")
+	claim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "inventory", Name: "one-ds-validate-pvc-store-00000000", UID: "validation-claim",
+			Annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/validation-request": "datastore/fixture"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-existing-application"},
 	}
-	return opennebula.Datastore{ID: 125, CephFS: &opennebula.CephFSDatastoreAttributes{Monitors: []string{"mon1", "mon2"}}}, nil
-}
-
-func TestStageValidationCephFSMountRequiresLivePath(t *testing.T) {
-	for _, forged := range []bool{false, true} {
-		t.Run(fmt.Sprintf("forged=%t", forged), func(t *testing.T) {
-			withSharedFilesystemTestPaths(t)
-			ns := getTestNodeServer(nil)
-			ns.sharedValidation = validationMountReadbackFixture{}
-			metadata := opennebula.SharedVolumeMetadata{
-				DatastoreID: 125, Mode: opennebula.SharedVolumeModeDynamic, FSName: "cephfs-prod",
-				SubvolumeGroup: "csi", SubvolumeName: "one-csi-pvc-validation-claim",
-				Subpath: "/volumes/csi/validation/managed-data", ValidationClaimUID: "validation-claim",
-				ValidationBacking: "provider-binding",
-			}
-			if forged {
-				metadata.Subpath = "/volumes/application"
-			}
-			id, err := opennebula.EncodeSharedVolumeID(metadata)
-			require.NoError(t, err)
-			root, err := filepath.EvalSymlinks(t.TempDir())
-			require.NoError(t, err)
-			sum := sha256.Sum256([]byte(id))
-			stage := filepath.Join(root, "plugins/kubernetes.io/csi/csi.opennebula.io", hex.EncodeToString(sum[:]), "globalmount")
-			require.NoError(t, os.MkdirAll(filepath.Dir(stage), 0750))
-			volumeData, err := json.Marshal(sharedFilesystemVolumeData{DriverName: DefaultDriverName, VolumeHandle: id, SpecVolID: "pvc-validation-claim", NodeName: ns.Driver.nodeID})
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(stage), "vol_data.json"), volumeData, 0600))
-
-			_, err = ns.NodeStageVolume(context.Background(), newSharedFilesystemStageRequest(id, stage, "fuse"))
-			_, mounted, mountErr := ns.mountPointForPath(stage)
-			require.NoError(t, mountErr)
-			if forged {
-				require.Equal(t, codes.FailedPrecondition, status.Code(err))
-				require.False(t, mounted)
-			} else {
-				require.NoError(t, err)
-				require.True(t, mounted)
-			}
-		})
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName, UID: "existing-pv"},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: DefaultDriverName, VolumeHandle: id},
+			},
+		},
 	}
+	ns.Driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(claim, pv), enabled: true, inventoryNamespace: claim.Namespace}
+	before, err := ns.mounter.List()
+	require.NoError(t, err)
+	reqStage := newSharedFilesystemStageRequest(id, stage, "fuse")
+	reqPublish := newSharedFilesystemPublishRequest(id, stage, target)
+	claimContext := map[string]string{paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name, paramPVCUID: string(claim.UID)}
+	reqStage.VolumeContext = claimContext
+	reqPublish.VolumeContext = claimContext
+	_, err = ns.NodeStageVolume(ctx, reqStage)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	_, err = ns.NodePublishVolume(ctx, reqPublish)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
+	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	after, err := ns.mounter.List()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	session, found, err := ns.sharedFilesystemRecovery.store.Load(id)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Empty(t, session.PublishedTargets)
 }
