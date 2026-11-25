@@ -179,6 +179,24 @@ def validate_hplzdev_candidate(candidate):
     return recorded_quarantine(candidate, "hplzdev")
 
 
+CSI_HELM_RELEASE = ("-n", "kube-system", "get", "helmrelease", "opennebula-csi")
+
+
+def require_hplzdev_helm_release(release, candidate):
+    metadata = release.get("metadata", {})
+    require(
+        release.get("kind") == "HelmRelease"
+        and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
+        "unexpected hplzdev HelmRelease identity",
+    )
+    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
+    require(
+        chart.get("version") == candidate["chartVersion"]
+        and release.get("status", {}).get("lastAttemptedRevision") == candidate["chartVersion"],
+        "Flux chart version differs",
+    )
+
+
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
@@ -357,11 +375,14 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         ready(bundle["helmRelease"]) and ready(bundle["kustomization"]),
         "Flux objects not Ready at current generation",
     )
-    require(
-        bundle["helmRelease"]["status"].get("lastAttemptedRevision")
-        == candidate["chartVersion"],
-        "Flux chart version differs",
-    )
+    if lab:
+        require_hplzdev_helm_release(bundle["helmRelease"], candidate)
+    else:
+        require(
+            bundle["helmRelease"]["status"].get("lastAttemptedRevision")
+            == candidate["chartVersion"],
+            "Flux chart version differs",
+        )
     require(
         bundle["registrationVerified"] is True and bundle["readWriteVerified"] is True,
         "registration/read-write receipts missing",
@@ -502,12 +523,11 @@ def check_pod(pod, images, resolved, *, stable=False):
 def require_candidate_target(candidate, provider):
     """A candidate that names its OpenNebula patch accepts native evidence from that patch only."""
     try:
-        target = parse_candidate_chart_version(candidate["chartVersion"]).target
+        release = parse_candidate_chart_version(candidate["chartVersion"])
     except (TypeError, ValueError):
         raise EvidenceError("candidate chart version is not a release candidate version") from None
-    # Legacy -rc.N candidates name no target and keep the 7.4.x rule alone.
     require(
-        target in (None, provider),
+        release.matches_provider(provider),
         "native provider patch differs from the candidate target",
     )
 
@@ -732,7 +752,7 @@ def collect(context, candidate=None):
             "-l",
             "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)",
         ),
-        "helmRelease": get("-n", "kube-system", "get", "helmrelease", "opennebula-csi"),
+        "helmRelease": get(*CSI_HELM_RELEASE),
         "kustomization": get(
             "-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"
         ),

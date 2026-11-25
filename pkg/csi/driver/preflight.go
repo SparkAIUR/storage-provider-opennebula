@@ -627,24 +627,35 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 	}
 	driver := &Driver{PluginConfig: censusConfig}
-	var unresolved []string
+	var unresolved, mixed []string
 	for i := range census {
 		entry := &census[i]
 		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
 		if err == nil {
 			entry.datastores, _ = resolve(selection)
 		}
+		name := preflightStorageClassName(entry.class.Name, entry.pending)
 		if len(entry.datastores) == 0 {
-			unresolved = append(unresolved, preflightStorageClassName(entry.class.Name, entry.pending))
+			unresolved = append(unresolved, name)
+		} else if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
+			mixed = append(mixed, name)
 		}
 	}
 	if r.Options.RequirePendingStorageClasses {
+		var failures []string
 		if len(unresolved) > 0 {
-			appendResult("storageclass_datastore_resolution", "fail", "unable to resolve provisioning datastores for StorageClasses: "+strings.Join(unresolved, ", "))
+			failures = append(failures, "unable to resolve provisioning datastores for StorageClasses: "+strings.Join(unresolved, ", "))
+		}
+		if len(mixed) > 0 {
+			failures = append(failures, "StorageClasses mix CephFS and disk datastores: "+strings.Join(mixed, ", "))
+		}
+		if len(failures) != 0 {
+			appendResult("storageclass_datastore_resolution", "fail", strings.Join(failures, "; "))
 		} else {
 			appendResult("storageclass_datastore_resolution", "pass", "resolved provisioning datastores for all CSI StorageClasses")
 		}
 	}
+
 	summaries := r.inspectStorageClasses(census)
 	if anyCephFSKernelMounter(summaries) {
 		if err := r.validateCephFSKernelMounterRuntime(); err != nil {

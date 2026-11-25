@@ -228,13 +228,6 @@ def project(receipt_bytes, candidate):
     receipt = ue.strict_json_loads(receipt_bytes)
     ue.require(receipt.get("kind") == RESTRICTED_KIND, "restricted native receipt required")
     ue.validate_receipt(receipt, candidate, stable=True)
-    projected_candidate, projected = project_unchecked(receipt_bytes, receipt, candidate)
-    validate_public(projected, projected_candidate)
-    return projected_candidate, projected
-
-
-def project_unchecked(receipt_bytes, receipt, candidate):
-    """Projection mechanics only. Never publish its output without validate_public."""
     alias = Aliases()
     restricted_candidate = canonical_sha256(candidate)
     projected_candidate = {
@@ -289,6 +282,7 @@ def project_unchecked(receipt_bytes, receipt, candidate):
                 for gate in ue.NATIVE_GATES
             },
         }
+    validate_public(projected, projected_candidate)
     return projected_candidate, projected
 
 

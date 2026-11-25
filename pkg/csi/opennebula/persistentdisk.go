@@ -1150,34 +1150,12 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.
 	if err := validateCompatibleSystemDatastore(imageDatastore, systemDatastoreID); err != nil {
 		return nil, err
 	}
-	if err := ValidateImageSystemDatastoreCompatibility(imageDatastore, systemDatastore); err != nil {
+	if err := validateAttachmentDatastorePair(imageDatastore, systemDatastore); err != nil {
 		return nil, err
 	}
-
-	if report.ImageDatastore.Type != datastoreTypeCeph {
-		return report, nil
-	}
-
-	if err := validateCephImageDatastore(imageDatastore); err != nil {
-		return nil, err
-	}
-
-	switch report.DeploymentMode {
-	case DeploymentModeCeph:
-		if err := validateCephSystemDatastore(systemDatastore); err != nil {
-			return nil, err
-		}
-		if err := compareCephConnectionIdentity(imageDatastore, systemDatastore); err != nil {
-			return nil, err
-		}
-	case DeploymentModeSSH:
+	if report.ImageDatastore.Type == datastoreTypeCeph && report.DeploymentMode == DeploymentModeSSH {
 		report.Warnings = append(report.Warnings, "target VM is using an SSH system datastore; OpenNebula SSH mode limitations apply to Ceph-backed images")
-	default:
-		return nil, &datastoreConfigError{
-			message: fmt.Sprintf("system datastore %d uses unsupported TM_MAD %q for ceph-backed volume %d", systemDatastore.ID, systemDatastore.TMMad, volumeID),
-		}
 	}
-
 	return report, nil
 }
 

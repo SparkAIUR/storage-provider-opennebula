@@ -265,6 +265,31 @@ func compareCephConnectionIdentity(imageDS, systemDS datastoreSchema.Datastore) 
 	return nil
 }
 
+func validateAttachmentDatastorePair(image, system datastoreSchema.Datastore) error {
+	if err := ValidateImageSystemDatastoreCompatibility(image, system); err != nil {
+		return err
+	}
+	if normalizeAllowedDatastoreType(inferDatastoreType(image)) != datastoreTypeCeph {
+		return nil
+	}
+	if err := validateCephImageDatastore(image); err != nil {
+		return err
+	}
+	switch resolveDeploymentMode(system) {
+	case DeploymentModeCeph:
+		if err := validateCephSystemDatastore(system); err != nil {
+			return err
+		}
+		return compareCephConnectionIdentity(image, system)
+	case DeploymentModeSSH:
+		return nil
+	default:
+		return &datastoreConfigError{message: fmt.Sprintf(
+			"system datastore %d uses unsupported TM_MAD %q for Ceph image datastore %d", system.ID, system.TMMad, image.ID,
+		)}
+	}
+}
+
 func resolveDeploymentMode(ds datastoreSchema.Datastore) DeploymentMode {
 	switch strings.ToLower(strings.TrimSpace(ds.TMMad)) {
 	case datastoreTypeCeph:

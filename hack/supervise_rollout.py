@@ -15,6 +15,7 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
+    CSI_HELM_RELEASE, require_hplzdev_helm_release,
 )
 
 
@@ -293,6 +294,7 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
+        require_hplzdev_helm_release(get(*CSI_HELM_RELEASE), candidate)
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(

@@ -17,6 +17,7 @@ import (
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,7 +58,7 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		case "one.datastorepool.info":
 			body = "<DATASTORE_POOL>"
 			for _, id := range provider.datastoreIDs {
-				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><BRIDGE_LIST>bridge</BRIDGE_LIST></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
+				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>fixture-mon</CEPH_HOST><POOL_NAME>fixture-pool</POOL_NAME><CEPH_USER>fixture-user</CEPH_USER><CEPH_SECRET>fixture-secret</CEPH_SECRET></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
 			}
 			body += "</DATASTORE_POOL>"
 			if provider.datastorePoolXML != "" {
@@ -81,9 +82,12 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 	t.Cleanup(endpoint.Close)
 	scheme := runtime.NewScheme()
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
 	statusWrites := 0
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&inventoryv1alpha1.OpenNebulaDatastore{}, &inventoryv1alpha1.OpenNebulaNode{}).
+		WithStatusSubresource(&inventoryv1alpha1.OpenNebulaDatastore{}, &inventoryv1alpha1.OpenNebulaNode{},
+			&inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}).
 		WithObjects(objects...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
@@ -206,11 +210,72 @@ func TestDatastoreSyncPersistsOnlyVerifiedSystemTopology(t *testing.T) {
 </DATASTORE_POOL>`
 	provider.mu.Unlock()
 	require.NoError(t, syncer.syncDatastores(ctx))
-	for id, want := range map[int][]int{100: {0, 106}, 200: nil} {
-		var item inventoryv1alpha1.OpenNebulaDatastore
-		require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(id)}, &item))
-		require.Equal(t, want, item.Status.OpenNebula.CompatibleSystemDatastores)
+	var item inventoryv1alpha1.OpenNebulaDatastore
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(100)}, &item))
+	require.Equal(t, []int{0, 106}, item.Status.OpenNebula.CompatibleSystemDatastores)
+	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(200)}, &item)))
+}
+
+func TestDatastoreSyncRetainsCustomAuthorityAndRejectsUnverifiedRows(t *testing.T) {
+	ctx := context.Background()
+	item := benchmarkAdmissionDatastore()
+	item.Spec.Enabled, item.Spec.Discovery.Allowed = true, true
+	syncer, client, provider, _ := statusWriteFixture(t, item)
+	local := func(id int, name, state string) string {
+		return fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>%s</NAME><TYPE>IMAGE</TYPE>%s<DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><FREE_MB>1000</FREE_MB><TOTAL_MB>2000</TOTAL_MB></DATASTORE>`, id, name, state)
 	}
+	const ready = "<STATE>0</STATE>"
+	custom := local(111, "observed-local", ready)
+	healthy := local(114, "healthy", ready)
+	pool := func(rows string) {
+		provider.mu.Lock()
+		provider.datastorePoolXML = "<DATASTORE_POOL>" + rows + "</DATASTORE_POOL>"
+		provider.mu.Unlock()
+	}
+	pool(custom + healthy)
+	authority := inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict)
+	for range 2 {
+		require.NoError(t, syncer.syncDatastores(ctx))
+		require.NoError(t, authority.AuthorizeDatastore(ctx, 111))
+		var customRecord inventoryv1alpha1.OpenNebulaDatastore
+		require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(item), &customRecord))
+		require.Equal(t, ptr.To(111), customRecord.Status.OpenNebula.ID)
+		require.Equal(t, "observed-local", customRecord.Status.OpenNebula.Name)
+		require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: "ds-111"}, &customRecord)))
+	}
+
+	for _, name := range []string{"direct", "auto"} {
+		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+		}
+		require.NoError(t, client.Create(ctx, run))
+	}
+	pool(local(111, "unverified-local", "<STATE>1</STATE>"+ready) +
+		local(112, "duplicate-a", ready) + local(112, "duplicate-b", ready) + healthy)
+	require.NoError(t, syncer.syncDatastores(ctx))
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(item), item))
+	require.Equal(t, inventoryv1alpha1.DatastorePhaseUnavailable, item.Status.Phase)
+	require.Equal(t, inventoryv1alpha1.DatastoreHealthLookupFailed, item.Status.Health)
+	require.Equal(t, ptr.To(111), item.Status.OpenNebula.ID)
+	require.Equal(t, "observed-local", item.Status.OpenNebula.Name)
+	require.Empty(t, item.Status.OpenNebula.CompatibleSystemDatastores)
+	require.Error(t, authority.AuthorizeDatastore(ctx, 111))
+	require.NoError(t, authority.AuthorizeDatastore(ctx, 114))
+	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Name: "ds-112"}, &inventoryv1alpha1.OpenNebulaDatastore{})))
+	var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+	var jobs batchv1.JobList
+	var pvcs corev1.PersistentVolumeClaimList
+	require.NoError(t, client.List(ctx, &runs))
+	require.NoError(t, client.List(ctx, &jobs))
+	require.NoError(t, client.List(ctx, &pvcs))
+	require.Len(t, runs.Items, 2)
+	for _, run := range runs.Items {
+		require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, run.Status.Phase)
+		require.Contains(t, run.Status.Message, "unverified")
+	}
+	require.Empty(t, jobs.Items)
+	require.Empty(t, pvcs.Items)
 }
 
 func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {

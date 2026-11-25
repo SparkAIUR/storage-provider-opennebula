@@ -11,7 +11,7 @@ import unittest
 
 import yaml
 
-from qualification_projection import project_unchecked
+from qualification_projection import project
 from test_qualification_projection import HACK, ROOT, RestrictedFixture, compat, git
 
 
@@ -105,6 +105,7 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                 values["image"]["tag"] = "v" + committed
                 values_path.write_text(yaml.safe_dump(values, sort_keys=False))
                 self.commit_chart(version=committed, appVersion="v" + committed)
+                self.receipt["providerVersion"] = "7.4.0" if deployed == rc4 else "7.4.2"
                 self.candidate["chartVersion"] = deployed
                 for cluster in self.receipt["clusters"].values():
                     cluster["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = deployed
@@ -271,6 +272,7 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
 
     def test_stable_entrypoints_reject_reused_cluster_identity(self):
         self.commit_chart()
+        candidate, receipt = project(self.receipt_bytes, self.candidate)
         uid = self.candidate["clusterUIDs"]["hplsvc"]
         self.candidate["clusterUIDs"]["bravo"] = uid
         self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
@@ -294,7 +296,8 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
         for output in (projection_candidate, projection_receipt, package):
             self.assertFalse(output.exists())
 
-        candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
+        compat.reuse_projected_cluster_uid(candidate, receipt)
+        compat.bind_projection(candidate, receipt, self.candidate, self.receipt_bytes)
         projection_candidate.write_text(json.dumps(candidate))
         projection_receipt.write_text(json.dumps(receipt))
         approval = self.root / "reviewed-hashes.json"
@@ -320,6 +323,7 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
 
     def test_promoted_chart_must_reproduce_the_qualified_inventory_pin(self):
         self.commit_chart()
+        baseline = project(self.receipt_bytes, self.candidate)
         driver_pin = self.candidate["images"]["opennebula-csi"]
         driver_digest = driver_pin.split("@", 1)[1]
         pin_error = "inventory controller must share the exact CSI driver image reference"
@@ -354,7 +358,17 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                     self.assertEqual((projection.returncode, projection.stdout), (1, ""))
                     self.assertIn(pin_error, projection.stderr)
                     self.assertFalse(projected.exists())
-                    candidate, receipt = project_unchecked(self.receipt_bytes, self.receipt, self.candidate)
+                    candidate, receipt = copy.deepcopy(baseline)
+                    candidate["images"]["inventory-controller"] = inventory_pin
+                    receipt["images"]["inventory-controller"] = inventory_pin
+                    for cluster in receipt["clusters"].values():
+                        bundle = cluster["readback"]
+                        pod = bundle["controlPods"]["items"][1]
+                        compat.set_pod_images(pod, candidate["images"], ("inventory-controller",))
+                        bundle["inventory"]["spec"]["template"]["spec"]["containers"] = copy.deepcopy(
+                            pod["spec"]["containers"]
+                        )
+                    compat.bind_projection(candidate, receipt, self.candidate, self.receipt_bytes)
                     projected.mkdir()
                     (projected / "candidate.json").write_text(json.dumps(candidate))
                     (projected / "native-projection.json").write_text(json.dumps(receipt))

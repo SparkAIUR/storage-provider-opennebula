@@ -58,10 +58,8 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
         "expected exact OpenNebula patch",
     )
-    # A canonical candidate names its own target. Legacy -rc.N tags carry none and
-    # take the target from the approved readback alone.
     require(
-        release.target in (None, provider),
+        release.matches_provider(provider),
         "CSI tag targets a different OpenNebula patch",
     )
     exclusions = ["detached-disk-growth", "disk-snapshots"]
@@ -115,7 +113,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
             "qualified candidate is outside the stable release line",
         )
         require(
-            qualified.target in (None, provider),
+            qualified.matches_provider(provider),
             "qualified candidate targets a different OpenNebula patch",
         )
         require(

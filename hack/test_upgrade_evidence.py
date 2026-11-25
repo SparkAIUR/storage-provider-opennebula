@@ -49,7 +49,12 @@ def hplzdev_evidence(candidate, bundle):
         candidate["images"][name] = f"registry/{name}@sha256:" + digest * 64
     set_control_pod_images(bundle, candidate["images"])
     bundle.update(cluster="hplzdev", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
-    bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+    release = copy.deepcopy(bundle["helmRelease"])
+    release["kind"] = "HelmRelease"
+    release["metadata"].update(name="opennebula-csi", namespace="kube-system")
+    release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}}}
+    release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+    bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
     template = {"spec": {"containers": containers}}
     bundle["daemonset"]["metadata"]["name"] = "opennebula-csi-node"
@@ -650,6 +655,11 @@ class SupervisionTest(unittest.TestCase):
                 "replacement revision changed": "replacement revision differs",
                 "replacement runtime digest changed": "not ready at candidate digest",
             }
+            live_chart_errors = {
+                "live chart attempted RC4": "Flux chart version differs",
+                "live chart pins RC4": "Flux chart version differs",
+                "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
+            }
             before_delete_errors = {
                 "approved pod became unready": "approved pod is no longer Ready",
                 "approved pod started terminating": "approved pod is no longer Ready",
@@ -669,7 +679,7 @@ class SupervisionTest(unittest.TestCase):
             }
             for scenario in (
                 "dry run", "execute", "foreign revision", "wrong approval",
-                "malformed mount namespace", *before_delete_errors, *post_delete_errors, *bad_candidates,
+                "malformed mount namespace", *before_delete_errors, *live_chart_errors, *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
@@ -711,6 +721,21 @@ class SupervisionTest(unittest.TestCase):
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
+                        if "helmrelease" in command:
+                            self.assertEqual(
+                                command[4:],
+                                ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
+                            )
+                            self.assertFalse(mutate.called)
+                            observed = copy.deepcopy(bundle["helmRelease"])
+                            if scenario == "live chart attempted RC4":
+                                observed["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+                            elif scenario == "live chart pins RC4":
+                                observed["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+                            elif scenario == "wrong HelmRelease":
+                                observed["metadata"]["name"] = "other"
+                            observed["status"]["conditions"][0]["status"] = "False"
+                            return json.dumps(observed)
                         if "ds" in command:
                             readback = copy.deepcopy(ds)
                             if mutate.called:
@@ -769,10 +794,11 @@ class SupervisionTest(unittest.TestCase):
                         patch("supervise_rollout.subprocess.run") as mutate,
                         redirect_stdout(io.StringIO()) as out,
                     ):
-                        if scenario in bad_candidates:
+                        if scenario in bad_candidates or scenario in live_chart_errors:
+                            errors = bad_candidates | live_chart_errors
                             for execute in (False, True):
                                 with patch("sys.argv", argv + (["--execute"] if execute else [])):
-                                    with self.assertRaisesRegex(ValueError, bad_candidates[scenario]):
+                                    with self.assertRaisesRegex(ValueError, errors[scenario]):
                                         main()
                             mutate.assert_not_called()
                             self.assertEqual(out.getvalue(), "")

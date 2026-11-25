@@ -959,13 +959,18 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 		{name: "rbd", ids: "200", backend: "ceph-rbd", local: "pass", kernel: "skip"},
 		{name: "fuse", ids: "300", backend: "cephfs", mounter: "fuse", local: "pass", kernel: "skip"},
 		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass"},
-		{name: "local-and-cephfs", ids: "100,300", backend: "mixed", local: "fail", kernel: "skip"},
+		{name: "local-and-cephfs", ids: "100,300", backend: "mixed", local: "pass", kernel: "skip"},
 		{name: "local-and-rbd", ids: "100,200", backend: "mixed", local: "fail", kernel: "skip"},
 	}
 	classes := make([]any, 0, len(cases))
 	for _, tc := range cases {
+		bindingMode := storagev1.VolumeBindingImmediate
+		if tc.name == "local-and-cephfs" {
+			bindingMode = storagev1.VolumeBindingWaitForFirstConsumer
+		}
 		classes = append(classes, map[string]any{
-			"name": tc.name,
+			"name":              tc.name,
+			"volumeBindingMode": string(bindingMode),
 			"parameters": map[string]any{
 				storageClassParamDatastoreIDs:  tc.ids,
 				storageClassParamCephFSMounter: tc.mounter,
@@ -1009,10 +1014,23 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 			live[0].Pending = true
 			require.Equal(t, live, pending)
 			const cephFSDiskWarning = "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend"
+			mandatoryLive := NewPreflightRunner(cfg, exec, PreflightOptions{
+				PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
+			})
+			_, mandatoryLiveChecks := runPreflightStorageClassAudit(mandatoryLive, fake.NewSimpleClientset(&liveClass), pool)
 			if tc.name == "local-and-cephfs" {
+				require.Equal(t, storagev1.VolumeBindingWaitForFirstConsumer, *liveClass.VolumeBindingMode)
 				require.Contains(t, pending[0].Warnings, cephFSDiskWarning)
+				for _, checks := range []map[string]PreflightCheckResult{pendingChecks, mandatoryLiveChecks} {
+					result := checks["storageclass_datastore_resolution"]
+					require.Equal(t, "fail", result.Outcome)
+					require.Contains(t, result.Message, "StorageClasses mix CephFS and disk datastores")
+				}
+				require.NotContains(t, liveChecks, "storageclass_datastore_resolution")
 			} else {
 				require.NotContains(t, pending[0].Warnings, cephFSDiskWarning)
+				require.Equal(t, "pass", pendingChecks["storageclass_datastore_resolution"].Outcome)
+				require.Equal(t, "pass", mandatoryLiveChecks["storageclass_datastore_resolution"].Outcome)
 			}
 			require.Equal(t, tc.local, liveChecks["local_immediate_binding"].Outcome)
 			require.Equal(t, tc.local, pendingChecks["local_immediate_binding"].Outcome)

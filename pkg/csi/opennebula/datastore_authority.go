@@ -178,34 +178,40 @@ func validateImageDatastoreDrivers(datastore datastoreSchema.Datastore) error {
 	return fmt.Errorf("%w: datastore %d has inconsistent or unsupported image drivers", ErrConflictingAttachmentEvidence, datastore.ID)
 }
 
-func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) ([]datastoreSchema.Datastore, map[int][]int, error) {
+type DatastoreInventory struct {
+	Datastores []datastoreSchema.Datastore
+	Topology   map[int][]int
+	Unverified map[int]bool
+}
+
+func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (DatastoreInventory, error) {
 	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
 	if err != nil {
-		return nil, nil, err
+		return DatastoreInventory{}, err
 	}
-	datastores := make([]datastoreSchema.Datastore, 0, len(rows))
-	topology := make(map[int][]int)
+	inventory := DatastoreInventory{
+		Datastores: make([]datastoreSchema.Datastore, 0, len(rows)),
+		Topology:   make(map[int][]int),
+		Unverified: make(map[int]bool),
+	}
+	seen := make(map[int]bool, len(rows))
 	for _, row := range rows {
-		if len(row.IDs) != 1 {
-			continue
-		}
-		id, err := strconv.Atoi(strings.TrimSpace(row.IDs[0]))
-		if err != nil || id < 0 {
-			continue
-		}
-		var datastore datastoreSchema.Datastore
-		if err := xml.Unmarshal([]byte("<DATASTORE>"+row.Body+"</DATASTORE>"), &datastore); err != nil {
-			continue
-		}
-		if len(compatibleSystemDatastores(datastore)) != 0 {
-			if verified, err := selectDatastoreAuthority(rows, id, true); err == nil {
-				datastore = verified
-				topology[id], _ = verifiedSystemDatastores(verified, rows, nil)
+		for _, value := range row.IDs {
+			id, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil || id < 0 || seen[id] {
+				continue
 			}
+			seen[id] = true
+			datastore, err := selectDatastoreAuthority(rows, id, true)
+			if err != nil {
+				inventory.Unverified[id] = true
+				continue
+			}
+			inventory.Datastores = append(inventory.Datastores, datastore)
+			inventory.Topology[id], _ = verifiedSystemDatastores(datastore, rows, nil)
 		}
-		datastores = append(datastores, datastore)
 	}
-	return datastores, topology, nil
+	return inventory, nil
 }
 
 func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
@@ -283,7 +289,7 @@ func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datast
 			}
 			continue
 		}
-		if ValidateImageSystemDatastoreCompatibility(candidate, system) == nil {
+		if validateAttachmentDatastorePair(candidate, system) == nil {
 			effective = append(effective, id)
 		}
 	}

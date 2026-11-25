@@ -233,7 +233,7 @@ func (s *Syncer) syncNodesOnce(ctx context.Context) error {
 
 func (s *Syncer) syncDatastores(ctx context.Context) error {
 	log := crlog.FromContext(ctx).WithName("inventory-datastores")
-	datastores, topology, err := opennebula.ReadDatastoreInventory(ctx, s.ctrl)
+	inventory, err := opennebula.ReadDatastoreInventory(ctx, s.ctrl)
 	if err != nil {
 		return err
 	}
@@ -259,10 +259,14 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		pvcByNSName[pvc.Namespace+"/"+pvc.Name] = pvc
 	}
 
-	discoveredIDs := make(map[int]datastoreSchema.Datastore, len(datastores))
-	for _, ds := range datastores {
+	var dsList inventoryv1alpha1.OpenNebulaDatastoreList
+	if err := s.apiReader.List(ctx, &dsList); err != nil {
+		return err
+	}
+	discoveredIDs := make(map[int]datastoreSchema.Datastore, len(inventory.Datastores))
+	for _, ds := range inventory.Datastores {
 		discoveredIDs[ds.ID] = ds
-		if err := s.ensureDatastoreObject(ctx, ds); err != nil {
+		if err := s.ensureDatastoreObject(ctx, ds, dsList.Items); err != nil {
 			return err
 		}
 	}
@@ -274,18 +278,17 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		return err
 	}
 
-	var dsList inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := s.apiReader.List(ctx, &dsList); err != nil {
 		return err
 	}
-	log.Info("reconciling datastore inventory", "discoveredCount", len(datastores), "objectCount", len(dsList.Items))
+	log.Info("reconciling datastore inventory", "discoveredCount", len(inventory.Datastores), "objectCount", len(dsList.Items))
 
 	for _, item := range dsList.Items {
 		if item.Spec.Discovery.OpenNebulaDatastoreID == nil {
 			continue
 		}
 		datastoreID := *item.Spec.Discovery.OpenNebulaDatastoreID
-		if _, _, err := inventorycache.ResolveDatastoreRecord([]inventoryv1alpha1.OpenNebulaDatastore{item}, datastoreID); err != nil {
+		if _, _, err := inventorycache.ResolveDatastoreRecord(dsList.Items, datastoreID); err != nil {
 			continue
 		}
 		ds, ok := discoveredIDs[datastoreID]
@@ -311,6 +314,16 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 					newCondition("Discovered", metav1.ConditionFalse, "DatastoreMissing", "Datastore was not found in OpenNebula"),
 				},
 			}
+			if inventory.Unverified[datastoreID] {
+				status.Status.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
+				status.Status.ID = item.Status.ID
+				status.Status.OpenNebula = item.Status.OpenNebula
+				status.Status.OpenNebula.CompatibleSystemDatastores = nil
+				status.Status.OpenNebula.State = ""
+				status.Status.Conditions = []metav1.Condition{
+					newCondition("Discovered", metav1.ConditionFalse, "DatastoreUnverified", "OpenNebula datastore evidence is unverified"),
+				}
+			}
 			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
 			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
 				continue
@@ -335,7 +348,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			)
 			continue
 		}
-		normalized := normalizeDatastore(ds, topology[ds.ID])
+		normalized := normalizeDatastore(ds, inventory.Topology[ds.ID])
 		nextStatus := s.buildDatastoreStatusWithTopology(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
 		if normalized.Enabled && item.Spec.Enabled && item.Spec.Discovery.Allowed && !item.Spec.MaintenanceMode {
 			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, normalized, s.bridgeIdentities); err != nil {
@@ -462,23 +475,22 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	return nil
 }
 
-func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.Datastore) error {
+func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.Datastore, records []inventoryv1alpha1.OpenNebulaDatastore) error {
 	name := datastoreObjectName(ds.ID)
-	current := &inventoryv1alpha1.OpenNebulaDatastore{}
-	err := s.client.Get(ctx, types.NamespacedName{Name: name}, current)
-	if err == nil {
-		desiredBackend := normalizeDatastoreBackend(ds)
-		if current.Spec.Discovery.ExpectedBackend != desiredBackend {
-			updated := current.DeepCopy()
-			updated.Spec.Discovery.ExpectedBackend = desiredBackend
-			if err := s.client.Update(ctx, updated); err != nil {
-				return err
+	current, found, err := inventorycache.ResolveDatastoreRecord(records, ds.ID)
+	if err != nil {
+		return nil
+	}
+	if found {
+		if current.Name == name && current.Spec.Discovery.OpenNebulaDatastoreID != nil {
+			desiredBackend := normalizeDatastoreBackend(ds)
+			if current.Spec.Discovery.ExpectedBackend != desiredBackend {
+				updated := current.DeepCopy()
+				updated.Spec.Discovery.ExpectedBackend = desiredBackend
+				return s.client.Update(ctx, updated)
 			}
 		}
 		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return err
 	}
 	obj := &inventoryv1alpha1.OpenNebulaDatastore{
 		TypeMeta: metav1.TypeMeta{
@@ -830,7 +842,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 	}
 	for _, item := range runList.Items {
 		if strings.EqualFold(item.Name, "auto") {
-			if err := s.expandAutoBenchmarkRun(ctx, &item, scs); err != nil {
+			if err := s.expandAutoBenchmarkRun(ctx, &item, discovered, scs); err != nil {
 				return err
 			}
 			continue
@@ -855,18 +867,10 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 				return err
 			}
 		}
-		ds, ok := discovered[item.Spec.DatastoreID]
-		if !ok {
-			current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-				ObservedGeneration: item.Generation,
-				Phase:              inventoryv1alpha1.ValidationPhaseFailed,
-				DatastoreID:        item.Spec.DatastoreID,
-				Message:            fmt.Sprintf("OpenNebula datastore %d was not found", item.Spec.DatastoreID),
-			}
-			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFrom(item.DeepCopy())); err != nil {
-				return err
-			}
-			continue
+		ds, verified := discovered[item.Spec.DatastoreID]
+		datastoreName, backend := current.Status.DatastoreName, current.Status.Backend
+		if verified {
+			datastoreName, backend = ds.Name, normalizeDatastoreBackend(ds)
 		}
 
 		resolved := s.resolveBenchmarkRun(item, ds, scs)
@@ -884,7 +888,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		if admissionErr != nil {
 			return admissionErr
 		}
-		if blocked, message, healthErr := s.benchmarkAdmissionBlocked(ctx, &resolved, admitted); healthErr != nil {
+		if blocked, message, healthErr := s.benchmarkAdmissionBlocked(ctx, &resolved, admitted, verified); healthErr != nil {
 			return healthErr
 		} else if blocked {
 			now := metav1.Now()
@@ -892,8 +896,8 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 				ObservedGeneration: resolved.Generation,
 				Phase:              inventoryv1alpha1.ValidationPhaseFailed,
 				DatastoreID:        resolved.Spec.DatastoreID,
-				DatastoreName:      ds.Name,
-				Backend:            normalizeDatastoreBackend(ds),
+				DatastoreName:      datastoreName,
+				Backend:            backend,
 				JobName:            jobName,
 				PVCName:            pvcName,
 				CompletedAt:        &now,
@@ -909,7 +913,9 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 
 		pvc := &corev1.PersistentVolumeClaim{}
 		err := s.client.Get(ctx, types.NamespacedName{Namespace: s.namespace, Name: pvcName}, pvc)
-		if err != nil && apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) && !verified {
+			pvc = nil
+		} else if apierrors.IsNotFound(err) {
 			pvcObj, buildErr := s.buildBenchmarkPVC(&resolved, ds, pvcName)
 			if buildErr != nil {
 				now := metav1.Now()
@@ -917,8 +923,8 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 					ObservedGeneration: resolved.Generation,
 					Phase:              inventoryv1alpha1.ValidationPhaseFailed,
 					DatastoreID:        resolved.Spec.DatastoreID,
-					DatastoreName:      ds.Name,
-					Backend:            normalizeDatastoreBackend(ds),
+					DatastoreName:      datastoreName,
+					Backend:            backend,
 					JobName:            jobName,
 					PVCName:            pvcName,
 					CompletedAt:        &now,
@@ -940,7 +946,10 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 
 		job := &batchv1.Job{}
 		err = s.client.Get(ctx, types.NamespacedName{Namespace: s.namespace, Name: jobName}, job)
-		if err != nil && apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
+			if pvc == nil {
+				continue
+			}
 			if err := s.client.Create(ctx, s.buildBenchmarkJob(&resolved, jobName, pvcName)); err != nil {
 				return err
 			}
@@ -949,10 +958,10 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 				ObservedGeneration:    resolved.Generation,
 				Phase:                 inventoryv1alpha1.ValidationPhaseRunning,
 				DatastoreID:           resolved.Spec.DatastoreID,
-				DatastoreName:         ds.Name,
+				DatastoreName:         datastoreName,
 				SelectedDatastoreID:   selectedDatastoreID,
 				SelectedDatastoreName: selectedDatastoreName,
-				Backend:               normalizeDatastoreBackend(ds),
+				Backend:               backend,
 				JobName:               jobName,
 				PVCName:               pvcName,
 				StartedAt:             &now,
@@ -969,10 +978,10 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		nextStatus := current.Status
 		nextStatus.ObservedGeneration = resolved.Generation
 		nextStatus.DatastoreID = resolved.Spec.DatastoreID
-		nextStatus.DatastoreName = ds.Name
+		nextStatus.DatastoreName = datastoreName
 		nextStatus.SelectedDatastoreID = selectedDatastoreID
 		nextStatus.SelectedDatastoreName = selectedDatastoreName
-		nextStatus.Backend = normalizeDatastoreBackend(ds)
+		nextStatus.Backend = backend
 		nextStatus.JobName = jobName
 		nextStatus.PVCName = pvcName
 		if nextStatus.StartedAt == nil {
@@ -1030,11 +1039,12 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 	return nil
 }
 
-func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, scs []storagev1.StorageClass) error {
+func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass) error {
 	message := "auto benchmark runs require spec.datastoreID"
-	if item.Spec.DatastoreID > 0 {
+	if id := item.Spec.DatastoreID; id > 0 {
+		_, verified := discovered[id]
 		var err error
-		message, err = s.benchmarkDatastoreAdmission(ctx, item.Spec.DatastoreID)
+		message, err = s.benchmarkDatastoreAdmission(ctx, id, verified)
 		if err != nil {
 			return err
 		}
@@ -2090,18 +2100,21 @@ func (s *Syncer) benchmarkResourcesExist(ctx context.Context, run *inventoryv1al
 	return false, nil
 }
 
-func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, admitted bool) (bool, string, error) {
+func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, admitted, verified bool) (bool, string, error) {
 	if admitted {
 		return false, "", nil
 	}
-	message, err := s.benchmarkDatastoreAdmission(ctx, run.Spec.DatastoreID)
+	message, err := s.benchmarkDatastoreAdmission(ctx, run.Spec.DatastoreID, verified)
 	if message != "" || err != nil {
 		return message != "", message, err
 	}
 	return s.benchmarkPinnedNodeBlocked(ctx, run)
 }
 
-func (s *Syncer) benchmarkDatastoreAdmission(ctx context.Context, id int) (string, error) {
+func (s *Syncer) benchmarkDatastoreAdmission(ctx context.Context, id int, verified bool) (string, error) {
+	if !verified {
+		return fmt.Sprintf("OpenNebula datastore %d is unavailable or unverified", id), nil
+	}
 	var datastores inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := s.apiReader.List(ctx, &datastores); err != nil {
 		return "", err

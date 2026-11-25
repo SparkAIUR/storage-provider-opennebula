@@ -26,6 +26,10 @@ class ReleaseTag(NamedTuple):
     def stable(self):
         return self.rc is None
 
+    def matches_provider(self, version):
+        target = "7.4.0" if self.tag == "v0.6.0-rc.4" else self.target
+        return target in (None, version)
+
     @property
     def base_version(self):
         """Chart-style version without the embedded OpenNebula target."""

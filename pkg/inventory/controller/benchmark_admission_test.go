@@ -60,7 +60,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: jobName, Namespace: "default"}, job))
 			job.Status.Succeeded = 1
 			require.NoError(t, client.Status().Update(ctx, job))
-			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, current.Status.Phase)
 			var jobs batchv1.JobList

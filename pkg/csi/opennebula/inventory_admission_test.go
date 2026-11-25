@@ -601,7 +601,7 @@ func TestStrictCephDiskTypeAuthorityForProvisioningAndAttachment(t *testing.T) {
 			p := lifecycleFixture(t, func(method string) (bool, string, int) {
 				require.Equal(t, "one.datastorepool.info", method)
 				return true, "<DATASTORE_POOL>" + image +
-					"<DATASTORE><ID>0</ID><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><DISK_TYPE>3</DISK_TYPE><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE>" +
+					"<DATASTORE><ID>0</ID><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><DISK_TYPE>3</DISK_TYPE><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE>" + attrs + "</TEMPLATE></DATASTORE>" +
 					"<DATASTORE><ID>9</ID><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><DISK_TYPE>0</DISK_TYPE><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>", 0
 			})
 			ctx := context.Background()
@@ -626,6 +626,37 @@ func TestStrictCephDiskTypeAuthorityForProvisioningAndAttachment(t *testing.T) {
 				require.Equal(t, "RBD", attachment.DiskType)
 			}
 		})
+	}
+}
+
+func TestProvisioningAdvertisesOnlyAttachableCephSystemDatastores(t *testing.T) {
+	const connection = "<CEPH_HOST>fixture-mon</CEPH_HOST><POOL_NAME>fixture-pool</POOL_NAME><CEPH_USER>fixture-user</CEPH_USER><CEPH_SECRET>fixture-secret</CEPH_SECRET><CEPH_CONF>fixture-conf</CEPH_CONF><CEPH_KEY>fixture-key</CEPH_KEY>"
+	base := "<TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>fixture-bridge</BRIDGE_LIST>" + connection
+	pool := "<DATASTORE_POOL><DATASTORE><ID>42</ID><NAME>image</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD>" +
+		base + "<COMPATIBLE_SYS_DS>0,1,2,3,4,5,6,7,8,9</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>"
+	system := func(id int, transfer, content string) string {
+		return fmt.Sprintf("<DATASTORE><ID>%d</ID><TYPE>SYSTEM</TYPE><TM_MAD>%s</TM_MAD>%s</DATASTORE>", id, transfer, content)
+	}
+	pool += system(0, "ceph", base+"</TEMPLATE>") + system(1, "ssh", "") + system(2, "local", "")
+	for i, field := range []string{"mon", "pool", "user", "secret", "conf", "key"} {
+		pool += system(i+3, "ceph", strings.Replace(base, "fixture-"+field, "mismatched-"+field, 1)+"</TEMPLATE>")
+	}
+	pool += system(9, "ceph", "<TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE>") + "</DATASTORE_POOL>"
+
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		require.Equal(t, "one.datastorepool.info", method)
+		return true, pool, 0
+	})
+	selection := DatastoreSelectionConfig{Identifiers: []string{"42"}, AllowedTypes: []string{"ceph"}}
+	result, err := p.ResolveProvisioningDatastores(context.Background(), selection)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Equal(t, []int{0, 1}, result[0].CompatibleSystemDatastores)
+	for id := 2; id <= 9; id++ {
+		selection.RequiredSystemDatastores = []int{id}
+		_, err := p.ResolveProvisioningDatastores(context.Background(), selection)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "mismatched-")
 	}
 }
 

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 import test_upgrade_evidence as fixtures
-from qualification_projection import project_unchecked
+from qualification_projection import canonical_sha256, project
 from release_compatibility import build_record, store_record
 
 
@@ -48,6 +48,21 @@ def set_pod_images(pod, images, names):
         {"name": container["name"], "ready": True, "imageID": container["image"]}
         for container in containers
     ]
+
+
+def bind_projection(candidate, receipt, restricted_candidate, restricted_bytes):
+    candidate["restrictedCandidateSHA256"] = canonical_sha256(restricted_candidate)
+    receipt["restrictedCandidateSHA256"] = candidate["restrictedCandidateSHA256"]
+    receipt["restrictedEvidenceSHA256"] = raw_sha256(restricted_bytes)
+    receipt["candidateSHA256"] = canonical_sha256(candidate)
+    for cluster in receipt["clusters"].values():
+        cluster["readback"]["candidateSHA256"] = receipt["candidateSHA256"]
+
+
+def reuse_projected_cluster_uid(candidate, receipt):
+    uid = candidate["clusterUIDs"]["hplsvc"]
+    candidate["clusterUIDs"]["bravo"] = uid
+    receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
 
 
 class ReleaseCompatibilityTest(unittest.TestCase):
@@ -188,17 +203,28 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             }
         self.write_receipt()
 
-    def write_receipt(self):
-        """Write restricted custody, then its projection as the qualification artifact.
-
-        Projection mechanics run unchecked so invalid restricted evidence reaches the
-        stable record validator as the corresponding invalid projection.
-        """
+    def write_restricted_receipt(self):
+        binding = canonical_sha256(self.candidate)
+        self.receipt["candidateSHA256"] = binding
+        for cluster in self.receipt["clusters"].values():
+            cluster["readback"]["candidateSHA256"] = binding
         data = (json.dumps(self.receipt) + "\n").encode()
         (self.restricted / "native.json").write_bytes(data)
         (self.restricted / "candidate.json").write_text(json.dumps(self.candidate))
-        candidate, projection = project_unchecked(data, self.receipt, self.candidate)
+        return data
+
+    def write_receipt(self):
+        candidate, projection = project(self.write_restricted_receipt(), self.candidate)
         (self.qualification / "candidate.json").write_text(json.dumps(candidate))
+        self.write_projection(projection)
+
+    def change_projection(self, change):
+        candidate_path = self.qualification / "candidate.json"
+        candidate = json.loads(candidate_path.read_bytes())
+        projection = json.loads((self.qualification / "native-projection.json").read_bytes())
+        change(candidate, projection)
+        bind_projection(candidate, projection, self.candidate, self.write_restricted_receipt())
+        candidate_path.write_text(json.dumps(candidate))
         self.write_projection(projection)
 
     def write_projection(self, projection):
@@ -238,7 +264,9 @@ class ReleaseCompatibilityTest(unittest.TestCase):
 
     def assert_failed_attached_expansion_is_rejected(self, cluster, record_path):
         self.receipt["clusters"][cluster]["tests"]["attachedExpandReattach"]["result"] = "failed"
-        self.write_receipt()
+        self.change_projection(lambda _, receipt: receipt["clusters"][cluster]["tests"][
+            "attachedExpandReattach"
+        ].update(result="failed"))
         error = "native receipt failed the complete stable contract"
         with self.assertRaisesRegex(ValueError, error) as rejected:
             self.record(self.qualification)
@@ -289,10 +317,10 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.readback["publication"]["releaseId"] = 314
         self.assertEqual(path.read_bytes(), original)
 
-        self.readback["openNebulaVersion"] = "7.4.2"
+        excluded = self.readback["exclusions"].pop()
         with self.assertRaisesRegex(ValueError, "scope differs"):
             self.record()
-        self.readback["exclusions"].pop()
+        self.readback["exclusions"].append(excluded)
         self.assertEqual(self.record()["status"], "target-only")
         (self.assets / "source-tree.txt").write_text("e" * 40 + "\n")
         with self.assertRaisesRegex(ValueError, "source-tree.txt differs"):
@@ -349,11 +377,15 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             self.record(self.qualification)
         self.readback["openNebulaVersion"] = "7.4.0"
         self.receipt["clusters"]["bravo"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
+        approved_hash = self.readback["evidence"]["sha256"]
+        self.change_projection(lambda _, receipt: receipt["clusters"]["bravo"]["tests"][
+            "attachedExpandReattach"
+        ].update(result="guarded"))
+        changed_hash = self.readback["evidence"]["sha256"]
+        self.readback["evidence"]["sha256"] = approved_hash
         with self.assertRaisesRegex(ValueError, "native receipt hash differs"):
-            _, changed = project_unchecked(json.dumps(self.receipt).encode(), self.receipt, self.candidate)
-            (self.qualification / "native-projection.json").write_text(json.dumps(changed))
             self.record(self.qualification)
-        self.write_receipt()
+        self.readback["evidence"]["sha256"] = changed_hash
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
         self.assert_failed_attached_expansion_is_rejected("bravo", path)
@@ -384,14 +416,19 @@ class ReleaseCompatibilityTest(unittest.TestCase):
             self.record()
         self.assertEqual(json.loads(path.read_bytes()), record)
 
-    def test_legacy_candidate_takes_its_target_from_the_readback(self):
+    def test_archived_rc4_keeps_its_original_provider_patch(self):
         self.candidate_assets("v0.6.0-rc.4")
         self.assertEqual(self.record()["discoveryRef"], "7.4.0-csi.0.6.0-rc.4")
         self.readback["openNebulaVersion"] = "7.4.2"
         self.readback["exclusions"].pop()
-        record = self.record()
-        self.assertEqual(record["discoveryRef"], "7.4.2-csi.0.6.0-rc.4")
-        self.assertEqual(record["chart"]["version"], "0.6.0-rc.4")
+        with self.assertRaisesRegex(ValueError, "CSI tag targets a different OpenNebula patch"):
+            self.record()
+
+    def test_other_legacy_candidate_takes_its_target_from_readback(self):
+        self.readback["openNebulaVersion"] = "7.4.2"
+        self.readback["exclusions"].pop()
+        self.candidate_assets("v0.6.0-rc.3")
+        self.assertEqual(self.record()["discoveryRef"], "7.4.2-csi.0.6.0-rc.3")
 
     def test_malformed_or_suffixed_release_tags_are_rejected(self):
         self.candidate_assets()
@@ -441,7 +478,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native provider patch differs"):
             self.record(self.qualification)
         self.receipt["providerVersion"] = "7.4.0"
-        self.write_receipt()
+        self.change_projection(lambda _, receipt: receipt.update(providerVersion="7.4.0"))
         with self.assertRaisesRegex(
             ValueError, "qualified candidate targets a different OpenNebula patch"
         ):
@@ -451,7 +488,9 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.assertEqual(self.record(self.qualification), record)
 
         self.receipt["clusters"]["hpldb"]["tests"]["attachedExpandReattach"]["result"] = "guarded"
-        self.write_receipt()
+        self.change_projection(lambda _, receipt: receipt["clusters"]["hpldb"]["tests"][
+            "attachedExpandReattach"
+        ].update(result="guarded"))
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
         self.assert_failed_attached_expansion_is_rejected("hpldb", path)
@@ -473,7 +512,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
 
     def set_receipt_provider(self, provider):
         self.receipt["providerVersion"] = provider
-        self.write_receipt()
+        self.write_restricted_receipt()
 
     def test_qualify_binds_native_receipt_to_the_candidate_target(self):
         mismatch = "native provider patch differs from the candidate target"
@@ -506,19 +545,33 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         # The exact patch does not relax the rest of the stable contract.
         self.set_receipt_provider("7.4.2")
         set_node_count(self.receipt["clusters"]["hplsvc"]["readback"], 9)
-        self.write_receipt()
+        self.write_restricted_receipt()
         result = self.qualify("--stable")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("node rollout incomplete", result.stderr)
 
     def test_qualify_preserves_legacy_candidate_receipts(self):
         self.stable_assets("0.6.0-rc.4", provider="7.4.0")
-        for provider in ("7.4.0", "7.4.2"):
-            self.set_receipt_provider(provider)
-            for flags in ((), ("--stable",)):
-                with self.subTest(flags=flags, provider=provider):
-                    result = self.qualify(*flags)
-                    self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        for flags in ((), ("--stable",)):
+            result = self.qualify(*flags)
+            self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+        self.set_receipt_provider("7.4.2")
+        for flags in ((), ("--stable",)):
+            result = self.qualify(*flags)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native provider patch differs from the candidate target", result.stderr)
+        result = self.run_tool(
+            "promote_chart.py",
+            "--candidate", str(self.restricted / "candidate.json"),
+            "--receipt", str(self.restricted / "native.json"),
+            "--version", "0.6.0", "--output", str(self.root / "stable"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("native provider patch differs from the candidate target", result.stderr)
+        self.assertFalse((self.root / "stable").exists())
+        self.stable_assets("0.6.0-rc.3", provider="7.4.2")
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
         for provider in ("7.5.0", "7.4.", "7.4.01"):
             with self.subTest(provider=provider):
                 self.set_receipt_provider(provider)
@@ -528,13 +581,15 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.set_receipt_provider("7.4.0")
         hplsvc = self.receipt["clusters"]["hplsvc"]
         hplsvc["observationStartedAt"] = self.receipt["clusters"]["hpldb"]["observationStartedAt"]
-        self.write_receipt()
+        self.write_restricted_receipt()
         result = self.qualify("--stable")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("qualification order differs", result.stderr)
 
     def test_qualify_rejects_a_candidate_version_it_cannot_parse(self):
-        self.stable_assets("0.6.0-rc.1.one.7.4", provider="7.4.0")
+        self.stable_assets()
+        self.candidate["chartVersion"] = "0.6.0-rc.1.one.7.4"
+        self.write_restricted_receipt()
         result = self.qualify("--stable")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("candidate chart version is not a release candidate version", result.stderr)
@@ -551,7 +606,13 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.stable_assets()
         bundle = self.receipt["clusters"]["hplsvc"]["readback"]
         set_node_count(bundle, 9)
-        self.write_receipt()
+        def omit_projected_node(_, receipt):
+            readback = receipt["clusters"]["hplsvc"]["readback"]
+            readback["nodePods"]["items"].pop()
+            for field in ("desiredNumberScheduled", "updatedNumberScheduled", "numberReady", "numberAvailable"):
+                readback["daemonset"]["status"][field] = 9
+
+        self.change_projection(omit_projected_node)
         with self.assertRaisesRegex(ValueError, "complete stable contract"):
             self.record(self.qualification)
 
@@ -560,7 +621,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         uid = self.candidate["clusterUIDs"]["hplsvc"]
         self.candidate["clusterUIDs"]["bravo"] = uid
         self.receipt["clusters"]["bravo"]["readback"]["clusterUID"] = uid
-        self.write_receipt()
+        self.change_projection(reuse_projected_cluster_uid)
         with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
             self.record(self.qualification)
         self.assertEqual(
@@ -583,12 +644,17 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.assertEqual(self.record(self.qualification)["status"], "native-verified")
 
         second["metadata"]["labels"]["controller-revision-hash"] = "old-revision"
-        self.write_receipt()
+        self.write_restricted_receipt()
         result = self.qualify("--stable")
         self.assertEqual((result.returncode, result.stderr), (1, "old controller revision\n"))
 
         pods[1] = copy.deepcopy(pods[0])
-        self.write_receipt()
+
+        def duplicate_projected_pod(_, receipt):
+            pods = receipt["clusters"]["hpldb"]["readback"]["controlPods"]["items"]
+            pods[1] = copy.deepcopy(pods[0])
+
+        self.change_projection(duplicate_projected_pod)
         candidate = str(self.restricted / "candidate.json")
         evidence = str(self.restricted / "native.json")
         projected_candidate = self.root / "candidate.json"
