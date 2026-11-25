@@ -33,37 +33,55 @@ func autoBenchmarkName(datastoreID int, origin string) string {
 	return fmt.Sprintf("ds-%d-%x", datastoreID, key[:12])
 }
 
-func autoBenchmarkReceiptUID(item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, name string) (types.UID, error) {
-	origin := autoBenchmarkOrigin(item)
-	receipt, recorded := strings.CutPrefix(item.Status.Message, benchmarkAutoConsumed+origin+"/")
+func isAutoBenchmarkChildName(name, origin string) bool {
+	rawID, _, _ := strings.Cut(strings.TrimPrefix(name, "ds-"), "-")
+	id, err := strconv.Atoi(rawID)
+	return err == nil && id >= 0 && name == autoBenchmarkName(id, origin)
+}
+
+type autoBenchmarkReceipt struct {
+	origin string
+	name   string
+	uid    types.UID
+}
+
+func readAutoBenchmarkReceipt(item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) (*autoBenchmarkReceipt, error) {
+	value, recorded := strings.CutPrefix(item.Status.Message, benchmarkAutoConsumed)
 	if !recorded {
-		return "", nil
+		return nil, nil
 	}
-	childName, uid, found := strings.Cut(receipt, "/")
-	if !found || childName != name || uid == "" || strings.Contains(uid, "/") {
-		return "", fmt.Errorf("auto benchmark receipt for %s is invalid", origin)
+	generation := item.Status.ObservedGeneration
+	origin := fmt.Sprintf("%s/%d", item.UID, generation)
+	remainder, matches := strings.CutPrefix(value, origin+"/")
+	name, uid, found := strings.Cut(remainder, "/")
+	if !matches || !found || generation < 0 || generation > item.Generation ||
+		!isAutoBenchmarkChildName(name, origin) || uid == "" || strings.Contains(uid, "/") ||
+		(generation == item.Generation && name != autoBenchmarkName(ptr.Deref(item.Spec.DatastoreID, -1), origin)) {
+		return nil, fmt.Errorf("auto benchmark receipt for %s is invalid", origin)
 	}
-	return types.UID(uid), nil
+	return &autoBenchmarkReceipt{origin: origin, name: name, uid: types.UID(uid)}, nil
 }
 
 func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
 	if !item.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	id := ptr.Deref(item.Spec.DatastoreID, -1)
-	if id < 0 {
-		return s.recordRejectedBenchmark(ctx, item, "auto benchmark runs require a nonnegative spec.datastoreID")
-	}
 	if item.UID == "" || item.ResourceVersion == "" {
 		return fmt.Errorf("auto benchmark request identity is incomplete")
 	}
 	origin := autoBenchmarkOrigin(item)
-	name := autoBenchmarkName(id, origin)
-	if uid, err := autoBenchmarkReceiptUID(item, name); err != nil {
+	if receipt, err := readAutoBenchmarkReceipt(item); err != nil {
 		return err
-	} else if uid != "" {
-		return s.settleAutoBenchmark(ctx, item, name, uid)
+	} else if receipt != nil {
+		if err := s.settleAutoBenchmark(ctx, item, *receipt); err != nil || receipt.origin == origin {
+			return err
+		}
 	}
+	id := ptr.Deref(item.Spec.DatastoreID, -1)
+	if id < 0 {
+		return s.recordRejectedBenchmark(ctx, item, "auto benchmark runs require a nonnegative spec.datastoreID")
+	}
+	name := autoBenchmarkName(id, origin)
 
 	spec := item.DeepCopy().Spec
 	if strings.TrimSpace(spec.Size) == "" {
@@ -113,20 +131,23 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
-	return s.settleAutoBenchmark(ctx, current, name, child.UID)
+	return s.settleAutoBenchmark(ctx, current, autoBenchmarkReceipt{origin: origin, name: name, uid: child.UID})
 }
 
-func (s *Syncer) settleAutoBenchmark(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, name string, uid types.UID) error {
+func (s *Syncer) settleAutoBenchmark(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, receipt autoBenchmarkReceipt) error {
 	child := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
-	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: name}, child); err == nil {
-		if child.UID != uid || child.Annotations[benchmarkAutoOrigin] != autoBenchmarkOrigin(item) {
-			return fmt.Errorf("auto benchmark child %s differs from the recorded receipt", name)
+	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: receipt.name}, child); err == nil {
+		if child.UID != receipt.uid || child.Annotations[benchmarkAutoOrigin] != receipt.origin || len(child.OwnerReferences) != 0 {
+			return fmt.Errorf("auto benchmark child %s differs from the recorded receipt", receipt.name)
 		}
 		if err := s.releaseAutoBenchmarkHandoff(ctx, child); err != nil {
 			return err
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return err
+	}
+	if receipt.origin != autoBenchmarkOrigin(item) {
+		return nil
 	}
 	return ctrlclient.IgnoreNotFound(s.client.Delete(ctx, item, ctrlclient.Preconditions{UID: &item.UID, ResourceVersion: &item.ResourceVersion}))
 }
@@ -135,9 +156,8 @@ func (s *Syncer) reconcileHeldAutoBenchmark(ctx context.Context, child *inventor
 	origin := child.Annotations[benchmarkAutoOrigin]
 	uid, generation, found := strings.Cut(origin, "/")
 	gen, err := strconv.ParseInt(generation, 10, 64)
-	id, idErr := strconv.Atoi(strings.SplitN(strings.TrimPrefix(child.Name, "ds-"), "-", 2)[0])
-	if !found || uid == "" || err != nil || gen < 0 || idErr != nil || id < 0 ||
-		child.ResourceVersion == "" || child.Name != autoBenchmarkName(id, origin) || len(child.OwnerReferences) != 0 {
+	if !found || uid == "" || err != nil || gen < 0 ||
+		child.ResourceVersion == "" || !isAutoBenchmarkChildName(child.Name, origin) || len(child.OwnerReferences) != 0 {
 		return fmt.Errorf("auto benchmark child %s has no exact handoff origin", child.Name)
 	}
 	parent := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
@@ -145,17 +165,18 @@ func (s *Syncer) reconcileHeldAutoBenchmark(ctx context.Context, child *inventor
 		if parent.UID == "" || parent.ResourceVersion == "" {
 			return fmt.Errorf("auto benchmark parent identity is incomplete")
 		}
-		if autoBenchmarkOrigin(parent) == origin {
-			consumed, err := autoBenchmarkReceiptUID(parent, child.Name)
-			if err != nil {
-				return err
+		receipt, err := readAutoBenchmarkReceipt(parent)
+		if err != nil {
+			return err
+		}
+		if receipt != nil && (receipt.origin == origin || receipt.name == child.Name) {
+			if receipt.origin != origin || receipt.name != child.Name || receipt.uid != child.UID {
+				return fmt.Errorf("auto benchmark child %s differs from the recorded receipt", child.Name)
 			}
-			if consumed == child.UID {
-				return s.releaseAutoBenchmarkHandoff(ctx, child)
-			}
-			if parent.DeletionTimestamp.IsZero() && consumed == "" {
-				return nil
-			}
+			return s.releaseAutoBenchmarkHandoff(ctx, child)
+		}
+		if autoBenchmarkOrigin(parent) == origin && parent.DeletionTimestamp.IsZero() {
+			return nil
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return err

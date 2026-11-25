@@ -738,7 +738,7 @@ class SupervisionTest(unittest.TestCase):
             "verifiedAt": verified_at.isoformat(),
             "rc4InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
-                "mountsAndProcessesClear": True, "evidenceSHA256": "b" * 64,
+                "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
             },
         }
         release = copy.deepcopy(bundle["helmRelease"])
@@ -774,7 +774,15 @@ class SupervisionTest(unittest.TestCase):
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
                     ("validation claim deleting", "unresolved CephFS reclaim custody"),
+                    ("bound Delete then claim disappears", "unresolved CephFS reclaim custody"),
+                    ("bound unknown policy", "unresolved CephFS reclaim custody"),
+                    ("bound Retain", ""),
+                    ("bound native disk", ""),
+                    ("legacy claim without Job", "unresolved CephFS reclaim custody"),
                     ("ordinary similarly named CephFS PV", ""),
+                    ("pending Delete class", "can provision unresolved CephFS reclaim"),
+                    ("pending Retain class", ""),
+                    ("pending native block", ""),
                 ):
                     with self.subTest(name=name, scenario=scenario):
                         template = {"containers": [{"name": "fio", "image": "fixture/fio",
@@ -821,7 +829,9 @@ class SupervisionTest(unittest.TestCase):
 
                         claims, volumes = [], []
                         if scenario in ("released PV missing claim", "terminating validation PV",
-                                        "validation claim deleting", "ordinary similarly named CephFS PV"):
+                                        "validation claim deleting", "ordinary similarly named CephFS PV",
+                                        "bound Delete then claim disappears", "bound unknown policy",
+                                        "bound Retain", "bound native disk", "legacy claim without Job"):
                             ordinary = scenario == "ordinary similarly named CephFS PV"
                             pv_claim = "one-ds-bench-pvc-unrelated-01234567" if ordinary else claim
                             missing = scenario == "released PV missing claim"
@@ -832,15 +842,33 @@ class SupervisionTest(unittest.TestCase):
                                          "csi": {"driver": "csi.opennebula.io", "volumeHandle": "cephfs:fixture"}},
                                 "status": {"phase": "Released" if missing else "Bound"},
                             })
+                            if scenario == "bound Retain":
+                                volumes[0]["spec"]["persistentVolumeReclaimPolicy"] = "Retain"
+                            if scenario == "bound unknown policy":
+                                del volumes[0]["spec"]["persistentVolumeReclaimPolicy"]
+                            if scenario == "bound native disk":
+                                volumes[0]["spec"]["csi"].update(volumeHandle="pvc-legacy", volumeAttributes={
+                                    "storage-provider.opennebula.sparkaiur.io/backend": "ceph-rbd",
+                                })
                             if scenario == "terminating validation PV":
                                 volumes[0]["metadata"]["deletionTimestamp"] = verified_at.isoformat()
                             if not missing:
                                 claims.append({
-                                    "metadata": {"namespace": "inventory", "name": pv_claim, "uid": "legacy"},
-                                    "spec": {"volumeName": "pvc-legacy"},
+                                    "metadata": {"namespace": "inventory", "name": pv_claim, "uid": "legacy",
+                                                 "labels": {} if ordinary else labels},
+                                    "spec": {"volumeName": "pvc-legacy"}, "status": {"phase": "Bound"},
                                 })
                             if scenario == "validation claim deleting":
                                 claims[0]["metadata"]["deletionTimestamp"] = verified_at.isoformat()
+
+                        if scenario.startswith("pending "):
+                            claims.append({
+                                "metadata": {"namespace": "inventory", "name": claim, "uid": "legacy",
+                                             "labels": labels},
+                                "spec": {"storageClassName": "validation-storage",
+                                         "volumeMode": "Block" if scenario == "pending native block" else "Filesystem"},
+                                "status": {"phase": "Pending"},
+                            })
 
                         now = verified_at
                         inventory_reads = 0
@@ -860,15 +888,27 @@ class SupervisionTest(unittest.TestCase):
                             if query == ["get", "jobs", "-A", "-o", "json"]:
                                 self.assertEqual(inventory_reads, 1)
                                 self.assertNotIn(scenario, ("old inventory controller", "unfrozen inventory deployment"))
-                                return json.dumps({"items": [] if scenario == "released PV missing claim" else [job]})
+                                return json.dumps({"items": [] if scenario in (
+                                    "released PV missing claim", "legacy claim without Job",
+                                ) or scenario.startswith("pending ") else [job]})
                             if query == ["get", "pods", "-A", "-o", "json"]:
-                                return json.dumps({"items": pods[1:] if scenario == "released PV missing claim" else pods})
+                                return json.dumps({"items": pods[1:] if scenario in (
+                                    "released PV missing claim", "legacy claim without Job",
+                                ) or scenario.startswith("pending ") else pods})
                             if query == ["get", "pv", "-A", "-o", "json"]:
                                 return json.dumps({"items": volumes})
                             if query == ["get", "pvc", "-A", "-o", "json"]:
                                 if scenario == "receipt expired during census":
                                     now = verified_at + dt.timedelta(seconds=301)
-                                return json.dumps({"items": claims})
+                                snapshot = json.dumps({"items": claims})
+                                if scenario == "bound Delete then claim disappears":
+                                    claims.clear()
+                                return snapshot
+                            if query == ["get", "storageclass", "validation-storage", "-o", "json"]:
+                                return json.dumps({"metadata": {"name": "validation-storage"},
+                                                   "provisioner": "csi.opennebula.io",
+                                                   "reclaimPolicy": "Retain" if scenario == "pending Retain class" else "Delete",
+                                                   "parameters": {"driver": "cephfs"}})
                             if query == ["-n", "inventory", "get", "pvc", claim, "-o", "json"]:
                                 return json.dumps({"metadata": {"name": claim, "namespace": "inventory", "uid": "claimed"},
                                                    "spec": {"volumeName": "pvc-claimed"}, "status": {"phase": "Bound"}})
@@ -895,6 +935,7 @@ class SupervisionTest(unittest.TestCase):
                             if error:
                                 with self.assertRaisesRegex(ValueError, error):
                                     main()
+                                self.assertEqual(out.getvalue(), "")
                             else:
                                 main()
                                 self.assertEqual(json.loads(out.getvalue()), {"rc4InventoryFioQuiescent": True, "executed": False})
@@ -935,7 +976,7 @@ class SupervisionTest(unittest.TestCase):
             "rolloutInputsFrozen": True,
             "rc4InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
-                "mountsAndProcessesClear": True, "evidenceSHA256": "b" * 64,
+                "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
             },
             "inspections": dict.fromkeys(("hostMountNamespace", "pluginMountNamespace", "consumerMountNamespaces"), proof),
             "kernelMountsPreserved": True, "vmAttachmentsPreserved": True,
@@ -991,6 +1032,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "bound legacy Delete PV after chart": "unresolved CephFS reclaim custody",
                 "missing inventory fio proof": "RC4 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
@@ -1093,6 +1135,26 @@ class SupervisionTest(unittest.TestCase):
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if command[5:] in (["get", "jobs", "-A", "-o", "json"], ["get", "pods", "-A", "-o", "json"]):
                             return json.dumps({"items": []})
+                        if command[5:] == ["get", "pv", "-A", "-o", "json"]:
+                            volumes = [{
+                                "metadata": {"name": "pvc-legacy", "uid": "legacy-pv"},
+                                "spec": {"persistentVolumeReclaimPolicy": "Delete",
+                                         "claimRef": {"namespace": "inventory", "name": "one-ds-bench-pvc-legacy-69f2c525",
+                                                      "uid": "legacy-claim"},
+                                         "csi": {"driver": "csi.opennebula.io", "volumeHandle": "cephfs:fixture"}},
+                                "status": {"phase": "Bound"},
+                            }] if scenario == "bound legacy Delete PV after chart" else []
+                            return json.dumps({"items": volumes})
+                        if command[5:] == ["get", "pvc", "-A", "-o", "json"]:
+                            claims = [{
+                                "metadata": {"namespace": "inventory", "name": "one-ds-bench-pvc-legacy-69f2c525",
+                                             "uid": "legacy-claim", "labels": {
+                                                 "app.kubernetes.io/component": "datastore-benchmark",
+                                                 "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
+                                             }},
+                                "spec": {"volumeName": "pvc-legacy"}, "status": {"phase": "Bound"},
+                            }] if scenario == "bound legacy Delete PV after chart" else []
+                            return json.dumps({"items": claims})
                         if "fixture-consumers" in command:
                             if "deployment" in command:
                                 if final_hold_phase == "approved" and scenario == "peer unready during final hold read":

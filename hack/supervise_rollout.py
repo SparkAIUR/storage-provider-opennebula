@@ -36,7 +36,7 @@ def validate_inventory_fio_receipt(receipt, candidate, now):
         and receipt.get("candidateSHA256") == digest
         and isinstance(proof, dict)
         and all(proof.get(field) is True for field in (
-            "startsPrevented", "retryHoldsFrozen", "mountsAndProcessesClear",
+            "startsPrevented", "retryHoldsFrozen", "mountsAndProcessesClear", "reclaimInputsFrozen",
         ))
         and isinstance(proof.get("evidenceSHA256"), str)
         and SHA256_HEX.fullmatch(proof["evidenceSHA256"]),
@@ -150,37 +150,71 @@ def require_inventory_fio_quiescent(get, jobs, pods):
     return {(namespace, claim) for (namespace, _), (_, claims, _) in known.items() for claim in claims}
 
 
-def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
+def require_inventory_reclaim_resolved(get, volumes, claims, fio_claims):
     by_name = {(c["metadata"]["namespace"], c["metadata"]["name"]): c for c in claims}
     name_pattern = re.compile(r"one-ds-(?:bench|validate)-pvc-[a-z0-9][a-z0-9.-]{0,39}-[0-9a-f]{8}")
-    backend_key = "storage-provider.opennebula.sparkaiur.io/backend"
-    validation_key = "storage-provider.opennebula.sparkaiur.io/validation-request"
+    prefix = "storage-provider.opennebula.sparkaiur.io/"
+    backend_key = prefix + "backend"
+    driver = "csi.opennebula.io"
+    bound = set()
+
+    def validation_claim(key, meta):
+        annotations = meta.get("annotations", {})
+        labels = meta.get("labels", {})
+        run = labels.get(prefix + "benchmark-run", "")
+        name = key[1] or ""
+        return (
+            key in fio_claims
+            or prefix + "validation-request" in annotations or prefix + "validation-datastore-id" in annotations
+            or (labels.get("app.kubernetes.io/component") == "datastore-benchmark"
+                and run and name_pattern.fullmatch(name)
+                and name[:-8] == f"one-ds-bench-pvc-{run[:40].strip('-')}-")
+            or (name.startswith("one-ds-validate-pvc-") and name_pattern.fullmatch(name))
+        )
+
     for volume in volumes:
         meta, spec = volume["metadata"], volume["spec"]
         csi = spec.get("csi", {})
-        if (spec.get("persistentVolumeReclaimPolicy") != "Delete" or csi.get("driver") != "csi.opennebula.io"
-                or not (csi.get("volumeHandle", "").startswith("cephfs:")
-                        or csi.get("volumeAttributes", {}).get(backend_key) == "cephfs"
-                        or meta.get("annotations", {}).get(backend_key) == "cephfs")):
-            continue
         ref = spec.get("claimRef", {})
         key = (ref.get("namespace"), ref.get("name"))
         claim = by_name.get(key, {})
         cm = claim.get("metadata", {})
         exact = (nonempty_text(ref.get("uid")) and cm.get("uid") == ref["uid"]
                  and claim.get("spec", {}).get("volumeName") == meta["name"])
-        claim_deleting = exact and cm.get("deletionTimestamp")
+        if exact:
+            bound.add(key)
+        if (spec.get("persistentVolumeReclaimPolicy") == "Retain" or csi.get("driver") != driver
+                or not (csi.get("volumeHandle", "").startswith("cephfs:")
+                        or csi.get("volumeAttributes", {}).get(backend_key) == "cephfs"
+                        or meta.get("annotations", {}).get(backend_key) == "cephfs")):
+            continue
         plausible = (
-            key in fio_claims
-            or (exact and (validation_key in cm.get("annotations", {})
-                           or cm.get("labels", {}).get("app.kubernetes.io/component") == "datastore-benchmark"))
-            or (name_pattern.fullmatch(key[1] or "") and (not exact or claim_deleting))
+            validation_claim(key, cm if exact else {})
+            or (name_pattern.fullmatch(key[1] or "") and (not exact or cm.get("deletionTimestamp")))
         )
-        outstanding = (meta.get("deletionTimestamp") or not exact or claim_deleting
-                       or volume.get("status", {}).get("phase") != "Bound")
-        require(not (plausible and outstanding),
+        require(not plausible,
                 f"possible RC4 validation PV {meta['name']} has unresolved CephFS reclaim custody. "
                 "Preserve the PV and backing and resolve custody under separate authority before activation")
+
+    for key, claim in by_name.items():
+        spec = claim["spec"]
+        if key in bound or not validation_claim(key, claim["metadata"]):
+            continue
+        if spec.get("volumeMode") == "Block":
+            continue
+        class_name = spec.get("storageClassName")
+        if nonempty_text(class_name):
+            try:
+                storage_class = get("get", "storageclass", class_name)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                raise EvidenceError(f"cannot verify reclaim policy for possible RC4 validation PVC {key[0]}/{key[1]}") from None
+            provisioner = storage_class.get("provisioner")
+            if (storage_class["metadata"]["name"] == class_name and not storage_class["metadata"].get("deletionTimestamp")
+                    and (storage_class.get("reclaimPolicy") == "Retain"
+                         or (nonempty_text(provisioner) and provisioner != driver))):
+                continue
+        require(False, f"possible RC4 validation PVC {key[0]}/{key[1]} can provision unresolved CephFS reclaim. "
+                "Resolve custody under separate authority before activation")
 
 
 def require_legacy_inventory_stopped(workload, pods):
@@ -461,8 +495,8 @@ def main():
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
         jobs, pods = complete_census("jobs"), complete_census("pods")
         fio_claims = require_inventory_fio_quiescent(get, jobs, pods)
+        require_inventory_reclaim_resolved(get, complete_census("pv"), complete_census("pvc"), fio_claims)
         if before_activation:
-            require_inventory_reclaim_resolved(complete_census("pv"), complete_census("pvc"), fio_claims)
             require(require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods) == hold,
                     "RC4 inventory controller hold changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))

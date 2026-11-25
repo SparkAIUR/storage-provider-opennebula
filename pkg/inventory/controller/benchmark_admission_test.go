@@ -1067,6 +1067,125 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 	}
 }
 
+func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
+	for _, scenario := range []string{"child first", "parent first", "accepted child disappeared", "accepted child replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			parent := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "auto", UID: "edited-auto", Generation: 1},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+					DatastoreID: ptr.To(111), StorageClassName: "local",
+				},
+			}
+			ctrl, provider := benchmarkProviderFixture(t)
+			scheme := rc4FixtureScheme(t)
+			require.NoError(t, storagev1.AddToScheme(scheme))
+			interrupted := errors.New("interrupted before releasing the accepted child")
+			blockChildPatch := true
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(parent, &corev1.PersistentVolumeClaim{}).
+				WithObjects(parent, benchmarkAdmissionDatastore(), benchmarkFixtureClass("local", 111)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: createBenchmarkFixtureObject,
+					Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
+						if _, run := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); run && obj.GetName() != "auto" && blockChildPatch {
+							return interrupted
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+			s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+			parentKey := ctrlclient.ObjectKeyFromObject(parent)
+			require.NoError(t, client.Get(ctx, parentKey, parent))
+			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *parent, nil, nil, nil), interrupted)
+			require.NoError(t, client.Get(ctx, parentKey, parent))
+			require.EqualValues(t, 1, parent.Status.ObservedGeneration)
+
+			var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+			require.NoError(t, client.List(ctx, &runs))
+			require.Len(t, runs.Items, 2)
+			var accepted inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
+			for _, run := range runs.Items {
+				if run.Name != "auto" {
+					accepted = run
+				}
+			}
+			require.NotEmpty(t, accepted.UID)
+			require.Contains(t, accepted.Finalizers, benchmarkAutoHandoff)
+			acceptedKey := ctrlclient.ObjectKeyFromObject(&accepted)
+			blockChildPatch = false
+			if scenario == "accepted child disappeared" || scenario == "accepted child replaced" {
+				require.NoError(t, s.reconcileBenchmarkRun(ctx, accepted, nil, nil, nil))
+				live := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+				require.NoError(t, client.Get(ctx, acceptedKey, live))
+				require.NoError(t, client.Delete(ctx, live))
+				require.True(t, apierrors.IsNotFound(client.Get(ctx, acceptedKey, live)))
+				if scenario == "accepted child replaced" {
+					require.NoError(t, client.Create(ctx, &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+						ObjectMeta: metav1.ObjectMeta{Name: accepted.Name, UID: "foreign-child"},
+						Spec:       accepted.Spec,
+					}))
+				}
+			}
+			parent.Generation++
+			parent.Spec.Size = "2Gi"
+			require.NoError(t, client.Update(ctx, parent))
+
+			restarted := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+			if scenario == "child first" {
+				require.NoError(t, restarted.reconcileBenchmarkRun(ctx, accepted, nil, nil, nil))
+			}
+			err := restarted.reconcileBenchmarkRun(ctx, *parent, nil, nil, nil)
+			if scenario == "accepted child replaced" {
+				require.ErrorContains(t, err, "differs from the recorded receipt")
+				require.NoError(t, client.Get(ctx, parentKey, parent))
+				require.EqualValues(t, 1, parent.Status.ObservedGeneration)
+				require.NoError(t, client.Get(ctx, acceptedKey, &accepted))
+				require.Equal(t, types.UID("foreign-child"), accepted.UID)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(client.Get(ctx, parentKey, parent)))
+			wantSizes := map[string]int{"1Gi": 1, "2Gi": 1}
+			if scenario == "accepted child disappeared" {
+				delete(wantSizes, "1Gi")
+			} else {
+				live := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+				require.NoError(t, client.Get(ctx, acceptedKey, live))
+				require.Equal(t, accepted.UID, live.UID)
+				require.True(t, live.DeletionTimestamp.IsZero())
+				require.NotContains(t, live.Finalizers, benchmarkAutoHandoff)
+			}
+			require.NoError(t, client.List(ctx, &runs))
+			sizes := make(map[string]int)
+			jobCounts := make(map[types.UID]int)
+			for _, run := range runs.Items {
+				sizes[run.Spec.Size]++
+				jobCounts[run.UID] = 1
+			}
+			require.Equal(t, wantSizes, sizes)
+			require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+			var claims corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &claims))
+			require.Len(t, claims.Items, len(wantSizes))
+			for _, claim := range claims.Items {
+				bindBenchmarkFixtureClaim(t, provider, client, claim.Name, 111)
+			}
+			require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+			var jobs batchv1.JobList
+			require.NoError(t, client.List(ctx, &jobs))
+			actualJobCounts := make(map[types.UID]int)
+			for _, job := range jobs.Items {
+				owner := metav1.GetControllerOf(&job)
+				require.NotNil(t, owner)
+				actualJobCounts[owner.UID]++
+			}
+			require.Equal(t, jobCounts, actualJobCounts)
+		})
+	}
+}
+
 func TestBenchmarkAdmissionRejectsFreshCephFSProfile(t *testing.T) {
 	for _, name := range []string{"direct", "auto"} {
 		for _, valid := range []bool{false, true} {
