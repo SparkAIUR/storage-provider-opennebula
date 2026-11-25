@@ -491,43 +491,120 @@ func selectConflictingTopologyNode(cs *ControllerServer) map[string]string {
 
 func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 	for _, tc := range []struct {
-		name, prefix, owner, intended string
-		selected                      int
-		code                          codes.Code
+		name     string
+		manual   bool
+		intended int
+		selected int
+		code     codes.Code
 	}{
-		{"benchmark class replaced", "one-ds-bench-pvc-", "OpenNebulaDatastoreBenchmarkRun", "111", 222, codes.FailedPrecondition},
-		{"manual class replaced", "one-ds-validate-pvc-", "OpenNebulaDatastore", "111", 222, codes.FailedPrecondition},
-		{"manual exact zero", "one-ds-validate-pvc-", "OpenNebulaDatastore", "0", 0, codes.OK},
-		{"benchmark exact datastore", "one-ds-bench-pvc-", "OpenNebulaDatastoreBenchmarkRun", "111", 111, codes.OK},
+		{"benchmark class replaced", false, 111, 222, codes.FailedPrecondition},
+		{"manual class replaced", true, 111, 222, codes.FailedPrecondition},
+		{"manual exact zero", true, 0, 0, codes.OK},
+		{"benchmark exact datastore", false, 111, 111, codes.OK},
+		{"ordinary lookalike", false, 111, 222, codes.OK},
+		{"forged association", false, 111, 111, codes.FailedPrecondition},
+		{"stale owner UID", false, 111, 111, codes.FailedPrecondition},
+		{"wrong claim namespace", false, 111, 111, codes.FailedPrecondition},
+		{"late run edit", false, 111, 111, codes.Unavailable},
+		{"late run deletion", false, 111, 111, codes.Unavailable},
+		{"late manual nonce", true, 111, 111, codes.Unavailable},
+		{"late maintenance hold", false, 111, 111, codes.Unavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			controlling := true
-			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default", Name: tc.prefix + "fixture-aabbccdd", UID: "claim-uid",
-				Annotations: map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: tc.intended},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(), Kind: tc.owner,
-					Name: "fixture", UID: "owner-uid", Controller: &controlling,
-				}},
-			}}
+			className := "validation"
+			ds := &inventoryv1alpha1.OpenNebulaDatastore{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "datastore-uid", Generation: 1},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+					Enabled: true,
+					Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
+						OpenNebulaDatastoreID: &tc.intended, Allowed: true,
+					},
+					Validation: inventoryv1alpha1.OpenNebulaDatastoreValidationSpec{
+						Mode: inventoryv1alpha1.DatastoreValidationModeManual, RunNonce: "nonce-1",
+						JobTemplate: inventoryv1alpha1.ValidationJobTemplate{StorageClassName: className},
+					},
+				},
+			}
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "run-uid", Generation: 1},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+					DatastoreID: tc.intended, StorageClassName: className,
+				},
+			}
+			claimName, ownerKind, ownerUID, request := "one-ds-bench-pvc-fixture-fed9e7e2", "OpenNebulaDatastoreBenchmarkRun", run.UID, "run-uid/1"
+			if tc.manual {
+				claimName, ownerKind, ownerUID, request = "one-ds-validate-pvc-fixture-5b59e95b", "OpenNebulaDatastore", ds.UID, "datastore-uid/nonce-1"
+			}
+			claim := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "inventory", Name: claimName, UID: "claim-uid",
+					Annotations: map[string]string{
+						inventoryv1alpha1.ValidationClaimDatastoreAnnotation: fmt.Sprint(tc.intended),
+						inventoryv1alpha1.ValidationClaimRequestAnnotation:   request,
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(), Kind: ownerKind,
+						Name: "fixture", UID: ownerUID, Controller: &controlling,
+					}},
+				},
+				Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &className},
+			}
+			switch tc.name {
+			case "ordinary lookalike":
+				claim.Namespace, claim.Annotations, claim.OwnerReferences = "application", nil, nil
+			case "forged association":
+				claim.Name = "one-ds-bench-pvc-fixture-00000000"
+			case "stale owner UID":
+				run.UID = "replacement-run"
+			case "wrong claim namespace":
+				claim.Namespace = "application"
+			}
+			inventory := newInventoryFakeClient(t, ds, run)
 			volumeName := "pvc-claim-uid"
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local"}
-			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil).Once()
-			if tc.code == codes.OK {
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil).Maybe()
+			var allocations atomic.Int32
+			if tc.code != codes.FailedPrecondition {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
-				provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
-					Run(func(args mock.Arguments) {
-						selection := args.Get(7).(opennebula.DatastoreSelectionConfig)
-						if assert.NotNil(t, selection.Authorize) {
-							assert.NoError(t, selection.Authorize(ctx, tc.selected))
-							assert.Error(t, selection.Authorize(ctx, tc.selected+1))
+				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
+					Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
+				create.Run(func(args mock.Arguments) {
+					var changeErr error
+					switch tc.name {
+					case "late run edit":
+						run.Generation++
+						changeErr = inventory.Update(ctx, run)
+					case "late run deletion":
+						changeErr = inventory.Delete(ctx, run)
+					case "late manual nonce":
+						ds.Spec.Validation.RunNonce = "nonce-2"
+						changeErr = inventory.Update(ctx, ds)
+					case "late maintenance hold":
+						ds.Spec.MaintenanceMode = true
+						changeErr = inventory.Update(ctx, ds)
+					}
+					if !assert.NoError(t, changeErr) {
+						create.Return(nil, changeErr)
+						return
+					}
+					selection := args.Get(7).(opennebula.DatastoreSelectionConfig)
+					if tc.name != "ordinary lookalike" && assert.NotNil(t, selection.Authorize) {
+						if err := selection.Authorize(ctx, tc.selected); err != nil {
+							create.Return(nil, err)
+							return
 						}
-					}).Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
+						assert.Error(t, selection.Authorize(ctx, tc.selected+1))
+					}
+					allocations.Add(1)
+				})
 			}
 			controller := getTestControllerServer(provider)
-			controller.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(claim), enabled: true}
+			controller.driver.kubeRuntime = &KubeRuntime{
+				client: fake.NewSimpleClientset(claim), inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
+			}
 			client := reviewControllerClient(t, controller)
 			response, err := client.CreateVolume(ctx, &csi.CreateVolumeRequest{
 				Name:          volumeName,
@@ -544,9 +621,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if tc.code == codes.OK {
 				require.Equal(t, volumeName, response.GetVolume().GetVolumeId())
+				require.EqualValues(t, 1, allocations.Load())
 			} else {
-				require.ErrorContains(t, err, "selected datastore differs from validation claim expectation")
-				provider.AssertNotCalled(t, "CreateVolume", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				require.Zero(t, allocations.Load())
 			}
 			provider.AssertExpectations(t)
 		})

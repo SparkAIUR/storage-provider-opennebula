@@ -76,42 +76,96 @@ const (
 	topologySystemDSLabel = "topology.opennebula.sparkaiur.io/system-ds"
 )
 
-func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*int, error) {
+type validationClaimAuthority struct {
+	datastoreID int
+	request     string
+}
+
+func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
-	var ownerKind string
-	switch {
-	case strings.HasPrefix(claimName, inventoryv1alpha1.BenchmarkClaimNamePrefix):
-		ownerKind = "OpenNebulaDatastoreBenchmarkRun"
-	case strings.HasPrefix(claimName, inventoryv1alpha1.ValidationClaimNamePrefix):
-		ownerKind = "OpenNebulaDatastore"
-	default:
+	provisionerVolume := params[paramPVName] == volumeName && strings.HasPrefix(volumeName, "pvc-")
+	if claimName == "" || namespace == "" {
+		if provisionerVolume {
+			return nil, fmt.Errorf("Kubernetes claim metadata is incomplete")
+		}
 		return nil, nil
 	}
-	if r == nil || !r.enabled || r.client == nil || namespace == "" || params[paramPVName] != volumeName {
-		return nil, fmt.Errorf("validation claim provisioner identity is unverified")
+	if r == nil || !r.enabled || r.client == nil {
+		if provisionerVolume {
+			return nil, fmt.Errorf("Kubernetes claim identity cannot be verified")
+		}
+		return nil, nil
 	}
 	claim, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("read validation claim: %w", err)
+		return nil, fmt.Errorf("read provisioner claim: %w", err)
+	}
+	owner := metav1.GetControllerOfNoCopy(claim)
+	inventoryOwner := owner != nil && owner.APIVersion == inventoryv1alpha1.SchemeGroupVersion.String() &&
+		(owner.Kind == "OpenNebulaDatastoreBenchmarkRun" || owner.Kind == "OpenNebulaDatastore")
+	rawID, markedID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
+	request, markedRequest := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
+	if !markedID && !markedRequest && (!inventoryOwner || namespace != r.inventoryNamespace) {
+		return nil, nil
 	}
 	uid := string(claim.UID)
-	if uid == "" || claim.Name != claimName || claim.Namespace != namespace || volumeName != "pvc-"+uid ||
+	if uid == "" || claim.Name != claimName || claim.Namespace != namespace || namespace != r.inventoryNamespace ||
+		volumeName != "pvc-"+uid || params[paramPVName] != volumeName ||
 		(params[paramPVCUID] != "" && params[paramPVCUID] != uid) || !claim.DeletionTimestamp.IsZero() ||
 		(claim.Status.Phase == corev1.ClaimBound && claim.Spec.VolumeName == "") ||
 		(claim.Spec.VolumeName != "" && claim.Spec.VolumeName != volumeName) {
 		return nil, fmt.Errorf("validation claim identity or volume binding differs")
 	}
-	owner := metav1.GetControllerOfNoCopy(claim)
-	if owner == nil || owner.Kind != ownerKind || owner.APIVersion != inventoryv1alpha1.SchemeGroupVersion.String() ||
-		owner.Name == "" || owner.UID == "" {
+	if !inventoryOwner || owner.Name == "" || owner.UID == "" {
 		return nil, fmt.Errorf("validation claim controlling owner is unverified")
 	}
-	raw := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
-	id, err := strconv.Atoi(raw)
-	if err != nil || id < 0 || strconv.Itoa(id) != raw {
-		return nil, fmt.Errorf("validation claim intended datastore is unverified")
+	id, err := strconv.Atoi(rawID)
+	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest ||
+		claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
+		return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
 	}
-	return &id, nil
+	record, err := r.OpenNebulaDatastoreByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !record.DeletionTimestamp.IsZero() || record.Namespace != "" || record.Spec.Discovery.OpenNebulaDatastoreID == nil ||
+		*record.Spec.Discovery.OpenNebulaDatastoreID != id || !record.Spec.Enabled || !record.Spec.Discovery.Allowed ||
+		record.Spec.MaintenanceMode {
+		return nil, fmt.Errorf("inventory authority rejected validation datastore %d", id)
+	}
+
+	var expectedName, expectedClass, requestVersion string
+	switch owner.Kind {
+	case "OpenNebulaDatastoreBenchmarkRun":
+		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: owner.Name}, run); err != nil {
+			return nil, fmt.Errorf("read benchmark request: %w", err)
+		}
+		if run.Namespace != "" || run.Name != owner.Name || run.UID != owner.UID ||
+			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID != id {
+			return nil, fmt.Errorf("benchmark request identity or datastore changed")
+		}
+		expectedName = inventoryv1alpha1.BenchmarkResourceName(inventoryv1alpha1.BenchmarkClaimNamePrefix, *run)
+		expectedClass = run.Spec.StorageClassName
+		requestVersion = strconv.FormatInt(run.Generation, 10)
+	case "OpenNebulaDatastore":
+		validation := record.Spec.Validation
+		if record.Name != owner.Name || record.UID != owner.UID ||
+			validation.Mode != inventoryv1alpha1.DatastoreValidationModeManual || strings.TrimSpace(validation.RunNonce) == "" {
+			return nil, fmt.Errorf("manual validation request identity or mode changed")
+		}
+		expectedName = inventoryv1alpha1.ValidationResourceName(inventoryv1alpha1.ValidationClaimNamePrefix, record.Name, validation.RunNonce)
+		expectedClass = validation.JobTemplate.StorageClassName
+		requestVersion = validation.RunNonce
+		if strings.TrimSpace(expectedClass) == "" {
+			return nil, fmt.Errorf("manual validation request has no StorageClass")
+		}
+	}
+	if claimName != expectedName || request != string(owner.UID)+"/"+requestVersion ||
+		(strings.TrimSpace(expectedClass) != "" && *claim.Spec.StorageClassName != expectedClass) {
+		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
+	}
+	return &validationClaimAuthority{datastoreID: id, request: request}, nil
 }
 
 type PlacementReport struct {
@@ -149,12 +203,13 @@ type VolumeRuntimeContext struct {
 }
 
 type KubeRuntime struct {
-	driverName      string
-	client          kubernetes.Interface
-	inventoryClient ctrlclient.Client
-	recorder        record.EventRecorder
-	enabled         bool
-	staleVAGrace    time.Duration
+	driverName         string
+	client             kubernetes.Interface
+	inventoryClient    ctrlclient.Client
+	inventoryNamespace string
+	recorder           record.EventRecorder
+	enabled            bool
+	staleVAGrace       time.Duration
 
 	inventoryNodeCacheMu sync.Mutex
 	inventoryNodeCache   map[string]inventoryNodeCacheEntry
@@ -186,6 +241,7 @@ func NewKubeRuntime(component string, pluginConfig config.CSIPluginConfig) *Kube
 		return &KubeRuntime{}
 	}
 	inventoryClient := newInventoryRuntimeClient(cfg)
+	inventoryNamespace, _ := pluginConfig.GetString(config.InventoryControllerNamespaceVar)
 
 	broadcaster := record.NewBroadcaster()
 	broadcaster.StartStructuredLogging(0)
@@ -193,12 +249,13 @@ func NewKubeRuntime(component string, pluginConfig config.CSIPluginConfig) *Kube
 	recorder := broadcaster.NewRecorder(clientgoscheme.Scheme, corev1.EventSource{Component: component})
 
 	return &KubeRuntime{
-		driverName:      component,
-		client:          client,
-		inventoryClient: inventoryClient,
-		recorder:        recorder,
-		enabled:         true,
-		staleVAGrace:    90 * time.Second,
+		driverName:         component,
+		client:             client,
+		inventoryClient:    inventoryClient,
+		inventoryNamespace: strings.TrimSpace(inventoryNamespace),
+		recorder:           recorder,
+		enabled:            true,
+		staleVAGrace:       90 * time.Second,
 	}
 }
 

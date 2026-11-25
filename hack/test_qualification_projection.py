@@ -498,6 +498,70 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         for pod in nodes + hpldb["controlPods"]["items"]:
             self.assertEqual(pod["status"]["conditions"], [{"type": "Ready", "status": "True"}])
 
+    def test_projection_omits_unused_pins_and_unobserved_platform_digests(self):
+        candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
+        required_pins = dict(candidate["images"])
+        driver = required_pins["opennebula-csi"]
+        diagnostic = "dummy-secret-registry.internal/diagnostic@sha256:" + "a" * 64
+        diagnostic_platform = "sha256:" + "b" * 64
+        observed_driver = "sha256:" + "e" * 64
+        unused_driver = "sha256:" + "f" * 64
+        candidate["images"]["diagnostic"] = diagnostic
+        receipt["images"] = dict(candidate["images"])
+        candidate["resolvedImageDigests"] = {
+            driver: [observed_driver, unused_driver],
+            diagnostic: [diagnostic_platform],
+        }
+        node = receipt["clusters"]["hpldb"]["readback"]["nodePods"]["items"][0]
+        driver_status = next(status for status in node["status"]["containerStatuses"]
+                             if status["name"] == "opennebula-csi")
+        driver_status["imageID"] = driver.rsplit("@", 1)[0] + "@" + observed_driver
+        self.write_restricted(candidate, receipt)
+        restricted_path = self.restricted / "native.json"
+        original = restricted_path.read_bytes()
+        original_candidate = (self.restricted / "candidate.json").read_bytes()
+        approved = self.project_files(self.root / "filtered")
+        projected_candidate = self.root / "filtered/candidate.json"
+        projected_evidence = self.root / "filtered/native-projection.json"
+        public_candidate = json.loads(projected_candidate.read_bytes())
+        public_evidence = json.loads(projected_evidence.read_bytes())
+        self.assertEqual(public_candidate["images"], required_pins)
+        self.assertEqual(public_evidence["images"], required_pins)
+        self.assertIn("csi-snapshotter", public_candidate["images"])
+        self.assertEqual(public_candidate["resolvedImageDigests"], {driver: [observed_driver]})
+        self.assertEqual(restricted_path.read_bytes(), original)
+        self.assertEqual((self.restricted / "candidate.json").read_bytes(), original_candidate)
+        self.assertEqual(approved["restricted_evidence_sha256"], hashlib.sha256(original).hexdigest())
+        restricted_candidate_hash = hashlib.sha256(
+            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        self.assertEqual(public_evidence["restrictedCandidateSHA256"], restricted_candidate_hash)
+        summary = self.cli(
+            "summary", "--qualification-run", "4242", "--candidate", str(projected_candidate),
+            "--evidence", str(projected_evidence),
+        )
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertEqual(json.loads(summary.stdout)["images"], required_pins)
+
+        self.restricted_hash = approved["restricted_evidence_sha256"]
+        for extra_pin in (True, False):
+            with self.subTest(extra_pin=extra_pin):
+                forged_candidate, forged_evidence = copy.deepcopy((public_candidate, public_evidence))
+                if extra_pin:
+                    forged_candidate["images"]["diagnostic"] = diagnostic
+                    forged_evidence["images"]["diagnostic"] = diagnostic
+                    forged_candidate["resolvedImageDigests"][diagnostic] = [diagnostic_platform]
+                else:
+                    forged_candidate["resolvedImageDigests"][driver].append(unused_driver)
+                rebound = canonical_sha256(forged_candidate)
+                forged_evidence["candidateSHA256"] = rebound
+                for cluster in forged_evidence["clusters"].values():
+                    cluster["readback"]["candidateSHA256"] = rebound
+                result = self.qualify_public(forged_candidate, forged_evidence)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("unused image pins" if extra_pin else "unused platform digests", result.stderr)
+                self.assertNotIn(diagnostic, result.stdout + result.stderr)
+
     def test_only_stable_qualification_requires_distinct_nonempty_pod_uids(self):
         for case in ("missing node UID", "blank inventory UID", "shared node UID", "shared node/control UID"):
             with self.subTest(case=case):

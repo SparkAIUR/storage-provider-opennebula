@@ -141,11 +141,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
-	claimDatastore, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
+	claimAuthority, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if claimDatastore != nil && req.GetVolumeContentSource() != nil {
+	if claimAuthority != nil && req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
 	}
 	selection, err := s.driver.GetDatastoreSelectionConfig(rawParams)
@@ -181,12 +181,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		klog.V(0).ErrorS(err, "Invalid datastore candidates", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if claimDatastore != nil {
+	if claimAuthority != nil {
 		if len(candidates) == 0 {
 			return nil, status.Error(codes.FailedPrecondition, "validation claim has no verified datastore candidate")
 		}
 		for _, candidate := range candidates {
-			if candidate.ID != *claimDatastore {
+			if candidate.ID != claimAuthority.datastoreID {
 				return nil, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
 			}
 		}
@@ -198,7 +198,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				}
 			}
 			current, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
-			if err != nil || current == nil || *current != *claimDatastore || id != *claimDatastore {
+			if err != nil || current == nil || *current != *claimAuthority || id != claimAuthority.datastoreID {
 				return fmt.Errorf("%w: validation claim identity or authorized datastore changed", opennebula.ErrConflictingAttachmentEvidence)
 			}
 			return nil
@@ -495,7 +495,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, err
 			}
-			if claimDatastore != nil {
+			if claimAuthority != nil {
 				if err := selection.Authorize(ctx, datastore.ID); err != nil {
 					return nil, provisioningConflictStatus(err)
 				}

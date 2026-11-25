@@ -55,6 +55,7 @@ PACKAGED_SIDECARS = {
     "liveness": "liveness-probe",
     "snapshotter": "csi-snapshotter",
 }
+PACKAGED_IMAGE_NAMES = {"opennebula-csi", *PACKAGED_SIDECARS.values()}
 REQUIRED_NODE_CONTAINERS = {"opennebula-csi", PACKAGED_SIDECARS["registrar"], PACKAGED_SIDECARS["liveness"]}
 REQUIRED_CONTROL_CONTAINERS = {
     "controller": {"opennebula-csi", *(PACKAGED_SIDECARS[name] for name in ("provisioner", "attacher", "resizer", "liveness"))},
@@ -263,20 +264,28 @@ def require_legacy_resolved_chart(release, deployed_version, get):
     release_meta = release["metadata"]
     release_status = release["status"]
     desired = release.get("spec", {}).get("chart", {}).get("spec", {})
+    require(
+        type(release_meta.get("generation")) is int
+        and type(release_status.get("observedGeneration")) is int
+        and release_status["observedGeneration"] == release_meta["generation"],
+        "current Flux HelmRelease generation is unverified",
+    )
     if exact_rollout_chart_pin(desired.get("version")) == deployed_version:
+        require(
+            release_status.get("lastAttemptedRevision") == deployed_version,
+            "current Flux attempted chart revision differs from deployed Helm history",
+        )
         return
     source = desired.get("sourceRef", {})
     namespace = source.get("namespace", release_meta["namespace"])
     source_name = source.get("name")
     chart_name = f'{release_meta["namespace"]}-{release_meta["name"]}'
     require(
-        type(release_meta.get("generation")) is int
-        and release_status.get("observedGeneration") == release_meta["generation"]
-        and source.get("kind") == "HelmRepository"
+        source.get("kind") == "HelmRepository"
         and all(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", value)
                 for value in (namespace, source_name))
         and release_status.get("helmChart") == f"{namespace}/{chart_name}",
-        "current Flux chart reference or desired generation is unverified",
+        "current Flux chart reference is unverified",
     )
     chart = get("-n", namespace, "get", "helmcharts.source.toolkit.fluxcd.io", chart_name)
     spec = chart.get("spec", {})
@@ -689,7 +698,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     stable = stable or public
     if stable:
         require(
-            {"opennebula-csi", *PACKAGED_SIDECARS.values()} <= images.keys(),
+            PACKAGED_IMAGE_NAMES <= images.keys(),
             "candidate is missing packaged image pins",
         )
         require_shared_driver_image(images)

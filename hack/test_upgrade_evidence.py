@@ -588,7 +588,9 @@ class SupervisionTest(unittest.TestCase):
                     "status": {
                         "helmChart": "kube-system/kube-system-opennebula-csi",
                         "observedGeneration": 4 if chart_drift == "release generation" else 5,
-                        "lastAttemptedRevision": live_revision,
+                        "lastAttemptedRevision": (
+                            "0.6.0-rc.1.one.7.4.2" if chart_drift == "attempted RC1" else live_revision
+                        ),
                         "history": [
                             {"status": "deployed", "chartName": "opennebula-csi", "chartVersion": version}
                             for version in deployed_versions
@@ -675,6 +677,8 @@ class SupervisionTest(unittest.TestCase):
                 (rc1, ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
                 (f">={rc1} <={rc1}", ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
                 ("0.6.0-rc.3", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "Flux chart version differs"),
+                ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "release generation", "current Flux HelmRelease generation"),
+                ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "attempted RC1", "attempted chart revision differs"),
                 (">=0.6.0-rc.1 <0.6.0", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "differs from deployed Helm history"),
                 ("0.6.0-rc.4", [], "0.6.0-rc.4", "", "deployed Helm chart is unverified"),
                 ("0.6.0-rc.4", [rc1, "0.6.0-rc.4"], rc1, "", "deployed Helm chart is unverified"),

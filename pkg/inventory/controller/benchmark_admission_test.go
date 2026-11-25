@@ -51,7 +51,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			ds := datastoreSchema.Datastore{ID: 111, Name: "local"}
 			discovered := map[int]datastoreSchema.Datastore{111: ds}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
-			bindBenchmarkFixtureClaim(t, client, benchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+			bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
@@ -180,7 +180,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node, &corev1.PersistentVolumeClaim{}).WithObjects(run, node, datastore, benchmarkFixtureClass("local", 111))
 			if retained {
 				resolved := s.resolveBenchmarkRun(*run, "local", nil)
-				pvc, err := s.buildBenchmarkPVC(&resolved, "local", benchmarkResourceName(benchmarkPVCPrefix, resolved))
+				pvc, err := s.buildBenchmarkPVC(&resolved, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved))
 				require.NoError(t, err)
 				pvc.UID = "retained-pvc"
 				builder.WithObjects(pvc, benchmarkFixtureBind(pvc, 111))
@@ -227,7 +227,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 			s.client, s.apiReader = client, client
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: ds}, nil))
 			if !retained && name != "maintenance-during-class-read" {
-				bindBenchmarkFixtureClaim(t, client, benchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+				bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: ds}, nil))
 			}
 			require.True(t, changed)
@@ -258,7 +258,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 			}
 			ctrl, _ := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl}
-			claim, err := s.buildBenchmarkPVC(run, "local", benchmarkResourceName(benchmarkPVCPrefix, *run))
+			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			claim.UID = "bound-fixture"
 			class := benchmarkFixtureClass("local", 111)
@@ -441,6 +441,11 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					require.NoError(t, client.List(ctx, &claims))
 					require.Len(t, claims.Items, 1)
 					require.Equal(t, "111", claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
+					request := "benchmark/1"
+					if kind == "manual" {
+						request = "datastore/fixture"
+					}
+					require.Equal(t, request, claims.Items[0].Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation])
 					require.Equal(t, "local", ptr.Deref(claims.Items[0].Spec.StorageClassName, ""))
 					var jobs batchv1.JobList
 					require.NoError(t, client.List(ctx, &jobs))
@@ -485,7 +490,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
 			ctrl, _ := benchmarkProviderFixture(t)
 			s := &Syncer{namespace: "default", ctrl: ctrl}
-			claim, err := s.buildValidationPVC(ds, validationResourceName(validationPVCPrefix, ds.Name, "fixture"))
+			claim, err := s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
 			require.NoError(t, err)
 			claim.UID = "manual-claim"
 			scheme := runtime.NewScheme()
@@ -536,8 +541,8 @@ func TestManualValidationFinishesRecordedLegacyRunAndRetriesOwnedCleanup(t *test
 			ds.Spec.Validation.RunNonce = "manual"
 			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
 			s := &Syncer{namespace: "default", kube: fake.NewSimpleClientset()}
-			pvcName := validationResourceName(validationPVCPrefix, ds.Name, "manual")
-			jobName := validationResourceName(validationJobPrefix, ds.Name, "manual")
+			pvcName := inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "manual")
+			jobName := inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "manual")
 			claim, err := s.buildValidationPVC(ds, pvcName)
 			require.NoError(t, err)
 			job := s.buildValidationJob(ds, jobName, pvcName)
@@ -646,7 +651,7 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 			var retained *corev1.PersistentVolumeClaim
 			if tc.replacePVC {
 				var err error
-				retained, err = s.buildBenchmarkPVC(run, "local", benchmarkResourceName(benchmarkPVCPrefix, *run))
+				retained, err = s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 				require.NoError(t, err)
 				retained.UID = "old-claim"
 				builder.WithObjects(retained, benchmarkFixtureBind(retained, 111))
@@ -676,7 +681,7 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			if tc.mutateRead == 2 {
-				bindBenchmarkFixtureClaim(t, client, benchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+				bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			}
 			provider.mu.Lock()
@@ -908,8 +913,8 @@ func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
 				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
 			}
 			s := &Syncer{namespace: "default"}
-			jobName := benchmarkResourceName(benchmarkJobPrefix, *run)
-			pvcName := benchmarkResourceName(benchmarkPVCPrefix, *run)
+			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
+			pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
 			job := s.buildBenchmarkJob(run, jobName, pvcName)
 			pvc, err := s.buildBenchmarkPVC(run, "local", pvcName)
 			require.NoError(t, err)
@@ -975,7 +980,7 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 				s := &Syncer{namespace: "default"}
 				old := run.DeepCopy()
 				old.UID = "previous-run"
-				job := s.buildBenchmarkJob(old, benchmarkResourceName(benchmarkJobPrefix, *run), benchmarkResourceName(benchmarkPVCPrefix, *run))
+				job := s.buildBenchmarkJob(old, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 				job.UID, job.Status.Succeeded = "old-job", 1
 				switch owner {
 				case "missing":
@@ -1011,8 +1016,8 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 	}
 	ctrl, _ := benchmarkProviderFixture(t)
 	s := &Syncer{namespace: "default", ctrl: ctrl}
-	jobName := benchmarkResourceName(benchmarkJobPrefix, *previous)
-	pvcName := benchmarkResourceName(benchmarkPVCPrefix, *previous)
+	jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *previous)
+	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *previous)
 	job := s.buildBenchmarkJob(previous, jobName, pvcName)
 	pvc, err := s.buildBenchmarkPVC(previous, "local", pvcName)
 	require.NoError(t, err)
@@ -1060,7 +1065,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 
 	allowPVCDelete = true
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-	bindBenchmarkFixtureClaim(t, client, benchmarkResourceName(benchmarkPVCPrefix, *run), 111)
+	bindBenchmarkFixtureClaim(t, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
 	require.EqualValues(t, 2, current.Status.ObservedGeneration)
@@ -1084,10 +1089,10 @@ func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {
 	now := metav1.Now()
 	run.DeletionTimestamp = &now
 	s := &Syncer{namespace: "default"}
-	pvcName := benchmarkResourceName(benchmarkPVCPrefix, *run)
+	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
 	pvc, err := s.buildBenchmarkPVC(run, "local", pvcName)
 	require.NoError(t, err)
-	job := s.buildBenchmarkJob(run, benchmarkResourceName(benchmarkJobPrefix, *run), pvcName)
+	job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), pvcName)
 	job.UID, pvc.UID = "owned-job", "owned-pvc"
 	scheme := runtime.NewScheme()
 	require.NoError(t, storagev1.AddToScheme(scheme))
@@ -1153,10 +1158,10 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 			jobLists, claimLists := 0, 0
 			other := run.DeepCopy()
 			other.Generation = 9
-			foreign := s.buildBenchmarkJob(other, benchmarkResourceName(benchmarkJobPrefix, *other), "unrelated")
+			foreign := s.buildBenchmarkJob(other, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *other), "unrelated")
 			foreign.UID = "unrelated-job"
 			foreign.OwnerReferences[0].UID = "different-run"
-			priorPVC, err := s.buildBenchmarkPVC(run, "local", benchmarkResourceName(benchmarkPVCPrefix, *run))
+			priorPVC, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			priorPVC.UID = "prior-claim"
 			priorPV := benchmarkFixtureBind(priorPVC, 0)
@@ -1195,8 +1200,8 @@ func TestBenchmarkRecoversChildrenAfterStatusConflict(t *testing.T) {
 				}).Build()
 			s.client, s.apiReader = client, client
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
-			oldJob := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkJobPrefix, *run)}
-			oldPVC := ctrlclient.ObjectKey{Namespace: s.namespace, Name: benchmarkResourceName(benchmarkPVCPrefix, *run)}
+			oldJob := ctrlclient.ObjectKey{Namespace: s.namespace, Name: inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)}
+			oldPVC := ctrlclient.ObjectKey{Namespace: s.namespace, Name: inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)}
 			require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), conflict)
 			require.NoError(t, client.Get(ctx, oldJob, &batchv1.Job{}))
 			priorClaim := &corev1.PersistentVolumeClaim{}
@@ -1272,8 +1277,8 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 				}
 			}
 			s := &Syncer{namespace: "default"}
-			jobName := benchmarkResourceName(benchmarkJobPrefix, *run)
-			claim, err := s.buildBenchmarkPVC(run, "local", benchmarkResourceName(benchmarkPVCPrefix, *run))
+			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
+			claim, err := s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
 			require.NoError(t, err)
 			claim.UID = "metrics-claim"
 			pv := benchmarkFixtureBind(claim, 111)
@@ -1391,7 +1396,7 @@ func TestBenchmarkCleanupConflictDoesNotStallDatastoreSync(t *testing.T) {
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 100},
 	}
 	legacy := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "kube-system", Name: benchmarkResourceName(benchmarkJobPrefix, *deleting), UID: "legacy-job",
+		Namespace: "kube-system", Name: inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *deleting), UID: "legacy-job",
 		Labels: benchmarkResourceLabels(deleting),
 	}}
 	unrelated := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{

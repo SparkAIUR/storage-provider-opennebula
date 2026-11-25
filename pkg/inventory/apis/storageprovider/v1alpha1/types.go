@@ -1,6 +1,11 @@
 package v1alpha1
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -11,6 +16,7 @@ const (
 
 	BenchmarkClaimNamePrefix           = "one-ds-bench-pvc-"
 	ValidationClaimNamePrefix          = "one-ds-validate-pvc-"
+	ValidationClaimRequestAnnotation   = "storage-provider.opennebula.sparkaiur.io/validation-request"
 	ValidationClaimDatastoreAnnotation = "storage-provider.opennebula.sparkaiur.io/validation-datastore-id"
 
 	DatastorePhaseEnabled     = "Enabled"
@@ -355,4 +361,23 @@ type OpenNebulaNodeList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []OpenNebulaNode `json:"items"`
+}
+
+func BenchmarkResourceName(prefix string, run OpenNebulaDatastoreBenchmarkRun) string {
+	return ValidationResourceName(prefix, run.Name, fmt.Sprintf("%d-gen-%d", run.Spec.DatastoreID, run.Generation))
+}
+
+func ValidationResourceName(prefix, name, nonce string) string {
+	hash := sha1.Sum([]byte(name + ":" + nonce))
+	suffix := hex.EncodeToString(hash[:])[:8]
+	return ValidationResourcePrefix(prefix, name) + suffix
+}
+
+func ValidationResourcePrefix(prefix, name string) string {
+	trimmed := name
+	if len(trimmed) > 40 {
+		trimmed = trimmed[:40]
+	}
+	trimmed = strings.Trim(trimmed, "-")
+	return prefix + trimmed + "-"
 }

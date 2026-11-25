@@ -223,6 +223,21 @@ def _readback(alias, bundle, images, binding, expected_revision):
     }
 
 
+def _qualification_images(receipt):
+    names = set(ue.PACKAGED_IMAGE_NAMES)
+    observed = {}
+    for result in receipt["clusters"].values():
+        bundle = result["readback"]
+        for pod in bundle["nodePods"]["items"] + bundle["controlPods"]["items"]:
+            containers, statuses = ue.pod_containers(pod)
+            names.update(containers)
+            for name, container in containers.items():
+                observed.setdefault(container["image"], set()).add(
+                    ue.runtime_digest(statuses[name]["imageID"])
+                )
+    return names, observed
+
+
 def project(receipt_bytes, candidate):
     """Validate the restricted originals in full, then return (candidate, receipt) projections."""
     receipt = ue.strict_json_loads(receipt_bytes)
@@ -230,10 +245,12 @@ def project(receipt_bytes, candidate):
     ue.validate_receipt(receipt, candidate, stable=True)
     alias = Aliases()
     restricted_candidate = canonical_sha256(candidate)
+    required_images, observed = _qualification_images(receipt)
+    images = {name: pin for name, pin in candidate["images"].items() if name in required_images}
     projected_candidate = {
         "sourceCommit": candidate["sourceCommit"],
         "sourceTree": candidate["sourceTree"],
-        "images": dict(candidate["images"]),
+        "images": images,
         "chartVersion": candidate["chartVersion"],
         "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in CLUSTER_ORDER},
         "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in CLUSTER_ORDER},
@@ -244,15 +261,18 @@ def project(receipt_bytes, candidate):
         "restrictedCandidateSHA256": restricted_candidate,
     }
     if "resolvedImageDigests" in candidate:
-        projected_candidate["resolvedImageDigests"] = {
-            k: list(v) for k, v in candidate["resolvedImageDigests"].items()
-        }
+        platform_digests = {}
+        for pin, aliases in candidate["resolvedImageDigests"].items():
+            used = [digest for digest in aliases if digest in observed.get(pin, ())]
+            if used:
+                platform_digests[pin] = used
+        projected_candidate["resolvedImageDigests"] = platform_digests
     binding = canonical_sha256(projected_candidate)
     projected = {
         "kind": PROJECTION_KIND,
         "sourceCommit": receipt["sourceCommit"],
         "sourceTree": receipt["sourceTree"],
-        "images": dict(receipt["images"]),
+        "images": dict(images),
         "candidateSHA256": binding,
         "providerVersion": receipt["providerVersion"],
         "restrictedEvidenceSHA256": hashlib.sha256(receipt_bytes).hexdigest(),
@@ -267,7 +287,7 @@ def project(receipt_bytes, candidate):
             "observationEndedAt": result["observationEndedAt"],
             "disposableVolumesOnly": result["disposableVolumesOnly"],
             "readback": _readback(
-                alias, result["readback"], candidate["images"], binding,
+                alias, result["readback"], images, binding,
                 candidate["nodeRevisions"][cluster],
             ),
             "tests": {
@@ -518,6 +538,13 @@ def validate_public(receipt, candidate, *, restricted_sha256=None):
             "projection is bound to different restricted evidence",
         )
     ue.validate_receipt(receipt, candidate, public=True)
+    required_images, observed = _qualification_images(receipt)
+    ue.require(set(candidate["images"]) == required_images, "public qualification contains unused image pins")
+    ue.require(
+        all(set(aliases) <= observed.get(pin, set())
+            for pin, aliases in candidate.get("resolvedImageDigests", {}).items()),
+        "public qualification contains unused platform digests",
+    )
     for result in receipt["clusters"].values():
         bundle = result["readback"]
         ue.require(

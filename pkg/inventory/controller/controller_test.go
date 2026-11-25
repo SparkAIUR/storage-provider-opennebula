@@ -450,7 +450,7 @@ func TestBenchmarkHelpers(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 7},
 		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
 	}
-	if got := benchmarkResourceName(benchmarkJobPrefix, run); got == benchmarkResourceName(benchmarkJobPrefix, inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+	if got := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, run); got == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 8},
 		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111},
 	}) {

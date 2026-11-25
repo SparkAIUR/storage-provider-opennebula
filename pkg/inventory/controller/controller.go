@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -1002,8 +1001,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	} else if item.Status.ObservedGeneration > 0 {
 		zero := previous
 		zero.Spec.DatastoreID = 0
-		if item.Status.JobName == benchmarkResourceName(benchmarkJobPrefix, zero) ||
-			item.Status.PVCName == benchmarkResourceName(benchmarkPVCPrefix, zero) {
+		if item.Status.JobName == inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, zero) ||
+			item.Status.PVCName == inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, zero) {
 			previous = zero
 		}
 	}
@@ -1035,8 +1034,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	resolved := s.resolveBenchmarkRun(item, backend, scs)
-	jobName := benchmarkResourceName(benchmarkJobPrefix, resolved)
-	pvcName := benchmarkResourceName(benchmarkPVCPrefix, resolved)
+	jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, resolved)
+	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved)
 
 	if current.Status.ObservedGeneration != resolved.Generation {
 		if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName); err != nil {
@@ -1420,8 +1419,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		strings.TrimSpace(nonce) == "" || ds.UID == "" {
 		return nil
 	}
-	jobName := validationResourceName(validationJobPrefix, ds.Name, nonce)
-	pvcName := validationResourceName(validationPVCPrefix, ds.Name, nonce)
+	jobName := inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, nonce)
+	pvcName := inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, nonce)
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: s.namespace}}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: s.namespace}}
 	if nonce == ds.Status.Validation.LastRunNonce && isTerminalValidationPhase(ds.Status.Validation.Phase) {
@@ -1641,6 +1640,7 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 			OwnerReferences: []metav1.OwnerReference{validationDatastoreOwner(ds)},
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(*id),
+				inventoryv1alpha1.ValidationClaimRequestAnnotation:   string(ds.UID) + "/" + ds.Spec.Validation.RunNonce,
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -1671,6 +1671,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 			Labels:    benchmarkResourceLabels(run),
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(run.Spec.DatastoreID),
+				inventoryv1alpha1.ValidationClaimRequestAnnotation:   string(run.UID) + "/" + strconv.FormatInt(run.Generation, 10),
 			},
 			OwnerReferences: []metav1.OwnerReference{benchmarkRunOwner(run)},
 		},
@@ -2160,31 +2161,12 @@ func validationActiveDeadlineSeconds(value *int64) *int64 {
 	return int64Ptr(defaultValidationActiveDeadlineSeconds)
 }
 
-func benchmarkResourceName(prefix string, run inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) string {
-	return validationResourceName(prefix, run.Name, fmt.Sprintf("%d-gen-%d", run.Spec.DatastoreID, run.Generation))
-}
-
 func int64Ptr(value int64) *int64 {
 	return &value
 }
 
 func datastoreObjectName(id int) string {
 	return fmt.Sprintf("ds-%d", id)
-}
-
-func validationResourceName(prefix, name, nonce string) string {
-	hash := sha1.Sum([]byte(name + ":" + nonce))
-	suffix := hex.EncodeToString(hash[:])[:8]
-	return validationResourcePrefix(prefix, name) + suffix
-}
-
-func validationResourcePrefix(prefix, name string) string {
-	trimmed := name
-	if len(trimmed) > 40 {
-		trimmed = trimmed[:40]
-	}
-	trimmed = strings.Trim(trimmed, "-")
-	return prefix + trimmed + "-"
 }
 
 func normalizeDatastore(ds datastoreSchema.Datastore, compatibility []int) opennebula.Datastore {
@@ -2633,7 +2615,7 @@ func (s *Syncer) readBenchmarkResource(ctx context.Context, run *inventoryv1alph
 			if _, pvc := object.(*corev1.PersistentVolumeClaim); pvc {
 				prefix = benchmarkPVCPrefix
 			}
-			if key.Name == benchmarkResourceName(prefix, *run) {
+			if key.Name == inventoryv1alpha1.BenchmarkResourceName(prefix, *run) {
 				continue
 			}
 		}
@@ -2789,7 +2771,7 @@ func (s *Syncer) cleanupUnrecordedBenchmarkResources(ctx context.Context, run *i
 			verifyBenchmarkResourceOwner(run, object) != nil {
 			continue
 		}
-		suffix, named := strings.CutPrefix(object.GetName(), validationResourcePrefix(prefix, run.Name))
+		suffix, named := strings.CutPrefix(object.GetName(), inventoryv1alpha1.ValidationResourcePrefix(prefix, run.Name))
 		_, hashErr := hex.DecodeString(suffix)
 		id := object.GetLabels()[benchmarkLabelDatastoreID]
 		datastore, idErr := strconv.Atoi(id)
@@ -2812,8 +2794,8 @@ func (s *Syncer) cleanupUnrecordedBenchmarkResources(ctx context.Context, run *i
 }
 
 func (s *Syncer) cleanupDeletingBenchmarkRun(ctx context.Context, run, previous *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, children []ctrlclient.Object) error {
-	currentJob := benchmarkResourceName(benchmarkJobPrefix, *run)
-	currentPVC := benchmarkResourceName(benchmarkPVCPrefix, *run)
+	currentJob := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
+	currentPVC := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
 	if err := s.cleanupBenchmarkResources(ctx, run, currentJob, currentPVC); err != nil {
 		return err
 	}
