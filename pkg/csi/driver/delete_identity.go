@@ -65,7 +65,8 @@ func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume s
 func pvReferencesDeletionImage(pv *corev1.PersistentVolume, imageID int) bool {
 	attributes := pv.Spec.CSI.VolumeAttributes
 	declared, err := strconv.Atoi(strings.TrimSpace(attributes[publishContextOpenNebulaImageID]))
-	if (err == nil && declared == imageID) ||
+	validation, validationErr := strconv.Atoi(strings.TrimSpace(attributes[opennebula.ValidationImageIDAttribute]))
+	if (validationErr == nil && validation == imageID) || (err == nil && declared == imageID) ||
 		opennebula.DeviceSerialMatchesImage(strings.TrimSpace(attributes[publishContextDeviceSerial]), imageID) {
 		return true
 	}
@@ -103,6 +104,19 @@ func (s *ControllerServer) prepareVolumeDeletion(ctx context.Context, volume str
 		return ctx, attachmentEvidenceUnavailable("deletion PV identity is unverified", err)
 	}
 	imageID := history.LastSuccessfulImageID
+	var pin *int
+	if pv != nil {
+		pin, err = s.validationPVImagePin(ctx, pv)
+		if err != nil {
+			return ctx, err
+		}
+		if pin != nil {
+			if imageID > 0 && *pin != imageID {
+				return ctx, attachmentEvidenceUnavailable("validation PV image pin conflicts with attachment history", nil)
+			}
+			imageID = *pin
+		}
+	}
 	var raw, admittedBackend string
 	var marked bool
 	if pv != nil {
@@ -113,7 +127,7 @@ func (s *ControllerServer) prepareVolumeDeletion(ctx context.Context, volume str
 		err := decodeCephRetentionProtection(raw, &record)
 		if err != nil || record.Version != 1 || record.PVUID != pv.UID || record.Driver != s.driver.name ||
 			(record.Backend != "" && record.Backend != "local" && record.Backend != "ceph") ||
-			record.Handle != volume || record.ImageID == nil || *record.ImageID < 0 || (imageID > 0 && *record.ImageID != imageID) {
+			record.Handle != volume || record.ImageID == nil || *record.ImageID < 0 || ((pin != nil || imageID > 0) && *record.ImageID != imageID) {
 			return ctx, attachmentEvidenceUnavailable("PV deletion identity is unverified", err)
 		}
 		imageID, admittedBackend = *record.ImageID, record.Backend
@@ -121,7 +135,7 @@ func (s *ControllerServer) prepareVolumeDeletion(ctx context.Context, volume str
 	if err := s.verifyVolumeDeletionProtection(ctx, volume, imageID, history.LastSuccessfulOpenNebulaVMID, pv != nil); err != nil {
 		return ctx, err
 	}
-	if marked || imageID > 0 {
+	if marked || pin != nil || imageID > 0 {
 		ctx = opennebula.WithExpectedImageID(ctx, imageID)
 	}
 	if history.LastSuccessfulOpenNebulaVMID > 0 {
@@ -134,7 +148,7 @@ func (s *ControllerServer) prepareVolumeDeletion(ctx context.Context, volume str
 	}
 	if pv != nil {
 		expectedVersion = pv.ResourceVersion
-		needsImageMarker := !marked && imageID <= 0
+		needsImageMarker := !marked && pin == nil && imageID <= 0
 		_, hasImage := pv.Spec.CSI.VolumeAttributes[publishContextOpenNebulaImageID]
 		_, hasSerial := pv.Spec.CSI.VolumeAttributes[publishContextDeviceSerial]
 		if needsImageMarker || (admittedBackend == "" && (marked || observedHistoryBackendForImage(history, imageID) == "") && (hasImage || hasSerial)) {

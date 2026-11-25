@@ -326,3 +326,28 @@ func TestStorageClassReconcileRunsWithinRenderedHookPermissions(t *testing.T) {
 	require.Empty(t, denied)
 	require.Equal(t, "storageclass opennebula-local: recreated (chart spec hash changed)\nstorageclass opennebula-added: deferred (missing; Helm creates it after the hook)\n", out.String())
 }
+
+func TestControllerBenchmarkAuthorityRBAC(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inventory=%t", enabled), func(t *testing.T) {
+			rendered := renderChartForRBAC(t, "fixture", 1, map[string]interface{}{
+				"inventoryController": map[string]interface{}{"enabled": enabled},
+			})
+			var account rbacv1.Subject
+			for _, binding := range rendered.clusterRoleBindings {
+				if strings.HasSuffix(binding.RoleRef.Name, "-provisioner-role") {
+					require.Len(t, binding.Subjects, 1)
+					account = binding.Subjects[0]
+				}
+			}
+			require.NotEmpty(t, account.Name)
+			const group = "storageprovider.opennebula.sparkaiur.io"
+			const runs = "opennebuladatastorebenchmarkruns"
+			require.Equal(t, enabled, rendered.allows(account, "get", group, runs, "", "recorded-run"))
+			for _, verb := range []string{"list", "watch", "create", "update", "patch", "delete"} {
+				require.False(t, rendered.allows(account, verb, group, runs, "", "recorded-run"), verb)
+			}
+			require.False(t, rendered.allows(account, "get", "", "pods/log", rbacReleaseNamespace, "fio"))
+		})
+	}
+}

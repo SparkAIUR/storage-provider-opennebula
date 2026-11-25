@@ -871,3 +871,87 @@ func TestControllerDeleteCephPVImageAssertions(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerPublishAndDeleteHonorValidationImagePin(t *testing.T) {
+	for _, backend := range []string{"local", "ceph"} {
+		for _, operation := range []string{"publish", "delete"} {
+			for _, scenario := range []string{"exact", "replacement", "malformed", "missing", "competing PV"} {
+				if scenario == "competing PV" && operation != "delete" {
+					continue
+				}
+				t.Run(backend+"/"+operation+"/"+scenario, func(t *testing.T) {
+					ctx := context.Background()
+					const volume = "pvc-validation-fixture-uid"
+					pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: backend})
+					pv.Name, pvc.Spec.VolumeName = volume, volume
+					pvc.Name, pvc.UID = "one-ds-bench-pvc-fixture-fed9e7e2", "validation-fixture-uid"
+					pvc.Annotations["storage-provider.opennebula.sparkaiur.io/validation-datastore-id"] = "100"
+					pv.Spec.ClaimRef.Name, pv.Spec.ClaimRef.UID = pvc.Name, pvc.UID
+					pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+					pin := "7"
+					switch scenario {
+					case "replacement":
+						pin = "42"
+					case "malformed":
+						pin = "07"
+					}
+					pv.Spec.CSI.VolumeAttributes = map[string]string{}
+					if scenario != "missing" {
+						pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute] = pin
+					}
+					node := newReadyNode("node-old", true)
+					objects := []kruntime.Object{pv, node}
+					if operation == "delete" {
+						pv.Status.Phase = corev1.VolumeReleased
+					}
+					if operation == "publish" || scenario == "missing" {
+						objects = append(objects, pvc)
+					}
+					if scenario == "competing PV" {
+						other := pv.DeepCopy()
+						other.Name, other.UID, other.Spec.CSI.VolumeHandle = "other-pv", "other-pv-uid", "renamed-volume"
+						objects = append(objects, other)
+					}
+					driver := newStickyTestDriver(t, objects...)
+					driver.kubeRuntime.inventoryNamespace = pvc.Namespace
+					provider, wire := nodeAttachmentProvider(t)
+					wire.mu.Lock()
+					wire.imageName, wire.ceph, wire.allowImageDelete = volume, backend == "ceph", true
+					wire.version, wire.marker = "7.4.0", 128*1024*1024
+					delete(wire.disks, 41)
+					wire.mu.Unlock()
+
+					client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
+					var err error
+					if operation == "publish" {
+						req := newPublishReq(volume, node.Name)
+						req.VolumeContext = pv.Spec.CSI.VolumeAttributes
+						var response *csi.ControllerPublishVolumeResponse
+						response, err = client.ControllerPublishVolume(ctx, req)
+						if scenario == "exact" {
+							require.NoError(t, err)
+							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])
+							response, err = client.ControllerPublishVolume(ctx, req)
+							require.NoError(t, err)
+							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])
+						}
+					} else {
+						_, err = client.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volume})
+					}
+					wire.mu.Lock()
+					defer wire.mu.Unlock()
+					if scenario != "exact" {
+						require.Error(t, err)
+						require.Empty(t, wire.mutations)
+					} else if operation == "delete" {
+						require.NoError(t, err)
+						require.Equal(t, []string{"image-delete:7"}, wire.mutations)
+					} else {
+						require.NoError(t, err)
+						require.Equal(t, []string{"attach:41:false"}, wire.mutations)
+					}
+				})
+			}
+		}
+	}
+}

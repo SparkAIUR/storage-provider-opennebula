@@ -924,3 +924,40 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 	require.Error(t, p.VerifyValidationDisk(ctx, 7, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 101, uid))
 }
+
+func TestProvisioningRanksOnlyEligiblePreferredTopology(t *testing.T) {
+	image := func(id, system int) string {
+		row := fmt.Sprintf(admissionLocalDatastoreXML, id, fmt.Sprintf("ds-%d", id))
+		topology := fmt.Sprintf("<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>%d</COMPATIBLE_SYS_DS></TEMPLATE>", system)
+		return strings.Replace(row, "<TM_MAD>local</TM_MAD>", topology, 1)
+	}
+	pool := "<DATASTORE_POOL>" + image(100, 0) + image(101, 104) + image(102, 104) +
+		`<DATASTORE><ID>0</ID><NAME>system-zero</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		  <DATASTORE><ID>104</ID><NAME>system-104</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE></DATASTORE_POOL>`
+	for _, tc := range []struct {
+		name                      string
+		required, preferred, want []int
+	}{
+		{"preferred system moves both compatible candidates forward", []int{0, 104}, []int{104, 0}, []int{102, 101, 100}},
+		{"explicit zero preference", []int{0, 104}, []int{0}, []int{100, 102, 101}},
+		{"unverified preference falls back", []int{0, 104}, []int{200}, []int{100, 102, 101}},
+		{"preference outside requisite cannot make a candidate eligible", []int{0}, []int{104}, []int{100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				require.Equal(t, "one.datastorepool.info", method)
+				return true, pool, 0
+			})
+			resolved, err := p.ResolveProvisioningDatastores(context.Background(), DatastoreSelectionConfig{
+				Identifiers: []string{"100", "102", "101"}, AllowedTypes: []string{"local"}, Policy: DatastoreSelectionPolicyOrdered,
+				RequiredSystemDatastores: tc.required, PreferredSystemDatastores: tc.preferred,
+			})
+			require.NoError(t, err)
+			var actual []int
+			for _, ds := range resolved {
+				actual = append(actual, ds.ID)
+			}
+			require.Equal(t, tc.want, actual)
+		})
+	}
+}

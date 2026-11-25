@@ -965,7 +965,11 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		return nil, lookupErr
 	}
 	volumeID := lookup.ImageID
-	pvAdmission, err := s.publishPVImageCheck(ctx, req.VolumeId, volumeID, runtimeCtx, imageHistory)
+	var requestedPin *string
+	if raw, present := req.GetVolumeContext()[opennebula.ValidationImageIDAttribute]; present {
+		requestedPin = &raw
+	}
+	pvAdmission, err := s.publishPVImageCheck(ctx, req.VolumeId, volumeID, runtimeCtx, imageHistory, requestedPin)
 	if err != nil {
 		return nil, err
 	}

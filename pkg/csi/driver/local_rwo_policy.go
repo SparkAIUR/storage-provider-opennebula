@@ -584,9 +584,12 @@ func samePublishAnnotations(admitted, current map[string]string) bool {
 	return true
 }
 
-func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID string, imageID int, binding *VolumeRuntimeContext, history VolumeHistoryRecord) (publishPVAdmission, error) {
+func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID string, imageID int, binding *VolumeRuntimeContext, history VolumeHistoryRecord, requestedPin *string) (publishPVAdmission, error) {
 	runtime := s.driver.kubeRuntime
 	if runtime == nil || !runtime.enabled {
+		if requestedPin != nil {
+			return publishPVAdmission{}, attachmentEvidenceUnavailable("validation PV image pin cannot be verified", nil)
+		}
 		return publishPVAdmission{}, nil
 	}
 	if binding == nil {
@@ -601,7 +604,7 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 	check := func(ctx context.Context, binding *VolumeRuntimeContext) error {
 		if binding == nil {
 			pv, err := s.ownedDeletionPV(ctx, volumeID)
-			if err != nil || pv != nil {
+			if err != nil || pv != nil || requestedPin != nil {
 				return attachmentEvidenceUnavailable("Publish PV identity changed or is unreadable", err)
 			}
 			return ctx.Err()
@@ -610,6 +613,10 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 		pv, err := volumes.Get(ctx, binding.PVName, metav1.GetOptions{})
 		if err != nil || !publishPVMatches(pv, binding, s.driver.name, volumeID) {
 			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", err)
+		}
+		pin, pinned := pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]
+		if requestedPin != nil && (!pinned || pin != *requestedPin) {
+			return attachmentEvidenceUnavailable("Publish image pin differs from the validation PV", nil)
 		}
 		if err := s.verifyPVImageAssertions(ctx, pv, imageID, history, false, nil); err != nil {
 			return err

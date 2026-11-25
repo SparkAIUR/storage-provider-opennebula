@@ -54,7 +54,7 @@ func (s *ControllerServer) checkPublishMoveScope(ctx context.Context, volume str
 			return publishPVAdmission{}, err
 		}
 	}
-	return s.publishPVImageCheck(ctx, volume, move.Image, binding, history)
+	return s.publishPVImageCheck(ctx, volume, move.Image, binding, history, nil)
 }
 
 func (s *ControllerServer) verifyPublishMoveRelease(ctx context.Context, image int, expected publishMoveNode) error {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -516,11 +517,49 @@ func observedHistoryBackendForImage(history VolumeHistoryRecord, imageID int) st
 	return backend
 }
 
+func (s *ControllerServer) validationPVImagePin(ctx context.Context, pv *corev1.PersistentVolume) (*int, error) {
+	csi, ref := pv.Spec.CSI, pv.Spec.ClaimRef
+	raw, present := csi.VolumeAttributes[opennebula.ValidationImageIDAttribute]
+	if present {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id < 0 || strconv.Itoa(id) != raw || ref == nil || ref.UID == "" ||
+			pv.Name != "pvc-"+string(ref.UID) || csi.VolumeHandle != pv.Name {
+			return nil, attachmentEvidenceUnavailable("validation PV image pin is unverified", nil)
+		}
+		return &id, nil
+	}
+	runtime := s.driver.kubeRuntime
+	if runtime == nil || !runtime.enabled || ref == nil || ref.Namespace == "" || ref.Namespace != runtime.inventoryNamespace ||
+		!inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+		return nil, nil
+	}
+	claim, err := runtime.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, attachmentEvidenceUnavailable("validation claim image authority is unreadable", err)
+	}
+	if claim.UID == ref.UID && hasValidationClaimContract(claim) {
+		return nil, attachmentEvidenceUnavailable("validation PV image pin is missing", nil)
+	}
+	return nil, nil
+}
+
 func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, history VolumeHistoryRecord, imageAbsent bool, admittedBackend *string) error {
 	attributes := pv.Spec.CSI.VolumeAttributes
 	_, hasImage := attributes[publishContextOpenNebulaImageID]
 	_, hasSerial := attributes[publishContextDeviceSerial]
-	if !hasImage && !hasSerial && (admittedBackend == nil || *admittedBackend == "") {
+	pin, err := s.validationPVImagePin(ctx, pv)
+	if err != nil {
+		return err
+	}
+	if pin != nil {
+		if err := validatePVImageAssertions(attributes, imageID); err != nil {
+			return err
+		}
+	}
+	if pin == nil && !hasImage && !hasSerial && (admittedBackend == nil || *admittedBackend == "") {
 		return nil
 	}
 	declared, err := persistentVolumeBackend(pv)
@@ -547,7 +586,7 @@ func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *core
 		(historical != "" && !strings.EqualFold(historical, backend))) {
 		return attachmentEvidenceUnavailable("PV image backend contradicts verified evidence", nil)
 	}
-	if backend != "local" {
+	if pin == nil && backend != "local" {
 		if err := validatePVImageAssertions(attributes, imageID); err != nil {
 			return err
 		}
@@ -559,6 +598,9 @@ func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *core
 }
 
 func validatePVImageAssertions(attributes map[string]string, imageID int) error {
+	if raw, pinned := attributes[opennebula.ValidationImageIDAttribute]; pinned && (imageID < 0 || raw != strconv.Itoa(imageID)) {
+		return attachmentEvidenceUnavailable("validation PV image pin differs from the provider image", nil)
+	}
 	if validateAttachmentImageAssertions(attributes, imageID) != nil {
 		return attachmentEvidenceUnavailable("PV image ID or device serial differs from the provider image", nil)
 	}

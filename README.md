@@ -479,7 +479,7 @@ When `topologyAccessibility=true`:
 - the node plugin reads the Kubernetes Node label `topology.opennebula.sparkaiur.io/system-ds`
 - `NodeGetInfo` reports that label as the node’s accessible topology segment
 - `CreateVolume` returns `accessible_topology` from the selected datastore's effective compatible system datastores
-- provisioning filters datastores using the selected node's system datastore when available, otherwise the CSI preferred or requisite topology
+- disk provisioning honors CSI Requisite as a placement constraint. A verified selected node narrows that constraint. Without a selected node, CSI Preferred orders eligible datastores and allows fallback to the remaining eligible datastores
 
 Operational requirements:
 

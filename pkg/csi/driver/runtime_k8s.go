@@ -98,6 +98,17 @@ func validationInventoryReadStatus(err error) error {
 	return status.Error(codes.Unavailable, err.Error())
 }
 
+func inventoryValidationOwner(owner *metav1.OwnerReference) bool {
+	return owner != nil && owner.APIVersion == inventoryv1alpha1.SchemeGroupVersion.String() &&
+		(owner.Kind == "OpenNebulaDatastoreBenchmarkRun" || owner.Kind == "OpenNebulaDatastore")
+}
+
+func hasValidationClaimContract(claim *corev1.PersistentVolumeClaim) bool {
+	_, datastore := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
+	_, request := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
+	return datastore || request || inventoryValidationOwner(metav1.GetControllerOfNoCopy(claim))
+}
+
 func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
 	if r == nil || namespace == "" || namespace != r.inventoryNamespace || !inventoryv1alpha1.IsValidationClaimName(claimName) {
@@ -111,11 +122,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		return nil, validationInventoryReadStatus(fmt.Errorf("read provisioner claim: %w", err))
 	}
 	owner := metav1.GetControllerOfNoCopy(claim)
-	inventoryOwner := owner != nil && owner.APIVersion == inventoryv1alpha1.SchemeGroupVersion.String() &&
-		(owner.Kind == "OpenNebulaDatastoreBenchmarkRun" || owner.Kind == "OpenNebulaDatastore")
-	rawID, markedID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
+	rawID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
 	request, markedRequest := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
-	if !markedID && !markedRequest && !inventoryOwner {
+	if !hasValidationClaimContract(claim) {
 		return nil, nil
 	}
 	uid := string(claim.UID)
@@ -126,7 +135,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		(claim.Spec.VolumeName != "" && claim.Spec.VolumeName != volumeName) {
 		return nil, fmt.Errorf("validation claim identity or volume binding differs")
 	}
-	if !inventoryOwner || owner.Name == "" || owner.UID == "" {
+	if !inventoryValidationOwner(owner) || owner.Name == "" || owner.UID == "" {
 		return nil, fmt.Errorf("validation claim controlling owner is unverified")
 	}
 	id, err := strconv.Atoi(rawID)
@@ -142,7 +151,10 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	if owner.Kind == "OpenNebulaDatastoreBenchmarkRun" {
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: owner.Name}, run); err != nil {
-			return nil, validationInventoryReadStatus(fmt.Errorf("read benchmark request: %w", err))
+			if errors.IsNotFound(err) {
+				return nil, status.Error(codes.FailedPrecondition, "benchmark request no longer exists")
+			}
+			return nil, status.Error(codes.Unavailable, "benchmark request authority could not be read")
 		}
 		if run.Namespace != "" || run.Name != owner.Name || run.UID != owner.UID ||
 			!run.DeletionTimestamp.IsZero() || run.Generation < 1 || run.Spec.DatastoreID == nil || *run.Spec.DatastoreID != id {

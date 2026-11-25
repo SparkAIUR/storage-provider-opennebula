@@ -68,9 +68,11 @@ rules:
   - apiGroups: ["storageprovider.opennebula.sparkaiur.io"]
     resources: ["opennebuladatastores", "opennebulanodes"]
     verbs: ["get", "list", "watch"]
+  {{- if (get (.Values.inventoryController | default dict) "enabled") }}
   - apiGroups: ["storageprovider.opennebula.sparkaiur.io"]
     resources: ["opennebuladatastorebenchmarkruns"]
     verbs: ["get"]
+  {{- end }}
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

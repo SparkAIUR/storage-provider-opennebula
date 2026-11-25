@@ -22,14 +22,15 @@ const (
 )
 
 type DatastoreSelectionConfig struct {
-	Authorize                func(context.Context, int) error
-	CloneRequiredBytes       int64
-	CloneLimitBytes          int64
-	Identifiers              []string
-	Policy                   DatastoreSelectionPolicy
-	AllowedTypes             []string
-	RequiredSystemDatastores []int
-	ValidationClaimUID       string
+	Authorize                 func(context.Context, int) error
+	CloneRequiredBytes        int64
+	CloneLimitBytes           int64
+	Identifiers               []string
+	Policy                    DatastoreSelectionPolicy
+	AllowedTypes              []string
+	RequiredSystemDatastores  []int
+	PreferredSystemDatastores []int
+	ValidationClaimUID        string
 }
 
 type Datastore struct {

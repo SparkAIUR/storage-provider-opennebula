@@ -271,7 +271,24 @@ func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controlle
 		if err != nil {
 			return nil, err
 		}
-		return OrderDatastores(resolved, selection.Policy)
+		ordered, err := OrderDatastores(resolved, selection.Policy)
+		if err != nil {
+			return nil, err
+		}
+		preferred := selection.PreferredSystemDatastores
+		if len(preferred) > 0 {
+			rank := func(candidate Datastore) int {
+				for index, id := range preferred {
+					if (len(selection.RequiredSystemDatastores) == 0 || slices.Contains(selection.RequiredSystemDatastores, id)) &&
+						slices.Contains(candidate.CompatibleSystemDatastores, id) {
+						return index
+					}
+				}
+				return len(preferred)
+			}
+			sort.SliceStable(ordered, func(i, j int) bool { return rank(ordered[i]) < rank(ordered[j]) })
+		}
+		return ordered, nil
 	}, nil
 }
 

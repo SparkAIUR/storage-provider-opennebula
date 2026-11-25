@@ -31,6 +31,8 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 			return selection, fmt.Errorf("selected node system datastore %d is outside CSI requisite system datastores %v", systemDS, required)
 		}
 		selection.RequiredSystemDatastores = []int{systemDS}
+	} else {
+		selection.PreferredSystemDatastores = systemDatastoresFromTopologies(requirements.GetPreferred())
 	}
 	return selection, nil
 }

@@ -1058,12 +1058,21 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
 	pvcExists, pvcErr := s.readBenchmarkResource(ctx, &resolved, pvc)
 	err := errors.Join(jobErr, pvcErr)
+	var historicalClaim *corev1.PersistentVolumeClaim
 	if err != nil {
 		var ownership *benchmarkOwnershipUnverified
-		if jobExists && job.Status.Succeeded > 0 && !errors.As(err, &ownership) {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		if errors.As(jobErr, &ownership) && errors.As(pvcErr, &ownership) && legacyBenchmarkPair(&item, job, pvc) {
+			if err := s.verifyLegacyValidationBinding(ctx, pvc, datastoreID); err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			historicalClaim = pvc
+			jobExists, pvcExists = true, true
+		} else {
+			if jobExists && job.Status.Succeeded > 0 && !errors.As(err, &ownership) {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			return err
 		}
-		return err
 	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkClass)
@@ -1204,19 +1213,25 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	nextStatus.Summary = "-"
 
 	if job.Status.Succeeded > 0 {
-		if !pvcExists || !validationJobOwnsClaimBinding(job, pvc) {
+		if historicalClaim == nil && (!pvcExists || !validationJobOwnsClaimBinding(job, pvc)) {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, fmt.Errorf("successful Job %s does not identify its exact PVC", job.Name))
 		}
-		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil)
-		name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
-		if err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil, historicalClaim)
+		if historicalClaim != nil {
+			if logErr != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
+			}
+		} else {
+			name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
+			if err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			if err := s.verifyValidationClaim(ctx, pvc); err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			nextStatus.SelectedDatastoreID = ptr.To(datastoreID)
+			nextStatus.SelectedDatastoreName = name
 		}
-		if err := s.verifyValidationClaim(ctx, pvc); err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
-		nextStatus.SelectedDatastoreID = ptr.To(datastoreID)
-		nextStatus.SelectedDatastoreName = name
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
@@ -1245,14 +1260,17 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 			}
 		}
+		if historicalClaim != nil {
+			nextStatus.Message += historicalValidationMessage
+		}
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-			return err
+		if historicalClaim != nil {
+			return nil
 		}
-		return nil
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 	if validationJobFailed(job) {
 		now := metav1.Now()
@@ -1260,7 +1278,13 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 		nextStatus.Message = "benchmark failed"
 		nextStatus.Result = inventoryv1alpha1.ValidationResult{}
-		body, err := s.validationJobLogs(ctx, job, corev1.PodFailed, int64Ptr(80))
+		body, err := s.validationJobLogs(ctx, job, corev1.PodFailed, int64Ptr(80), historicalClaim)
+		if historicalClaim != nil {
+			if err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			nextStatus.Message += historicalValidationMessage
+		}
 		nextStatus.FailureLog = validationLogExcerpt(body)
 		if err != nil {
 			nextStatus.FailureLog = err.Error()
@@ -1269,10 +1293,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-			return err
+		if historicalClaim != nil {
+			return nil
 		}
-		return nil
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 
 	current.Status = nextStatus
@@ -1533,20 +1557,33 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return nil
 	}
 
+	var historicalClaim *corev1.PersistentVolumeClaim
+	if legacy {
+		if err := s.verifyLegacyValidationBinding(ctx, pvc, *id); err != nil {
+			return recordWait(err)
+		}
+		historicalClaim = pvc
+	}
 	now := metav1.Now()
-	status := &ds.Status.Validation
+	status := ds.Status.Validation
 	status.LastCompletedTime = &now
 	status.LastRunNonce = nonce
 	status.Result = inventoryv1alpha1.ValidationResult{}
 	status.Phase = inventoryv1alpha1.ValidationPhaseFailed
 	status.Message = "validation failed"
 	if job.Status.Succeeded > 0 {
-		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil)
-		if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
-			return recordWait(err)
-		}
-		if err := s.verifyValidationClaim(ctx, pvc); err != nil {
-			return recordWait(err)
+		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil, historicalClaim)
+		if legacy {
+			if logErr != nil {
+				return recordWait(logErr)
+			}
+		} else {
+			if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
+				return recordWait(err)
+			}
+			if err := s.verifyValidationClaim(ctx, pvc); err != nil {
+				return recordWait(err)
+			}
 		}
 		status.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
 		status.Message = "validation completed successfully"
@@ -1557,10 +1594,19 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if legacy {
-		status.Message += "; legacy Job and claim retained for operator review"
+		if job.Status.Succeeded == 0 {
+			if _, err := s.validationJobLogs(ctx, job, corev1.PodFailed, int64Ptr(80), historicalClaim); err != nil {
+				return recordWait(err)
+			}
+		}
+		status.Message += historicalValidationMessage
 	}
+	ds.Status.Validation = status
 	if err := s.client.Status().Update(ctx, ds); err != nil {
 		return err
+	}
+	if legacy {
+		return nil
 	}
 	return s.cleanupManualValidation(ctx, ds, job, pvc)
 }
@@ -1572,17 +1618,44 @@ func manualValidationOwnsResource(ds *inventoryv1alpha1.OpenNebulaDatastore, obj
 		ref.Kind == owner.Kind && ref.Name == owner.Name && ref.APIVersion == owner.APIVersion
 }
 
+const historicalValidationMessage = ". Historical RC4 result without claim-specific backing proof. Job and claim retained for operator review."
+
 func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
 	status := ds.Status.Validation
-	if status.LastRunNonce != ds.Spec.Validation.RunNonce || status.JobName != job.Name ||
-		status.LastRunTime == nil || ds.CreationTimestamp.IsZero() || job.UID == "" || pvc.UID == "" ||
-		len(job.OwnerReferences) != 0 || len(pvc.OwnerReferences) != 0 ||
-		job.Spec.Template.Annotations[validationClaimUIDAnnotation] != "" || !validationJobReferencesClaim(job, pvc) {
+	return status.LastRunNonce == ds.Spec.Validation.RunNonce && status.JobName == job.Name &&
+		legacyValidationPair(ds.CreationTimestamp, status.LastRunTime, job, pvc)
+}
+
+func legacyBenchmarkPair(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
+	status := run.Status
+	if status.ObservedGeneration != run.Generation || status.Phase != inventoryv1alpha1.ValidationPhaseRunning ||
+		status.JobName != job.Name || status.PVCName != pvc.Name ||
+		!ptr.Equal(status.DatastoreID, run.Spec.DatastoreID) ||
+		!legacyValidationPair(run.CreationTimestamp, status.StartedAt, job, pvc) {
 		return false
 	}
-	return !pvc.CreationTimestamp.IsZero() && !job.CreationTimestamp.IsZero() &&
-		!pvc.CreationTimestamp.Before(&ds.CreationTimestamp) &&
-		!job.CreationTimestamp.Before(&pvc.CreationTimestamp) && !status.LastRunTime.Before(&job.CreationTimestamp) &&
+	for key, value := range benchmarkResourceLabels(run) {
+		if key == benchmarkLabelDatastoreID && value == "0" {
+			value = ""
+		}
+		if job.Labels[key] != value || pvc.Labels[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func legacyValidationPair(requestCreated metav1.Time, recordedStart *metav1.Time, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
+	_, hasClaimUID := job.Spec.Template.Annotations[validationClaimUIDAnnotation]
+	_, hasDatastore := pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
+	_, hasRequest := pvc.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
+	return job.Status.Active == 0 && (job.Status.Succeeded == 1 || validationJobFailed(job)) &&
+		recordedStart != nil && !requestCreated.IsZero() && job.UID != "" && pvc.UID != "" &&
+		len(job.OwnerReferences) == 0 && len(pvc.OwnerReferences) == 0 &&
+		!hasClaimUID && !hasDatastore && !hasRequest && validationJobReferencesClaim(job, pvc) &&
+		!pvc.CreationTimestamp.IsZero() && !job.CreationTimestamp.IsZero() &&
+		!pvc.CreationTimestamp.Before(&requestCreated) &&
+		!job.CreationTimestamp.Before(&pvc.CreationTimestamp) && !recordedStart.Before(&job.CreationTimestamp) &&
 		job.DeletionTimestamp.IsZero() && pvc.DeletionTimestamp.IsZero()
 }
 
@@ -1820,7 +1893,7 @@ func validationJobFailed(job *batchv1.Job) bool {
 	return false
 }
 
-func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, tail *int64) ([]byte, error) {
+func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {
 	if job.UID == "" {
 		return nil, fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
 	}
@@ -1850,13 +1923,31 @@ func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase 
 	if attempt == nil {
 		return nil, fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
 	}
+	if historicalClaim != nil && (attempt.CreationTimestamp.IsZero() || attempt.CreationTimestamp.Before(&job.CreationTimestamp) ||
+		!validationVolumesReferenceClaim(attempt.Spec.Volumes, historicalClaim.Name)) {
+		return nil, fmt.Errorf("historical fio pod does not identify the recorded claim")
+	}
 	req := s.kube.CoreV1().Pods(job.Namespace).GetLogs(attempt.Name, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
 	stream, err := req.Stream(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer stream.Close()
-	return io.ReadAll(stream)
+	body, err := io.ReadAll(stream)
+	if err != nil || historicalClaim == nil {
+		return body, err
+	}
+	current := &batchv1.Job{}
+	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), current); err != nil {
+		return nil, err
+	}
+	if current.UID != job.UID || current.ResourceVersion != job.ResourceVersion || !current.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("historical Job %s changed during result verification", job.Name)
+	}
+	if err := s.verifyValidationClaim(ctx, historicalClaim); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 func validationLogExcerpt(body []byte) string {
@@ -2533,24 +2624,43 @@ func (s *Syncer) verifyValidationClaim(ctx context.Context, claim *corev1.Persis
 }
 
 func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (string, error) {
-	if pvc.UID == "" || !pvc.DeletionTimestamp.IsZero() || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
-		return "", fmt.Errorf("PVC %s/%s is waiting for a verified binding to datastore %d before fio can start", pvc.Namespace, pvc.Name, requested)
-	}
-	pv, err := s.readValidationClaimPV(ctx, pvc)
+	pv, name, err := s.validationDatastoreBinding(ctx, pvc, requested)
 	if err != nil {
 		return "", err
 	}
-	id, name, ok := selectedDatastoreFromPV(pv)
-	if !ok {
-		return "", fmt.Errorf("PV %s has no verified OpenNebula datastore identity", pv.Name)
-	}
-	if id != requested {
-		return "", fmt.Errorf("PV %s is backed by datastore %d, expected %d", pv.Name, id, requested)
-	}
-	if err := s.verifyDisposableValidationBacking(ctx, pvc, pv, id); err != nil {
+	if err := s.verifyDisposableValidationBacking(ctx, pvc, pv, requested); err != nil {
 		return "", err
 	}
 	return name, nil
+}
+
+func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) error {
+	pv, _, err := s.validationDatastoreBinding(ctx, pvc, requested)
+	if err != nil {
+		return err
+	}
+	if _, pinned := pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]; pinned {
+		return fmt.Errorf("PV %s carries an image pin and requires current validation ownership proof", pv.Name)
+	}
+	return nil
+}
+
+func (s *Syncer) validationDatastoreBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (corev1.PersistentVolume, string, error) {
+	if pvc.UID == "" || !pvc.DeletionTimestamp.IsZero() || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+		return corev1.PersistentVolume{}, "", fmt.Errorf("PVC %s/%s is waiting for a verified binding to datastore %d before fio can start", pvc.Namespace, pvc.Name, requested)
+	}
+	pv, err := s.readValidationClaimPV(ctx, pvc)
+	if err != nil {
+		return pv, "", err
+	}
+	id, name, ok := selectedDatastoreFromPV(pv)
+	if !ok {
+		return pv, "", fmt.Errorf("PV %s has no verified OpenNebula datastore identity", pv.Name)
+	}
+	if id != requested {
+		return pv, "", fmt.Errorf("PV %s is backed by datastore %d, expected %d", pv.Name, id, requested)
+	}
+	return pv, name, nil
 }
 
 func (s *Syncer) readValidationClaimPV(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (corev1.PersistentVolume, error) {
@@ -2644,8 +2754,12 @@ func validationJobReferencesClaim(job *batchv1.Job, pvc *corev1.PersistentVolume
 	if job.Namespace != pvc.Namespace {
 		return false
 	}
-	for _, volume := range job.Spec.Template.Spec.Volumes {
-		if volume.Name == "data" && volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == pvc.Name {
+	return validationVolumesReferenceClaim(job.Spec.Template.Spec.Volumes, pvc.Name)
+}
+
+func validationVolumesReferenceClaim(volumes []corev1.Volume, claimName string) bool {
+	for _, volume := range volumes {
+		if volume.Name == "data" && volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == claimName {
 			return true
 		}
 	}
