@@ -53,13 +53,15 @@ type CephFSDatastoreAttributes struct {
 }
 
 type SharedVolumeMetadata struct {
-	DatastoreID    int              `json:"datastoreID"`
-	Mode           SharedVolumeMode `json:"mode"`
-	FSName         string           `json:"fsName"`
-	SubvolumeGroup string           `json:"subvolumeGroup,omitempty"`
-	Subpath        string           `json:"subpath"`
-	Backend        string           `json:"backend"`
-	SubvolumeName  string           `json:"subvolumeName,omitempty"`
+	DatastoreID        int              `json:"datastoreID"`
+	Mode               SharedVolumeMode `json:"mode"`
+	FSName             string           `json:"fsName"`
+	SubvolumeGroup     string           `json:"subvolumeGroup,omitempty"`
+	Subpath            string           `json:"subpath"`
+	Backend            string           `json:"backend"`
+	SubvolumeName      string           `json:"subvolumeName,omitempty"`
+	ValidationClaimUID string           `json:"validationClaimUID,omitempty"`
+	ValidationBacking  string           `json:"validationBacking,omitempty"`
 }
 
 type SharedVolumeRequest struct {
@@ -134,6 +136,10 @@ func sharedFilesystemPath(params map[string]string) string {
 
 func HasStaticSharedFilesystemPath(params map[string]string) bool {
 	return sharedFilesystemPath(params) != ""
+}
+
+func (metadata SharedVolumeMetadata) HasValidationBinding() bool {
+	return metadata.ValidationClaimUID != "" || metadata.ValidationBacking != ""
 }
 
 func (metadata SharedVolumeMetadata) MatchesDynamicVolume(name string) bool {

@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"fmt"
-	"k8s.io/klog/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -248,7 +249,7 @@ func (r *KubeRuntime) GetNode(ctx context.Context, nodeName string) (*corev1.Nod
 	return r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 }
 
-func (r *KubeRuntime) SelectedNodeForPVC(ctx context.Context, namespace, name string) (string, error) {
+func (r *KubeRuntime) SelectedNodeForPVC(ctx context.Context, namespace, name, expectedUID string) (string, error) {
 	if r == nil || !r.enabled {
 		return "", fmt.Errorf("kubernetes runtime is not enabled")
 	}
@@ -261,7 +262,14 @@ func (r *KubeRuntime) SelectedNodeForPVC(ctx context.Context, namespace, name st
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(pvc.Annotations[annotationSelectedNode]), nil
+	if !pvc.DeletionTimestamp.IsZero() || (expectedUID != "" && expectedUID != string(pvc.UID)) {
+		return "", fmt.Errorf("claim incarnation is unverified")
+	}
+	value, selected := pvc.Annotations[annotationSelectedNode]
+	if selected && (value == "" || value != strings.TrimSpace(value)) {
+		return "", fmt.Errorf("claim has an invalid selected node annotation")
+	}
+	return value, nil
 }
 
 func (r *KubeRuntime) CompatibleSystemDatastoresForRuntimeContext(ctx context.Context, runtimeCtx *VolumeRuntimeContext) ([]string, string, error) {
@@ -319,6 +327,9 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if err != nil {
 		return "", err
 	}
+	if !node.DeletionTimestamp.IsZero() {
+		return "", fmt.Errorf("node %s is terminating", nodeName)
+	}
 	if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
 		return "", fmt.Errorf("node %s: %w", nodeName, errNodeSystemDatastoreConflict)
 	}
@@ -328,15 +339,15 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if r.inventoryClient == nil {
 		return "", nil
 	}
-	openNebulaNode, err := r.OpenNebulaNode(ctx, nodeName)
-	if err != nil {
+	openNebulaNode := &inventoryv1alpha1.OpenNebulaNode{}
+	if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: nodeName}, openNebulaNode); err != nil {
 		if apierrors.IsNotFound(err) {
 			return "", nil
 		}
 		return "", err
 	}
-	if uid := openNebulaNode.Status.Kubernetes.UID; uid != "" && uid != string(node.UID) {
-		return "", nil
+	if uid := openNebulaNode.Status.Kubernetes.UID; uid == "" || uid != string(node.UID) || !openNebulaNode.DeletionTimestamp.IsZero() {
+		return "", fmt.Errorf("inventory topology for node %s does not match its current UID", nodeName)
 	}
 	if value := strings.TrimSpace(openNebulaNode.Status.Storage.TopologySystemDatastore); value != "" {
 		return value, nil

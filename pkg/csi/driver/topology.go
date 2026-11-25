@@ -38,23 +38,27 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 }
 
 func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) (int, bool, error) {
-	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil {
+	namespace, claim := strings.TrimSpace(params[paramPVCNamespace]), strings.TrimSpace(params[paramPVCName])
+	if namespace == "" && claim == "" {
 		return 0, false, nil
 	}
-	selectedNode, err := s.driver.kubeRuntime.SelectedNodeForPVC(ctx, params[paramPVCNamespace], params[paramPVCName])
-	if err != nil || strings.TrimSpace(selectedNode) == "" {
+	if namespace == "" || claim == "" || s == nil || s.driver == nil {
+		return 0, false, fmt.Errorf("claim identity is incomplete for disk topology")
+	}
+	selectedNode, err := s.driver.kubeRuntime.SelectedNodeForPVC(ctx, namespace, claim, params[paramPVCUID])
+	if err != nil {
+		return 0, false, fmt.Errorf("cannot verify claim selection: %w", err)
+	}
+	if selectedNode == "" {
 		return 0, false, nil
 	}
 	systemDS, err := s.driver.kubeRuntime.NodeSystemDatastore(ctx, selectedNode)
-	if errors.Is(err, errNodeSystemDatastoreConflict) {
-		return 0, false, err
-	}
 	if err != nil {
-		return 0, false, nil
+		return 0, false, fmt.Errorf("cannot verify selected node topology: %w", err)
 	}
-	id, err := strconv.Atoi(strings.TrimSpace(systemDS))
-	if err != nil || id < 0 {
-		return 0, false, nil
+	id, err := strconv.Atoi(systemDS)
+	if err != nil || id < 0 || strconv.Itoa(id) != systemDS {
+		return 0, false, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
 	}
 	return id, true, nil
 }

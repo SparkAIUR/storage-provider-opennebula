@@ -315,13 +315,6 @@ func noCephFSCloneTargetError(name string, insufficientCapacity []string) error 
 	return &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem clone provisioning"}
 }
 
-func authorizeCephFSClone(ctx context.Context, req SharedVolumeCloneRequest, datastoreID int) error {
-	if req.Selection.Authorize == nil {
-		return nil
-	}
-	return req.Selection.Authorize(ctx, datastoreID)
-}
-
 // cloneIntoCandidates admits a destination, binds or starts the clone, and
 // reports what the seed's release depends on. Destination authority is
 // checked before the seed is taken and rechecked before each later write.
@@ -346,7 +339,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 
 		// Admission runs before any backend access for this destination.
-		if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+		if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
 			return nil, release, err
 		}
 		snapshot, seed, bound := plan.forTarget(req, metadata)
@@ -386,26 +379,26 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		} else {
 			if seed == nil {
 				// Restore: recheck after the target read, before dispatch.
-				if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+				if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
 			} else {
 				plan.seed = seed
 				admit := func() error {
-					if datastore.ID != seed.datastore.ID {
-						if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+					if datastore.ID != seed.datastore.ID && req.Selection.Authorize != nil {
+						if err := req.Selection.Authorize(ctx, datastore.ID); err != nil {
 							return err
 						}
 					}
-					return authorizeCephFSClone(ctx, req, seed.datastore.ID)
+					return p.authorizeCephFSWrite(ctx, req.Selection.Authorize, seed.datastore, datastore)
 				}
 				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
 				// Recheck the destination after seeding and before dispatch.
-				if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+				if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
@@ -432,7 +425,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 
 		if req.SizeBytes > 0 {
 			// The clone wait can be long; recheck authority before resizing.
-			if err := authorizeCephFSClone(ctx, req, datastore.ID); err != nil {
+			if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
 				return nil, release, err
 			}
 			if _, err := p.expandDynamicSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets); err != nil {
@@ -440,6 +433,9 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			}
 		}
 
+		if err := p.authorizeCephFSWrite(ctx, nil, datastore, sourceDatastore); err != nil {
+			return nil, release, err
+		}
 		subpath, err := p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)
 		if err != nil {
 			return nil, release, err
@@ -614,7 +610,7 @@ func (p *CephFSVolumeProvider) finalizeTemporarySeed(ctx context.Context, seed c
 
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cephFSSeedCleanupTimeout)
 	defer cancel()
-	if err := authorizeCephFSClone(cleanupCtx, req, seed.datastore.ID); err != nil {
+	if err := p.authorizeCephFSWrite(cleanupCtx, req.Selection.Authorize, seed.datastore, release.target.datastore); err != nil {
 		return fmt.Errorf("temporary CephFS seed %s on subvolume %s retained: source datastore %d cleanup denied: %w", seed.name, seed.source.SubvolumeName, seed.datastore.ID, err)
 	}
 	if _, err := p.runCephCommand(cleanupCtx, seed.datastore, req.Secrets, args...); err != nil {

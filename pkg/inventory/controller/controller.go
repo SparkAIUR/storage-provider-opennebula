@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	utilexec "k8s.io/utils/exec"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -91,6 +92,7 @@ type Syncer struct {
 	kube                   kubernetes.Interface
 	ctrl                   *goca.Controller
 	bridgeIdentities       opennebula.CephBridgeIdentities
+	sharedValidation       opennebula.ValidationSharedVolumeVerifier
 	namespace              string
 	resyncDatastores       time.Duration
 	resyncNodes            time.Duration
@@ -153,13 +155,19 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 		return err
 	}
 
+	providerClient := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
+	sharedValidation, err := opennebula.NewCephFSVolumeProvider(providerClient, utilexec.New())
+	if err != nil {
+		return err
+	}
 	syncer := &Syncer{
 		client:                 mgr.GetClient(),
 		bridgeIdentities:       bridgeIdentities,
 		apiReader:              mgr.GetAPIReader(),
 		scheme:                 scheme,
 		kube:                   kube,
-		ctrl:                   goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials}).Client),
+		ctrl:                   goca.NewController(providerClient.Client),
+		sharedValidation:       sharedValidation,
 		namespace:              options.Namespace,
 		resyncDatastores:       time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
 		resyncNodes:            time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
@@ -1234,6 +1242,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
+		if historicalClaim != nil {
+			nextStatus.CompletedAt = historicalJobCompletion(job)
+		}
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
 		nextStatus.Message = "benchmark completed successfully"
 		nextStatus.Result = inventoryv1alpha1.ValidationResult{}
@@ -1262,6 +1273,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		if historicalClaim != nil {
 			nextStatus.Message += historicalValidationMessage
+			nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
 		}
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
@@ -1275,6 +1287,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	if validationJobFailed(job) {
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
+		if historicalClaim != nil {
+			nextStatus.CompletedAt = historicalJobCompletion(job)
+		}
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 		nextStatus.Message = "benchmark failed"
 		nextStatus.Result = inventoryv1alpha1.ValidationResult{}
@@ -1284,6 +1299,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
 			nextStatus.Message += historicalValidationMessage
+			nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
 		}
 		nextStatus.FailureLog = validationLogExcerpt(body)
 		if err != nil {
@@ -1428,6 +1444,7 @@ func (s *Syncer) loadLatestBenchmarkResults(ctx context.Context) (map[int]*lates
 	for i := range runList.Items {
 		run := runList.Items[i]
 		if run.Status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded ||
+			strings.Contains(run.Status.Message, historicalValidationMessage) ||
 			run.Status.ObservedGeneration != run.Generation || run.Spec.DatastoreID == nil ||
 			!ptr.Equal(run.Status.DatastoreID, run.Spec.DatastoreID) ||
 			!ptr.Equal(run.Status.SelectedDatastoreID, run.Spec.DatastoreID) {
@@ -1567,6 +1584,9 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	now := metav1.Now()
 	status := ds.Status.Validation
 	status.LastCompletedTime = &now
+	if legacy {
+		status.LastCompletedTime = historicalJobCompletion(job)
+	}
 	status.LastRunNonce = nonce
 	status.Result = inventoryv1alpha1.ValidationResult{}
 	status.Phase = inventoryv1alpha1.ValidationPhaseFailed
@@ -1595,7 +1615,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	}
 	if legacy {
 		if job.Status.Succeeded == 0 {
-			if _, err := s.validationJobLogs(ctx, job, corev1.PodFailed, int64Ptr(80), historicalClaim); err != nil {
+			if _, err := s.validationResultPod(ctx, job, corev1.PodFailed, historicalClaim); err != nil {
+				return recordWait(err)
+			}
+			if err := s.recheckHistoricalValidation(ctx, job, historicalClaim); err != nil {
 				return recordWait(err)
 			}
 		}
@@ -1619,6 +1642,37 @@ func manualValidationOwnsResource(ds *inventoryv1alpha1.OpenNebulaDatastore, obj
 }
 
 const historicalValidationMessage = ". Historical RC4 result without claim-specific backing proof. Job and claim retained for operator review."
+
+func historicalJobCompletion(job *batchv1.Job) *metav1.Time {
+	typeExpected := batchv1.JobFailed
+	if job.Status.Succeeded == 1 {
+		typeExpected = batchv1.JobComplete
+	}
+	var transition *metav1.Time
+	for _, cond := range job.Status.Conditions {
+		if cond.Status != corev1.ConditionTrue || (cond.Type != batchv1.JobComplete && cond.Type != batchv1.JobFailed) {
+			continue
+		}
+		if cond.Type != typeExpected || transition != nil {
+			return nil
+		}
+		transition = cond.LastTransitionTime.DeepCopy()
+	}
+	if typeExpected == batchv1.JobComplete && job.Status.CompletionTime != nil {
+		transition = job.Status.CompletionTime.DeepCopy()
+	}
+	if transition == nil || transition.IsZero() || transition.Before(&job.CreationTimestamp) {
+		return nil
+	}
+	return transition
+}
+
+func historicalValidationDisplay(phase, detail string) string {
+	if detail == "" || detail == "-" {
+		return "Historical " + phase
+	}
+	return "Historical " + phase + " (" + detail + ")"
+}
 
 func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
 	status := ds.Status.Validation
@@ -1894,14 +1948,35 @@ func validationJobFailed(job *batchv1.Job) bool {
 }
 
 func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {
+	attempt, err := s.validationResultPod(ctx, job, phase, historicalClaim)
+	if err != nil {
+		return nil, err
+	}
+	req := s.kube.CoreV1().Pods(job.Namespace).GetLogs(attempt, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	body, err := io.ReadAll(stream)
+	if err != nil || historicalClaim == nil {
+		return body, err
+	}
+	if err := s.recheckHistoricalValidation(ctx, job, historicalClaim); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, historicalClaim *corev1.PersistentVolumeClaim) (string, error) {
 	if job.UID == "" {
-		return nil, fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
+		return "", fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
 	}
 	pods, err := s.kube.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + job.Name,
 	})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	var attempt *corev1.Pod
 	for i := range pods.Items {
@@ -1913,7 +1988,7 @@ func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase 
 			continue
 		}
 		if attempt != nil && phase == corev1.PodSucceeded {
-			return nil, fmt.Errorf("multiple successful pods owned by validation Job %s (UID %s)", job.Name, job.UID)
+			return "", fmt.Errorf("multiple successful pods owned by validation Job %s (UID %s)", job.Name, job.UID)
 		}
 		if attempt == nil || pod.CreationTimestamp.After(attempt.CreationTimestamp.Time) ||
 			(pod.CreationTimestamp.Equal(&attempt.CreationTimestamp) && pod.Name > attempt.Name) {
@@ -1921,33 +1996,24 @@ func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase 
 		}
 	}
 	if attempt == nil {
-		return nil, fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
+		return "", fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
 	}
 	if historicalClaim != nil && (attempt.CreationTimestamp.IsZero() || attempt.CreationTimestamp.Before(&job.CreationTimestamp) ||
 		!validationVolumesReferenceClaim(attempt.Spec.Volumes, historicalClaim.Name)) {
-		return nil, fmt.Errorf("historical fio pod does not identify the recorded claim")
+		return "", fmt.Errorf("historical fio pod does not identify the recorded claim")
 	}
-	req := s.kube.CoreV1().Pods(job.Namespace).GetLogs(attempt.Name, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
-	stream, err := req.Stream(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer stream.Close()
-	body, err := io.ReadAll(stream)
-	if err != nil || historicalClaim == nil {
-		return body, err
-	}
+	return attempt.Name, nil
+}
+
+func (s *Syncer) recheckHistoricalValidation(ctx context.Context, job *batchv1.Job, historicalClaim *corev1.PersistentVolumeClaim) error {
 	current := &batchv1.Job{}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), current); err != nil {
-		return nil, err
+		return err
 	}
 	if current.UID != job.UID || current.ResourceVersion != job.ResourceVersion || !current.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("historical Job %s changed during result verification", job.Name)
+		return fmt.Errorf("historical Job %s changed during result verification", job.Name)
 	}
-	if err := s.verifyValidationClaim(ctx, historicalClaim); err != nil {
-		return nil, err
-	}
-	return body, nil
+	return s.verifyValidationClaim(ctx, historicalClaim)
 }
 
 func validationLogExcerpt(body []byte) string {
@@ -2397,7 +2463,11 @@ func validationMetricsDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValida
 	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded || (status.Result.ReadIops == nil && status.Result.WriteIops == nil && status.Result.LatencyP99Micros == nil) {
 		return "-"
 	}
-	return fmt.Sprintf("R:%s W:%s p99:%s", compactIOPS(status.Result.ReadIops), compactIOPS(status.Result.WriteIops), humanizeLatency(status.Result.LatencyP99Micros))
+	metrics := fmt.Sprintf("R:%s W:%s p99:%s", compactIOPS(status.Result.ReadIops), compactIOPS(status.Result.WriteIops), humanizeLatency(status.Result.LatencyP99Micros))
+	if strings.Contains(status.Message, historicalValidationMessage) {
+		return historicalValidationDisplay(status.Phase, metrics)
+	}
+	return metrics
 }
 
 func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus) string {
@@ -2412,6 +2482,9 @@ func validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, backend string
 }
 
 func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
+	if strings.Contains(status.Message, historicalValidationMessage) {
+		return historicalValidationDisplay(status.Phase, "")
+	}
 	switch status.Phase {
 	case inventoryv1alpha1.ValidationPhaseSucceeded:
 		return "Succeeded"
@@ -2425,6 +2498,9 @@ func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidatio
 }
 
 func validationPhaseDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
+	if strings.Contains(status.Message, historicalValidationMessage) {
+		return historicalValidationDisplay(status.Phase, "")
+	}
 	if strings.TrimSpace(status.Phase) == "" {
 		return inventoryv1alpha1.ValidationPhaseIdle
 	}
@@ -2432,6 +2508,12 @@ func validationPhaseDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidati
 }
 
 func validationAgeDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
+	if strings.Contains(status.Message, historicalValidationMessage) {
+		if status.LastCompletedTime == nil {
+			return "Historical (completion time unavailable)"
+		}
+		return "Historical (" + humanizeDurationSince(status.LastCompletedTime.Time) + ")"
+	}
 	if status.LastCompletedTime != nil {
 		return humanizeDurationSince(status.LastCompletedTime.Time)
 	}
@@ -2443,6 +2525,9 @@ func validationAgeDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidation
 
 func validationSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
 	metrics := validationMetricsDisplay(status)
+	if strings.Contains(status.Message, historicalValidationMessage) && metrics == "-" {
+		return historicalValidationDisplay(status.Phase, "")
+	}
 	if metrics != "-" {
 		return metrics
 	}
@@ -2639,6 +2724,9 @@ func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.
 	if err != nil {
 		return err
 	}
+	if metadata, err := opennebula.DecodeSharedVolumeID(pv.Spec.CSI.VolumeHandle); err == nil && metadata.HasValidationBinding() {
+		return fmt.Errorf("PV %s carries a CephFS validation binding and requires current validation ownership proof", pv.Name)
+	}
 	if _, pinned := pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]; pinned {
 		return fmt.Errorf("PV %s carries an image pin and requires current validation ownership proof", pv.Name)
 	}
@@ -2685,8 +2773,16 @@ func (s *Syncer) verifyDisposableValidationBacking(ctx context.Context, pvc *cor
 	if opennebula.IsSharedFilesystemVolumeID(csi.VolumeHandle) ||
 		csi.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/backend"] == "cephfs" {
 		metadata, err := opennebula.DecodeSharedVolumeID(csi.VolumeHandle)
-		if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume(volumeName) {
-			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s; resources retained", pv.Name, pvc.Namespace, pvc.Name)
+		if err != nil || metadata.DatastoreID != id || !metadata.MatchesDynamicVolume(volumeName) ||
+			metadata.ValidationClaimUID != string(pvc.UID) || pv.Name != volumeName ||
+			pv.Annotations["pv.kubernetes.io/provisioned-by"] != validationCSIProvisioner || metadata.ValidationBacking == "" {
+			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing for PVC %s/%s. Resources retained", pv.Name, pvc.Namespace, pvc.Name)
+		}
+		if s.sharedValidation == nil {
+			return fmt.Errorf("PV %s has no authorized CephFS validation readback. Resources retained", pv.Name)
+		}
+		if _, err := s.sharedValidation.VerifyValidationSharedVolume(ctx, csi.VolumeHandle, string(pvc.UID), nil); err != nil {
+			return fmt.Errorf("PV %s does not prove disposable dynamic CephFS backing. Resources retained: %w", pv.Name, err)
 		}
 		return nil
 	}
@@ -3218,7 +3314,7 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 	}
 
 	capacityValid := status.Capacity.TotalBytes > 0
-	validationHealthy := status.Validation.Phase != inventoryv1alpha1.ValidationPhaseFailed
+	validationHealth := boolCondition(status.Validation.Phase != inventoryv1alpha1.ValidationPhaseFailed)
 	validationReason := "ValidationPending"
 	validationMessage := "No successful validation result recorded"
 	switch status.Validation.Phase {
@@ -3234,6 +3330,12 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 	case inventoryv1alpha1.ValidationPhaseRunning:
 		validationReason = "ValidationPending"
 		validationMessage = "Validation job is running"
+	}
+
+	if strings.Contains(status.Validation.Message, historicalValidationMessage) {
+		validationHealth = metav1.ConditionUnknown
+		validationReason = "ValidationHistorical"
+		validationMessage = status.Validation.Message
 	}
 
 	referenceReason := "NoStorageClassReference"
@@ -3303,7 +3405,7 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 		newCondition("AttachFeasible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("NodeSystemDatastoreCompatible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("CephSecretsValid", boolCondition(secretValid), secretReason, secretMessage),
-		newCondition("ValidationHealthy", boolCondition(validationHealthy), validationReason, validationMessage),
+		newCondition("ValidationHealthy", validationHealth, validationReason, validationMessage),
 		newCondition("RecentBenchmarkSucceeded", boolCondition(benchmarkSucceeded), benchmarkReason, benchmarkMessage),
 		newCondition("ReferencedByStorageClass", boolCondition(status.ReferencedByStorageClass), referenceReason, referenceMessage),
 	}

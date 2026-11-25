@@ -615,6 +615,7 @@ Benchmark defaults:
 - terminal benchmark runs clean up Jobs bound to their controlling Run UID
 - the shipped inventory ServiceAccount can create PVCs. An authorized operator must remove the benchmark PVC after the run reports `Cleanup pending`. Verify the exact claim's controlling owner reference against the Run UID and check for remaining consumers before deleting it
 - a Run keeps its finalizer and waits to advance to a new generation until cleanup is confirmed. Other Runs continue independently. Resources with unverified ownership require operator investigation
+- CephFS validation requires a claim-specific dynamic subvolume and a live readback of its provisioning marker and path. Inventory uses the datastore's existing `CEPH_CONF` when it is available to the inventory controller. The node uses its existing stage credentials. If either client cannot verify the subvolume, validation waits and preserves the resources.
 - Inventory can record a terminal RC4 result when it can match the original request, Job, claim, and fio Pod. It marks that result as historical when claim-specific backing proof is unavailable and retains the Job, PVC, and benchmark finalizer for operator verification. Historical evidence does not authorize new fio work or reclaim.
 - `spec.fioArgs` is additive: required fio defaults stay in place unless you override them explicitly
 

@@ -651,3 +651,53 @@ func TestSharedFilesystemAbsentStagesRejectUnprovenRetainedBinds(t *testing.T) {
 		})
 	}
 }
+
+type validationMountReadbackFixture struct{}
+
+func (validationMountReadbackFixture) VerifyValidationSharedVolume(_ context.Context, handle, uid string, _ map[string]string) (opennebula.Datastore, error) {
+	metadata, err := opennebula.DecodeSharedVolumeID(handle)
+	if err != nil || uid != "validation-claim" || metadata.Subpath != "/volumes/csi/validation/managed-data" {
+		return opennebula.Datastore{}, fmt.Errorf("provider returned a different validation path")
+	}
+	return opennebula.Datastore{ID: 125, CephFS: &opennebula.CephFSDatastoreAttributes{Monitors: []string{"mon1", "mon2"}}}, nil
+}
+
+func TestStageValidationCephFSMountRequiresLivePath(t *testing.T) {
+	for _, forged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forged=%t", forged), func(t *testing.T) {
+			withSharedFilesystemTestPaths(t)
+			ns := getTestNodeServer(nil)
+			ns.sharedValidation = validationMountReadbackFixture{}
+			metadata := opennebula.SharedVolumeMetadata{
+				DatastoreID: 125, Mode: opennebula.SharedVolumeModeDynamic, FSName: "cephfs-prod",
+				SubvolumeGroup: "csi", SubvolumeName: "one-csi-pvc-validation-claim",
+				Subpath: "/volumes/csi/validation/managed-data", ValidationClaimUID: "validation-claim",
+				ValidationBacking: "provider-binding",
+			}
+			if forged {
+				metadata.Subpath = "/volumes/application"
+			}
+			id, err := opennebula.EncodeSharedVolumeID(metadata)
+			require.NoError(t, err)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			sum := sha256.Sum256([]byte(id))
+			stage := filepath.Join(root, "plugins/kubernetes.io/csi/csi.opennebula.io", hex.EncodeToString(sum[:]), "globalmount")
+			require.NoError(t, os.MkdirAll(filepath.Dir(stage), 0750))
+			volumeData, err := json.Marshal(sharedFilesystemVolumeData{DriverName: DefaultDriverName, VolumeHandle: id, SpecVolID: "pvc-validation-claim", NodeName: ns.Driver.nodeID})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(stage), "vol_data.json"), volumeData, 0600))
+
+			_, err = ns.NodeStageVolume(context.Background(), newSharedFilesystemStageRequest(id, stage, "fuse"))
+			_, mounted, mountErr := ns.mountPointForPath(stage)
+			require.NoError(t, mountErr)
+			if forged {
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				require.False(t, mounted)
+			} else {
+				require.NoError(t, err)
+				require.True(t, mounted)
+			}
+		})
+	}
+}

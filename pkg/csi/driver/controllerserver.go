@@ -181,6 +181,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 	candidates, err := s.volumeProvider.ResolveProvisioningDatastores(ctx, candidateSelection)
 	if err != nil {
+		if topologyErr != nil {
+			return nil, status.Error(codes.Unavailable, topologyErr.Error())
+		}
 		if errors.Is(err, opennebula.ErrConflictingAttachmentEvidence) {
 			// Ambiguous datastore identity is refused without mutation and may
 			// clear once the provider pool is consistent again.
@@ -207,6 +210,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				return nil, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
 			}
 		}
+		selection.ValidationClaimUID = claimAuthority.claimUID
 		authorize := selection.Authorize
 		selection.Authorize = func(ctx context.Context, id int) error {
 			if id != claimAuthority.datastoreID {
@@ -427,9 +431,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return response, nil
 	}
 	backend = "disk"
-	if claimAuthority != nil {
-		selection.ValidationClaimUID = claimAuthority.claimUID
-	}
 
 	if contentSource != nil {
 		switch source := contentSource.Type.(type) {
@@ -702,6 +703,9 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
 		}
 
+		if err := s.checkSharedValidationClaim(ctx, req.VolumeId); err != nil {
+			return nil, err
+		}
 		err := s.sharedFilesystemProvider.DeleteSharedVolume(ctx, req.VolumeId, req.GetSecrets())
 		if err != nil {
 			switch {
@@ -926,6 +930,10 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		klog.V(1).InfoS("Publishing shared filesystem volume through node-agnostic controller path",
 			"method", "ControllerPublishVolume", "volumeID", req.VolumeId, "nodeID", req.NodeId)
 
+		if err := s.checkSharedValidationClaim(ctx, req.VolumeId); err != nil {
+			recordCephFSPublish("failed_precondition")
+			return nil, err
+		}
 		publishContext, err := s.sharedFilesystemProvider.PublishSharedVolume(ctx, req.VolumeId, req.GetReadonly() || immutableVolume)
 		if err != nil {
 			switch {

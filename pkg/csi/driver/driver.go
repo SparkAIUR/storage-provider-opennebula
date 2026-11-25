@@ -234,6 +234,7 @@ func (d *Driver) Run(ctx context.Context) error {
 		)
 	}
 	nodeServer := NewNodeServer(d, d.mounter)
+	nodeServer.sharedValidation = sharedFilesystemProvider
 	grpcServer.Start(
 		d.grpcServerEndpoint,
 		NewIdentityServer(d),

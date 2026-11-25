@@ -528,22 +528,64 @@ func (s *ControllerServer) validationPVImagePin(ctx context.Context, pv *corev1.
 		}
 		return &id, nil
 	}
-	runtime := s.driver.kubeRuntime
-	if runtime == nil || !runtime.enabled || ref == nil || ref.Namespace == "" || ref.Namespace != runtime.inventoryNamespace ||
-		!inventoryv1alpha1.IsValidationClaimName(ref.Name) {
-		return nil, nil
-	}
-	claim, err := runtime.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
+	enrolled, err := s.pvHasValidationClaimContract(ctx, pv)
 	if err != nil {
-		return nil, attachmentEvidenceUnavailable("validation claim image authority is unreadable", err)
+		return nil, err
 	}
-	if claim.UID == ref.UID && hasValidationClaimContract(claim) {
+	if enrolled {
 		return nil, attachmentEvidenceUnavailable("validation PV image pin is missing", nil)
 	}
 	return nil, nil
+}
+
+func (s *ControllerServer) pvHasValidationClaimContract(ctx context.Context, pv *corev1.PersistentVolume) (bool, error) {
+	ref := pv.Spec.ClaimRef
+	runtime := s.driver.kubeRuntime
+	if runtime == nil || !runtime.enabled || ref == nil || ref.Namespace == "" || ref.Namespace != runtime.inventoryNamespace ||
+		!inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+		return false, nil
+	}
+	claim, err := runtime.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
+	}
+	return claim.UID == ref.UID && hasValidationClaimContract(claim), nil
+}
+
+func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volumeID string) error {
+	runtime := s.driver.kubeRuntime
+	if runtime == nil || !runtime.enabled || runtime.inventoryNamespace == "" {
+		return nil
+	}
+	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
+	if err != nil {
+		return attachmentEvidenceUnavailable("shared volume identity is unverified", err)
+	}
+	pv, err := s.ownedDeletionPV(ctx, volumeID)
+	if err != nil {
+		return attachmentEvidenceUnavailable("shared validation PV is unreadable", err)
+	}
+	if pv == nil {
+		return nil
+	}
+	if metadata.HasValidationBinding() {
+		if pv.Spec.ClaimRef == nil || string(pv.Spec.ClaimRef.UID) != metadata.ValidationClaimUID ||
+			metadata.ValidationClaimUID == "" || pv.Name != "pvc-"+metadata.ValidationClaimUID {
+			return attachmentEvidenceUnavailable("shared validation volume does not match its PV claim", nil)
+		}
+		return nil
+	}
+	enrolled, err := s.pvHasValidationClaimContract(ctx, pv)
+	if err != nil {
+		return err
+	}
+	if enrolled {
+		return attachmentEvidenceUnavailable("validation CephFS provisioning binding is missing", nil)
+	}
+	return nil
 }
 
 func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, history VolumeHistoryRecord, imageAbsent bool, admittedBackend *string) error {

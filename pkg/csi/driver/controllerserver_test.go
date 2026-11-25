@@ -393,6 +393,9 @@ func TestCreateVolumeReturnsInternalWhenVolumeLookupFails(t *testing.T) {
 func TestCreateVolumeAddsUUIDToVolumeContext(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	cs := getTestControllerServer(mockProvider)
+	cs.driver.kubeRuntime = &KubeRuntime{enabled: true, client: fake.NewSimpleClientset(&corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "vela", Name: "data-pvc", UID: "20e586e1-da88-448a-a6ed-1c855822bc75"},
+	})}
 
 	mockProvider.On("VolumeExists", mock.Anything, "test-volume").Return(-1, -1, nil)
 	mockProvider.On(
@@ -707,7 +710,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			var lookups atomic.Int32
 			if skipLookup || tc.name == "scoped lookup unavailable" {
 				kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
-					lookups.Add(1)
+					if lookups.Add(1) == 1 && skipLookup {
+						return false, nil, nil
+					}
 					return true, nil, fmt.Errorf("temporary Kubernetes failure")
 				})
 			}
@@ -771,7 +776,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			} else {
 				require.Zero(t, allocations.Load())
 			}
-			if tc.name == "scoped lookup unavailable" {
+			if tc.name == "scoped lookup unavailable" || skipLookup {
 				require.EqualValues(t, 1, lookups.Load())
 			}
 			if strings.HasSuffix(tc.name, "static CephFS path") {
@@ -825,7 +830,7 @@ func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
 
 func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 	for _, tc := range []struct {
-		name, selected             string
+		name, selected, drift      string
 		requisite, preferred       []*csi.Topology
 		required, ranking          []int
 		clone, reuse, wrongBacking bool
@@ -838,6 +843,10 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 		{name: "preferred alone ranks without filtering", preferred: []*csi.Topology{topologyForSystemDatastore("104")}, ranking: []int{104}},
 		{name: "clone passes preferred zero and fallback", clone: true, requisite: []*csi.Topology{topologyForSystemDatastore("104"), topologyForSystemDatastore("0")},
 			preferred: []*csi.Topology{topologyForSystemDatastore("0"), topologyForSystemDatastore("104")}, required: []int{104, 0}, ranking: []int{0, 104}},
+		{name: "selected node missing", selected: "104", drift: "missing node", code: codes.Unavailable},
+		{name: "selected node topology malformed", selected: "014", code: codes.Unavailable},
+		{name: "selected node stale inventory", selected: "104", drift: "stale", clone: true, code: codes.Unavailable},
+		{name: "claim read failed before disk reuse", selected: "104", drift: "claim read", reuse: true, code: codes.Unavailable},
 		{name: "selected zero without requisite", selected: "0", required: []int{0}},
 		{name: "zero requisite without selected node", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true},
 		{name: "existing disk outside requisite", requisite: []*csi.Topology{topologyForSystemDatastore("0")}, required: []int{0}, reuse: true, wrongBacking: true, code: codes.Unavailable},
@@ -852,7 +861,27 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default", Name: "claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
 				}}
-				cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
+				client := fake.NewSimpleClientset(node, claim)
+				cs.driver.kubeRuntime = &KubeRuntime{client: client, enabled: true}
+				switch tc.drift {
+				case "missing node":
+					require.NoError(t, client.CoreV1().Nodes().Delete(context.Background(), node.Name, metav1.DeleteOptions{}))
+				case "stale":
+					node.UID, node.Labels = "new-node", nil
+					_, err := client.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					cs.driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, &inventoryv1alpha1.OpenNebulaNode{
+						ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+						Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+							Kubernetes: inventoryv1alpha1.OpenNebulaNodeKubernetesStatus{UID: "old-node"},
+							Storage:    inventoryv1alpha1.OpenNebulaNodeStorageStatus{TopologySystemDatastore: "104"},
+						},
+					})
+				case "claim read":
+					client.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+						return true, nil, fmt.Errorf("claim request timed out")
+					})
+				}
 				params[paramPVCName], params[paramPVCNamespace] = claim.Name, claim.Namespace
 			}
 			selection := mock.MatchedBy(func(cfg opennebula.DatastoreSelectionConfig) bool {
