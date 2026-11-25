@@ -366,13 +366,15 @@ def main():
 
     def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
-        observed_ds, pins = lab_authority(expected_ds, phase)
         if check_peers:
+            observed_ds, _ = lab_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before)
             validate_consumers_absent()
-            observed_ds, pins = lab_authority(expected_ds, phase)
-            require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
         verify_consumer_holds()
+        observed_ds, pins = lab_authority(expected_ds, phase)
+        final_peers = peer_census(observed_ds, before)
+        if check_peers:
+            require(final_peers == peers, "peer pods changed during drain validation")
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -465,8 +467,8 @@ def main():
         while True:
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
             if lab:
-                _, node_pins = lab_authority(ds, "replacement")
                 verify_consumer_holds()
+                _, node_pins = lab_authority(ds, "replacement")
             try:
                 replacement = replacement_ready(
                     pods,

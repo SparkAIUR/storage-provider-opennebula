@@ -601,7 +601,7 @@ To trigger a one-shot datastore benchmark run directly, create an `OpenNebulaDat
 
 Benchmark defaults:
 
-- select a StorageClass with a single explicit `datastoreIDs` value equal to the benchmark datastore ID. A bound claim must report the same backing datastore in its CSI volume attributes. If backing evidence is missing or conflicts, the Run reports that it is waiting for verification and retains the Job and claim
+- select a StorageClass with a single explicit `datastoreIDs` value equal to the benchmark datastore ID. For both manual datastore validation and benchmark Runs, the claim must be bound and its PV must identify the same backing datastore before fio starts. An unbound `WaitForFirstConsumer` claim stays pending even with a single datastore in its StorageClass. Use an appropriate `Immediate` class for a new validation claim. An already-bound claim can pass with either binding mode. Missing or conflicting backing evidence leaves the run waiting and preserves its resources
 - CephFS datastores default PVC access mode to `ReadWriteMany`
 - all other datastores default PVC access mode to `ReadWriteOnce`
 - benchmark Jobs default `activeDeadlineSeconds` to `900`

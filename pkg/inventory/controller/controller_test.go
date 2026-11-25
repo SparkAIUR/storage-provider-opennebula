@@ -789,7 +789,7 @@ func TestSyncNodeTopologyLabelPatchesSystemDatastore(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1", Labels: map[string]string{corev1.LabelHostname: "node-a"}}}
 	s := &Syncer{kube: fake.NewSimpleClientset(node)}
 
-	if _, err := s.syncNodeTopologyLabel(context.Background(), *node, ptr.To(104)); err != nil {
+	if _, _, err := s.syncNodeTopologyLabel(context.Background(), *node, ptr.To(104)); err != nil {
 		t.Fatalf("syncNodeTopologyLabel failed: %v", err)
 	}
 	updated, err := s.kube.CoreV1().Nodes().Get(context.Background(), "node-a", metav1.GetOptions{})
@@ -812,10 +812,10 @@ func TestSyncNodeTopologyLabelPreservesReplacementAndOperatorLabels(t *testing.T
 	replacement.UID = "new-node"
 	replacement.Annotations = nil
 	s := &Syncer{kube: fake.NewSimpleClientset(replacement)}
-	if _, err := s.syncNodeTopologyLabel(ctx, observed, nil); err == nil {
+	if _, _, err := s.syncNodeTopologyLabel(ctx, observed, nil); err == nil {
 		t.Fatal("expected stale node observation to fail")
 	}
-	if _, err := s.syncNodeTopologyLabel(ctx, *replacement, nil); err != nil {
+	if _, _, err := s.syncNodeTopologyLabel(ctx, *replacement, nil); err != nil {
 		t.Fatal(err)
 	}
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, observed.Name, metav1.GetOptions{})

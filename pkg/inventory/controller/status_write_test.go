@@ -469,6 +469,46 @@ func TestNodeSyncClearsVerifiedZeroWhenDatastoreAuthorityIsLost(t *testing.T) {
 	}
 }
 
+func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
+	for _, manager := range []string{"opennebula-csi", "kubectl-label", ""} {
+		t.Run(manager, func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
+			require.NoError(t, err)
+			node.Labels = map[string]string{topologySystemDSLabel: "104"}
+			if manager != "" {
+				var fields metav1.FieldsV1
+				require.NoError(t, json.Unmarshal([]byte(`{"f:metadata":{"f:labels":{"f:topology.opennebula.sparkaiur.io/system-ds":{}}}}`), &fields))
+				node.ManagedFields = []metav1.ManagedFieldsEntry{
+					{Manager: manager, Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "v1", FieldsType: "FieldsV1", FieldsV1: &fields},
+				}
+			}
+			_, err = syncer.kube.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			provider.mu.Lock()
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS>"
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncNodes(ctx))
+			node, err = syncer.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			var current inventoryv1alpha1.OpenNebulaNode
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &current))
+			require.Equal(t, ptr.To(0), current.Status.OpenNebula.SystemDatastoreID)
+			if manager == "opennebula-csi" {
+				require.Equal(t, "0", node.Labels[topologySystemDSLabel])
+				require.Equal(t, "0", node.Annotations[nodeTopologyOwnerAnnotation])
+				require.Equal(t, "0", current.Status.Storage.TopologySystemDatastore)
+			} else {
+				require.Equal(t, "104", node.Labels[topologySystemDSLabel])
+				require.Equal(t, "true", node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel])
+				require.Empty(t, current.Status.Storage.TopologySystemDatastore)
+				require.Equal(t, "ProviderTopologyConflict", conditionsByType(current.Status.Conditions)["TopologyResolved"].Reason)
+			}
+		})
+	}
+}
+
 func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing.T) {
 	ctx := context.Background()
 	gone := &inventoryv1alpha1.OpenNebulaNode{

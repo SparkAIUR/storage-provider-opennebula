@@ -484,6 +484,7 @@ When `topologyAccessibility=true`:
 Operational requirements:
 
 - when enabled, the inventory controller maintains `topology.opennebula.sparkaiur.io/system-ds` from each node VM's system datastore; otherwise maintain this label yourself
+- when verified provider topology conflicts with a label whose ownership cannot be established, inventory preserves the label and sets `topology.opennebula.sparkaiur.io/system-ds-conflict`. CSI suppresses that node's topology and rejects it for topology-dependent placement until the conflict is reconciled
 - ensure the node DaemonSet service account can `get` `nodes`
 - if you need an override during testing, set `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS` through `driver.env`
 

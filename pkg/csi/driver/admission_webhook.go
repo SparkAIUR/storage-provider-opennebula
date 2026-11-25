@@ -12,6 +12,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -141,6 +142,10 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 			Key:      topologySystemDSLabel,
 			Operator: corev1.NodeSelectorOpIn,
 			Values:   systemDatastores,
+		})
+		applyRequiredNodeSelector(ensureAffinity(), corev1.NodeSelectorRequirement{
+			Key:      inventoryv1alpha1.NodeSystemDatastoreConflictLabel,
+			Operator: corev1.NodeSelectorOpDoesNotExist,
 		})
 		annotations[annotationSystemDSAffinity] = strings.Join(systemDatastores, ",")
 		annotations[annotationSystemDSInjected] = "true"
@@ -622,7 +627,8 @@ func appendPreferredHostname(affinity *corev1.Affinity, hostname string) {
 }
 
 func applyRequiredNodeSelector(affinity *corev1.Affinity, requirement corev1.NodeSelectorRequirement) {
-	if affinity == nil || strings.TrimSpace(requirement.Key) == "" || len(requirement.Values) == 0 {
+	if affinity == nil || strings.TrimSpace(requirement.Key) == "" ||
+		(len(requirement.Values) == 0 && requirement.Operator != corev1.NodeSelectorOpDoesNotExist) {
 		return
 	}
 	if affinity.NodeAffinity == nil {

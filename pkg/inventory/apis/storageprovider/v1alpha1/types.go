@@ -25,6 +25,8 @@ const (
 	NodePhaseDisabled = "Disabled"
 	NodePhaseNotFound = "NotFound"
 
+	NodeSystemDatastoreConflictLabel = "topology.opennebula.sparkaiur.io/system-ds-conflict"
+
 	ValidationPhaseIdle      = "Idle"
 	ValidationPhaseRunning   = "Running"
 	ValidationPhaseSucceeded = "Succeeded"

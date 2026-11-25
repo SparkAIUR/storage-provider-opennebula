@@ -486,7 +486,7 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 			continue
 		}
 		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, dsNames, hotplugStates, hotplugObservations)
-		label, err := s.syncNodeTopologyLabel(ctx, node, nextStatus.OpenNebula.SystemDatastoreID)
+		label, conflict, err := s.syncNodeTopologyLabel(ctx, node, nextStatus.OpenNebula.SystemDatastoreID)
 		if err != nil {
 			log.Error(err, "failed to sync node topology label", "node", node.Name)
 			nextStatus.OpenNebula.SystemDatastoreID = nil
@@ -502,6 +502,10 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 		for i := range nextStatus.Conditions {
 			if nextStatus.Conditions[i].Type == "TopologyResolved" {
 				nextStatus.Conditions[i].Status = boolCondition(label != "")
+				if conflict {
+					nextStatus.Conditions[i].Reason = "ProviderTopologyConflict"
+					nextStatus.Conditions[i].Message = "Node label conflicts with verified OpenNebula system datastore"
+				}
 			}
 		}
 		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
@@ -849,52 +853,102 @@ func recordNodeVolumeAttachmentStatus(status *inventoryv1alpha1.OpenNebulaNodeSt
 	status.Storage.AttachedPersistentDisks = append(status.Storage.AttachedPersistentDisks, summary)
 }
 
-func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (string, error) {
+func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (string, bool, error) {
 	label := node.Labels[topologySystemDSLabel]
 	owner := node.Annotations[nodeTopologyOwnerAnnotation]
-	if systemDSID == nil && owner == "" {
-		return label, nil
+	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+	if systemDSID == nil && owner == "" && node.Labels[conflictKey] != "true" && !rc4ManagedTopologyLabel(node) {
+		return label, false, nil
 	}
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if node.UID == "" || current.UID != node.UID || current.ResourceVersion == "" {
-		return "", fmt.Errorf("node %s identity changed during topology observation", node.Name)
+		return "", false, fmt.Errorf("node %s identity changed during topology observation", node.Name)
 	}
 	label = current.Labels[topologySystemDSLabel]
 	owner = current.Annotations[nodeTopologyOwnerAnnotation]
-	owned := owner != "" && owner == label
-	var desiredLabel, desiredOwner any
+	owned := (owner != "" && owner == label) || (owner == "" && rc4ManagedTopologyLabel(*current))
+	labelPatch := map[string]any{}
+	annotationPatch := map[string]any{}
+	conflict := current.Labels[conflictKey] == "true"
 	if systemDSID != nil && (label == "" || owned) {
 		desired := strconv.Itoa(*systemDSID)
-		if owned && label == desired {
-			return label, nil
+		if label != desired {
+			labelPatch[topologySystemDSLabel] = desired
 		}
-		desiredLabel, desiredOwner = desired, desired
-	} else if !owned {
-		if owner == "" {
-			return label, nil
+		if owner != desired {
+			annotationPatch[nodeTopologyOwnerAnnotation] = desired
 		}
-		if label != "" {
-			desiredLabel = label
+		label, conflict = desired, false
+	} else {
+		if owner != "" {
+			annotationPatch[nodeTopologyOwnerAnnotation] = nil
 		}
+		switch {
+		case owned:
+			labelPatch[topologySystemDSLabel] = nil
+			label, conflict = "", false
+		case systemDSID != nil:
+			conflict = label != strconv.Itoa(*systemDSID)
+		case label == "":
+			conflict = false
+		}
+	}
+	if conflict != (current.Labels[conflictKey] == "true") {
+		labelPatch[conflictKey] = nil
+		if conflict {
+			labelPatch[conflictKey] = "true"
+		}
+	}
+	if conflict {
+		label = ""
+	}
+	if len(labelPatch) == 0 && len(annotationPatch) == 0 {
+		return label, conflict, nil
 	}
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
 			"uid": current.UID, "resourceVersion": current.ResourceVersion,
-			"labels":      map[string]any{topologySystemDSLabel: desiredLabel},
-			"annotations": map[string]any{nodeTopologyOwnerAnnotation: desiredOwner},
+			"labels": labelPatch, "annotations": annotationPatch,
 		},
 	})
 	if err != nil {
-		return "", err
+		return "", conflict, err
 	}
-	updated, err := s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+	_, err = s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{FieldManager: "opennebula-csi"})
 	if err != nil {
-		return "", err
+		return "", conflict, err
 	}
-	return updated.Labels[topologySystemDSLabel], nil
+	return label, conflict, nil
+}
+
+func rc4ManagedTopologyLabel(node corev1.Node) bool {
+	value := node.Labels[topologySystemDSLabel]
+	if id, err := strconv.Atoi(value); err != nil || id <= 0 || strconv.Itoa(id) != value {
+		return false
+	}
+	owned := false
+	for _, field := range node.ManagedFields {
+		if field.FieldsType != "FieldsV1" || field.FieldsV1 == nil {
+			continue
+		}
+		raw, err := json.Marshal(field.FieldsV1)
+		var fields map[string]map[string]map[string]json.RawMessage
+		if err != nil || json.Unmarshal(raw, &fields) != nil {
+			return false
+		}
+		if _, ok := fields["f:metadata"]["f:labels"]["f:"+topologySystemDSLabel]; !ok {
+			continue
+		}
+		if owned || field.Manager != "opennebula-csi" || field.Operation != metav1.ManagedFieldsOperationUpdate ||
+			field.APIVersion != "v1" || field.Subresource != "" {
+			return false
+		}
+		owned = true
+	}
+	return owned
 }
 
 func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass) error {
@@ -1067,7 +1121,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			return nil
 		}
-		if _, err := s.validationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID); err != nil {
+		if err := s.verifyValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID); err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		if err := s.verifyBenchmarkRun(ctx, &resolved); err != nil {
@@ -1080,7 +1134,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !jobExists {
-		backingName, bound, proofErr := s.validationJobDatastore(ctx, pvc, resolved.Spec.DatastoreID)
+		backingName, proofErr := s.boundValidationDatastore(ctx, pvc, resolved.Spec.DatastoreID)
 		if proofErr != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
@@ -1108,10 +1162,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			StartedAt:          &now,
 			Message:            "benchmark job created",
 		}
-		if bound {
-			current.Status.SelectedDatastoreID = ptr.To(resolved.Spec.DatastoreID)
-			current.Status.SelectedDatastoreName = backingName
-		}
+		current.Status.SelectedDatastoreID = ptr.To(resolved.Spec.DatastoreID)
+		current.Status.SelectedDatastoreName = backingName
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
@@ -1360,19 +1412,31 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	nonce := ds.Spec.Validation.RunNonce
 	id := ds.Spec.Discovery.OpenNebulaDatastoreID
 	if ds.Spec.Validation.Mode != inventoryv1alpha1.DatastoreValidationModeManual ||
-		strings.TrimSpace(nonce) == "" || id == nil || ds.UID == "" ||
-		(nonce == ds.Status.Validation.LastRunNonce && isTerminalValidationPhase(ds.Status.Validation.Phase)) {
+		strings.TrimSpace(nonce) == "" || ds.UID == "" {
 		return nil
 	}
 	jobName := validationResourceName(validationJobPrefix, ds.Name, nonce)
 	pvcName := validationResourceName(validationPVCPrefix, ds.Name, nonce)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: s.namespace}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: s.namespace}}
+	if nonce == ds.Status.Validation.LastRunNonce && isTerminalValidationPhase(ds.Status.Validation.Phase) {
+		return s.cleanupManualValidation(ctx, ds, job, pvc)
+	}
+	if id == nil {
+		return nil
+	}
 	recordWait := func(reason error) error {
 		status := &ds.Status.Validation
 		message := "validation waiting for datastore verification: " + reason.Error()
 		if status.LastRunNonce == nonce && status.Phase == inventoryv1alpha1.ValidationPhaseRunning && status.Message == message {
 			return nil
 		}
+		var startedAt *metav1.Time
+		if status.LastRunNonce == nonce && status.JobName == jobName {
+			startedAt = status.LastRunTime
+		}
 		*status = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
+			LastRunTime:  startedAt,
 			LastRunNonce: nonce, Phase: inventoryv1alpha1.ValidationPhaseRunning, JobName: jobName, Message: message,
 		}
 		return s.client.Status().Update(ctx, ds)
@@ -1397,25 +1461,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return nil
 	}
-	owner := validationDatastoreOwner(ds)
-	checkOwner := func(object ctrlclient.Object) error {
-		ref := metav1.GetControllerOfNoCopy(object)
-		if object.GetUID() == "" || ref == nil || ref.UID != owner.UID || ref.Kind != owner.Kind || ref.Name != owner.Name || ref.APIVersion != owner.APIVersion {
-			return fmt.Errorf("validation resource %s/%s is not owned by datastore %s", object.GetNamespace(), object.GetName(), ds.Name)
-		}
-		return nil
-	}
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: s.namespace}}
 	jobErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
 	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
 		return jobErr
 	}
-	if jobErr == nil {
-		if err := checkOwner(job); err != nil {
-			return recordWait(err)
-		}
-	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: s.namespace}}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
 		if jobErr == nil {
 			return recordWait(fmt.Errorf("validation Job %s has no observed PVC", jobName))
@@ -1425,8 +1474,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			return recordWait(err)
 		}
 		if err := admit(func() error {
-			_, err := s.validationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id)
-			return err
+			return s.verifyValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id)
 		}); err != nil {
 			return recordWait(err)
 		}
@@ -1440,12 +1488,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return err
 	}
-	if err := checkOwner(pvc); err != nil {
-		return recordWait(err)
-	}
 	if apierrors.IsNotFound(jobErr) {
+		if !manualValidationOwnsResource(ds, pvc) {
+			return recordWait(fmt.Errorf("PVC %s/%s is not controlled by OpenNebulaDatastore %s", pvc.Namespace, pvc.Name, ds.Name))
+		}
 		if err := admit(func() error {
-			if _, _, err := s.validationJobDatastore(ctx, pvc, *id); err != nil {
+			if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
 				return err
 			}
 			return s.verifyValidationClaim(ctx, pvc)
@@ -1464,8 +1512,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	if !validationJobOwnsClaimBinding(job, pvc) {
-		return recordWait(fmt.Errorf("validation Job %s does not identify its exact PVC", job.Name))
+	owned := manualValidationOwnsResource(ds, job) && manualValidationOwnsResource(ds, pvc)
+	legacy := legacyManualValidationPair(ds, job, pvc)
+	if !(owned && validationJobOwnsClaimBinding(job, pvc)) && !legacy {
+		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run", job.Name, pvc.Name))
 	}
 	if job.Status.Succeeded == 0 && !validationJobFailed(job) {
 		return nil
@@ -1494,10 +1544,65 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			}
 		}
 	}
+	if legacy {
+		status.Message += "; legacy Job and claim retained for operator review"
+	}
 	if err := s.client.Status().Update(ctx, ds); err != nil {
 		return err
 	}
-	return s.deleteBenchmarkResources(ctx, []ctrlclient.Object{job, pvc})
+	return s.cleanupManualValidation(ctx, ds, job, pvc)
+}
+
+func manualValidationOwnsResource(ds *inventoryv1alpha1.OpenNebulaDatastore, object ctrlclient.Object) bool {
+	owner := validationDatastoreOwner(ds)
+	ref := metav1.GetControllerOfNoCopy(object)
+	return object.GetUID() != "" && ref != nil && ref.UID == owner.UID &&
+		ref.Kind == owner.Kind && ref.Name == owner.Name && ref.APIVersion == owner.APIVersion
+}
+
+func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
+	status := ds.Status.Validation
+	if status.LastRunNonce != ds.Spec.Validation.RunNonce || status.JobName != job.Name ||
+		status.LastRunTime == nil || ds.CreationTimestamp.IsZero() || job.UID == "" || pvc.UID == "" ||
+		len(job.OwnerReferences) != 0 || len(pvc.OwnerReferences) != 0 ||
+		job.Spec.Template.Annotations[validationClaimUIDAnnotation] != "" || !validationJobReferencesClaim(job, pvc) {
+		return false
+	}
+	return !pvc.CreationTimestamp.IsZero() && !job.CreationTimestamp.IsZero() &&
+		!pvc.CreationTimestamp.Before(&ds.CreationTimestamp) &&
+		!job.CreationTimestamp.Before(&pvc.CreationTimestamp) && !status.LastRunTime.Before(&job.CreationTimestamp) &&
+		job.DeletionTimestamp.IsZero() && pvc.DeletionTimestamp.IsZero()
+}
+
+func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alpha1.OpenNebulaDatastore, objects ...ctrlclient.Object) error {
+	for _, object := range objects {
+		key := ctrlclient.ObjectKeyFromObject(object)
+		if err := s.apiReader.Get(ctx, key, object); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if !manualValidationOwnsResource(ds, object) {
+			continue
+		}
+		if object.GetResourceVersion() == "" {
+			return fmt.Errorf("manual validation resource %s has no resourceVersion for cleanup", key)
+		}
+		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
+			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
+				return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify controlling OpenNebulaDatastore %s (UID %s) and remove the exact claim: %w", key, ds.Name, ds.UID, err)
+			}
+			return fmt.Errorf("cleanup manual validation resource %s: %w", key, err)
+		}
+		if err := s.apiReader.Get(ctx, key, object); !apierrors.IsNotFound(err) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("manual validation resource %s still exists after deletion", key)
+		}
+	}
+	return nil
 }
 
 func validationDatastoreOwner(ds *inventoryv1alpha1.OpenNebulaDatastore) metav1.OwnerReference {
@@ -2338,36 +2443,18 @@ func validationStorageClassSelects(sc *storagev1.StorageClass, datastoreID int) 
 		strings.TrimSpace(sc.Parameters["datastoreIDs"]) == strconv.Itoa(datastoreID)
 }
 
-func (s *Syncer) validationStorageClass(ctx context.Context, name string, datastoreID int) (*storagev1.StorageClass, error) {
+func (s *Syncer) verifyValidationStorageClass(ctx context.Context, name string, datastoreID int) error {
 	if name == "" {
-		return nil, fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
+		return fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
 	}
 	var sc storagev1.StorageClass
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: name}, &sc); err != nil {
-		return nil, fmt.Errorf("cannot read StorageClass %s: %w", name, err)
+		return fmt.Errorf("cannot read StorageClass %s: %w", name, err)
 	}
 	if !validationStorageClassSelects(&sc, datastoreID) {
-		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
+		return fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
 	}
-	return &sc, nil
-}
-
-func (s *Syncer) validationJobDatastore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, datastoreID int) (string, bool, error) {
-	if pvc == nil || pvc.UID == "" || !pvc.DeletionTimestamp.IsZero() {
-		return "", false, fmt.Errorf("claim identity is unavailable")
-	}
-	if pvc.Spec.VolumeName != "" {
-		name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
-		return name, err == nil, err
-	}
-	sc, err := s.validationStorageClass(ctx, ptr.Deref(pvc.Spec.StorageClassName, ""), datastoreID)
-	if err != nil {
-		return "", false, err
-	}
-	if pvc.Status.Phase == corev1.ClaimBound || sc.VolumeBindingMode == nil || *sc.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer {
-		return "", false, fmt.Errorf("PVC %s/%s is waiting for a verified binding to datastore %d", pvc.Namespace, pvc.Name, datastoreID)
-	}
-	return "", false, nil
+	return nil
 }
 
 func (s *Syncer) verifyValidationClaim(ctx context.Context, claim *corev1.PersistentVolumeClaim) error {
@@ -2383,7 +2470,7 @@ func (s *Syncer) verifyValidationClaim(ctx context.Context, claim *corev1.Persis
 
 func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (string, error) {
 	if pvc.UID == "" || !pvc.DeletionTimestamp.IsZero() || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
-		return "", fmt.Errorf("PVC %s/%s has no verified binding", pvc.Namespace, pvc.Name)
+		return "", fmt.Errorf("PVC %s/%s is waiting for a verified binding to datastore %d before fio can start", pvc.Namespace, pvc.Name, requested)
 	}
 	var pv corev1.PersistentVolume
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKey{Name: pvc.Spec.VolumeName}, &pv); err != nil {
@@ -2427,7 +2514,12 @@ func bindValidationJobClaim(job *batchv1.Job, pvc *corev1.PersistentVolumeClaim)
 }
 
 func validationJobOwnsClaimBinding(job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
-	if pvc.UID == "" || job.Namespace != pvc.Namespace || job.Spec.Template.Annotations[validationClaimUIDAnnotation] != string(pvc.UID) {
+	return pvc.UID != "" && job.Spec.Template.Annotations[validationClaimUIDAnnotation] == string(pvc.UID) &&
+		validationJobReferencesClaim(job, pvc)
+}
+
+func validationJobReferencesClaim(job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
+	if job.Namespace != pvc.Namespace {
 		return false
 	}
 	for _, volume := range job.Spec.Template.Spec.Volumes {
@@ -2679,7 +2771,7 @@ func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1
 		return opennebula.Datastore{}, message, err
 	}
 	if claim != nil {
-		if _, _, err := s.validationJobDatastore(ctx, claim, run.Spec.DatastoreID); err != nil {
+		if _, err := s.boundValidationDatastore(ctx, claim, run.Spec.DatastoreID); err != nil {
 			return opennebula.Datastore{}, "", err
 		}
 		current := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claim.Name, Namespace: claim.Namespace}}

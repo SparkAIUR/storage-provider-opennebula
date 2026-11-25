@@ -39,12 +39,56 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 
 	controller := &ControllerServer{driver: driver}
 	selection := opennebula.DatastoreSelectionConfig{}
-	require.Equal(t, []int{0}, controller.applyCreateVolumeTopology(ctx, selection, map[string]string{
+	selected, err := controller.applyCreateVolumeTopology(ctx, selection, map[string]string{
 		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
-	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("7")}}).RequiredSystemDatastores)
-	require.Equal(t, []int{0}, controller.applyCreateVolumeTopology(ctx, selection, nil, &csi.TopologyRequirement{
+	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("7")}})
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, selected.RequiredSystemDatastores)
+	selected, err = controller.applyCreateVolumeTopology(ctx, selection, nil, &csi.TopologyRequirement{
 		Requisite: []*csi.Topology{topologyForSystemDatastore("0")},
-	}).RequiredSystemDatastores)
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, selected.RequiredSystemDatastores)
+}
+
+func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
+	ctx := context.Background()
+	pv, pvc := newLocalPVAndPVC("volume-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationDatastoreID: "111"})
+	node := newReadyNode("conflicting-node", true)
+	node.Labels[topologySystemDSLabel] = "104"
+	node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel] = "true"
+	pvc.Annotations[annotationSelectedNode] = node.Name
+	pvc.Spec.VolumeName = pv.Name
+	driver := newWebhookTestDriver(pv, pvc, node)
+	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104),
+		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: node.Name}})
+	driver.nodeID = node.Name
+	driver.featureGates.TopologyAccessibility = true
+	require.Empty(t, driver.nodeAccessibleTopology(ctx))
+	require.ErrorContains(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, &VolumeRuntimeContext{Backend: "local", DatastoreID: 111}, node.Name, "target"), "conflicts with verified OpenNebula topology")
+	controller := &ControllerServer{driver: driver}
+	_, err := controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, map[string]string{
+		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
+	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("104")}})
+	require.ErrorIs(t, err, errNodeSystemDatastoreConflict)
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace}}
+	pod.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
+	}}}
+	patch, _, err := NewLastNodePreferenceWebhook(driver).buildPatch(ctx, pod)
+	require.NoError(t, err)
+	for _, op := range patch {
+		if op.Path == "/spec/affinity" {
+			affinity := op.Value.(corev1.Affinity)
+			pod.Spec.Affinity = &affinity
+		}
+	}
+	allowed, _ := podAllowsNodeTarget(pod, node)
+	require.False(t, allowed)
+	delete(node.Labels, inventoryv1alpha1.NodeSystemDatastoreConflictLabel)
+	allowed, _ = podAllowsNodeTarget(pod, node)
+	require.True(t, allowed)
 }
 
 func TestLocalRWOProtectionDecisionUsesExplicitRequiredNode(t *testing.T) {

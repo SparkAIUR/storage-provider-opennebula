@@ -319,6 +319,9 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if err != nil {
 		return "", err
 	}
+	if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
+		return "", fmt.Errorf("node %s: %w", nodeName, errNodeSystemDatastoreConflict)
+	}
 	if value := strings.TrimSpace(node.Labels[topologySystemDSLabel]); value != "" {
 		return value, nil
 	}

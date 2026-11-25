@@ -709,6 +709,7 @@ class SupervisionTest(unittest.TestCase):
                 "node drift during replacement pod read": "node must be cordoned",
                 "replacement became unready during authority read": "node pod changed during replacement",
                 "replacement started terminating during authority read": "node pod changed during replacement",
+                "replacement revision drifts during hold read": "candidate revision not owned",
             }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
@@ -721,6 +722,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "peer goes unready during hold read": "another node unavailable",
                 "hold released after namespace census": "FUSE consumer controller is not quiesced",
                 "consumer returns after namespace census": "FUSE consumer controller is not quiesced",
                 "hold changed after namespace census": "FUSE consumer controller hold changed",
@@ -799,12 +801,17 @@ class SupervisionTest(unittest.TestCase):
                     last_pod_read = None
                     pod_drift = False
                     consumer_reads = 0
+                    peer_drift = False
 
                     def output(command, **kwargs):
-                        nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads
+                        nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "fixture-consumers" in command:
                             if "deployment" in command:
+                                if last_pod_read == "approved" and scenario == "peer goes unready during hold read":
+                                    peer_drift = True
+                                if last_pod_read == "replacement" and scenario == "replacement revision drifts during hold read":
+                                    revision_drift = True
                                 released = (consumer_reads >= 2 and scenario == "hold released after namespace census") or (
                                     mutate.called and scenario == "hold released during replacement"
                                 )
@@ -945,7 +952,7 @@ class SupervisionTest(unittest.TestCase):
                         self.assertIn("pods", command)
                         census = copy.deepcopy(replacement if mutate.called else old)
                         if not mutate.called and last_pod_read == "approved":
-                            if scenario == "final peer pod unready":
+                            if peer_drift or scenario == "final peer pod unready":
                                 census[1]["status"]["conditions"][0]["status"] = "False"
                             elif scenario == "final peer pod missing":
                                 census.pop()
