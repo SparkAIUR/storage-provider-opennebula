@@ -14,7 +14,7 @@ from ipaddress import IPv6Address
 from pathlib import Path
 
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
-from release_version import OPENNEBULA_74_PATCH, parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 ROLLOUT_TARGETS = {**TARGETS, "hplzdev": (3, "1.36")}
@@ -151,6 +151,26 @@ def require_shared_driver_image(images):
     )
 
 
+def recorded_quarantine(candidate, cluster):
+    inventories = candidate.get("quarantineExceptions")
+    require(
+        isinstance(inventories, dict) and isinstance(inventories.get(cluster), list),
+        "recorded quarantine inventories are required",
+    )
+    return inventories[cluster]
+
+
+def validate_hplzdev_candidate(candidate):
+    images = candidate["images"]
+    require_shared_driver_image(images)
+    pin = images.get("inventory-controller")
+    require(
+        isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin),
+        "hplzdev requires an explicit digest-pinned inventory controller image",
+    )
+    return recorded_quarantine(candidate, "hplzdev")
+
+
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
@@ -186,8 +206,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit"
     )
     images = candidate["images"]
-    if lab:
-        require_shared_driver_image(images)
+    expected_quarantine = validate_hplzdev_candidate(candidate) if lab else None
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
@@ -341,14 +360,11 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         "registration/read-write receipts missing",
     )
     if restricted or lab:
-        inventories = candidate.get("quarantineExceptions")
+        if restricted and not lab:
+            expected_quarantine = recorded_quarantine(candidate, cluster)
         observed_inventory = bundle.get("quarantineExceptions")
-        require(
-            isinstance(inventories, dict) and isinstance(inventories.get(cluster), list)
-            and isinstance(observed_inventory, list),
-            "recorded quarantine inventories are required",
-        )
-        matches = canonical_json(observed_inventory) == canonical_json(inventories[cluster])
+        require(isinstance(observed_inventory, list), "recorded quarantine inventories are required")
+        matches = canonical_json(observed_inventory) == canonical_json(expected_quarantine)
     else:
         matches = bundle["quarantineExceptions"] == candidate["quarantineExceptions"][cluster]
     require(matches, "quarantine exception inventory changed")
@@ -479,9 +495,9 @@ def check_pod(pod, images, resolved, *, stable=False):
 def require_candidate_target(candidate, provider):
     """A candidate that names its OpenNebula patch accepts native evidence from that patch only."""
     try:
-        target = parse_release_tag("v" + candidate["chartVersion"]).target
+        target = parse_candidate_chart_version(candidate["chartVersion"]).target
     except (TypeError, ValueError):
-        raise EvidenceError("candidate chart version is not a release version") from None
+        raise EvidenceError("candidate chart version is not a release candidate version") from None
     # Legacy -rc.N candidates name no target and keep the 7.4.x rule alone.
     require(
         target in (None, provider),

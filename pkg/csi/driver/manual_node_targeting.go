@@ -284,7 +284,7 @@ func (r *KubeRuntime) compatibleSystemDatastoresForDatastore(ctx context.Context
 	if r.inventoryClient == nil {
 		return nil, "", fmt.Errorf("inventory runtime is not enabled")
 	}
-	if datastoreID <= 0 {
+	if datastoreID < 0 {
 		return nil, "", fmt.Errorf("datastore id is required")
 	}
 	datastore, err := r.OpenNebulaDatastoreByID(ctx, datastoreID)

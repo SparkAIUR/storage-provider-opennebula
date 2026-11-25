@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func newMaintenanceTestDriver(t *testing.T, objects ...runtime.Object) *Driver {
@@ -158,9 +159,9 @@ func TestMaintenanceModePrepareIgnoresInvalidExplicitPreferredNode(t *testing.T)
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -209,9 +210,9 @@ func TestMaintenanceModePrepareIgnoresStaleLastAttachedNode(t *testing.T) {
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},

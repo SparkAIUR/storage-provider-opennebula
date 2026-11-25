@@ -540,7 +540,7 @@ func findDatastoreByID(ctx context.Context, client ctrlclient.Client, datastoreI
 	}
 	for idx := range list.Items {
 		item := &list.Items[idx]
-		if item.Spec.Discovery.OpenNebulaDatastoreID == datastoreID {
+		if id := item.Spec.Discovery.OpenNebulaDatastoreID; id != nil && *id == datastoreID {
 			return item, nil
 		}
 	}

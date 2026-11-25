@@ -18,6 +18,14 @@ Attached growth waits for terminal VM/LCM state and cleared RESIZE/SIZE_PREV. CS
 
 Clones inherit CSI_IMAGE_ID atomically from the source template. The driver normalizes self and CSI_CLONE_SOURCE_IMAGE_ID together, with ownership and readback checks. Retry after lost acknowledgement reconciles an inherited or already normalized target, checks capacity and selected datastore, and avoids a second clone. Existing targets use their own capacity even if the source has grown since creation; fresh clones validate source limits and the completed target readback. An existing target without provable origin requires operator investigation. Name equality alone is insufficient. Sources outside the existing csi.opennebula.io ownership convention are rejected. Disk clone capacity errors map to CSI OutOfRange. Target conflicts return AlreadyExists, and conflicting provider evidence returns Unavailable. The operator can find conflict details in the controller log.
 
+A ready target that still carries the source image ID receives its own native
+capacity marker in the same update as its lineage. The driver verifies that
+marker on readback. Existing normalized clones retain their recorded capacity.
+Legacy markers on those clones may represent a legitimate expansion or
+inherited source capacity, and this correction leaves that ambiguity to
+operator investigation.
+
+
 Freeze and review artifacts before execution:
 
 1. Complete source review, tests, race/vet, chart semantic render and both Linux image builds. Record exact sourceCommit, sourceTree and full OCI index/architecture manifests. Candidate publication uses the protected csi-candidate-publication environment and only RC tags. It builds once and produces source/image/chart checksum assets; it never publishes stable artifacts. Root owns credentials, reviewed production bindings, publication, hook execution and every live action. Do not publish during local implementation work.

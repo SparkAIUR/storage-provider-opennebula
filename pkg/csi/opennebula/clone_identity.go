@@ -38,7 +38,6 @@ func imageIdentityNumber(info *img.Image, key string) (int, error) {
 
 // OpenNebula clone_template copies the whole template. A child's inherited self
 // marker is durable origin evidence even if its clone acknowledgement was lost.
-// Normalize self and parent together before an image is used as a clone source.
 func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Context, info *img.Image) (*img.Image, error) {
 	if err := verifyCloneOwner(info); err != nil {
 		return nil, err
@@ -55,11 +54,15 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 		return info, nil
 	}
 	if self >= 0 {
-		parent = self
+		return nil, fmt.Errorf("%w: source clone lineage is not normalized", ErrCloneConflict)
 	}
 	if parent == info.ID {
 		return nil, fmt.Errorf("image cannot be its own clone parent")
 	}
+	return p.writeImageIdentity(ctx, info, parent, 0)
+}
+
+func (p *PersistentDiskVolumeProvider) writeImageIdentity(ctx context.Context, info *img.Image, parent int, capacity int64) (*img.Image, error) {
 	tpl := img.NewTemplate()
 	if err := tpl.AddPair(imageSelfTag, strconv.Itoa(info.ID)); err != nil {
 		return nil, err
@@ -69,10 +72,17 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 			return nil, err
 		}
 	}
+	var required []string
+	if capacity > 0 {
+		required = []string{"ID", "NAME", "DATASTORE_ID", "STATE", "SIZE"}
+		if err := tpl.AddPair(requestedSizeTag, strconv.FormatInt(capacity, 10)); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.ctrl.Image(info.ID).UpdateContext(ctx, tpl.String(), parameters.Merge); err != nil {
 		return nil, err
 	}
-	current, err := p.readImageInfo(ctx, info.ID)
+	current, err := p.readScopedImageInfo(ctx, info.ID, required...)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +93,13 @@ func (p *PersistentDiskVolumeProvider) normalizeImageIdentity(ctx context.Contex
 	}
 	if e != nil || e2 != nil || current.ID != info.ID || current.Name != info.Name || recorded != info.ID || recordedParent != parent {
 		return nil, fmt.Errorf("image identity normalization readback differs")
+	}
+	if capacity > 0 {
+		markers := current.Template.GetStrs(requestedSizeTag)
+		if current.DatastoreID == nil || *current.DatastoreID != *info.DatastoreID ||
+			current.Size != info.Size || len(markers) != 1 || markers[0] != strconv.FormatInt(capacity, 10) {
+			return nil, fmt.Errorf("%w: clone target capacity normalization readback differs", ErrConflictingAttachmentEvidence)
+		}
 	}
 	return current, nil
 }
@@ -95,18 +112,41 @@ func (p *PersistentDiskVolumeProvider) verifyCloneTarget(ctx context.Context, ta
 	if err != nil {
 		return err
 	}
-	parent, err := imageIdentityNumber(target, cloneParentTag)
-	if err != nil {
-		return err
+	if self == target.ID {
+		return verifyCloneLineage(target, sourceID)
 	}
-	if self != sourceID && (self != target.ID || parent != sourceID) {
+	if self != sourceID || target.DatastoreID == nil {
 		return fmt.Errorf("%w: target has no durable clone origin", ErrCloneConflict)
 	}
-	current, err := p.normalizeImageIdentity(ctx, target)
+	current, err := p.readScopedImageInfo(ctx, target.ID, "ID", "NAME", "DATASTORE_ID", "STATE", "SIZE")
 	if err != nil {
 		return err
 	}
-	return verifyCloneLineage(current, sourceID)
+	if err := cloneTargetBoundTo(current, target.ID, target.Name, *target.DatastoreID); err != nil {
+		return err
+	}
+	if err := verifyCloneOwner(current); err != nil {
+		return err
+	}
+	currentSelf, err := imageIdentityNumber(current, imageSelfTag)
+	if err != nil {
+		return err
+	}
+	if currentSelf == current.ID {
+		return verifyCloneLineage(current, sourceID)
+	}
+	if currentSelf != sourceID || current.StateRaw != int(img.Ready) {
+		return fmt.Errorf("%w: clone target origin or state changed before normalization", ErrCloneConflict)
+	}
+	if _, err := imageIdentityNumber(current, cloneParentTag); err != nil {
+		return err
+	}
+	capacity, err := nativeCloneCapacity(current)
+	if err != nil {
+		return err
+	}
+	_, err = p.writeImageIdentity(ctx, current, sourceID, capacity)
+	return err
 }
 
 func verifyCloneOwner(info *img.Image) error {

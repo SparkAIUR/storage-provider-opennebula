@@ -12,6 +12,7 @@ import (
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -23,7 +24,7 @@ func inventoryRecord(name string, id int, enabled, maintenance bool) *inventory.
 	item.Spec.Enabled = enabled
 	item.Spec.MaintenanceMode = maintenance
 	item.Spec.Discovery.Allowed = true
-	item.Spec.Discovery.OpenNebulaDatastoreID = id
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(id)
 	return item
 }
 
@@ -83,7 +84,7 @@ func TestInventoryAdmissionRefusesAmbiguousOrHeldDatastoreWithoutMutation(t *tes
 			pool: canonicalPool, identifiers: []string{"100"},
 			records: func() []*inventory.OpenNebulaDatastore {
 				stale := inventoryRecord("ds-100", 101, true, false)
-				stale.Status.ID = 100
+				stale.Status.ID = ptr.To(100)
 				return []*inventory.OpenNebulaDatastore{stale}
 			}(),
 		},
@@ -121,7 +122,7 @@ func TestInventoryAdmissionAuthorizesHealthyCanonicalDatastore(t *testing.T) {
 	for _, identifier := range []string{"100", "default"} {
 		t.Run(identifier, func(t *testing.T) {
 			record := inventoryRecord("ds-100", 100, true, false)
-			record.Status.ID = 100
+			record.Status.ID = ptr.To(100)
 			record.Status.Phase = inventory.DatastorePhaseAvailable
 			mutations, err := createThroughAdmission(t, canonicalPool, DatastoreSelectionConfig{
 				Authorize:    inventoryAuthority(t, inventorycache.AuthorityModeStrict, record),
@@ -324,7 +325,7 @@ func diskCloneProvenanceFixture(t *testing.T, targetXML string, onClone func()) 
 				key, quoted, found := strings.Cut(field, "=")
 				require.True(t, found)
 				key = strings.TrimSpace(key)
-				require.Contains(t, []string{"CSI_IMAGE_ID", "CSI_CLONE_SOURCE_IMAGE_ID"}, key)
+				require.Contains(t, []string{"CSI_IMAGE_ID", "CSI_CLONE_SOURCE_IMAGE_ID", requestedSizeTag}, key)
 				value, err := strconv.Unquote(strings.TrimSpace(quoted))
 				require.NoError(t, err)
 				_, err = strconv.Atoi(value)
@@ -428,6 +429,7 @@ func TestProvisioningVerifiesRequiredSystemDatastoreRawAuthority(t *testing.T) {
 	for _, tc := range []struct{ name, fields string }{
 		{"root driver", ambiguous},
 		{"root type", "<TYPE>IMAGE</TYPE><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD>"},
+		{"contradictory categories", "<TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>IMAGE</TYPE></TEMPLATE>"},
 		{"fallback type", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>IMAGE</TYPE><TYPE>SYSTEM</TYPE></TEMPLATE>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,7 +439,7 @@ func TestProvisioningVerifiesRequiredSystemDatastoreRawAuthority(t *testing.T) {
 		})
 	}
 	mutations, err := createThroughAdmission(t, image+
-		fmt.Sprintf(system, 0, "<TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD>")+
+		fmt.Sprintf(system, 0, "<TYPE>1</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>SYSTEM_DS</TYPE></TEMPLATE>")+
 		fmt.Sprintf(system, 9, ambiguous), selection)
 	require.NoError(t, err)
 	require.Equal(t, 1, mutations)
@@ -445,7 +447,7 @@ func TestProvisioningVerifiesRequiredSystemDatastoreRawAuthority(t *testing.T) {
 
 func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
 	image := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
-	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,9,10,11,12,13</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
+	image = strings.Replace(image, "<TM_MAD>local</TM_MAD>", "<TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,9,10,11,12,13,14</COMPATIBLE_SYS_DS></TEMPLATE>", 1)
 	pool := "<DATASTORE_POOL>" + image +
 		`<DATASTORE><ID>0</ID><NAME>verified-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
 		<DATASTORE><ID>9</ID><NAME>conflicting-driver</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
@@ -454,6 +456,7 @@ func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
 		<DATASTORE><ID>12</ID><NAME>incompatible</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD></DATASTORE>
 		<DATASTORE><ID>13</ID><NAME>duplicate-a</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
 		<DATASTORE><ID>13</ID><NAME>duplicate-b</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+		<DATASTORE><ID>14</ID><NAME>category-conflict</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>IMAGE</TYPE></TEMPLATE></DATASTORE>
 		</DATASTORE_POOL>`
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		require.Equal(t, "one.datastorepool.info", method)
@@ -511,4 +514,21 @@ func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	require.True(t, *cloned)
 	require.Error(t, err)
 	require.Zero(t, *updates, "repeated lineage is not normalized")
+}
+
+func TestProvisioningRejectsContradictoryImageCategories(t *testing.T) {
+	base := fmt.Sprintf(admissionLocalDatastoreXML, 0, "default")
+	conflict := strings.Replace(base, "</DATASTORE>", "<TEMPLATE><TYPE>SYSTEM</TYPE></TEMPLATE></DATASTORE>", 1)
+	for _, identifier := range []string{"0", "default"} {
+		t.Run(identifier, func(t *testing.T) {
+			selection := DatastoreSelectionConfig{Identifiers: []string{identifier}, AllowedTypes: []string{"local"}}
+			mutations, err := createThroughAdmission(t, conflict, selection)
+			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			require.Zero(t, mutations)
+			allowed := strings.Replace(conflict, "<TEMPLATE><TYPE>SYSTEM</TYPE>", "<TEMPLATE><TYPE>0</TYPE>", 1)
+			mutations, err = createThroughAdmission(t, allowed, selection)
+			require.NoError(t, err)
+			require.Equal(t, 1, mutations)
+		})
+	}
 }

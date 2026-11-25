@@ -58,7 +58,7 @@ type OpenNebulaDatastoreValidationSpec struct {
 }
 
 type OpenNebulaDatastoreDiscoverySpec struct {
-	OpenNebulaDatastoreID int    `json:"opennebulaDatastoreID"`
+	OpenNebulaDatastoreID *int   `json:"opennebulaDatastoreID,omitempty"`
 	ExpectedBackend       string `json:"expectedBackend,omitempty"`
 	Allowed               bool   `json:"allowed,omitempty"`
 }
@@ -74,7 +74,7 @@ type OpenNebulaDatastoreSpec struct {
 }
 
 type OpenNebulaDatastoreOpenNebulaStatus struct {
-	ID                         int    `json:"id,omitempty"`
+	ID                         *int   `json:"id,omitempty"`
 	Name                       string `json:"name,omitempty"`
 	State                      string `json:"state,omitempty"`
 	DSMad                      string `json:"dsMad,omitempty"`
@@ -139,7 +139,7 @@ type OpenNebulaDatastoreStatus struct {
 	ObservedGeneration       int64                               `json:"observedGeneration,omitempty"`
 	Phase                    string                              `json:"phase,omitempty"`
 	Health                   string                              `json:"health,omitempty"`
-	ID                       int                                 `json:"id,omitempty"`
+	ID                       *int                                `json:"id,omitempty"`
 	Name                     string                              `json:"name,omitempty"`
 	Type                     string                              `json:"type,omitempty"`
 	Backend                  string                              `json:"backend,omitempty"`

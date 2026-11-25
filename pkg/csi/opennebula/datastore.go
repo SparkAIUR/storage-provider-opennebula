@@ -506,25 +506,30 @@ func validateProvisioningDatastoreCategory(source datastoreSchema.Datastore) err
 }
 
 func normalizeDatastoreCategory(source datastoreSchema.Datastore) string {
-	candidates := []string{
-		strings.TrimSpace(source.Type),
-		getDatastoreAttribute(source, "TYPE"),
-	}
-
-	for _, candidate := range candidates {
-		switch strings.ToUpper(strings.TrimSpace(candidate)) {
-		case "", "-":
-			continue
-		case string(datastoreSchema.Image), "IMAGE_DS", "IMG", "0":
-			return string(datastoreSchema.Image)
-		case string(datastoreSchema.System), "SYSTEM_DS", "SYS", "1":
-			return string(datastoreSchema.System)
-		case string(datastoreSchema.File), "FILE_DS", "FILES", "FIL", "2":
-			return string(datastoreSchema.File)
+	for _, value := range []string{source.Type, getDatastoreAttribute(source, "TYPE")} {
+		category := datastoreCategory(value)
+		switch category {
+		case string(datastoreSchema.Image), string(datastoreSchema.System), string(datastoreSchema.File):
+			return category
 		}
 	}
-
 	return strings.ToUpper(strings.TrimSpace(source.Type))
+}
+
+func datastoreCategory(value string) string {
+	category := strings.ToUpper(strings.TrimSpace(value))
+	switch category {
+	case "", "-":
+		return ""
+	case string(datastoreSchema.Image), "IMAGE_DS", "IMG", "0":
+		return string(datastoreSchema.Image)
+	case string(datastoreSchema.System), "SYSTEM_DS", "SYS", "1":
+		return string(datastoreSchema.System)
+	case string(datastoreSchema.File), "FILE_DS", "FILES", "FIL", "2":
+		return string(datastoreSchema.File)
+	default:
+		return category
+	}
 }
 
 func normalizeAllowedDatastoreType(value string) string {

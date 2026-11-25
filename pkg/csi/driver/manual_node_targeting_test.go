@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 func TestLocalRWOProtectionDecisionUsesExplicitRequiredNode(t *testing.T) {
@@ -24,9 +25,9 @@ func TestLocalRWOProtectionDecisionUsesExplicitRequiredNode(t *testing.T) {
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -59,9 +60,9 @@ func TestLocalRWOProtectionDecisionRejectsConflictingRequiredNodeWithoutOverride
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -104,9 +105,9 @@ func TestLocalRWOProtectionDecisionAllowsConflictingRequiredNodeWithOverride(t *
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -188,9 +189,9 @@ func TestLocalRWOProtectionDecisionSkipsTopologyIncompatibleHistoricalLastAttach
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},

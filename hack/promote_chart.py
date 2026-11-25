@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 import yaml
 from evidence_input import EvidenceError, require, strict_json_loads
+from release_version import parse_candidate_chart_version
 from upgrade_evidence import PACKAGED_SIDECARS, validate_receipt
 import qualification_projection
 
@@ -56,7 +57,7 @@ def main():
         images = candidate["images"]
         driver_pin = images["opennebula-csi"]
         require(
-            a.version == candidate["chartVersion"].split("-rc.")[0],
+            a.version == parse_candidate_chart_version(candidate["chartVersion"]).stable_version,
             "stable version does not match qualified candidate",
         )
     except EvidenceError as exc:

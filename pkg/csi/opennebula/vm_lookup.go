@@ -234,10 +234,10 @@ func (p *PersistentDiskVolumeProvider) readAttachmentVMs(ctx context.Context, im
 	if err != nil {
 		return nil, err
 	}
-	return attachmentVMsFromRows(rows, imageID, requested, vmIDs...)
+	return attachmentVMsFromRows(rows, imageID, requested, 0, vmIDs...)
 }
 
-func attachmentVMsFromRows(rows []vmAuthorityXML, imageID int, requested attachmentVMIdentity, vmIDs ...int) ([]vmSchema.VM, error) {
+func attachmentVMsFromRows(rows []vmAuthorityXML, imageID int, requested attachmentVMIdentity, requestedEvidence vmEvidence, vmIDs ...int) ([]vmSchema.VM, error) {
 	if requested.name != "" {
 		lookupName := requested.lookupName
 		if lookupName == "" {
@@ -254,7 +254,11 @@ func attachmentVMsFromRows(rows []vmAuthorityXML, imageID int, requested attachm
 	var vms []vmSchema.VM
 	counts := vmIdentityCounts(rows)
 	for _, row := range rows {
-		info, err := row.vm(vmDisks)
+		required := vmDisks
+		if requestedEvidence != 0 && slices.Contains(row.candidateIDs(), requested.id) {
+			required |= requestedEvidence
+		}
+		info, err := row.vm(required)
 		if err == nil && counts[info.ID] > 1 {
 			err = fmt.Errorf("%w: VM %d occurs more than once", ErrConflictingAttachmentEvidence, info.ID)
 		}

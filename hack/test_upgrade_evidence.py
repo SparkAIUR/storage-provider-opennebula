@@ -621,13 +621,30 @@ class SupervisionTest(unittest.TestCase):
                 "node missing": "cannot verify approved node",
                 "node uncordoned": "node must be cordoned",
                 "node terminating": "node is terminating",
+                "template changed": "does not match current daemonset template",
+                "strategy changed": "wrong live update strategy",
+                "revision owner changed": "candidate revision not owned",
+                "daemonset replaced": "daemonset changed during replacement",
+            }
+            bad_candidates = {
+                "mixed driver pins": "must share the exact CSI driver image",
+                "null quarantine baseline": "recorded quarantine inventories are required",
             }
             for scenario in (
                 "dry run", "execute", "foreign revision", "wrong approval",
-                "malformed mount namespace", *post_delete_errors,
+                "malformed mount namespace", *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
+                    frozen = copy.deepcopy(candidate)
+                    if scenario == "mixed driver pins":
+                        frozen["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
+                    if scenario == "null quarantine baseline":
+                        frozen["quarantineExceptions"]["hplzdev"] = None
+                    approved["candidateSHA256"] = hashlib.sha256(
+                        json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    c.write_text(json.dumps(frozen))
                     if scenario == "wrong approval":
                         approved["operatorApproval"] = "replace hplzdev/0/another-pod"
                     if scenario == "malformed mount namespace":
@@ -639,12 +656,22 @@ class SupervisionTest(unittest.TestCase):
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if "ds" in command:
-                            return json.dumps(ds)
+                            readback = copy.deepcopy(ds)
+                            if mutate.called:
+                                if scenario == "template changed":
+                                    readback["spec"]["template"]["metadata"] = {"annotations": {"flux-change": "set"}}
+                                elif scenario == "strategy changed":
+                                    readback["spec"]["updateStrategy"]["type"] = "RollingUpdate"
+                                elif scenario == "daemonset replaced":
+                                    readback["metadata"]["uid"] = "new-ds"
+                            return json.dumps(readback)
                         if "controllerrevision" in command:
                             self.assertIn("opennebula-csi-node-ds-new", command)
                             revision = copy.deepcopy(current)
-                            if scenario == "foreign revision":
+                            if scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "foreign"
+                            if mutate.called and scenario == "daemonset replaced":
+                                revision["metadata"]["ownerReferences"][0]["uid"] = "new-ds"
                             return json.dumps(revision)
                         if "node" in command:
                             observed = copy.deepcopy(node)
@@ -666,6 +693,14 @@ class SupervisionTest(unittest.TestCase):
                         patch("supervise_rollout.subprocess.run") as mutate,
                         redirect_stdout(io.StringIO()) as out,
                     ):
+                        if scenario in bad_candidates:
+                            for execute in (False, True):
+                                with patch("sys.argv", argv + (["--execute"] if execute else [])):
+                                    with self.assertRaisesRegex(ValueError, bad_candidates[scenario]):
+                                        main()
+                            mutate.assert_not_called()
+                            self.assertEqual(out.getvalue(), "")
+                            continue
                         if scenario in ("foreign revision", "wrong approval", "malformed mount namespace"):
                             with self.assertRaisesRegex(ValueError, "not owned|approval missing|mount/process inspection malformed"):
                                 main()

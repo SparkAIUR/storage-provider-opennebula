@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -82,7 +83,7 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			item := &inventoryv1alpha1.OpenNebulaDatastore{
 				ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: scenario != "spec-disabled", Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 100, ExpectedBackend: "ceph-rbd", Allowed: true}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: scenario != "spec-disabled", Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: "ceph-rbd", Allowed: true}},
 			}
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(item).WithObjects(item).Build()
 			identities, parseErr := opennebula.ParseCephBridgeIdentities("")

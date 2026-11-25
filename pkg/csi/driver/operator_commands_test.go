@@ -19,6 +19,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func TestValidationSummaryForCommandPrefersDisplaySummary(t *testing.T) {
@@ -315,7 +316,7 @@ func TestSupportBundleLocalRWOSnapshotIsReadOnly(t *testing.T) {
 			inventory := newInventoryFakeClient(t,
 				&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: node.Name}},
 				&inventoryv1alpha1.OpenNebulaDatastore{ObjectMeta: metav1.ObjectMeta{Name: "image-datastore"},
-					Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: 1, Backend: "local"}},
+					Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: ptr.To(1), Backend: "local"}},
 			)
 			var output bytes.Buffer
 			require.NoError(t, writeSupportBundle(context.Background(), cfg, client, inventory, &output))
@@ -397,7 +398,7 @@ func TestSupportBundleProjectsLiveMaintenanceAttachmentWithoutWrites(t *testing.
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: legacy.Name}},
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "image-datastore"},
-			Status:     inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: 1, Backend: "local"},
+			Status:     inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: ptr.To(1), Backend: "local"},
 		},
 	)
 	cfg := config.LoadConfiguration()
@@ -453,7 +454,7 @@ func TestSupportBundleProjectsLiveMaintenanceAttachmentConflict(t *testing.T) {
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: nodeB.Name}},
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "image-datastore"},
-			Status:     inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: 1, Backend: "local"},
+			Status:     inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: ptr.To(1), Backend: "local"},
 		},
 	)
 	live := newMaintenanceTestDriver(t, objects...)

@@ -38,3 +38,10 @@ def parse_release_tag(tag):
         raise ValueError("expected a canonical CSI release tag")
     rc = match["rc"]
     return ReleaseTag(tag, match["stable"], int(rc) if rc else None, match["target"])
+
+
+def parse_candidate_chart_version(version):
+    tag = parse_release_tag("v" + version if isinstance(version, str) else None)
+    if tag.stable:
+        raise ValueError("expected a CSI release candidate chart version")
+    return tag

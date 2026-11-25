@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from evidence_input import EvidenceError, require, strict_json_loads
-from release_version import OPENNEBULA_74_PATCH, parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version, parse_release_tag
 from upgrade_evidence import OCI_DIGEST, SHA
 from qualification_projection import PROJECTION_KIND, validate_public
 
@@ -107,13 +107,11 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
             "qualified source identity differs",
         )
         try:
-            qualified = parse_release_tag("v" + candidate["chartVersion"])
+            qualified = parse_candidate_chart_version(candidate["chartVersion"])
         except ValueError:
             qualified = None
         require(
-            qualified
-            and qualified.stable_version == release.stable_version
-            and not qualified.stable,
+            qualified and qualified.stable_version == release.stable_version,
             "qualified candidate is outside the stable release line",
         )
         require(

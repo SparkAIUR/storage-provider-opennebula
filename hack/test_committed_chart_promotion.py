@@ -122,6 +122,20 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
                         self.assertIn("committed chart metadata differs from the qualified candidate", result.stderr)
                         self.assertFalse(output.exists())
 
+    def test_promotion_rejects_a_stable_version_in_the_candidate_slot(self):
+        self.commit_chart(version="0.6.0", appVersion="v0.6.0")
+        self.candidate["chartVersion"] = "0.6.0"
+        for cluster in self.receipt["clusters"].values():
+            cluster["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = "0.6.0"
+        self.write_restricted(self.candidate, self.receipt)
+        output = self.root / "package"
+        result = self.promote(
+            output, self.restricted / "candidate.json", self.restricted / "native.json",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release candidate version", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_promotion_requires_flux_chart_version_to_match_the_candidate(self):
         self.commit_chart()
         readback = self.receipt["clusters"]["bravo"]["readback"]

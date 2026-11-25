@@ -208,6 +208,36 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(leaks(self.receipt_bytes))
 
+    def test_native_candidate_requires_rc_version_in_both_receipt_forms(self):
+        for version in ("0.6.0", "0.6.0-rc.4", "0.6.0-rc.1.one.7.4.2"):
+            with self.subTest(version=version):
+                restricted_candidate, restricted_receipt, public_candidate, public_receipt = copy.deepcopy((
+                    self.restricted_candidate, self.restricted_receipt, self.candidate_p, self.receipt_p,
+                ))
+                for candidate, receipt in ((restricted_candidate, restricted_receipt), (public_candidate, public_receipt)):
+                    candidate["chartVersion"] = version
+                    for cluster in receipt["clusters"].values():
+                        cluster["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = version
+                self.write_restricted(restricted_candidate, restricted_receipt)
+                public_candidate["restrictedCandidateSHA256"] = canonical_sha256(restricted_candidate)
+                public_receipt["restrictedCandidateSHA256"] = public_candidate["restrictedCandidateSHA256"]
+                public_receipt["candidateSHA256"] = canonical_sha256(public_candidate)
+                for cluster in public_receipt["clusters"].values():
+                    cluster["readback"]["candidateSHA256"] = public_receipt["candidateSHA256"]
+                for result in (
+                    self.cli(
+                        "qualify", "--stable",
+                        "--candidate", str(self.restricted / "candidate.json"),
+                        "--evidence", str(self.restricted / "native.json"),
+                    ),
+                    self.qualify_public(public_candidate, public_receipt),
+                ):
+                    if version == "0.6.0":
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("release candidate version", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_hplzdev_cannot_join_or_replace_a_stable_target(self):
         for substitute in (False, True):
             with self.subTest(substitute=substitute):

@@ -34,6 +34,7 @@ type growthFixtureConfig struct {
 	pendingReads                          int32
 	beforeObservation                     func(string)
 	secondOwner                           func() bool
+	rewriteCensus                         func(string) string
 	// postResize rewrites the VM observed after the resize was dispatched.
 	postResize func(string) string
 	// fromVMInfoRead rewrites one.vm.info replies from that read onward.
@@ -98,6 +99,9 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 			return true, reply, 0
 		case "one.vmpool.info", "one.vmpool.infoextended":
 			owners := vmXML()
+			if method == "one.vmpool.infoextended" && cfg.rewriteCensus != nil {
+				owners = cfg.rewriteCensus(owners)
+			}
 			if cfg.secondOwner != nil && cfg.secondOwner() {
 				owners += `<VM><ID>12</ID><NAME>second-node</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>3</DISK_ID><TARGET>vdc</TARGET><SIZE>128</SIZE><READONLY>YES</READONLY></DISK></TEMPLATE></VM>`
 			}
@@ -974,6 +978,52 @@ func TestProviderGrowthRejectsConflictingImageAtWriteBoundaries(t *testing.T) {
 				require.Zero(t, st.metadataWrites.Load())
 				require.Zero(t, st.otherMutations.Load())
 				require.Equal(t, beforeMarker, st.marker.Load())
+			})
+		}
+	}
+}
+
+func TestGrowthWritesRequireMatchingCensusLifecycleState(t *testing.T) {
+	for _, phase := range []string{"dispatch", "completion", "already satisfied", "restore dispatch", "restore completion"} {
+		for _, tc := range []struct{ field, change string }{
+			{"<STATE>3</STATE>", ""},
+			{"<LCM_STATE>3</LCM_STATE>", ""},
+			{"<LCM_STATE>3</LCM_STATE>", "<LCM_STATE>17</LCM_STATE>"},
+			{"<STATE>3</STATE>", "<STATE>8</STATE>"},
+		} {
+			t.Run(phase+tc.field+tc.change, func(t *testing.T) {
+				var state *growthProtocolState
+				var changed atomic.Bool
+				restoring := strings.HasPrefix(phase, "restore ")
+				p, st := growthCompatibilityFixture(t, "7.4.2", restoring, func(cfg *growthFixtureConfig) {
+					if phase == "already satisfied" {
+						cfg.initialMB = 256
+					}
+					cfg.rewriteCensus = func(xml string) string {
+						if phase == "already satisfied" ||
+							(strings.HasSuffix(phase, "dispatch") && state.versionCalls.Load() > 0) ||
+							(strings.HasSuffix(phase, "completion") && state.resizeCalls.Load() > 0) {
+							changed.Store(true)
+							return strings.Replace(xml, tc.field, tc.change, 1)
+						}
+						return xml
+					}
+				})
+				state = st
+				var err error
+				if restoring {
+					err = p.RestoreVolumeCapacity(context.Background(), "volume-test", 11, 7)
+				} else {
+					_, err = p.ExpandVolume(context.Background(), "volume-test", 268435456, false)
+				}
+				require.Error(t, err)
+				require.True(t, changed.Load())
+				if strings.HasSuffix(phase, "completion") {
+					require.EqualValues(t, 1, st.resizeCalls.Load())
+				} else {
+					require.Zero(t, st.resizeCalls.Load())
+				}
+				require.Zero(t, st.metadataWrites.Load())
 			})
 		}
 	}

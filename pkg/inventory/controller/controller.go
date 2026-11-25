@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -279,7 +280,11 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 	log.Info("reconciling datastore inventory", "discoveredCount", len(dsPool.Datastores), "objectCount", len(dsList.Items))
 
 	for _, item := range dsList.Items {
-		ds, ok := discoveredIDs[item.Spec.Discovery.OpenNebulaDatastoreID]
+		if item.Spec.Discovery.OpenNebulaDatastoreID == nil {
+			continue
+		}
+		datastoreID := *item.Spec.Discovery.OpenNebulaDatastoreID
+		ds, ok := discoveredIDs[datastoreID]
 		base := item.DeepCopy()
 		status := item.DeepCopy()
 		if !ok {
@@ -308,17 +313,17 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			}
 			log.Info("patching datastore status",
 				"datastoreObject", item.Name,
-				"datastoreID", item.Spec.Discovery.OpenNebulaDatastoreID,
+				"datastoreID", datastoreID,
 				"phase", status.Status.Phase,
 				"health", status.Status.Health,
 			)
 			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
-				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", item.Spec.Discovery.OpenNebulaDatastoreID)
+				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
 				return err
 			}
 			log.Info("patched datastore status",
 				"datastoreObject", item.Name,
-				"datastoreID", item.Spec.Discovery.OpenNebulaDatastoreID,
+				"datastoreID", datastoreID,
 				"phase", status.Status.Phase,
 				"name", status.Status.Name,
 				"backend", status.Status.Backend,
@@ -345,17 +350,17 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		if !apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
 			log.Info("patching datastore status",
 				"datastoreObject", item.Name,
-				"datastoreID", nextStatus.ID,
+				"datastoreID", datastoreID,
 				"phase", nextStatus.Phase,
 				"health", nextStatus.Health,
 			)
 			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
-				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", nextStatus.ID)
+				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
 				return err
 			}
 			log.Info("patched datastore status",
 				"datastoreObject", item.Name,
-				"datastoreID", nextStatus.ID,
+				"datastoreID", datastoreID,
 				"phase", nextStatus.Phase,
 				"name", nextStatus.Name,
 				"backend", nextStatus.Backend,
@@ -485,7 +490,7 @@ func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.D
 				Mode: inventoryv1alpha1.DatastoreValidationModeDisabled,
 			},
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: ds.ID,
+				OpenNebulaDatastoreID: ptr.To(ds.ID),
 				ExpectedBackend:       normalizeDatastoreBackend(ds),
 				Allowed:               true,
 			},
@@ -525,12 +530,12 @@ func (s *Syncer) buildDatastoreStatusWithPool(item inventoryv1alpha1.OpenNebulaD
 	normalized := normalizeDatastore(ds, datastorePool)
 	status := inventoryv1alpha1.OpenNebulaDatastoreStatus{
 		ObservedGeneration: item.Generation,
-		ID:                 normalized.ID,
-		Name:               datastoreDisplayName(item, inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{ID: normalized.ID, Name: normalized.Name, Type: normalized.Type}),
+		ID:                 ptr.To(normalized.ID),
+		Name:               datastoreDisplayName(item, inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{ID: ptr.To(normalized.ID), Name: normalized.Name, Type: normalized.Type}),
 		Type:               normalized.Type,
 		Backend:            normalized.Backend,
 		OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
-			ID:                         normalized.ID,
+			ID:                         ptr.To(normalized.ID),
 			Name:                       normalized.Name,
 			State:                      datastoreStateString(ds),
 			DSMad:                      normalized.DSMad,
@@ -1776,8 +1781,8 @@ func datastoreDisplayName(item inventoryv1alpha1.OpenNebulaDatastore, ds invento
 	if strings.TrimSpace(item.Spec.DisplayName) != "" {
 		return item.Spec.DisplayName
 	}
-	if ds.ID != 0 {
-		return datastoreObjectName(ds.ID)
+	if ds.ID != nil {
+		return datastoreObjectName(*ds.ID)
 	}
 	return item.Name
 }

@@ -264,7 +264,7 @@ func (p *PersistentDiskVolumeProvider) VerifyRetiredReplacementSource(ctx contex
 			return denied
 		}
 	}
-	vms, err := attachmentVMsFromRows(rows, imageID, attachmentVMIdentity{}, vmID, originalVMID)
+	vms, err := attachmentVMsFromRows(rows, imageID, attachmentVMIdentity{}, 0, vmID, originalVMID)
 	if err != nil {
 		return err
 	}

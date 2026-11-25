@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -108,11 +109,11 @@ func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
 	ctx := context.Background()
 	item := &inventoryv1alpha1.OpenNebulaDatastore{
 		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 100, ExpectedBackend: "ceph-rbd", Allowed: true}},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: "ceph-rbd", Allowed: true}},
 	}
 	missing := &inventoryv1alpha1.OpenNebulaDatastore{
 		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(404), Generation: 1},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 404, ExpectedBackend: "ceph-rbd", Allowed: true}},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(404), ExpectedBackend: "ceph-rbd", Allowed: true}},
 	}
 	syncer, client, provider, statusWrites := statusWriteFixture(t, item, missing)
 	read := func(name string) *inventoryv1alpha1.OpenNebulaDatastore {

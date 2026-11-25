@@ -44,26 +44,23 @@ var ErrAmbiguousDatastoreAuthority = errors.New("ambiguous inventory datastore a
 // datastoreRecordIDs returns every OpenNebula ID a record is associated with:
 // its spec discovery ID, its observed status ID, the observed provider ID of
 // its topology projection, and the ID encoded in a controller-generated
-// canonical name (ds-<id>). A record without a spec ID
-// (zero) but with an observed status ID is a legacy status-only association.
-// More than one ID means the record's identity is contradictory.
+// canonical name (ds-<id>). More than one ID means the record's identity is
+// contradictory.
 func datastoreRecordIDs(item *inventoryv1alpha1.OpenNebulaDatastore) []int {
-	specID, observedID := item.Spec.Discovery.OpenNebulaDatastoreID, item.Status.ID
-	ids := make([]int, 0, 3)
+	ids := make([]int, 0, 4)
 	add := func(id int) {
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
-	if specID != 0 || observedID == 0 {
-		add(specID)
+	for _, id := range []*int{item.Spec.Discovery.OpenNebulaDatastoreID, item.Status.ID, item.Status.OpenNebula.ID} {
+		if id != nil {
+			add(*id)
+		}
 	}
-	if observedID != 0 {
-		add(observedID)
-	}
-	if providerID := item.Status.OpenNebula.ID; providerID != 0 {
-		// The provider identity attached to the topology projection.
-		add(providerID)
+	provider := item.Status.OpenNebula
+	if provider.ID == nil && (provider.Name != "" || provider.State != "" || provider.DSMad != "" || provider.TMMad != "") {
+		add(0)
 	}
 	if canonicalID, ok := canonicalDatastoreObjectID(item.Name); ok {
 		add(canonicalID)
@@ -117,7 +114,8 @@ func ResolveDatastoreRecord(items []inventoryv1alpha1.OpenNebulaDatastore, id in
 
 // statusOnlyRecord reports whether record names id only through legacy status.
 func statusOnlyRecord(record *inventoryv1alpha1.OpenNebulaDatastore, id int) bool {
-	return record.Spec.Discovery.OpenNebulaDatastoreID != id
+	specID := record.Spec.Discovery.OpenNebulaDatastoreID
+	return specID == nil || *specID != id
 }
 
 func datastoreHold(enabled, allowed bool, phase string, id int) error {

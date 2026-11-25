@@ -145,15 +145,19 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 	if err != nil {
 		return "", 0, err
 	}
-	if err := p.verifyGrowthCensus(ctx, identity, image, observed, *selected); err != nil {
+	if err := p.verifyGrowthCensus(ctx, identity, image, observed, *selected, info); err != nil {
 		return "", 0, err
 	}
 	return target, size, ctx.Err()
 }
 
-func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, identity attachmentVMIdentity, image *img.Image, observed VolumeDiskRecord, disk shared.Disk) error {
+func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, identity attachmentVMIdentity, image *img.Image, observed VolumeDiskRecord, disk shared.Disk, directVM *vm.VM) error {
 	vmID, imageID := identity.id, image.ID
-	vms, err := p.readAttachmentVMs(ctx, imageID, identity)
+	rows, err := readVMPool(ctx, p.ctrl, true)
+	if err != nil {
+		return err
+	}
+	vms, err := attachmentVMsFromRows(rows, imageID, identity, vmState)
 	if err != nil {
 		return err
 	}
@@ -174,6 +178,9 @@ func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, i
 		}
 		metadata.DiskRecords = append(metadata.DiskRecords, record)
 		if record == observed {
+			if info.StateRaw != directVM.StateRaw || info.LCMStateRaw != directVM.LCMStateRaw {
+				return fmt.Errorf("%w: selected VM lifecycle state differs from the owner census", ErrConflictingAttachmentEvidence)
+			}
 			selected = attached
 		}
 	}

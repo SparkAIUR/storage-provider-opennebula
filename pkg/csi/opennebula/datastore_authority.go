@@ -136,6 +136,11 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 	if err := xml.Unmarshal(data, &datastore); err != nil {
 		return datastore, fmt.Errorf("%w: datastore %d contains invalid authority metadata", ErrConflictingAttachmentEvidence, datastoreID)
 	}
+	rootCategory := datastoreCategory(datastore.Type)
+	templateCategory := datastoreCategory(getDatastoreAttribute(datastore, "TYPE"))
+	if rootCategory != "" && templateCategory != "" && rootCategory != templateCategory {
+		return datastore, fmt.Errorf("%w: datastore %d has contradictory categories", ErrConflictingAttachmentEvidence, datastoreID)
+	}
 	return datastore, nil
 }
 

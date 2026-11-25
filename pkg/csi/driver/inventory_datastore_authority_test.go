@@ -8,6 +8,7 @@ import (
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -16,8 +17,8 @@ func topologyRecord(name string, specID, statusID int, systemDatastores ...int) 
 	item.Name = name
 	item.Spec.Enabled = true
 	item.Spec.Discovery.Allowed = true
-	item.Spec.Discovery.OpenNebulaDatastoreID = specID
-	item.Status.ID = statusID
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(specID)
+	item.Status.ID = ptr.To(statusID)
 	item.Status.Backend = "local"
 	item.Status.OpenNebula.CompatibleSystemDatastores = systemDatastores
 	return item
@@ -36,8 +37,10 @@ func topologyRuntime(t *testing.T, records ...*inventoryv1alpha1.OpenNebulaDatas
 
 func TestInventoryTopologyRefusesAmbiguousDatastoreRecord(t *testing.T) {
 	cases := map[string][]*inventoryv1alpha1.OpenNebulaDatastore{
-		"duplicate spec identity":  {topologyRecord("aaa-legacy", 100, 100, 9), topologyRecord("ds-100", 100, 100, 0)},
-		"stale status association": {topologyRecord("aaa-stale", 200, 100, 9), topologyRecord("ds-100", 100, 100, 0)},
+		"zero repointed to positive": {topologyRecord("custom", 100, 0, 9)},
+		"positive repointed to zero": {topologyRecord("custom", 0, 100, 9)},
+		"duplicate spec identity":    {topologyRecord("aaa-legacy", 100, 100, 9), topologyRecord("ds-100", 100, 100, 0)},
+		"stale status association":   {topologyRecord("aaa-stale", 200, 100, 9), topologyRecord("ds-100", 100, 100, 0)},
 	}
 	for name, records := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -56,6 +59,10 @@ func TestInventoryTopologyUsesCanonicalDatastoreRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reason)
 	require.Equal(t, []string{"101", "102"}, values)
+	zero := topologyRuntime(t, topologyRecord("custom-zero", 0, 0, 104))
+	values, _, err = zero.compatibleSystemDatastoresForDatastore(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{"104"}, values)
 	_, err = r.OpenNebulaDatastoreByID(context.Background(), 300)
 	require.Error(t, err)
 }

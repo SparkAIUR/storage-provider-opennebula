@@ -123,7 +123,9 @@ topology. It can hold a datastore but never grants authority on its own, so
 strict mode keeps treating that ID as having no record.
 
 The record identity also includes the provider ID its topology projection
-observed (`status.opennebula.id`).
+observed (`status.opennebula.id`). Datastore zero is an explicit ID. Older
+inventory writers omitted it from otherwise populated provider status, which
+still identifies datastore zero.
 
 Provisioning, cloning and both mandatory preflight checks use the same raw
 datastore resolver. It verifies the selected row before using its state,

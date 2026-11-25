@@ -84,6 +84,13 @@ func (p *PersistentDiskVolumeProvider) readResizeImage(ctx context.Context, imag
 	if info.ID != imageID || info.Name != volume {
 		return nil, fmt.Errorf("%w: resize image identity differs from the expected ID or handle", ErrConflictingAttachmentEvidence)
 	}
+	self, err := imageIdentityNumber(info, imageSelfTag)
+	if err != nil {
+		return nil, err
+	}
+	if self >= 0 && self != info.ID {
+		return nil, fmt.Errorf("%w: clone capacity is not normalized", ErrConflictingAttachmentEvidence)
+	}
 	if info.Size <= 0 || int64(info.Size) > math.MaxInt64/sizeConversion {
 		return nil, fmt.Errorf("%w: resize image capacity is invalid or out of range", ErrConflictingAttachmentEvidence)
 	}

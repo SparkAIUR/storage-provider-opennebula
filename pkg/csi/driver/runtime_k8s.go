@@ -716,7 +716,7 @@ func (r *KubeRuntime) OpenNebulaDatastoreByID(ctx context.Context, datastoreID i
 	if r == nil || !r.enabled || r.inventoryClient == nil {
 		return nil, fmt.Errorf("inventory runtime is not enabled")
 	}
-	if datastoreID <= 0 {
+	if datastoreID < 0 {
 		return nil, fmt.Errorf("datastore id is required")
 	}
 

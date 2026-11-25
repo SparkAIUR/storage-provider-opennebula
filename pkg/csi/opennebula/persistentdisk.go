@@ -423,19 +423,19 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if err := ProvisioningFeasible(ctx, p.ctrl, candidate, p.bridgeIdentities); err != nil {
 					return nil, err
 				}
+				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
+					return nil, e
+				}
+				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
+					return nil, err
+				}
 				if selection.Authorize != nil {
 					if e := selection.Authorize(ctx, candidate.ID); e != nil {
 						return nil, e
 					}
 				}
-				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
-					return nil, e
-				}
 				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID); e != nil {
 					return nil, e
-				}
-				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
-					return nil, err
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
 				if e != nil {
@@ -510,6 +510,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		// Normalizing the new target's provenance is a further write; recheck
 		// destination authority after the clone round trips.
+		if err := p.waitForResourceStatusContext(ctx, cloneID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
+			return nil, fmt.Errorf("failed waiting for clone %d to become ready: %w", cloneID, err)
+		}
 		if selection.Authorize != nil {
 			if e := selection.Authorize(ctx, datastore.ID); e != nil {
 				return nil, e
@@ -519,10 +522,6 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
-
-		if err := p.waitForResourceStatusContext(ctx, cloneID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
-			return nil, fmt.Errorf("failed waiting for clone %d to become ready: %w", cloneID, err)
-		}
 		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)
 		if e != nil {
 			return nil, e
@@ -3102,14 +3101,21 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	if err := verifyCloneLineage(target, sourceID); err != nil {
 		return 0, err
 	}
-	if target.Size <= 0 || int64(target.Size) > math.MaxInt64/sizeConversion {
-		return 0, ErrCloneCapacity
+	size, err := nativeCloneCapacity(target)
+	if err != nil {
+		return 0, err
 	}
-	size := int64(target.Size) * sizeConversion
 	if size < selection.CloneRequiredBytes || (selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes) {
 		return 0, ErrCloneCapacity
 	}
 	return size, nil
+}
+
+func nativeCloneCapacity(target *img.Image) (int64, error) {
+	if target.Size <= 0 || int64(target.Size) > math.MaxInt64/sizeConversion {
+		return 0, ErrCloneCapacity
+	}
+	return int64(target.Size) * sizeConversion, nil
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

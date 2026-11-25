@@ -14,6 +14,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func TestSyncerStartRunsInitialAndPeriodicSyncLoops(t *testing.T) {
@@ -126,7 +127,7 @@ func TestBuildDatastoreStatusEnabled(t *testing.T) {
 			DisplayName: "lvm_local_image",
 			Enabled:     true,
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: 111,
+				OpenNebulaDatastoreID: ptr.To(111),
 				ExpectedBackend:       "local",
 				Allowed:               true,
 			},
@@ -177,7 +178,7 @@ func TestBuildDatastoreStatusAvailableDisabledAndUnavailable(t *testing.T) {
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
 			Enabled: true,
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: 100,
+				OpenNebulaDatastoreID: ptr.To(100),
 				ExpectedBackend:       "local",
 				Allowed:               true,
 			},
@@ -242,7 +243,7 @@ func TestBuildDatastoreStatusStorageClassDetails(t *testing.T) {
 				Mode: inventoryv1alpha1.DatastoreValidationModeManual,
 			},
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: 111,
+				OpenNebulaDatastoreID: ptr.To(111),
 				ExpectedBackend:       "local",
 				Allowed:               true,
 			},
@@ -342,7 +343,7 @@ func TestNormalizeDatastoreTypeAndBackend(t *testing.T) {
 			Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
 				Enabled: true,
 				Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-					OpenNebulaDatastoreID: 104,
+					OpenNebulaDatastoreID: ptr.To(104),
 					ExpectedBackend:       "cephfs",
 					Allowed:               true,
 				},
@@ -396,7 +397,7 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
 			Enabled: true,
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: 111,
+				OpenNebulaDatastoreID: ptr.To(111),
 				ExpectedBackend:       "local",
 				Allowed:               true,
 			},
@@ -608,7 +609,7 @@ func TestBuildDatastoreStatusCountsPVCsAndClaims(t *testing.T) {
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
 			Enabled: true,
 			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
-				OpenNebulaDatastoreID: 111,
+				OpenNebulaDatastoreID: ptr.To(111),
 				Allowed:               true,
 			},
 		},

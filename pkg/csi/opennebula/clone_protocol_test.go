@@ -36,19 +36,30 @@ func fixtureArgs(t *testing.T, raw []byte) []fixtureParam {
 func (v fixtureParam) number() int { return v.Int + v.I4 + v.I8 }
 
 func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
-	for _, grownSourceSize := range []int{128, 256} {
-		t.Run(fmt.Sprint(grownSourceSize), func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		lost            bool
+		grownSourceSize int
+	}{{"fresh", false, 128}, {"lost", true, 128}, {"lost and source grew", true, 256}} {
+		t.Run(tc.name, func(t *testing.T) {
 			// OpenNebula atomically copies source TEMPLATE during clone. No transient CLONING_ID is used.
 			self := map[int]int{7: 7}
 			sizes := map[int]int{7: 128}
 			parent := map[int]int{}
+			markers := map[int]int64{7: 268435456}
+			var updates []int
 			names := map[int]string{7: "source"}
 			var args []fixtureParam
 			mutations := 0
 			next := 8
-			lost := true
+			lost := tc.lost
+			attached := false
 			imageXML := func(id int) string {
-				return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>%d</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>%d</CSI_CLONE_SOURCE_IMAGE_ID></TEMPLATE></IMAGE>`, id, names[id], sizes[id], self[id], parent[id])
+				state := 1
+				if attached && id == 8 {
+					state = 8
+				}
+				return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>%d</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><PERSISTENT>1</PERSISTENT><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>%d</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>%d</CSI_CLONE_SOURCE_IMAGE_ID><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES></TEMPLATE></IMAGE>`, id, names[id], state, sizes[id], self[id], parent[id], markers[id])
 			}
 			// The original source has no parent.
 			imageXMLValid := func(id int) string {
@@ -74,6 +85,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 					sizes[id] = sizes[src]
 					self[id] = self[src]
 					parent[id] = parent[src]
+					markers[id] = markers[src]
 					names[id] = args[2].String
 					mutations++
 					if lost {
@@ -81,8 +93,13 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 						return false, "acknowledgement lost", 0x800
 					}
 					return true, strconv.Itoa(id), 0
+				case "one.vm.info":
+					require.True(t, attached)
+					require.Equal(t, 11, args[1].number())
+					return true, `<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>8</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>128</SIZE></DISK></TEMPLATE></VM>`, 0
 				case "one.image.update":
 					id := args[1].number()
+					updates = append(updates, id)
 					require.Equal(t, 1, args[3].number())
 					update := map[string]string{}
 					for _, line := range strings.Split(strings.TrimSpace(args[2].String), "\n") {
@@ -93,8 +110,8 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 						update[strings.TrimSpace(key)] = value
 					}
 					expected := map[int]map[string]string{
-						8: {"CSI_IMAGE_ID": "8", "CSI_CLONE_SOURCE_IMAGE_ID": "7"},
-						9: {"CSI_IMAGE_ID": "9", "CSI_CLONE_SOURCE_IMAGE_ID": "8"},
+						8: {"CSI_IMAGE_ID": "8", "CSI_CLONE_SOURCE_IMAGE_ID": "7", "CSI_REQUESTED_SIZE_BYTES": "134217728"},
+						9: {"CSI_IMAGE_ID": "9", "CSI_CLONE_SOURCE_IMAGE_ID": "8", "CSI_REQUESTED_SIZE_BYTES": "134217728"},
 					}
 					require.Equal(t, expected[id], update)
 					if value, ok := update["CSI_IMAGE_ID"]; ok {
@@ -103,26 +120,50 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 					if value, ok := update["CSI_CLONE_SOURCE_IMAGE_ID"]; ok {
 						parent[id], _ = strconv.Atoi(value)
 					}
+					if value, ok := update["CSI_REQUESTED_SIZE_BYTES"]; ok {
+						markers[id], _ = strconv.ParseInt(value, 10, 64)
+					}
 					return true, strconv.Itoa(id), 0
 				default:
 					t.Errorf("unexpected method %s", method)
 					return false, "unexpected", 0x800
 				}
 			}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneLimitBytes: 128 * sizeConversion}
-			_, err := p.CloneVolume(context.Background(), "child", "source", selection)
-			require.ErrorContains(t, err, "acknowledgement lost")
+			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}}
+			result, err := p.CloneVolume(context.Background(), "child", "source", selection)
+			if tc.lost {
+				require.ErrorContains(t, err, "acknowledgement lost")
+				attached = true
+				require.ErrorContains(t, p.RestoreVolumeCapacity(context.Background(), "child", 11, 8), "clone capacity is not normalized")
+				attached = false
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 134217728, result.CapacityBytes)
+			}
 			require.Equal(t, 1, mutations)
-			// A new provider instance has no in-memory operation state.
-			sizes[7] = grownSourceSize
+			sizes[7] = tc.grownSourceSize
 			restarted := *p
-			result, err := restarted.CloneVolume(context.Background(), "child", "source", selection)
+			selection.CloneLimitBytes = 134217728
+			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
 			require.NoError(t, err)
 			require.EqualValues(t, 128*sizeConversion, result.CapacityBytes)
 			require.Equal(t, 1, mutations)
 			require.Equal(t, 7, parent[8])
 			require.Equal(t, 8, self[8])
-			if grownSourceSize == 256 {
+			require.EqualValues(t, 268435456, markers[7])
+			require.EqualValues(t, 134217728, markers[8])
+			attached = true
+			require.NoError(t, restarted.RestoreVolumeCapacity(context.Background(), "child", 11, 8))
+			attached = false
+			require.Equal(t, []int{8}, updates)
+			markers[8] = 268435456
+			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
+			require.NoError(t, err)
+			require.EqualValues(t, 134217728, result.CapacityBytes)
+			require.EqualValues(t, 268435456, markers[8])
+			require.Equal(t, []int{8}, updates)
+			markers[8] = 134217728
+			if tc.grownSourceSize == 256 {
 				_, err = restarted.CloneVolume(context.Background(), "new-child", "source", selection)
 				require.ErrorIs(t, err, ErrCloneCapacity)
 				require.Equal(t, 1, mutations)

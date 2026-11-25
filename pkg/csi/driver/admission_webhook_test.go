@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func newWebhookTestDriver(objects ...runtime.Object) *Driver {
@@ -83,9 +84,9 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *
 	driver := newWebhookTestDriver(pv, pvc, node)
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, &inventoryv1alpha1.OpenNebulaDatastore{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 		Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-			ID:      111,
+			ID:      ptr.To(111),
 			Backend: "local",
 			OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 				CompatibleSystemDatastores: []int{104, 106},
@@ -357,9 +358,9 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -424,9 +425,9 @@ func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *test
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -484,9 +485,9 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -559,9 +560,9 @@ func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *t
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104},
@@ -693,10 +694,10 @@ func TestLastNodePreferenceWebhookInjectsRequiredSystemDatastoreAffinity(t *test
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, &inventoryv1alpha1.OpenNebulaDatastore{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
-			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111},
+			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)},
 		},
 		Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-			ID:      111,
+			ID:      ptr.To(111),
 			Backend: "local",
 			OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 				CompatibleSystemDatastores: []int{104, 100},
@@ -741,9 +742,9 @@ func TestLastNodePreferenceWebhookIntersectsSystemDatastoreAffinity(t *testing.T
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{100, 104},
@@ -752,9 +753,9 @@ func TestLastNodePreferenceWebhookIntersectsSystemDatastoreAffinity(t *testing.T
 		},
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-124"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 124}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(124)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      124,
+				ID:      ptr.To(124),
 				Backend: "ceph-rbd",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{104, 123},
@@ -795,9 +796,9 @@ func TestLastNodePreferenceWebhookRejectsDisjointSystemDatastoreAffinity(t *test
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-111"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 111}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(111)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      111,
+				ID:      ptr.To(111),
 				Backend: "local",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{100},
@@ -806,9 +807,9 @@ func TestLastNodePreferenceWebhookRejectsDisjointSystemDatastoreAffinity(t *test
 		},
 		&inventoryv1alpha1.OpenNebulaDatastore{
 			ObjectMeta: metav1.ObjectMeta{Name: "ds-124"},
-			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: 124}},
+			Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(124)}},
 			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
-				ID:      124,
+				ID:      ptr.To(124),
 				Backend: "ceph-rbd",
 				OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 					CompatibleSystemDatastores: []int{123},

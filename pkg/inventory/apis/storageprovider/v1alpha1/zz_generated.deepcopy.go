@@ -64,6 +64,10 @@ func (in *OpenNebulaDatastoreValidationSpec) DeepCopyInto(out *OpenNebulaDatasto
 
 func (in *OpenNebulaDatastoreDiscoverySpec) DeepCopyInto(out *OpenNebulaDatastoreDiscoverySpec) {
 	*out = *in
+	if in.OpenNebulaDatastoreID != nil {
+		out.OpenNebulaDatastoreID = new(int)
+		*out.OpenNebulaDatastoreID = *in.OpenNebulaDatastoreID
+	}
 }
 
 func (in *OpenNebulaDatastoreSpec) DeepCopyInto(out *OpenNebulaDatastoreSpec) {
@@ -74,6 +78,10 @@ func (in *OpenNebulaDatastoreSpec) DeepCopyInto(out *OpenNebulaDatastoreSpec) {
 
 func (in *OpenNebulaDatastoreOpenNebulaStatus) DeepCopyInto(out *OpenNebulaDatastoreOpenNebulaStatus) {
 	*out = *in
+	if in.ID != nil {
+		out.ID = new(int)
+		*out.ID = *in.ID
+	}
 	if in.ClusterIDs != nil {
 		out.ClusterIDs = append([]int(nil), in.ClusterIDs...)
 	}
@@ -278,6 +286,10 @@ func (in *OpenNebulaDatastoreBenchmarkRunList) DeepCopyObject() runtime.Object {
 
 func (in *OpenNebulaDatastoreStatus) DeepCopyInto(out *OpenNebulaDatastoreStatus) {
 	*out = *in
+	if in.ID != nil {
+		out.ID = new(int)
+		*out.ID = *in.ID
+	}
 	in.OpenNebula.DeepCopyInto(&out.OpenNebula)
 	in.Capacity.DeepCopyInto(&out.Capacity)
 	in.Usage.DeepCopyInto(&out.Usage)

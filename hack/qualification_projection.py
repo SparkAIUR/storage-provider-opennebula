@@ -27,7 +27,7 @@ import re
 
 import upgrade_evidence as ue
 from evidence_input import canonical_json
-from release_version import OPENNEBULA_74_PATCH, parse_release_tag
+from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 
 PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
@@ -319,9 +319,9 @@ def _timestamp(value):
         return False
 
 
-def _release_version(value):
+def _candidate_version(value):
     try:
-        return isinstance(value, str) and parse_release_tag("v" + value) is not None
+        return parse_candidate_chart_version(value) is not None
     except ValueError:
         return False
 
@@ -342,7 +342,7 @@ READY = Leaf("Ready condition", lambda v: v == "Ready")
 CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown"))
 KUBE = Leaf("Kubernetes version", _str(ue.KUBERNETES_MINOR))
 PROVIDER_VERSION = Leaf("OpenNebula patch", _str(OPENNEBULA_74_PATCH))
-CHART_VERSION = Leaf("release version", _release_version)
+CHART_VERSION = Leaf("release candidate version", _candidate_version)
 REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
 
 

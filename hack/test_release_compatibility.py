@@ -537,7 +537,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.stable_assets("0.6.0-rc.1.one.7.4", provider="7.4.0")
         result = self.qualify("--stable")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("candidate chart version is not a release version", result.stderr)
+        self.assertIn("candidate chart version is not a release candidate version", result.stderr)
 
     def test_release_id_must_be_a_positive_integer(self):
         self.candidate_assets()

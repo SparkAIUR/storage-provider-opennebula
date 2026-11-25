@@ -2,6 +2,9 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"k8s.io/utils/ptr"
 	"sync/atomic"
 	"testing"
 
@@ -26,7 +29,7 @@ func (c *delayedAuthorityClient) List(ctx context.Context, list client.ObjectLis
 		<-c.releaseOld
 	}
 	item := inventory.OpenNebulaDatastore{}
-	item.Spec.Discovery.OpenNebulaDatastoreID = 100
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(100)
 	item.Spec.Discovery.Allowed = true
 	item.Spec.Enabled = n == 1
 	out.Items = []inventory.OpenNebulaDatastore{item}
@@ -54,7 +57,7 @@ func TestFreshAuthorityRejectsMaintenanceAndMissing(t *testing.T) {
 	item.Spec.Enabled = true
 	item.Spec.MaintenanceMode = true
 	item.Spec.Discovery.Allowed = true
-	item.Spec.Discovery.OpenNebulaDatastoreID = 100
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(100)
 	p := &Provider{client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(item).Build(), enabled: true, authorityMode: AuthorityModeStrict}
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 100))
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 101))
@@ -66,7 +69,7 @@ func authorityRecord(name string, id int, maintenance bool) *inventory.OpenNebul
 	item.Spec.Enabled = true
 	item.Spec.MaintenanceMode = maintenance
 	item.Spec.Discovery.Allowed = true
-	item.Spec.Discovery.OpenNebulaDatastoreID = id
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(id)
 	return item
 }
 
@@ -98,7 +101,7 @@ func TestDuplicateRecordCannotOverrideMaintenanceHold(t *testing.T) {
 
 func TestStaleAssociationIsAmbiguous(t *testing.T) {
 	stale := authorityRecord("ds-100", 101, false)
-	stale.Status.ID = 100
+	stale.Status.ID = ptr.To(100)
 	p := authorityProvider(t, AuthorityModeStrict, stale, authorityRecord("ds-101-new", 101, false))
 	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 100), ErrAmbiguousDatastoreAuthority)
 	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 101), ErrAmbiguousDatastoreAuthority)
@@ -111,10 +114,10 @@ func TestStaleAssociationIsAmbiguous(t *testing.T) {
 
 func TestHealthyCanonicalAndMissingRecordSemantics(t *testing.T) {
 	healthy := authorityRecord("ds-100", 100, false)
-	healthy.Status.ID = 100
+	healthy.Status.ID = ptr.To(100)
 	healthy.Status.Phase = inventory.DatastorePhaseEnabled
 	inactive := authorityRecord("ds-102", 102, false)
-	inactive.Status.ID = 102
+	inactive.Status.ID = ptr.To(102)
 	inactive.Status.Phase = inventory.DatastorePhaseUnavailable
 	records := []*inventory.OpenNebulaDatastore{healthy, inactive}
 
@@ -134,7 +137,7 @@ func TestHealthyCanonicalAndMissingRecordSemantics(t *testing.T) {
 
 func TestResolveDatastoreRecordUsesSingleAuthoritativeRecord(t *testing.T) {
 	healthy := authorityRecord("ds-100", 100, false)
-	healthy.Status.ID = 100
+	healthy.Status.ID = ptr.To(100)
 	other := authorityRecord("ds-0", 0, false)
 	items := []inventory.OpenNebulaDatastore{*other, *healthy}
 	record, found, err := ResolveDatastoreRecord(items, 100)
@@ -152,8 +155,11 @@ func TestResolveDatastoreRecordUsesSingleAuthoritativeRecord(t *testing.T) {
 
 func TestLegacyStatusOnlyRecordHoldsButNeverGrants(t *testing.T) {
 	legacy := func(name string, statusID int, maintenance bool) *inventory.OpenNebulaDatastore {
-		item := authorityRecord(name, 0, maintenance)
-		item.Status.ID = statusID
+		item := &inventory.OpenNebulaDatastore{}
+		require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
+			`{"metadata":{"name":%q},"spec":{"enabled":true,"maintenanceMode":%t,"discovery":{"allowed":true}},"status":{"id":%d,"phase":"Enabled"}}`,
+			name, maintenance, statusID)), item))
+		require.Nil(t, item.Spec.Discovery.OpenNebulaDatastoreID)
 		return item
 	}
 	healthy, held := legacy("legacy-1", 1, false), legacy("legacy-2", 2, true)
@@ -184,7 +190,7 @@ func TestRepointedCanonicalRecordKeepsHold(t *testing.T) {
 	// ds-100 was held, then its discovery spec was re-pointed to 101 and the
 	// controller reconciled status to 101. The canonical name still claims 100.
 	repointed := authorityRecord("ds-100", 101, true)
-	repointed.Status.ID = 101
+	repointed.Status.ID = ptr.To(101)
 	for _, mode := range []string{AuthorityModeStrict, AuthorityModePermissive} {
 		t.Run(mode, func(t *testing.T) {
 			p := authorityProvider(t, mode, repointed)
@@ -204,9 +210,46 @@ func TestNestedProviderIdentityConflictIsAmbiguous(t *testing.T) {
 	// A held record whose topology projection observed provider datastore 100
 	// while its discovery and status name 201.
 	held := authorityRecord("ds-201", 201, true)
-	held.Status.ID = 201
-	held.Status.OpenNebula.ID = 100
+	held.Status.ID = ptr.To(201)
+	held.Status.OpenNebula.ID = ptr.To(100)
 	p := authorityProvider(t, AuthorityModeStrict, held, authorityRecord("ds-100", 100, false))
 	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 100), ErrAmbiguousDatastoreAuthority)
 	require.ErrorIs(t, p.AuthorizeDatastore(context.Background(), 201), ErrAmbiguousDatastoreAuthority)
+}
+
+func TestNoncanonicalDatastoreZeroPreservesAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		spec         int
+		conflict     bool
+	}{
+		{"legacy zero repointed to positive", `{"phase":"Enabled","opennebula":{"name":"system","state":"READY"}}`, 101, true},
+		{"serialized status zero repointed to positive", `{"id":0,"phase":"Enabled"}`, 101, true},
+		{"serialized provider zero repointed to positive", `{"opennebula":{"id":0}}`, 101, true},
+		{"positive repointed to explicit zero", `{"id":101,"opennebula":{"id":101}}`, 0, true},
+		{"observed zero", `{"phase":"Enabled","opennebula":{"name":"system","state":"READY"}}`, 0, false},
+		{"unobserved positive", `{}`, 101, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var item inventory.OpenNebulaDatastore
+			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
+				`{"metadata":{"name":"custom"},"spec":{"enabled":true,"discovery":{"allowed":true,"opennebulaDatastoreID":%d}},"status":%s}`,
+				tc.spec, tc.status)), &item))
+			provider := authorityProvider(t, AuthorityModeStrict, &item)
+			ctx := context.Background()
+			require.NoError(t, provider.refresh(ctx))
+			if tc.conflict {
+				for _, id := range []int{0, 101} {
+					require.ErrorIs(t, provider.AuthorizeDatastore(ctx, id), ErrAmbiguousDatastoreAuthority)
+					_, err := provider.FilterIdentifiers([]string{fmt.Sprint(id)})
+					require.Error(t, err)
+				}
+				return
+			}
+			require.NoError(t, provider.AuthorizeDatastore(ctx, tc.spec))
+			_, found, err := ResolveDatastoreRecord([]inventory.OpenNebulaDatastore{item}, 101-tc.spec)
+			require.NoError(t, err)
+			require.False(t, found)
+		})
+	}
 }

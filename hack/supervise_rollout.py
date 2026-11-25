@@ -14,6 +14,7 @@ from evidence_input import EvidenceError, canonical_json, require, strict_json_l
 from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
+    validate_hplzdev_candidate,
 )
 
 
@@ -201,6 +202,9 @@ def main():
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
     candidate = strict_json_loads(args.candidate.read_bytes())
+    lab = args.context == "hplzdev"
+    if lab:
+        validate_hplzdev_candidate(candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
     receipt = strict_json_loads(args.drain.read_bytes())
 
@@ -214,7 +218,6 @@ def main():
     def get(*words):
         return strict_json_loads(kc(*words, "-o", "json"))
 
-    lab = args.context == "hplzdev"
     ns = get("get", "ns", "kube-system")
     require(
         (not lab or nonempty_text(ns["metadata"]["uid"]))
@@ -227,16 +230,21 @@ def main():
 
     revision_hash = candidate["nodeRevisions"][args.context]
 
-    def live():
+    def daemonset_evidence():
         ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
         pins = None
         if lab:
+            require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
             require(nonempty_text(revision_hash), "candidate revision missing")
             revision = get(
                 "-n", "kube-system", "get", "controllerrevision",
                 ds["metadata"]["name"] + "-" + revision_hash,
             )
             pins = rollout_node_images(ds, revision, revision_hash, candidate["images"])
+        return ds, pins
+
+    def live():
+        ds, pins = daemonset_evidence()
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
         node = get("get", "node", args.node)
         return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
@@ -316,6 +324,13 @@ def main():
         while True:
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
             if lab:
+                live_ds, node_pins = daemonset_evidence()
+                require(
+                    live_ds["metadata"]["uid"] == ds["metadata"]["uid"]
+                    and live_ds["spec"]["template"] == ds["spec"]["template"]
+                    and live_ds["status"].get("observedGeneration") == live_ds["metadata"]["generation"],
+                    "daemonset changed during replacement",
+                )
                 try:
                     node = get("get", "node", args.node)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
