@@ -487,7 +487,7 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 		if err != nil {
 			return datastoreSchema.Datastore{}, err
 		}
-		return selectDatastoreAuthority(rows, datastoreID)
+		return selectDatastoreAuthority(rows, datastoreID, false)
 	}
 	pool, err := p.ctrl.Datastores().InfoContext(ctx)
 	if err != nil {

@@ -143,6 +143,14 @@ def rollout_node_images(ds, revision, expected_revision, images):
     return pins
 
 
+def require_shared_driver_image(images):
+    driver_pin = images["opennebula-csi"]
+    require(
+        images.get("inventory-controller", driver_pin) == driver_pin,
+        "inventory controller must share the exact CSI driver image reference",
+    )
+
+
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
@@ -178,6 +186,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit"
     )
     images = candidate["images"]
+    if lab:
+        require_shared_driver_image(images)
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
     require(
@@ -330,12 +340,18 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         bundle["registrationVerified"] is True and bundle["readWriteVerified"] is True,
         "registration/read-write receipts missing",
     )
-    observed_inventory = bundle["quarantineExceptions"]
-    expected_inventory = candidate["quarantineExceptions"][cluster]
-    if restricted:
-        observed_inventory = canonical_json(observed_inventory)
-        expected_inventory = canonical_json(expected_inventory)
-    require(observed_inventory == expected_inventory, "quarantine exception inventory changed")
+    if restricted or lab:
+        inventories = candidate.get("quarantineExceptions")
+        observed_inventory = bundle.get("quarantineExceptions")
+        require(
+            isinstance(inventories, dict) and isinstance(inventories.get(cluster), list)
+            and isinstance(observed_inventory, list),
+            "recorded quarantine inventories are required",
+        )
+        matches = canonical_json(observed_inventory) == canonical_json(inventories[cluster])
+    else:
+        matches = bundle["quarantineExceptions"] == candidate["quarantineExceptions"][cluster]
+    require(matches, "quarantine exception inventory changed")
     return {
         "cluster": cluster,
         "nodes": sorted(nodes),
@@ -523,11 +539,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             {"opennebula-csi", *PACKAGED_SIDECARS.values()} <= images.keys(),
             "candidate is missing packaged image pins",
         )
-        driver_pin = images["opennebula-csi"]
-        require(
-            images.get("inventory-controller", driver_pin) == driver_pin,
-            "inventory controller must share the exact CSI driver image reference",
-        )
+        require_shared_driver_image(images)
     require(
         SHA.fullmatch(candidate["sourceTree"]) is not None
         and receipt["sourceTree"] == candidate["sourceTree"],
@@ -590,13 +602,6 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
             "final readback is outside observation end",
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
-        if not public:
-            inventories = candidate.get("quarantineExceptions")
-            require(
-                isinstance(inventories, dict) and isinstance(inventories.get(cluster), list)
-                and isinstance(result["readback"].get("quarantineExceptions"), list),
-                "recorded quarantine inventories are required",
-            )
         evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public, restricted=not public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})

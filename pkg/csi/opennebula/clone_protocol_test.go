@@ -155,12 +155,20 @@ func TestCloneProvenanceRejectsNameOnlyWithoutMutation(t *testing.T) {
 	require.Zero(t, mutations)
 }
 
-func TestCloneFinalReadbackRequiresOwnerAndExplicitZeroParent(t *testing.T) {
+func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 	const source = `<IMAGE><ID>0</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>0</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
 	const target = `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>0</CSI_CLONE_SOURCE_IMAGE_ID></TEMPLATE></IMAGE>`
 	for _, existing := range []bool{false, true} {
-		for _, tc := range []struct{ name, old, replacement string }{
-			{name: "explicit zero parent"},
+		for _, tc := range []struct {
+			name, old, replacement string
+			success                bool
+		}{
+			{name: "explicit zero parent and inherited marker", success: true},
+			{name: "missing size", old: "<SIZE>128</SIZE>"},
+			{name: "empty size", old: "<SIZE>128</SIZE>", replacement: "<SIZE/>"},
+			{name: "zero size", old: "<SIZE>128</SIZE>", replacement: "<SIZE>0</SIZE>"},
+			{name: "undersized", old: "<SIZE>128</SIZE>", replacement: "<SIZE>64</SIZE>"},
+			{name: "overflow", old: "<SIZE>128</SIZE>", replacement: "<SIZE>8796093022208</SIZE>"},
 			{name: "missing parent", old: "<CSI_CLONE_SOURCE_IMAGE_ID>0</CSI_CLONE_SOURCE_IMAGE_ID>"},
 			{name: "missing self", old: "<CSI_IMAGE_ID>8</CSI_IMAGE_ID>"},
 			{name: "missing owner", old: "<OWNER>csi.opennebula.io</OWNER>"},
@@ -184,7 +192,8 @@ func TestCloneFinalReadbackRequiresOwnerAndExplicitZeroParent(t *testing.T) {
 						require.Equal(t, 8, args[1].number())
 						targetReads++
 						if targetReads == 3 {
-							return true, strings.Replace(target, tc.old, tc.replacement, 1), 0
+							observed := strings.Replace(target, "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>", 1)
+							return true, strings.Replace(observed, tc.old, tc.replacement, 1), 0
 						}
 						return true, target, 0
 					case "one.datastorepool.info":
@@ -198,7 +207,7 @@ func TestCloneFinalReadbackRequiresOwnerAndExplicitZeroParent(t *testing.T) {
 						return false, "unexpected", 0x800
 					}
 				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}}
+				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneRequiredBytes: 134217728, CloneLimitBytes: 134217728}
 				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
 				require.Equal(t, 3, targetReads)
 				if existing {
@@ -206,7 +215,7 @@ func TestCloneFinalReadbackRequiresOwnerAndExplicitZeroParent(t *testing.T) {
 				} else {
 					require.Equal(t, 1, clones)
 				}
-				if tc.old == "" {
+				if tc.success {
 					require.NoError(t, err)
 					require.EqualValues(t, 128*1024*1024, result.CapacityBytes)
 				} else {

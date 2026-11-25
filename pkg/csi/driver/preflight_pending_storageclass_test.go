@@ -426,6 +426,7 @@ current-context: fixture
 	const defaultRow = `<DATASTORE><ID>%d</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>`
 	ambiguousDefault := fmt.Sprintf(defaultRow, 400) + fmt.Sprintf(defaultRow, 401)
 	ambiguousState := strings.Replace(fmt.Sprintf(defaultRow, 400), "<STATE>0</STATE>", "<STATE>0</STATE><STATE>1</STATE>", 1)
+	missingState := strings.Replace(fmt.Sprintf(defaultRow, 400), "<STATE>0</STATE>", "", 1)
 	defaultSelector := []corev1.EnvVar{{Name: config.DefaultDatastoresVar, Value: "default"}}
 	localDefaults := []corev1.EnvVar{
 		{Name: config.DefaultDatastoresVar, Value: "100"},
@@ -462,6 +463,8 @@ current-context: fixture
 		{name: "ambiguous default in feasibility", providerRows: ambiguousDefault, explicitDatastores: []string{"default"}, wantFeasibilityFailure: true},
 		{name: "conflicting state in census", providerRows: ambiguousState, extraEnv: defaultSelector, wantCensusFailure: true},
 		{name: "conflicting state in feasibility", providerRows: ambiguousState, explicitDatastores: []string{"400"}, wantFeasibilityFailure: true},
+		{name: "missing state in census", providerRows: missingState, extraEnv: defaultSelector, wantCensusFailure: true},
+		{name: "missing state in feasibility", providerRows: missingState, explicitDatastores: []string{"400"}, wantFeasibilityFailure: true},
 		{name: "unrelated conflicting row", providerRows: ambiguousState, backend: "ceph-rbd", localOutcome: "pass"},
 		{name: "unsupported class policy", classPolicy: invalidPolicy, wantCensusFailure: true},
 		{name: "unsupported shared policy", sharedPolicy: invalidPolicy, wantFeasibilityFailure: true},

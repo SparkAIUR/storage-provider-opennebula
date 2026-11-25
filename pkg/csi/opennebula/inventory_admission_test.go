@@ -475,6 +475,9 @@ func TestProvisioningAdvertisesOnlyVerifiedSystemDatastores(t *testing.T) {
 func TestInventoryAdmissionValidatesRawStateBeforeSelection(t *testing.T) {
 	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
 	for _, state := range []string{
+		"",
+		"<STATE/>",
+		"<STATE>2</STATE>",
 		"<STATE>0</STATE><STATE>1</STATE>",
 		"<STATE>1</STATE><STATE>0</STATE>",
 	} {

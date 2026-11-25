@@ -63,7 +63,7 @@ func transientDatastorePoolRead(err error) bool {
 	return false
 }
 
-func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (datastoreSchema.Datastore, error) {
+func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, requireState bool) (datastoreSchema.Datastore, error) {
 	var datastore datastoreSchema.Datastore
 	var selected *datastoreAuthorityXML
 	for _, row := range rows {
@@ -90,7 +90,10 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		DSDrivers []string `xml:"DS_MAD"`
 		TMDrivers []string `xml:"TM_MAD"`
 		DiskTypes []string `xml:"DISK_TYPE"`
-		States    []string `xml:"STATE"`
+		States    []struct {
+			Value    string     `xml:",chardata"`
+			Children []struct{} `xml:",any"`
+		} `xml:"STATE"`
 		FreeMB    []string `xml:"FREE_MB"`
 		TotalMB   []string `xml:"TOTAL_MB"`
 		Templates []struct {
@@ -104,6 +107,15 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int) (da
 		len(fields.TMDrivers) > 1 || len(fields.DiskTypes) > 1 || len(fields.Templates) > 1 ||
 		len(fields.States) > 1 || len(fields.FreeMB) > 1 || len(fields.TotalMB) > 1 {
 		return datastore, fmt.Errorf("%w: datastore %d has repeated authority fields", ErrConflictingAttachmentEvidence, datastoreID)
+	}
+	if requireState {
+		if len(fields.States) != 1 {
+			return datastore, fmt.Errorf("%w: datastore %d has no explicit state", ErrConflictingAttachmentEvidence, datastoreID)
+		}
+		state, err := strconv.Atoi(strings.TrimSpace(fields.States[0].Value))
+		if err != nil || len(fields.States[0].Children) != 0 || (state != datastoreSchema.Ready && state != datastoreSchema.Disable) {
+			return datastore, fmt.Errorf("%w: datastore %d has invalid state", ErrConflictingAttachmentEvidence, datastoreID)
+		}
 	}
 	if len(fields.Templates) == 1 {
 		seen := make(map[string]bool)
@@ -177,7 +189,7 @@ func selectProvisioningDatastore(rows []datastoreAuthorityXML, identifier string
 			id, _ = strconv.Atoi(strings.TrimSpace(row.IDs[0]))
 		}
 		if id >= 0 {
-			return selectDatastoreAuthority(rows, id)
+			return selectDatastoreAuthority(rows, id, true)
 		}
 		return datastoreSchema.Datastore{}, &datastoreConfigError{message: "default datastore alias was requested but no datastore named \"default\" exists"}
 	}
@@ -185,14 +197,14 @@ func selectProvisioningDatastore(rows []datastoreAuthorityXML, identifier string
 	if err != nil {
 		return datastoreSchema.Datastore{}, err
 	}
-	return selectDatastoreAuthority(rows, id)
+	return selectDatastoreAuthority(rows, id, true)
 }
 
 func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datastoreAuthorityXML, required []int) ([]int, error) {
 	var effective []int
 	var conflict error
 	for _, id := range compatibleSystemDatastores(candidate) {
-		system, err := selectDatastoreAuthority(rows, id)
+		system, err := selectDatastoreAuthority(rows, id, false)
 		if err == nil && (normalizeDatastoreCategory(system) != string(datastoreSchema.System) || strings.TrimSpace(system.TMMad) == "") {
 			err = fmt.Errorf("%w: datastore %d lacks system category or transfer driver evidence", ErrConflictingAttachmentEvidence, id)
 		}

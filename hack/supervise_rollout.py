@@ -88,15 +88,15 @@ def pod_ready(pod):
     )
 
 
-def validate_live(ds, pods, node, receipt, candidate, context):
-    count = ROLLOUT_TARGETS[context][0]
-    lab = context == "hplzdev"
+def validate_approved_node(node, receipt, *, lab):
     require(
         (not lab or nonempty_text(node["metadata"]["uid"]))
         and node["metadata"]["uid"] == receipt["nodeUID"]
         and node["metadata"]["name"] == receipt["node"],
         "node UID differs",
     )
+    if lab:
+        require(not node["metadata"].get("deletionTimestamp"), "approved node is terminating")
     require(
         node["spec"].get("unschedulable") is True, "node must be cordoned before drain"
     )
@@ -107,6 +107,12 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         ),
         "node not Ready",
     )
+
+
+def validate_live(ds, pods, node, receipt, candidate, context):
+    count = ROLLOUT_TARGETS[context][0]
+    lab = context == "hplzdev"
+    validate_approved_node(node, receipt, lab=lab)
     require(
         ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy"
     )
@@ -208,9 +214,10 @@ def main():
     def get(*words):
         return strict_json_loads(kc(*words, "-o", "json"))
 
+    lab = args.context == "hplzdev"
     ns = get("get", "ns", "kube-system")
     require(
-        (args.context != "hplzdev" or nonempty_text(ns["metadata"]["uid"]))
+        (not lab or nonempty_text(ns["metadata"]["uid"]))
         and ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
         "wrong live cluster",
     )
@@ -223,7 +230,7 @@ def main():
     def live():
         ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
         pins = None
-        if args.context == "hplzdev":
+        if lab:
             require(nonempty_text(revision_hash), "candidate revision missing")
             revision = get(
                 "-n", "kube-system", "get", "controllerrevision",
@@ -308,6 +315,12 @@ def main():
         deadline = time.monotonic() + 1800
         while True:
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
+            if lab:
+                try:
+                    node = get("get", "node", args.node)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    raise EvidenceError("cannot verify approved node after replacement") from None
+                validate_approved_node(node, receipt, lab=True)
             try:
                 action["replacementUID"] = replacement_ready(
                     pods,

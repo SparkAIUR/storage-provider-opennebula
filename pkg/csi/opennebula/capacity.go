@@ -122,10 +122,9 @@ func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
 }
 
 func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, completed int64) error {
-	restoring := identity.name != ""
 	var size int64
 	err := p.verifyGrowthMutation(ctx, identity, id, func() error {
-		info, err := p.readPersistentResizeImage(ctx, id, volume, restoring)
+		info, err := p.readPersistentResizeImage(ctx, id, volume, true)
 		if err != nil {
 			return err
 		}
@@ -133,12 +132,7 @@ func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		var actual int64
-		if restoring {
-			_, actual, err = p.observeGrowthTarget(ctx, identity, diskID, info)
-		} else {
-			actual, err = p.completedDiskSize(ctx, identity.id, diskID, id, "")
-		}
+		_, actual, err := p.observeGrowthTarget(ctx, identity, diskID, info)
 		if err != nil {
 			return err
 		}

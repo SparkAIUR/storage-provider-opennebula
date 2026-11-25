@@ -18,12 +18,11 @@ var supportedGrowthVersion = regexp.MustCompile(`^7\.4\.(0|[1-9][0-9]*)$`)
 // authorizePersistentDiskGrowth is operation-specific. Probe and satisfied-capacity
 // retries retain 7.4.0 support. No result is cached across growth attempts.
 func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, imageID int, expectedSize int64) error {
-	vmName := identity.name
 	deny := func(reason string) error {
 		return &datastoreConfigError{message: fmt.Sprintf("persistent disk growth requires verified OpenNebula 7.4.1+ metadata support for non-NONE transfer targets: %s", reason)}
 	}
 	observe := func() (string, error) {
-		image, err := p.readPersistentResizeImage(ctx, imageID, volume, vmName != "")
+		image, err := p.readPersistentResizeImage(ctx, imageID, volume, true)
 		if err == nil {
 			var target string
 			var size int64
@@ -92,18 +91,6 @@ func (p *PersistentDiskVolumeProvider) verifyGrowthMutation(ctx context.Context,
 
 func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, identity attachmentVMIdentity, diskID int, image *img.Image) (string, int64, error) {
 	imageID, vmID, vmName := image.ID, identity.id, identity.name
-	restoring := vmName != ""
-	var censusDisk VolumeDiskRecord
-	if restoring {
-		var err error
-		censusDisk, err = p.verifyRestorationCensus(ctx, identity, diskID, image)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", 0, ctxErr
-			}
-			return "", 0, err
-		}
-	}
 	info, err := p.readResizeVM(ctx, vmID)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", 0, ctxErr
@@ -118,35 +105,23 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 	if err != nil || ((state != vm.Active || lcm != vm.Running) && (state != vm.Poweroff || lcm != vm.LcmInit)) {
 		return "", 0, fmt.Errorf("VM is not in a terminal eligible growth state")
 	}
-	var selected *shared.Disk
-	if restoring {
-		if censusDisk.NodeName != vmName {
-			return "", 0, fmt.Errorf("restoration VM name differs from the census")
-		}
-		if err := verifyVMName(info, censusDisk.NodeName); err != nil {
+	if vmName != "" {
+		if err := verifyVMName(info, vmName); err != nil {
 			return "", 0, err
 		}
-		slot, disk, err := publishDiskFromVM(info, imageID, vmID)
-		if err != nil || slot != diskID {
-			return "", 0, fmt.Errorf("restoration attachment or disk slot is unverified")
-		}
-		observed, err := attachmentDiskRecord(info, info.Template.GetDisks(), *disk, imageID)
-		if err != nil || observed != censusDisk {
-			return "", 0, fmt.Errorf("restoration disk differs from the owner census")
-		}
-		selected = disk
-	} else {
-		// Explicit growth uses the same strict selector as completion: one
-		// attachment of the image in a unique slot equal to the dispatched one.
-		slot, disk, err := publishDiskFromVM(info, imageID, vmID)
-		if err != nil {
-			return "", 0, fmt.Errorf("ambiguous attachment identity: %w", err)
-		}
-		if slot != diskID {
-			return "", 0, fmt.Errorf("attachment identity changed")
-		}
-		selected = disk
 	}
+	slot, selected, err := publishDiskFromVM(info, imageID, vmID)
+	if err != nil {
+		return "", 0, fmt.Errorf("ambiguous attachment identity: %w", err)
+	}
+	if slot != diskID {
+		return "", 0, fmt.Errorf("attachment identity changed")
+	}
+	observed, err := attachmentDiskRecord(info, info.Template.GetDisks(), *selected, imageID)
+	if err != nil {
+		return "", 0, err
+	}
+
 	if previous, _ := selected.Get("SIZE_PREV"); strings.TrimSpace(previous) != "" {
 		return "", 0, fmt.Errorf("disk growth remains pending")
 	}
@@ -167,40 +142,56 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 		return "", 0, fmt.Errorf("effective transfer target is unknown")
 	}
 	size, err := diskSizeBytesFromTemplate(*selected)
-	return target, size, err
+	if err != nil {
+		return "", 0, err
+	}
+	if err := p.verifyGrowthCensus(ctx, identity, image, observed, *selected); err != nil {
+		return "", 0, err
+	}
+	return target, size, ctx.Err()
 }
 
-func (p *PersistentDiskVolumeProvider) verifyRestorationCensus(ctx context.Context, identity attachmentVMIdentity, diskID int, image *img.Image) (VolumeDiskRecord, error) {
+func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, identity attachmentVMIdentity, image *img.Image, observed VolumeDiskRecord, disk shared.Disk) error {
 	vmID, imageID := identity.id, image.ID
 	vms, err := p.readAttachmentVMs(ctx, imageID, identity)
 	if err != nil {
-		return VolumeDiskRecord{}, err
+		return err
 	}
 	metadata := VolumeAttachmentMetadata{ImageStateRaw: image.StateRaw, ImageRunningVMs: image.RunningVMs,
 		ImageVMIDs: image.VMs.ID, RequestedNodeID: vmID, AttachedToRequestedNode: true}
-	var selected VolumeDiskRecord
+	var selected *shared.Disk
 	for _, info := range vms {
-		slot, disk, err := publishDiskFromVM(&info, imageID, info.ID)
+		_, attached, err := publishDiskFromVM(&info, imageID, info.ID)
 		if errors.Is(err, ErrAttachmentNotFound) {
 			continue
 		}
 		if err != nil {
-			return VolumeDiskRecord{}, err
+			return err
 		}
-		record, err := attachmentDiskRecord(&info, info.Template.GetDisks(), *disk, imageID)
+		record, err := attachmentDiskRecord(&info, info.Template.GetDisks(), *attached, imageID)
 		if err != nil {
-			return VolumeDiskRecord{}, err
+			return err
 		}
 		metadata.DiskRecords = append(metadata.DiskRecords, record)
-		if info.ID == vmID && slot == diskID {
-			selected = record
+		if record == observed {
+			selected = attached
 		}
 	}
 	if err := metadata.VerifyOwnership(); err != nil {
-		return VolumeDiskRecord{}, err
+		return err
 	}
-	if selected.NodeID == 0 {
-		return VolumeDiskRecord{}, fmt.Errorf("restoration disk slot differs from the owner census")
+	if identity.name == "" && len(metadata.DiskRecords) != 1 {
+		return fmt.Errorf("%w: explicit growth requires a single VM attachment", ErrConflictingAttachmentEvidence)
 	}
-	return selected, nil
+	if selected == nil {
+		return fmt.Errorf("%w: selected disk differs from the owner census", ErrConflictingAttachmentEvidence)
+	}
+	for _, field := range []shared.DiskKeys{"SIZE", "SIZE_PREV", "RESIZE", "PERSISTENT", "CLONE", "TM_MAD", "LN_TARGET"} {
+		direct, _ := disk.Get(field)
+		census, _ := selected.Get(field)
+		if direct != census {
+			return fmt.Errorf("%w: selected disk %s differs from the owner census", ErrConflictingAttachmentEvidence, field)
+		}
+	}
+	return nil
 }

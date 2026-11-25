@@ -282,7 +282,36 @@ class EvidenceTest(unittest.TestCase):
                     collect("hplzdev", candidate)
                 candidate["clusterUIDs"]["hplzdev"] = "fixture-lab-uid"
 
-        observed.update(registrationVerified=True, readWriteVerified=True, quarantineExceptions=[])
+        def bind(observation, frozen):
+            observation["candidateSHA256"] = hashlib.sha256(
+                json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+
+        observed.update(registrationVerified=True, readWriteVerified=True)
+        unrecorded = copy.deepcopy(candidate)
+        unrecorded["quarantineExceptions"]["hplzdev"] = None
+        bind(observed, unrecorded)
+        with self.assertRaisesRegex(ValueError, "recorded quarantine inventories are required"):
+            evaluate(observed, unrecorded)
+
+        observed["quarantineExceptions"] = []
+        bind(observed, candidate)
+        typed_candidate = copy.deepcopy(candidate)
+        typed_candidate["quarantineExceptions"]["hplzdev"] = [{"value": True}]
+        different = copy.deepcopy(observed)
+        different["quarantineExceptions"] = [{"value": 1}]
+        bind(different, typed_candidate)
+        with self.assertRaisesRegex(ValueError, "quarantine exception inventory changed"):
+            evaluate(different, typed_candidate)
+
+        mixed_candidate = copy.deepcopy(candidate)
+        mixed_candidate["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
+        mixed = copy.deepcopy(observed)
+        set_control_pod_images(mixed, mixed_candidate["images"])
+        bind(mixed, mixed_candidate)
+        with self.assertRaisesRegex(ValueError, "must share the exact CSI driver image"):
+            evaluate(mixed, mixed_candidate)
+
         self.assertEqual(evaluate(observed, candidate)["nodes"], ["0", "1", "2"])
         with self.assertRaisesRegex(ValueError, "unknown target"):
             evaluate(observed, candidate, stable=True)
@@ -587,7 +616,16 @@ class SupervisionTest(unittest.TestCase):
             c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
-            for scenario in ("dry run", "execute", "foreign revision", "wrong approval", "malformed mount namespace"):
+            post_delete_errors = {
+                "node recreated": "node UID differs",
+                "node missing": "cannot verify approved node",
+                "node uncordoned": "node must be cordoned",
+                "node terminating": "node is terminating",
+            }
+            for scenario in (
+                "dry run", "execute", "foreign revision", "wrong approval",
+                "malformed mount namespace", *post_delete_errors,
+            ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
                     if scenario == "wrong approval":
@@ -609,7 +647,17 @@ class SupervisionTest(unittest.TestCase):
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "foreign"
                             return json.dumps(revision)
                         if "node" in command:
-                            return json.dumps(node)
+                            observed = copy.deepcopy(node)
+                            if mutate.called:
+                                if scenario == "node recreated":
+                                    observed["metadata"]["uid"] = "new-node-uid"
+                                elif scenario == "node missing":
+                                    raise subprocess.CalledProcessError(1, command)
+                                elif scenario == "node uncordoned":
+                                    observed["spec"]["unschedulable"] = False
+                                elif scenario == "node terminating":
+                                    observed["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
+                            return json.dumps(observed)
                         return json.dumps({"items": replacement if mutate.called else old})
 
                     with (
@@ -622,6 +670,12 @@ class SupervisionTest(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "not owned|approval missing|mount/process inspection malformed"):
                                 main()
                             mutate.assert_not_called()
+                            continue
+                        if scenario in post_delete_errors:
+                            with self.assertRaisesRegex(ValueError, post_delete_errors[scenario]):
+                                main()
+                            mutate.assert_called_once()
+                            self.assertEqual(out.getvalue(), "")
                             continue
                         main()
                         action = json.loads(out.getvalue())

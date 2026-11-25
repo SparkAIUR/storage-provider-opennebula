@@ -183,7 +183,7 @@ func TestLifecycleReattachRestoresVerifiedCapacityAndWaitsPending(t *testing.T) 
 				case "one.imagepool.info":
 					return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
 				case "one.vmpool.info", "one.vmpool.infoextended":
-					return true, "<VM_POOL>" + vmXML("", 128) + "</VM_POOL>", 0
+					return true, "<VM_POOL>" + vmXML("", diskSize) + "</VM_POOL>", 0
 				case "one.vm.info":
 					reads++
 					if pending && reads <= 3 {

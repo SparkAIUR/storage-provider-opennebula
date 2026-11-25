@@ -3639,7 +3639,7 @@ func TestControllerPublishWaitsForAcceptedAttachmentOwnership(t *testing.T) {
 }
 
 func TestControllerExpandPreservesStandaloneAdmission(t *testing.T) {
-	for _, mode := range []string{"single-marker", "duplicate-initial-marker", "duplicate-final-marker", "duplicate-final-template", "unrelated-fields"} {
+	for _, mode := range []string{"single-marker", "duplicate-initial-marker", "duplicate-final-marker", "duplicate-final-template", "conflicting-owner-count", "unrelated-fields"} {
 		t.Run(mode, func(t *testing.T) {
 			var protocol *nodeAttachmentProtocol
 			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
@@ -3649,8 +3649,6 @@ func TestControllerExpandPreservesStandaloneAdmission(t *testing.T) {
 				protocol.mu.Lock()
 				defer protocol.mu.Unlock()
 				switch mode {
-				case "duplicate-initial-marker":
-					protocol.imageTemplateFields = ""
 				case "duplicate-final-marker":
 					protocol.imageTemplateFields = "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES>"
 				case "duplicate-final-template":
@@ -3666,9 +3664,10 @@ func TestControllerExpandPreservesStandaloneAdmission(t *testing.T) {
 			switch mode {
 			case "duplicate-initial-marker":
 				wire.imageTemplateFields = "<CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"
-			case "unrelated-fields":
-				wire.imageTemplateFields = "<FORCE_DELETE>NO</FORCE_DELETE><FORCE_DELETE>YES</FORCE_DELETE>"
+			case "conflicting-owner-count":
 				wire.directImageFields = "<RUNNING_VMS>0</RUNNING_VMS>"
+			case "unrelated-fields":
+				wire.imageTemplateFields = "<OPERATOR_NOTE>one</OPERATOR_NOTE><OPERATOR_NOTE>two</OPERATOR_NOTE>"
 			}
 			wire.mu.Unlock()
 			server := NewControllerServer(newTestDriver(), provider, nil)
@@ -3677,11 +3676,17 @@ func TestControllerExpandPreservesStandaloneAdmission(t *testing.T) {
 			})
 			wire.mu.Lock()
 			defer wire.mu.Unlock()
-			require.Equal(t, []string{"resize:41:256", "marker:268435456"}, wire.mutations)
-			if mode == "duplicate-final-marker" {
+			switch mode {
+			case "duplicate-initial-marker", "conflicting-owner-count":
+				require.Empty(t, wire.mutations)
 				require.Error(t, err)
 				require.Nil(t, reply)
-			} else {
+			case "duplicate-final-marker", "duplicate-final-template":
+				require.Equal(t, []string{"resize:41:256", "marker:268435456"}, wire.mutations)
+				require.Error(t, err)
+				require.Nil(t, reply)
+			default:
+				require.Equal(t, []string{"resize:41:256", "marker:268435456"}, wire.mutations)
 				require.NoError(t, err)
 				require.EqualValues(t, 256*1024*1024, reply.GetCapacityBytes())
 			}

@@ -437,20 +437,11 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 					return nil, err
 				}
-				target, e = p.readImageInfo(ctx, existing)
+				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
 				if e != nil {
 					return nil, e
 				}
-				if e := readyCloneTarget(target, existing, name, candidate.ID, sourceVolumeID); e != nil {
-					return nil, e
-				}
-				targetSize, e := effectiveImageSize(target)
-				if e != nil {
-					return nil, e
-				}
-				if targetSize < selection.CloneRequiredBytes || (selection.CloneLimitBytes > 0 && targetSize > selection.CloneLimitBytes) {
-					return nil, ErrCloneCapacity
-				}
+
 				return &VolumeCreateResult{Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
 			}
 		}
@@ -532,19 +523,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err := p.waitForResourceStatusContext(ctx, cloneID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 			return nil, fmt.Errorf("failed waiting for clone %d to become ready: %w", cloneID, err)
 		}
-		target, e = p.readImageInfo(ctx, cloneID)
+		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)
 		if e != nil {
 			return nil, e
-		}
-		if e := readyCloneTarget(target, cloneID, name, datastore.ID, sourceVolumeID); e != nil {
-			return nil, e
-		}
-		targetSize, e := effectiveImageSize(target)
-		if e != nil {
-			return nil, e
-		}
-		if targetSize < selection.CloneRequiredBytes || (selection.CloneLimitBytes > 0 && targetSize > selection.CloneLimitBytes) {
-			return nil, ErrCloneCapacity
 		}
 
 		return &VolumeCreateResult{
@@ -1134,7 +1115,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.
 		return nil, fmt.Errorf("failed to inspect datastores before attach: %w", err)
 	}
 
-	imageDatastore, err := selectDatastoreAuthority(datastorePool, *imageInfo.DatastoreID)
+	imageDatastore, err := selectDatastoreAuthority(datastorePool, *imageInfo.DatastoreID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1158,7 +1139,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.
 		return nil, err
 	}
 
-	systemDatastore, err := selectDatastoreAuthority(datastorePool, systemDatastoreID)
+	systemDatastore, err := selectDatastoreAuthority(datastorePool, systemDatastoreID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3063,7 +3044,7 @@ func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, 
 }
 
 func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID int) (Datastore, error) {
-	datastore, err := selectDatastoreAuthority(datastores, datastoreID)
+	datastore, err := selectDatastoreAuthority(datastores, datastoreID, false)
 	if err != nil {
 		return Datastore{}, err
 	}
@@ -3107,16 +3088,28 @@ func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID
 	return nil
 }
 
-// readyCloneTarget checks, on one observation, that the clone target is the
-// authorized image, is READY, and carries this source's lineage.
-func readyCloneTarget(target *img.Image, imageID int, name string, datastoreID, sourceID int) error {
+func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Context, imageID int, name string, datastoreID, sourceID int, selection DatastoreSelectionConfig) (int64, error) {
+	target, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE", "SIZE")
+	if err != nil {
+		return 0, err
+	}
 	if err := cloneTargetBoundTo(target, imageID, name, datastoreID); err != nil {
-		return err
+		return 0, err
 	}
 	if target.StateRaw != int(img.Ready) {
-		return fmt.Errorf("clone target %d is not ready on the final observation", imageID)
+		return 0, fmt.Errorf("clone target %d is not ready on the final observation", imageID)
 	}
-	return verifyCloneLineage(target, sourceID)
+	if err := verifyCloneLineage(target, sourceID); err != nil {
+		return 0, err
+	}
+	if target.Size <= 0 || int64(target.Size) > math.MaxInt64/sizeConversion {
+		return 0, ErrCloneCapacity
+	}
+	size := int64(target.Size) * sizeConversion
+	if size < selection.CloneRequiredBytes || (selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes) {
+		return 0, ErrCloneCapacity
+	}
+	return size, nil
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

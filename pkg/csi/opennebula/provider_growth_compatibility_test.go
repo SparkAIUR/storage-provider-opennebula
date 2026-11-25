@@ -33,6 +33,7 @@ type growthFixtureConfig struct {
 	versionReply                          func() (bool, string, int)
 	pendingReads                          int32
 	beforeObservation                     func(string)
+	secondOwner                           func() bool
 	// postResize rewrites the VM observed after the resize was dispatched.
 	postResize func(string) string
 	// fromVMInfoRead rewrites one.vm.info replies from that read onward.
@@ -59,7 +60,11 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 		if cfg.imagePersistent != "" {
 			persistenceXML = "<PERSISTENT>" + cfg.imagePersistent + "</PERSISTENT>"
 		}
-		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, persistenceXML, st.marker.Load())
+		runningVMs, owners := 1, "<ID>11</ID>"
+		if cfg.secondOwner != nil && cfg.secondOwner() {
+			runningVMs, owners = 2, owners+"<ID>12</ID>"
+		}
+		return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><RUNNING_VMS>%d</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS>%s</VMS>%s<UID>9</UID><GID>10</GID><TEMPLATE><CSI_REQUESTED_SIZE_BYTES>%d</CSI_REQUESTED_SIZE_BYTES><PROTECTED>YES</PROTECTED></TEMPLATE></IMAGE>`, runningVMs, owners, persistenceXML, st.marker.Load())
 	}
 	vmXML := func() string {
 		markers := ""
@@ -92,7 +97,11 @@ func growthCompatibilityFixture(t *testing.T, version string, restoring bool, op
 			}
 			return true, reply, 0
 		case "one.vmpool.info", "one.vmpool.infoextended":
-			return true, "<VM_POOL>" + vmXML() + "</VM_POOL>", 0
+			owners := vmXML()
+			if cfg.secondOwner != nil && cfg.secondOwner() {
+				owners += `<VM><ID>12</ID><NAME>second-node</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>3</DISK_ID><TARGET>vdc</TARGET><SIZE>128</SIZE><READONLY>YES</READONLY></DISK></TEMPLATE></VM>`
+			}
+			return true, "<VM_POOL>" + owners + "</VM_POOL>", 0
 		case "one.vm.info":
 			if st.resizeCalls.Load() > 0 {
 				st.completedReads.Add(1)
@@ -837,6 +846,73 @@ func TestProviderGrowthDispatchRequiresPositiveFreshDiskSize(t *testing.T) {
 			require.Zero(t, st.metadataWrites.Load())
 		})
 	}
+}
+
+func TestExplicitGrowthRechecksSingleOwnerBeforeWrites(t *testing.T) {
+	for _, phase := range []string{"dispatch", "completed resize", "already satisfied"} {
+		t.Run(phase, func(t *testing.T) {
+			var attached atomic.Bool
+			var state *growthProtocolState
+			p, st := growthCompatibilityFixture(t, "7.4.2", false, func(cfg *growthFixtureConfig) {
+				cfg.secondOwner = attached.Load
+				switch phase {
+				case "dispatch":
+					cfg.versionReply = func() (bool, string, int) {
+						attached.Store(true)
+						return true, "7.4.2", 0
+					}
+				case "completed resize":
+					cfg.beforeObservation = func(method string) {
+						if method == "one.vmpool.infoextended" && state.resizeCalls.Load() > 0 {
+							attached.Store(true)
+						}
+					}
+				case "already satisfied":
+					cfg.initialMB = 256
+					cfg.beforeObservation = func(method string) {
+						if method == "one.vmpool.infoextended" {
+							attached.Store(true)
+						}
+					}
+				}
+			})
+			state = st
+			size, err := p.ExpandVolume(context.Background(), "volume-test", 268435456, false)
+			require.Error(t, err)
+			require.True(t, attached.Load())
+			require.Zero(t, size)
+			if phase == "completed resize" {
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+			} else {
+				require.Zero(t, st.resizeCalls.Load())
+			}
+			require.Zero(t, st.metadataWrites.Load())
+			require.Zero(t, st.otherMutations.Load())
+		})
+	}
+}
+
+func TestExplicitGrowthAlreadySatisfiedRejectsClonedDisk(t *testing.T) {
+	p, st := growthCompatibilityFixture(t, "7.4.2", false, func(cfg *growthFixtureConfig) {
+		cfg.initialMB = 256
+		cfg.diskFacts = strings.Replace(persistentSystemDiskFacts, "<CLONE>NO</CLONE>", "<CLONE>YES</CLONE>", 1)
+	})
+	_, err := p.ExpandVolume(context.Background(), "volume-test", 268435456, false)
+	require.ErrorContains(t, err, "clone mode")
+	require.Zero(t, st.versionCalls.Load())
+	require.Zero(t, st.resizeCalls.Load())
+	require.Zero(t, st.metadataWrites.Load())
+	require.Zero(t, st.otherMutations.Load())
+}
+
+func TestProviderRestorationRetainsMultipleReaderSupport(t *testing.T) {
+	p, st := growthCompatibilityFixture(t, "7.4.2", true, func(cfg *growthFixtureConfig) {
+		cfg.secondOwner = func() bool { return true }
+	})
+	require.NoError(t, p.RestoreVolumeCapacity(context.Background(), "volume-test", 11, 7))
+	require.EqualValues(t, 1, st.resizeCalls.Load())
+	require.EqualValues(t, 1, st.metadataWrites.Load())
+	require.Zero(t, st.otherMutations.Load())
 }
 
 func TestProviderGrowthAlreadySatisfiedStillRequiresPersistentWriteEvidence(t *testing.T) {
