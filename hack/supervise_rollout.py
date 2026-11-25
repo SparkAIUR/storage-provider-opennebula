@@ -16,7 +16,7 @@ from upgrade_evidence import (
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
     CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, control_workload_images,
-    require_hplzdev_helm_release, require_rollout_minor,
+    require_rollout_helm_release, require_rollout_minor,
 )
 
 
@@ -132,17 +132,9 @@ def validate_original_pod(pod, receipt, revision, *, lab):
     require(old_revision != revision, "node already upgraded")
 
 
-def validate_live(ds, pods, node, receipt, candidate, context):
+def validate_peer_readiness(ds, pods, context):
     count = ROLLOUT_TARGETS[context][0]
     lab = context == "hplzdev"
-    validate_approved_node(node, receipt, lab=lab)
-    require(
-        ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy"
-    )
-    require(
-        ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
-        "stale daemonset",
-    )
     require(
         all(
             ds["status"].get(k) == count
@@ -153,13 +145,6 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         ),
         "another node unavailable",
     )
-    containers = containers_by_name(ds["spec"]["template"]["spec"]["containers"])
-    for name, container in containers.items():
-        require(
-            IMAGE_REFERENCE.fullmatch(container["image"])
-            and container["image"] == candidate["images"].get(name),
-            "template candidate differs",
-        )
     require(
         len(pods) == count and len({p["spec"]["nodeName"] for p in pods}) == count,
         "eligible pod coverage differs",
@@ -169,6 +154,26 @@ def validate_live(ds, pods, node, receipt, candidate, context):
             pod_ready(pod), "another node unavailable or incomplete container readiness"
         )
         require(pod_owned_by(pod, ds["metadata"]["uid"]), "unowned node pod")
+
+
+def validate_live(ds, pods, node, receipt, candidate, context):
+    lab = context == "hplzdev"
+    validate_approved_node(node, receipt, lab=lab)
+    require(
+        ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy"
+    )
+    require(
+        ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
+        "stale daemonset",
+    )
+    validate_peer_readiness(ds, pods, context)
+    containers = containers_by_name(ds["spec"]["template"]["spec"]["containers"])
+    for name, container in containers.items():
+        require(
+            IMAGE_REFERENCE.fullmatch(container["image"])
+            and container["image"] == candidate["images"].get(name),
+            "template candidate differs",
+        )
     matching = [p for p in pods if p["spec"]["nodeName"] == node["metadata"]["name"]]
     require(len(matching) == 1, "node pod ambiguous")
     pod = matching[0]
@@ -281,9 +286,20 @@ def main():
         )
         return observed
 
-    def decision_pod(previous, expected_ds, phase):
+    def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
         observed_ds, pins = lab_authority(expected_ds, phase)
+        if check_peers:
+            census = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
+            validate_peer_readiness(observed_ds, census, args.context)
+            require(
+                any(
+                    peer["metadata"]["uid"] == before["metadata"]["uid"]
+                    and peer["spec"]["nodeName"] == args.node
+                    for peer in census
+                ),
+                "approved pod missing from final census",
+            )
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -325,11 +341,12 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
-        require_hplzdev_helm_release(get(*CSI_HELM_RELEASE), candidate)
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         for key, query in CSI_CONTROL_WORKLOADS.items():
             control_workload_images(get(*query), key, candidate["images"])
-        pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation")
+    require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=lab)
+    if lab:
+        pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]

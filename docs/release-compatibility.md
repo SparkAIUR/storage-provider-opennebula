@@ -16,13 +16,13 @@ Use a provider-qualified discovery reference to locate its immutable record. `7.
 
 ## Candidate tags and the OpenNebula target
 
-A new candidate names its exact OpenNebula 7.4 patch in the tag `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags, and the RC4 record is unchanged. Published `v0.6.0-rc.4` is bound to OpenNebula 7.4.0. Other legacy tags take their target from the approved readback, except that OpenNebula 7.4.2 with CSI 0.6.0 RC1 requires the provider-qualified tag.
+A new candidate names its exact OpenNebula 7.4 patch in the tag `v<CSI version>-rc.<N>.one.<OpenNebula patch>`, for example `v0.6.0-rc.1.one.7.4.2`. The tag is valid SemVer. The chart version is the tag without `v`, and the chart `appVersion` and image tag are the tag itself. Published candidates keep their legacy `-rc.<N>` tags. The original `v0.6.0-rc.4` alone owns the published OpenNebula 7.4.0 RC4 discovery reference. Other legacy tags take their target from the approved readback, except that OpenNebula 7.4.2 with CSI 0.6.0 RC1 requires the provider-qualified tag.
 
 Stable tags, stable chart versions, and the `qualified` chart channel never carry the suffix. `v0.6.0` stays `v0.6.0` whichever candidate it promotes, and its chart `appVersion` keeps the full candidate tag. The discovery reference drops the suffix because it already leads with the provider patch.
 
 The [tag parser](../hack/release_version.py) is shared by the publication guard, native receipt validation, and the record helper:
 
-- The [candidate guard](../hack/guard_candidate_publication.py) accepts both candidate forms and rejects a stable tag. With `--stable` it accepts `vX.Y.Z` only.
+- The [candidate guard](../hack/guard_candidate_publication.py) accepts both candidate forms and rejects the unpublished alias `v0.6.0-rc.4.one.7.4.0`. With `--stable` it accepts `vX.Y.Z` only.
 - [Native receipt validation](../hack/upgrade_evidence.py) checks that the receipt's `providerVersion` is allowed for the candidate `chartVersion`. This check runs in `qualify` and applies to native qualification, stable promotion, and stable chart packaging. It enforces the same RC4 and RC1 target rules as compatibility record authoring and requires a valid candidate release version.
 - The [record helper](../hack/release_compatibility.py) rejects a readback whose `openNebulaVersion` differs from the target in the tag. For stable, it also rejects a qualified candidate whose tag names a different patch than the readback and the native receipt.
 - The candidate trigger `v*.*.*-rc.*`, [chart alignment](../hack/validate-chart-version-alignment.sh), and [stable chart packaging](../hack/promote_chart.py) accept the longer candidate version. Stable chart packaging takes the version prefix before `-rc.`.

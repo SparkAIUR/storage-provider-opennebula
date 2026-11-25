@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -104,6 +105,47 @@ func TestStorageClassReconcileRejectsUnboundDesiredHashBeforeBatchActions(t *tes
 			for _, action := range client.Actions() {
 				require.NotEqual(t, storageClassGVR, action.GetResource())
 			}
+		})
+	}
+}
+
+func TestStorageClassReconcileValidatesEntireReplacementBatchBeforeWrites(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		mutate func(*StorageClassReconcileDesired)
+	}{
+		{"metadata.name", func(d *StorageClassReconcileDesired) { d.Name = "invalid/name" }},
+		{"provisioner", func(d *StorageClassReconcileDesired) { d.Provisioner = "bad domain/driver" }},
+		{"reclaimPolicy", func(d *StorageClassReconcileDesired) { d.ReclaimPolicy = "Keep" }},
+		{"volumeBindingMode", func(d *StorageClassReconcileDesired) { d.VolumeBindingMode = "WaitForConsumer" }},
+		{"allowedTopologies", func(d *StorageClassReconcileDesired) {
+			d.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+				{Key: "example.invalid/zone", Values: []string{"bad zone"}},
+			}}}
+		}},
+		{"parameters", func(d *StorageClassReconcileDesired) { d.Parameters[""] = "value" }},
+		{"parameters", func(d *StorageClassReconcileDesired) { d.Parameters["large"] = strings.Repeat("a", 256*1024) }},
+		{"metadata.labels", func(d *StorageClassReconcileDesired) { d.Labels = map[string]string{"app": "bad label"} }},
+		{"metadata.annotations", func(d *StorageClassReconcileDesired) {
+			d.Annotations = map[string]string{"example.invalid/annotation": strings.Repeat("a", 256*1024)}
+		}},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			ctx := context.Background()
+			live := ownedOutdatedStorageClass(t, "existing")
+			invalid := testDesiredStorageClass(live.Name, true)
+			tc.mutate(&invalid)
+			invalid.SpecHash = storageClassDesiredSpecHash(invalid)
+			client := reconcileFixture(t, []StorageClassReconcileDesired{testDesiredStorageClass("valid-first", false), invalid}, live)
+			require.ErrorContains(t, RunStorageClassReconcile(ctx, client, StorageClassReconcileOptions{
+				Namespace: "default", ConfigMapName: "sc-reconcile",
+			}, nil), tc.field)
+			for _, action := range client.Actions() {
+				require.NotEqual(t, storageClassGVR, action.GetResource())
+			}
+			after, err := client.StorageV1().StorageClasses().Get(ctx, live.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, live, after)
 		})
 	}
 }

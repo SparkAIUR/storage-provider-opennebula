@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -890,16 +889,12 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	jobName := benchmarkResourceName(benchmarkJobPrefix, resolved)
 	pvcName := benchmarkResourceName(benchmarkPVCPrefix, resolved)
 
-	if isTerminalValidationPhase(current.Status.Phase) {
-		if current.Status.ObservedGeneration == resolved.Generation {
-			if err := s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName); err != nil {
-				return err
-			}
-			return nil
-		}
+	if current.Status.ObservedGeneration != resolved.Generation {
 		if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName); err != nil {
 			return err
 		}
+	} else if isTerminalValidationPhase(current.Status.Phase) {
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}}
 	jobExists, err := s.readBenchmarkResource(ctx, &resolved, job)
@@ -2177,13 +2172,9 @@ func (s *Syncer) readBenchmarkResource(ctx context.Context, run *inventoryv1alph
 
 func verifyBenchmarkResourceOwner(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, object ctrlclient.Object) error {
 	expected := benchmarkRunOwner(run)
-	matches := func(ref metav1.OwnerReference) bool {
-		return expected.UID != "" && ref.UID == expected.UID && ref.Name == expected.Name &&
-			ref.Kind == expected.Kind && ref.APIVersion == expected.APIVersion
-	}
 	controller := metav1.GetControllerOfNoCopy(object)
-	if (controller != nil && matches(*controller)) ||
-		(controller == nil && slices.ContainsFunc(object.GetOwnerReferences(), matches)) {
+	if controller != nil && expected.UID != "" && controller.UID == expected.UID &&
+		controller.Name == expected.Name && controller.Kind == expected.Kind && controller.APIVersion == expected.APIVersion {
 		return nil
 	}
 	return fmt.Errorf("benchmark resource %s/%s is not bound to run %s (UID %s); verify ownership and clean up the resource manually",

@@ -509,6 +509,7 @@ class SupervisionTest(unittest.TestCase):
         from contextlib import redirect_stdout
         from supervise_rollout import main
 
+        candidate = dict(self.candidate, chartVersion="0.6.0-rc.4")
         ds = copy.deepcopy(self.bundle["daemonset"])
         ds["metadata"]["resourceVersion"] = "1"
         ds["spec"]["template"] = {
@@ -543,7 +544,9 @@ class SupervisionTest(unittest.TestCase):
             "node": "0",
             "nodeUID": "nodeuid",
             "nodePodUID": "0",
-            "candidateSHA256": self.bundle["candidateSHA256"],
+            "candidateSHA256": hashlib.sha256(
+                json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hpldb/0/0",
             "inspections": {
@@ -559,6 +562,7 @@ class SupervisionTest(unittest.TestCase):
             "consumerPods": [],
         }
         calls = []
+        live_pin = live_revision = "0.6.0-rc.4"
 
         def output(command, **kwargs):
             calls.append(command)
@@ -568,12 +572,19 @@ class SupervisionTest(unittest.TestCase):
                 return json.dumps(ds)
             if "node" in command:
                 return json.dumps(node)
+            if "helmrelease" in command:
+                return json.dumps({
+                    "kind": "HelmRelease",
+                    "metadata": {"name": "opennebula-csi", "namespace": "kube-system"},
+                    "spec": {"chart": {"spec": {"version": live_pin}}},
+                    "status": {"lastAttemptedRevision": live_revision},
+                })
             return json.dumps({"items": pods})
 
         with tempfile.TemporaryDirectory() as tmp:
             c = Path(tmp) / "c.json"
             r = Path(tmp) / "r.json"
-            c.write_text(json.dumps(self.candidate))
+            c.write_text(json.dumps(candidate))
             r.write_text(json.dumps(receipt))
             argv = [
                 "supervise_rollout.py",
@@ -599,6 +610,20 @@ class SupervisionTest(unittest.TestCase):
             self.assertTrue(
                 all("--request-timeout=15s" in command for command in calls)
             )
+            rc1 = "0.6.0-rc.1.one.7.4.2"
+            for live_pin, live_revision in ((rc1, rc1), (rc1, "0.6.0-rc.4"), ("0.6.0-rc.4", rc1)):
+                for execute in ([], ["--execute"]):
+                    with (
+                        self.subTest(pinned=live_pin, attempted=live_revision, execute=bool(execute)),
+                        patch("sys.argv", argv + execute),
+                        patch("supervise_rollout.subprocess.check_output", side_effect=output),
+                        patch("supervise_rollout.subprocess.run") as mutate,
+                        redirect_stdout(io.StringIO()) as out,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev"):
+                            main()
+                        mutate.assert_not_called()
+                        self.assertEqual(out.getvalue(), "")
 
     def test_hplzdev_replaces_only_the_approved_pod_at_the_current_revision(self):
         import io
@@ -678,6 +703,11 @@ class SupervisionTest(unittest.TestCase):
                 "template drift during control read": "does not match current daemonset template",
                 "approved became unready during authority read": "node pod changed during drain validation",
                 "approved started terminating during authority read": "node pod changed during drain validation",
+                "final daemonset ready count fell": "another node unavailable",
+                "final daemonset available count fell": "another node unavailable",
+                "final peer pod unready": "another node unavailable",
+                "final peer pod missing": "eligible pod coverage differs",
+                "final peer pod unowned": "unowned node pod",
             }
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
@@ -782,6 +812,11 @@ class SupervisionTest(unittest.TestCase):
                             return json.dumps(observed)
                         if "ds" in command:
                             readback = copy.deepcopy(ds)
+                            if not mutate.called and last_pod_read == "approved":
+                                if scenario == "final daemonset ready count fell":
+                                    readback["status"]["numberReady"] = 2
+                                elif scenario == "final daemonset available count fell":
+                                    readback["status"]["numberAvailable"] = 2
                             if template_drift or (mutate.called and scenario == "template changed"):
                                 readback["spec"]["template"]["metadata"] = {"annotations": {"flux-change": "set"}}
                             if mutate.called:
@@ -848,7 +883,15 @@ class SupervisionTest(unittest.TestCase):
                                 observed["status"]["containerStatuses"][0]["imageID"] = "registry/driver@sha256:" + "1" * 64
                             return json.dumps(observed)
                         self.assertIn("pods", command)
-                        return json.dumps({"items": replacement if mutate.called else old})
+                        census = copy.deepcopy(replacement if mutate.called else old)
+                        if not mutate.called and last_pod_read == "approved":
+                            if scenario == "final peer pod unready":
+                                census[1]["status"]["conditions"][0]["status"] = "False"
+                            elif scenario == "final peer pod missing":
+                                census.pop()
+                            elif scenario == "final peer pod unowned":
+                                census[1]["metadata"]["ownerReferences"][0]["uid"] = "other"
+                        return json.dumps({"items": census})
 
                     with (
                         patch("sys.argv", argv + ([] if scenario == "dry run" else ["--execute"])),

@@ -27,6 +27,8 @@ class ReleaseTag(NamedTuple):
         return self.rc is None
 
     def matches_provider(self, version):
+        if self.tag == "v0.6.0-rc.4.one.7.4.0":
+            return False
         if self.tag == "v0.6.0-rc.1" and version == "7.4.2":
             return False
         target = "7.4.0" if self.tag == "v0.6.0-rc.4" else self.target

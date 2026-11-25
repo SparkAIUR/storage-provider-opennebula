@@ -207,17 +207,23 @@ def control_workload_images(workload, key, images):
     return pins
 
 
-def require_hplzdev_helm_release(release, candidate):
+def require_rollout_helm_release(release, candidate, *, lab):
     metadata = release.get("metadata", {})
+    target = "hplzdev HelmRelease" if lab else "rollout HelmRelease"
     require(
         release.get("kind") == "HelmRelease"
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
-        "unexpected hplzdev HelmRelease identity",
+        f"unexpected {target} identity",
     )
     chart = release.get("spec", {}).get("chart", {}).get("spec", {})
+    pinned = chart.get("version")
+    attempted = release.get("status", {}).get("lastAttemptedRevision")
     require(
-        chart.get("version") == candidate["chartVersion"]
-        and release.get("status", {}).get("lastAttemptedRevision") == candidate["chartVersion"],
+        lab or HPLZDEV_CHART_VERSION not in (pinned, attempted),
+        "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
+    )
+    require(
+        nonempty_text(pinned) and pinned == attempted == candidate.get("chartVersion"),
         "Flux chart version differs",
     )
 
@@ -397,7 +403,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         "Flux objects not Ready at current generation",
     )
     if lab:
-        require_hplzdev_helm_release(bundle["helmRelease"], candidate)
+        require_rollout_helm_release(bundle["helmRelease"], candidate, lab=True)
     else:
         require(
             bundle["helmRelease"]["status"].get("lastAttemptedRevision")

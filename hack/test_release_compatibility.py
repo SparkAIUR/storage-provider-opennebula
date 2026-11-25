@@ -430,6 +430,11 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.candidate_assets("v0.6.0-rc.3")
         self.assertEqual(self.record()["discoveryRef"], "7.4.2-csi.0.6.0-rc.3")
 
+    def test_qualified_rc4_alias_cannot_claim_the_archived_reference(self):
+        self.candidate_assets("v0.6.0-rc.4.one.7.4.0")
+        with self.assertRaisesRegex(ValueError, "CSI tag targets a different OpenNebula patch"):
+            self.record()
+
     def test_opennebula_742_rc1_reference_is_reserved_for_provider_qualified_tag(self):
         self.candidate_assets("v0.6.0-rc.1")
         self.assertEqual(self.record()["discoveryRef"], "7.4.0-csi.0.6.0-rc.1")
@@ -577,6 +582,20 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("native provider patch differs from the candidate target", result.stderr)
         self.assertFalse((self.root / "stable").exists())
+        alias = "0.6.0-rc.4.one.7.4.0"
+        self.candidate["chartVersion"] = alias
+        self.receipt["providerVersion"] = "7.4.0"
+        for cluster in self.receipt["clusters"].values():
+            cluster["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = alias
+        self.write_restricted_receipt()
+        for flags in ((), ("--stable",)):
+            result = self.qualify(*flags)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("native provider patch differs from the candidate target", result.stderr)
+        self.change_projection(lambda candidate, _: candidate.update(chartVersion=alias))
+        self.write_chart("0.6.0", "v" + alias)
+        with self.assertRaisesRegex(ValueError, "qualified candidate targets a different OpenNebula patch"):
+            self.record(self.qualification)
         self.stable_assets("0.6.0-rc.3", provider="7.4.2")
         result = self.qualify("--stable")
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)

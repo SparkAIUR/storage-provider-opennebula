@@ -450,9 +450,9 @@ func createBenchmarkFixtureObject(ctx context.Context, client ctrlclient.WithWat
 }
 
 func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing.T) {
-	for _, unbound := range []bool{false, true} {
+	for _, owner := range []string{"older Run", "missing", "non-controller"} {
 		for _, deleting := range []bool{false, true} {
-			t.Run(fmt.Sprintf("unbound=%t/deleting=%t", unbound, deleting), func(t *testing.T) {
+			t.Run(fmt.Sprintf("owner=%s/deleting=%t", owner, deleting), func(t *testing.T) {
 				ctx := context.Background()
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: "same-name", UID: "current-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
@@ -467,8 +467,12 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 				old.UID = "previous-run"
 				job := s.buildBenchmarkJob(old, benchmarkResourceName(benchmarkJobPrefix, *run), benchmarkResourceName(benchmarkPVCPrefix, *run))
 				job.UID, job.Status.Succeeded = "old-job", 1
-				if unbound {
+				switch owner {
+				case "missing":
 					job.OwnerReferences = nil
+				case "non-controller":
+					job.OwnerReferences = []metav1.OwnerReference{benchmarkRunOwner(run)}
+					job.OwnerReferences[0].Controller = ptr.To(false)
 				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, batchv1.AddToScheme(scheme))
@@ -486,6 +490,75 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 			})
 		}
 	}
+}
+
+func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
+	ctx := context.Background()
+	previous := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "generation", UID: "same-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 112, StorageClassName: "local"},
+	}
+	ctrl, _ := benchmarkProviderFixture(t)
+	s := &Syncer{namespace: "default", ctrl: ctrl}
+	jobName := benchmarkResourceName(benchmarkJobPrefix, *previous)
+	pvcName := benchmarkResourceName(benchmarkPVCPrefix, *previous)
+	job := s.buildBenchmarkJob(previous, jobName, pvcName)
+	pvc, err := s.buildBenchmarkPVC(previous, "local", pvcName)
+	require.NoError(t, err)
+	job.UID, pvc.UID = "prior-job", "prior-pvc"
+	run := previous.DeepCopy()
+	run.Generation, run.Spec.DatastoreID = 2, 111
+	run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
+		ObservedGeneration: 1, DatastoreID: 112, Phase: inventoryv1alpha1.ValidationPhaseRunning,
+		JobName: jobName, PVCName: pvcName,
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	pending := errors.New("prior PVC deletion pending")
+	allowPVCDelete := false
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
+		WithObjects(run, job, pvc, benchmarkAdmissionDatastore()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: createBenchmarkFixtureObject,
+			Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+				pre := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts).Preconditions
+				require.NotNil(t, pre)
+				require.Equal(t, obj.GetUID(), *pre.UID)
+				require.Equal(t, obj.GetResourceVersion(), *pre.ResourceVersion)
+				if obj.GetUID() == "prior-pvc" && !allowPVCDelete {
+					return pending
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	s.client, s.apiReader = client, client
+	require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil), pending)
+	current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
+	require.Equal(t, run.Status, current.Status)
+	var jobs batchv1.JobList
+	var pvcs corev1.PersistentVolumeClaimList
+	require.NoError(t, client.List(ctx, &jobs))
+	require.NoError(t, client.List(ctx, &pvcs))
+	require.Empty(t, jobs.Items)
+	require.Len(t, pvcs.Items, 1)
+	require.Equal(t, types.UID("prior-pvc"), pvcs.Items[0].UID)
+
+	allowPVCDelete = true
+	require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), current))
+	require.EqualValues(t, 2, current.Status.ObservedGeneration)
+	require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
+	require.NotEqual(t, jobName, current.Status.JobName)
+	require.NotEqual(t, pvcName, current.Status.PVCName)
+	require.NoError(t, client.List(ctx, &jobs))
+	require.NoError(t, client.List(ctx, &pvcs))
+	require.Len(t, jobs.Items, 1)
+	require.Len(t, pvcs.Items, 1)
+	require.Equal(t, current.Status.JobName, jobs.Items[0].Name)
+	require.Equal(t, current.Status.PVCName, pvcs.Items[0].Name)
 }
 
 func TestBenchmarkRunFinalizerSurvivesPartialCleanup(t *testing.T) {

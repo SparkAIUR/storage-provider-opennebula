@@ -101,6 +101,13 @@ class GuardTagTest(unittest.TestCase):
                     self.run_guard("--tag", tag)
                 self.assertEqual(self.requested, [])
 
+    def test_candidate_guard_refuses_alias_of_archived_rc4(self):
+        alias = "v0.6.0-rc.4.one.7.4.0"
+        self.assertEqual(parse_release_tag(alias).target, "7.4.0")
+        with self.assertRaisesRegex(ValueError, "reserved discovery reference"):
+            self.run_guard("--tag", alias)
+        self.assertEqual(self.requested, [])
+
     def test_stable_guard_stays_strict(self):
         self.assertIn(
             "https://api.github.com/repos/fixture/repo/releases/tags/v0.6.0",

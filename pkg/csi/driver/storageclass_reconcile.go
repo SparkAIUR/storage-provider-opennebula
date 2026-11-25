@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,7 +16,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -145,9 +149,25 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	if err != nil {
 		return err
 	}
+	replacements := make(map[string]*storagev1.StorageClass, len(desired))
+	for _, item := range desired {
+		replacement, reason := desiredStorageClassObject(item, item.SpecHash)
+		if reason != "" {
+			result, err := blockStorageClassOwnership(storageClassReconcileResult{Name: item.Name}, item, storageClassManualMutationPolicyFail, reason)
+			writeStorageClassReconcileResults(w, []storageClassReconcileResult{result})
+			return err
+		}
+		if err := validateStorageClassReplacement(replacement); err != nil {
+			return fmt.Errorf("invalid desired storageclass %q: %w", replacement.Name, err)
+		}
+		if _, duplicate := replacements[replacement.Name]; duplicate {
+			return fmt.Errorf("duplicate desired storageclass %q", replacement.Name)
+		}
+		replacements[replacement.Name] = replacement
+	}
 	results := make([]storageClassReconcileResult, 0, len(desired))
 	for _, item := range desired {
-		result, err := reconcileOneStorageClass(ctx, client, item, policy, opts.AdoptUnannotated, opts.DeferMissingToHelm)
+		result, err := reconcileOneStorageClass(ctx, client, item, replacements[item.Name], policy, opts.AdoptUnannotated, opts.DeferMissingToHelm)
 		if result.Name != "" {
 			results = append(results, result)
 		}
@@ -160,11 +180,7 @@ func RunStorageClassReconcile(ctx context.Context, client kubernetes.Interface, 
 	return nil
 }
 
-func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, policy string, adoptUnannotated, deferMissingToHelm bool) (storageClassReconcileResult, error) {
-	desired.Name = strings.TrimSpace(desired.Name)
-	if desired.Name == "" {
-		return storageClassReconcileResult{}, fmt.Errorf("desired storageclass name is required")
-	}
+func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, desired StorageClassReconcileDesired, replacement *storagev1.StorageClass, policy string, adoptUnannotated, deferMissingToHelm bool) (storageClassReconcileResult, error) {
 	desiredHash := desired.SpecHash
 	result := storageClassReconcileResult{Name: desired.Name}
 	live, err := client.StorageV1().StorageClasses().Get(ctx, desired.Name, metav1.GetOptions{})
@@ -176,10 +192,6 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 			result.Action = "deferred"
 			result.Reason = "missing; Helm creates it after the hook"
 			return result, nil
-		}
-		replacement, reason := desiredStorageClassObject(desired, desiredHash)
-		if reason != "" {
-			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
 		}
 		if _, createErr := client.StorageV1().StorageClasses().Create(ctx, replacement, metav1.CreateOptions{}); createErr != nil {
 			return result, createErr
@@ -238,9 +250,6 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		return result, fmt.Errorf("storageclass %s is already terminating. Reconcile will not adopt, delete or recreate it", desired.Name)
 	}
 	if !owned {
-		if reason := desiredStorageClassOwnershipBlockReason(desired); reason != "" {
-			return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
-		}
 		updated := live.DeepCopy()
 		ensureStorageClassReconcileAnnotations(updated, desired, desiredHash)
 		if _, err := client.StorageV1().StorageClasses().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
@@ -261,10 +270,6 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		result.Action = "blocked"
 		result.Reason = "live identity unavailable"
 		return result, fmt.Errorf("storageclass %s has no uid/resourceVersion; refusing unconditional delete", desired.Name)
-	}
-	replacement, reason := desiredStorageClassObject(desired, desiredHash)
-	if reason != "" {
-		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, reason)
 	}
 	if storageClassHasHelmClaim(live.ObjectMeta) && !storageClassHasHelmClaim(replacement.ObjectMeta) {
 		return blockStorageClassOwnership(result, desired, storageClassManualMutationPolicyFail, storageClassDropsHelmOwnershipReason)
@@ -318,6 +323,7 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 	}
 	for i := range desired {
 		item := &desired[i]
+		item.Name = strings.TrimSpace(item.Name)
 		hash := storageClassDesiredSpecHash(*item)
 		if item.SpecHash != "" && strings.TrimSpace(item.SpecHash) != hash {
 			return nil, fmt.Errorf("storageclass %s specHash differs from the desired spec", item.Name)
@@ -375,6 +381,79 @@ func desiredStorageClassOwnershipBlockReason(desired StorageClassReconcileDesire
 		return "invalid desired Helm ownership: " + reason
 	}
 	return ""
+}
+
+func validateStorageClassReplacement(sc *storagev1.StorageClass) error {
+	errs := apivalidation.ValidateObjectMeta(&sc.ObjectMeta, false, apivalidation.NameIsDNSSubdomain, field.NewPath("metadata"))
+	for _, message := range content.IsLabelKey(strings.ToLower(sc.Provisioner)) {
+		errs = append(errs, field.Invalid(field.NewPath("provisioner"), sc.Provisioner, message))
+	}
+	switch *sc.ReclaimPolicy {
+	case corev1.PersistentVolumeReclaimDelete, corev1.PersistentVolumeReclaimRetain:
+	default:
+		errs = append(errs, field.NotSupported(field.NewPath("reclaimPolicy"), *sc.ReclaimPolicy, []string{"Delete", "Retain"}))
+	}
+	switch *sc.VolumeBindingMode {
+	case storagev1.VolumeBindingImmediate, storagev1.VolumeBindingWaitForFirstConsumer:
+	default:
+		errs = append(errs, field.NotSupported(field.NewPath("volumeBindingMode"), *sc.VolumeBindingMode, []string{"Immediate", "WaitForFirstConsumer"}))
+	}
+	const maxParameters = 512
+	const maxParameterBytes = 256 * 1024
+	parameters := field.NewPath("parameters")
+	if len(sc.Parameters) > maxParameters {
+		errs = append(errs, field.TooMany(parameters, len(sc.Parameters), maxParameters))
+	}
+	var size int
+	for key, value := range sc.Parameters {
+		if key == "" {
+			errs = append(errs, field.Required(parameters, "parameter keys must be nonempty"))
+		}
+		size += len(key) + len(value)
+	}
+	if size > maxParameterBytes {
+		errs = append(errs, field.TooLong(parameters, "", maxParameterBytes))
+	}
+	return append(errs, validateStorageClassTopologies(sc.AllowedTopologies)...).ToAggregate()
+}
+
+func validateStorageClassTopologies(topologies []corev1.TopologySelectorTerm) field.ErrorList {
+	var errs field.ErrorList
+	seen := make(map[string]bool, len(topologies))
+	for i, topology := range topologies {
+		path := field.NewPath("allowedTopologies").Index(i)
+		expressions := path.Child("matchLabelExpressions")
+		if len(topology.MatchLabelExpressions) == 0 {
+			errs = append(errs, field.Required(expressions, "at least one label expression is required"))
+		}
+		keys := make(map[string][]string, len(topology.MatchLabelExpressions))
+		for j, expression := range topology.MatchLabelExpressions {
+			expr := expressions.Index(j)
+			for _, message := range content.IsLabelKey(expression.Key) {
+				errs = append(errs, field.Invalid(expr.Child("key"), expression.Key, message))
+			}
+			if _, duplicate := keys[expression.Key]; duplicate {
+				errs = append(errs, field.Duplicate(expr.Child("key"), expression.Key))
+			}
+			if len(expression.Values) == 0 {
+				errs = append(errs, field.Required(expr.Child("values"), "at least one label value is required"))
+			}
+			for k, value := range expression.Values {
+				for _, message := range content.IsLabelValue(value) {
+					errs = append(errs, field.Invalid(expr.Child("values").Index(k), value, message))
+				}
+			}
+			values := slices.Clone(expression.Values)
+			slices.Sort(values)
+			keys[expression.Key] = slices.Compact(values)
+		}
+		key, _ := json.Marshal(keys)
+		if seen[string(key)] {
+			errs = append(errs, field.Duplicate(path, topology))
+		}
+		seen[string(key)] = true
+	}
+	return errs
 }
 
 func ensureStorageClassReconcileAnnotations(sc *storagev1.StorageClass, desired StorageClassReconcileDesired, desiredHash string) {

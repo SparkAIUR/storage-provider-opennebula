@@ -65,7 +65,12 @@ def assert_manifest_absent(registry, repository, tag, credentials=None):
 
 def require_release_tag(tag, stable):
     """Stable takes vX.Y.Z only. Candidates take -rc.N, optionally with .one.<OpenNebula patch>."""
-    require(parse_release_tag(tag).stable == stable, "valid release tag required")
+    release = parse_release_tag(tag)
+    require(release.stable == stable, "valid release tag required")
+    require(
+        release.target is None or release.matches_provider(release.target),
+        "release tag conflicts with a reserved discovery reference",
+    )
 
 
 def main():
