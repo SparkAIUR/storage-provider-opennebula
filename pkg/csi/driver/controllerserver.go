@@ -148,10 +148,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		klog.V(0).ErrorS(err, "Invalid datastore configuration", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	selection, err = s.applyCreateVolumeTopology(ctx, selection, rawParams, req.GetAccessibilityRequirements())
-	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
+	selection, topologyErr := s.applyCreateVolumeTopology(ctx, selection, rawParams, req.GetAccessibilityRequirements())
 
 	if err := validateAccessMode(volumeCapabilities, selection.AllowedTypes); err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
@@ -189,6 +186,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if topologyErr != nil && volumeAccessModel != opennebula.VolumeAccessModelSharedFS {
+		return nil, status.Error(codes.FailedPrecondition, topologyErr.Error())
 	}
 
 	response := &csi.CreateVolumeResponse{

@@ -274,7 +274,7 @@ def main():
         node = get("get", "node", args.node)
         return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
 
-    def lab_authority(expected_ds, phase):
+    def lab_node_authority(expected_ds, phase):
         observed, pins = daemonset_evidence()
         require(
             observed["metadata"]["uid"] == expected_ds["metadata"]["uid"]
@@ -288,6 +288,12 @@ def main():
             raise EvidenceError(f"cannot verify approved node during {phase}") from None
         validate_approved_node(node, receipt, lab=True)
         return observed, pins
+
+    def lab_authority(expected_ds, phase):
+        for key, query in CSI_CONTROL_WORKLOADS.items():
+            control_workload_images(get(*query), key, candidate["images"])
+        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=True)
+        return lab_node_authority(expected_ds, phase)
 
     def read_same_pod(previous):
         name = previous["metadata"]["name"]
@@ -367,14 +373,13 @@ def main():
     def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
         if check_peers:
-            observed_ds, _ = lab_authority(expected_ds, phase)
+            observed_ds, _ = lab_node_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before)
             validate_consumers_absent()
         verify_consumer_holds()
         observed_ds, pins = lab_authority(expected_ds, phase)
-        final_peers = peer_census(observed_ds, before)
         if check_peers:
-            require(final_peers == peers, "peer pods changed during drain validation")
+            require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -404,10 +409,6 @@ def main():
     )
     if lab:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
-        for key, query in CSI_CONTROL_WORKLOADS.items():
-            control_workload_images(get(*query), key, candidate["images"])
-    require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=lab)
-    if lab:
         pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
@@ -418,6 +419,7 @@ def main():
         require(pod_ready(pod), "approved pod is no longer Ready")
         require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
     else:
+        require_rollout_helm_release(get(*CSI_HELM_RELEASE), candidate, lab=False)
         validate_consumers_absent()
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)
@@ -468,7 +470,7 @@ def main():
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
             if lab:
                 verify_consumer_holds()
-                _, node_pins = lab_authority(ds, "replacement")
+                _, node_pins = lab_node_authority(ds, "replacement")
             try:
                 replacement = replacement_ready(
                     pods,

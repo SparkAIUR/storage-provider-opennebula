@@ -710,6 +710,8 @@ class SupervisionTest(unittest.TestCase):
                 "replacement became unready during authority read": "node pod changed during replacement",
                 "replacement started terminating during authority read": "node pod changed during replacement",
                 "replacement revision drifts during hold read": "candidate revision not owned",
+                "replacement chart drifts during hold read": "Flux chart version differs",
+                "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
             }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
@@ -722,6 +724,8 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "approved chart drifts during hold read": "Flux chart version differs",
+                "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
                 "peer goes unready during hold read": "another node unavailable",
                 "hold released after namespace census": "FUSE consumer controller is not quiesced",
                 "consumer returns after namespace census": "FUSE consumer controller is not quiesced",
@@ -756,7 +760,8 @@ class SupervisionTest(unittest.TestCase):
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "execute with snapshotter", "no named consumers", "foreign revision", "wrong approval",
+                "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
+                "no named consumers", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
@@ -802,12 +807,16 @@ class SupervisionTest(unittest.TestCase):
                     pod_drift = False
                     consumer_reads = 0
                     peer_drift = False
+                    rollout_drift = False
 
                     def output(command, **kwargs):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
+                        nonlocal rollout_drift
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "fixture-consumers" in command:
                             if "deployment" in command:
+                                if last_pod_read and scenario.startswith(last_pod_read + " ") and scenario.endswith("drifts during hold read"):
+                                    rollout_drift = True
                                 if last_pod_read == "approved" and scenario == "peer goes unready during hold read":
                                     peer_drift = True
                                 if last_pod_read == "replacement" and scenario == "replacement revision drifts during hold read":
@@ -842,7 +851,6 @@ class SupervisionTest(unittest.TestCase):
                             version = "v1.35.6" if scenario == "wrong server minor" else "v1.36.6"
                             return json.dumps({"serverVersion": {"gitVersion": version}})
                         if "statefulset" in command or "deployment" in command:
-                            self.assertFalse(mutate.called)
                             controller = "statefulset" in command
                             key = "controller" if controller else "inventory"
                             kind = "statefulset" if controller else "deployment"
@@ -854,7 +862,7 @@ class SupervisionTest(unittest.TestCase):
                                 template_drift = True
                             workload = copy.deepcopy(bundle[key])
                             containers = workload["spec"]["template"]["spec"]["containers"]
-                            if scenario == f"{key} pin drift":
+                            if scenario == f"{key} pin drift" or (rollout_drift and f" {key} pin drifts " in scenario):
                                 name = "csi-provisioner" if controller else "inventory-controller"
                                 next(container for container in containers if container["name"] == name)["image"] = "registry/other@sha256:" + "8" * 64
                             if controller and scenario in ("missing enabled snapshotter pin", "execute with snapshotter"):
@@ -867,12 +875,13 @@ class SupervisionTest(unittest.TestCase):
                                 command[4:],
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
-                            self.assertFalse(mutate.called)
                             observed = copy.deepcopy(bundle["helmRelease"])
                             if scenario == "live chart deployed RC4":
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
-                            elif scenario == "live chart pins RC4":
+                            elif scenario == "live chart pins RC4" or (rollout_drift and scenario == "approved chart drifts during hold read"):
                                 observed["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+                            elif rollout_drift and scenario == "replacement chart drifts during hold read":
+                                observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                             elif scenario == "wrong HelmRelease":
                                 observed["metadata"]["name"] = "other"
                             observed["status"]["conditions"][0]["status"] = "False"
@@ -891,6 +900,8 @@ class SupervisionTest(unittest.TestCase):
                                     readback["spec"]["updateStrategy"]["type"] = "RollingUpdate"
                                 elif scenario == "daemonset replaced":
                                     readback["metadata"]["uid"] = "new-ds"
+                                elif scenario == "replacement readiness counters lag":
+                                    readback["status"].update(numberReady=2, numberAvailable=2, numberUnavailable=1)
                             return json.dumps(readback)
                         if "controllerrevision" in command:
                             self.assertIn("opennebula-csi-node-ds-new", command)

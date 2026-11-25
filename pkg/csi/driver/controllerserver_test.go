@@ -478,10 +478,41 @@ func TestNodeDeviceDiscoveryTimeoutCapsToHotplugTimeout(t *testing.T) {
 	assert.Equal(t, 15*time.Second, timeout)
 }
 
+func selectConflictingTopologyNode(cs *ControllerServer) map[string]string {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "selected-topology-node", Labels: map[string]string{
+		topologySystemDSLabel: "104", inventoryv1alpha1.NodeSystemDatastoreConflictLabel: "true",
+	}}}
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "topology-claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
+	}}
+	cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
+	return map[string]string{storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name}
+}
+
+func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {
+	provider := &MockOpenNebulaVolumeProviderTestify{}
+	cs := getTestControllerServerWithAllowedTypes(provider, nil, "local,cephfs")
+	provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+		Return([]opennebula.Datastore{{ID: 100, Backend: "local", Type: "local"}}, nil).Once()
+	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: "disk-volume",
+		VolumeCapabilities: []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		}},
+		Parameters: selectConflictingTopologyNode(cs),
+	})
+	require.Nil(t, resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "conflicts with verified OpenNebula topology")
+	provider.AssertExpectations(t)
+}
+
 func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}
 	cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local,cephfs")
+	parameters := selectConflictingTopologyNode(cs)
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, opennebula.DatastoreSelectionConfig{
 		Identifiers:  []string{"100"},
 		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
@@ -501,9 +532,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local", "cephfs"},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
@@ -533,9 +562,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 				},
 			},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
@@ -1559,6 +1586,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}
 	cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local,cephfs")
+	parameters := selectConflictingTopologyNode(cs)
 	cs.driver.featureGates.CephFSClones = true
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, opennebula.DatastoreSelectionConfig{
 		Identifiers:  []string{"100"},
@@ -1579,9 +1607,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local", "cephfs"},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
@@ -1609,9 +1635,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 				},
 			},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
@@ -1632,6 +1656,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}
 	cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local,cephfs")
+	parameters := selectConflictingTopologyNode(cs)
 	cs.driver.featureGates.CephFSClones = true
 	cs.driver.featureGates.CephFSSnapshots = true
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, opennebula.DatastoreSelectionConfig{
@@ -1653,9 +1678,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local", "cephfs"},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
@@ -1683,9 +1706,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 				},
 			},
 		},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs: "100",
-		},
+		Parameters: parameters,
 		Secrets: map[string]string{
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",

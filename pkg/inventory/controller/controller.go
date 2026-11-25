@@ -1095,6 +1095,13 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !pvcExists && !jobExists {
+		automaticClass := strings.TrimSpace(item.Spec.StorageClassName) == ""
+		if automaticClass && resolved.Spec.StorageClassName == "" {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(resolved.Spec.DatastoreID))
+		}
+		if err := s.verifyValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID, automaticClass); err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
 		admitted, err := admit(nil)
 		if err != nil {
 			return err
@@ -1120,12 +1127,6 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return err
 			}
 			return nil
-		}
-		if err := s.verifyValidationStorageClass(ctx, resolved.Spec.StorageClassName, resolved.Spec.DatastoreID); err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
-		if err := s.verifyBenchmarkRun(ctx, &resolved); err != nil {
-			return err
 		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
 			return err
@@ -1278,6 +1279,10 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		if err != nil {
 			return err
 		}
+		if message == "" && strings.TrimSpace(item.Spec.StorageClassName) == "" &&
+			defaultBenchmarkStorageClassName(scs, item.Spec.DatastoreID) == "" {
+			message = noImmediateBenchmarkClass(item.Spec.DatastoreID).Error()
+		}
 	}
 	if message != "" {
 		current := item.DeepCopy()
@@ -1293,9 +1298,6 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{}))
 	}
 	resolved := item.DeepCopy()
-	if strings.TrimSpace(resolved.Spec.StorageClassName) == "" {
-		resolved.Spec.StorageClassName = defaultBenchmarkStorageClassName(scs, resolved.Spec.DatastoreID)
-	}
 	if strings.TrimSpace(resolved.Spec.Size) == "" {
 		resolved.Spec.Size = "1Gi"
 	}
@@ -1441,7 +1443,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	admit := func(verifyBinding func() error) error {
+	admit := func(claim *corev1.PersistentVolumeClaim) error {
 		_, message, err := s.verifyValidationDatastore(ctx, *id)
 		if err != nil {
 			return err
@@ -1449,8 +1451,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if message != "" {
 			return errors.New(message)
 		}
-		if err := verifyBinding(); err != nil {
-			return err
+		if claim != nil {
+			if err := s.verifyValidationClaim(ctx, claim); err != nil {
+				return err
+			}
 		}
 		current := &inventoryv1alpha1.OpenNebulaDatastore{}
 		if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), current); err != nil {
@@ -1473,9 +1477,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if err := admit(func() error {
-			return s.verifyValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id)
-		}); err != nil {
+		if err := s.verifyValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id, false); err != nil {
+			return recordWait(err)
+		}
+		if err := admit(nil); err != nil {
 			return recordWait(err)
 		}
 		if err := s.client.Create(ctx, pvcObj); err != nil {
@@ -1492,12 +1497,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if !manualValidationOwnsResource(ds, pvc) {
 			return recordWait(fmt.Errorf("PVC %s/%s is not controlled by OpenNebulaDatastore %s", pvc.Namespace, pvc.Name, ds.Name))
 		}
-		if err := admit(func() error {
-			if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
-				return err
-			}
-			return s.verifyValidationClaim(ctx, pvc)
-		}); err != nil {
+		if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
+			return recordWait(err)
+		}
+		if err := admit(pvc); err != nil {
 			return recordWait(err)
 		}
 		job = s.buildValidationJob(ds, jobName, pvcName)
@@ -1515,7 +1518,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	owned := manualValidationOwnsResource(ds, job) && manualValidationOwnsResource(ds, pvc)
 	legacy := legacyManualValidationPair(ds, job, pvc)
 	if !(owned && validationJobOwnsClaimBinding(job, pvc)) && !legacy {
-		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run", job.Name, pvc.Name))
+		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run; resources retained for operator verification", job.Name, pvc.Name))
 	}
 	if job.Status.Succeeded == 0 && !validationJobFailed(job) {
 		return nil
@@ -2350,7 +2353,7 @@ func benchmarkRunObjectName(datastoreID int, ts time.Time) string {
 func defaultBenchmarkStorageClassName(scs []storagev1.StorageClass, datastoreID int) string {
 	names := make([]string, 0)
 	for _, sc := range scs {
-		if validationStorageClassSelects(&sc, datastoreID) {
+		if validationStorageClassSelects(&sc, datastoreID) && validationStorageClassImmediate(&sc) {
 			names = append(names, sc.Name)
 		}
 	}
@@ -2443,7 +2446,15 @@ func validationStorageClassSelects(sc *storagev1.StorageClass, datastoreID int) 
 		strings.TrimSpace(sc.Parameters["datastoreIDs"]) == strconv.Itoa(datastoreID)
 }
 
-func (s *Syncer) verifyValidationStorageClass(ctx context.Context, name string, datastoreID int) error {
+func noImmediateBenchmarkClass(datastoreID int) error {
+	return fmt.Errorf("no eligible Immediate StorageClass selects OpenNebula datastore %d; provide an explicit suitable spec.storageClassName or make a matching Immediate class available", datastoreID)
+}
+
+func validationStorageClassImmediate(sc *storagev1.StorageClass) bool {
+	return ptr.Deref(sc.VolumeBindingMode, storagev1.VolumeBindingImmediate) == storagev1.VolumeBindingImmediate
+}
+
+func (s *Syncer) verifyValidationStorageClass(ctx context.Context, name string, datastoreID int, requireImmediate bool) error {
 	if name == "" {
 		return fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
 	}
@@ -2453,6 +2464,9 @@ func (s *Syncer) verifyValidationStorageClass(ctx context.Context, name string, 
 	}
 	if !validationStorageClassSelects(&sc, datastoreID) {
 		return fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
+	}
+	if requireImmediate && !validationStorageClassImmediate(&sc) {
+		return noImmediateBenchmarkClass(datastoreID)
 	}
 	return nil
 }
@@ -2771,9 +2785,6 @@ func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1
 		return opennebula.Datastore{}, message, err
 	}
 	if claim != nil {
-		if _, err := s.boundValidationDatastore(ctx, claim, run.Spec.DatastoreID); err != nil {
-			return opennebula.Datastore{}, "", err
-		}
 		current := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claim.Name, Namespace: claim.Namespace}}
 		exists, err := s.readBenchmarkResource(ctx, run, current)
 		if err != nil {

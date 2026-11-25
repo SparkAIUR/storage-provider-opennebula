@@ -597,11 +597,14 @@ The chart now ships reusable manual validation profiles under `inventoryControll
 
 These are defaults for manual runs. They do not enable scheduled validation.
 
+For RC4 manual validation runs, a Job and PVC can survive even if the controller never recorded the run start. When inventory cannot tie the pair to the run, it retains both resources and waits for operator verification. Use the exact Job and PVC named in the status message to check the run nonce, object UIDs, timestamps, Pod ownership, and bound PV identity against the original run records. Confirm the prior workload has stopped and resolve custody of the retained resources before starting a new nonce.
+
 To trigger a one-shot datastore benchmark run directly, create an `OpenNebulaDatastoreBenchmarkRun`. If you use `metadata.name: auto`, the inventory controller replaces it with a concrete object named `ds-<id>-<timestamp>` and starts the fio Job for you.
 
 Benchmark defaults:
 
 - select a StorageClass with a single explicit `datastoreIDs` value equal to the benchmark datastore ID. For both manual datastore validation and benchmark Runs, the claim must be bound and its PV must identify the same backing datastore before fio starts. An unbound `WaitForFirstConsumer` claim stays pending even with a single datastore in its StorageClass. Use an appropriate `Immediate` class for a new validation claim. An already-bound claim can pass with either binding mode. Missing or conflicting backing evidence leaves the run waiting and preserves its resources
+- when a benchmark Run omits `spec.storageClassName`, inventory selects an eligible `Immediate` class for that datastore. If none exists, the Run reports the missing class and waits for an eligible class or an explicit selection
 - CephFS datastores default PVC access mode to `ReadWriteMany`
 - all other datastores default PVC access mode to `ReadWriteOnce`
 - benchmark Jobs default `activeDeadlineSeconds` to `900`
