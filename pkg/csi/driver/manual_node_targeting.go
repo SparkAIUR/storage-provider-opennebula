@@ -332,6 +332,9 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 		}
 		return "", err
 	}
+	if uid := openNebulaNode.Status.Kubernetes.UID; uid != "" && uid != string(node.UID) {
+		return "", nil
+	}
 	if value := strings.TrimSpace(openNebulaNode.Status.Storage.TopologySystemDatastore); value != "" {
 		return value, nil
 	}

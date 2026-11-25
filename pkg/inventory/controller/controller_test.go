@@ -435,8 +435,9 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 
 func TestBenchmarkHelpers(t *testing.T) {
 	scs := []storagev1.StorageClass{
-		{ObjectMeta: metav1.ObjectMeta{Name: "b"}, Parameters: map[string]string{"datastoreIDs": "111"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Parameters: map[string]string{"datastoreIDs": "111"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "b"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "0-multi"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111,222"}},
 	}
 	if got := defaultBenchmarkStorageClassName(scs, 111); got != "a" {
 		t.Fatalf("expected sorted default storage class, got %q", got)
@@ -729,18 +730,20 @@ func TestRecordNodeVolumeAttachmentStatusSeparatesPressureFromAttachedStorage(t 
 	}
 }
 
-func TestSelectedDatastoreFromPVReadsProvisionedAnnotations(t *testing.T) {
+func TestSelectedDatastoreFromPVReadsProvisionedAttributes(t *testing.T) {
 	pv := corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{
-			Annotations: map[string]string{
-				annotationDatastoreID:   "130",
-				annotationDatastoreName: "PRODKUBE1",
-			},
-		},
+		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+			Driver: "csi.opennebula.io", VolumeHandle: "volume",
+			VolumeAttributes: map[string]string{annotationDatastoreID: "0", annotationDatastoreName: "default"},
+		}}},
 	}
 	id, name, ok := selectedDatastoreFromPV(pv)
-	if !ok || id != 130 || name != "PRODKUBE1" {
-		t.Fatalf("expected selected datastore 130/PRODKUBE1, got id=%d name=%q ok=%v", id, name, ok)
+	if !ok || id != 0 || name != "default" {
+		t.Fatalf("expected selected datastore 0/default, got id=%d name=%q ok=%v", id, name, ok)
+	}
+	pv.Annotations = map[string]string{annotationDatastoreID: "130"}
+	if _, _, ok := selectedDatastoreFromPV(pv); ok {
+		t.Fatal("expected contradictory datastore identity to be refused")
 	}
 }
 
@@ -783,10 +786,10 @@ func TestBenchmarkNodeDeviceReportBlocksRuntimeMissing(t *testing.T) {
 }
 
 func TestSyncNodeTopologyLabelPatchesSystemDatastore(t *testing.T) {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{corev1.LabelHostname: "node-a"}}}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid", ResourceVersion: "1", Labels: map[string]string{corev1.LabelHostname: "node-a"}}}
 	s := &Syncer{kube: fake.NewSimpleClientset(node)}
 
-	if err := s.syncNodeTopologyLabel(context.Background(), *node, 104); err != nil {
+	if _, err := s.syncNodeTopologyLabel(context.Background(), *node, ptr.To(104)); err != nil {
 		t.Fatalf("syncNodeTopologyLabel failed: %v", err)
 	}
 	updated, err := s.kube.CoreV1().Nodes().Get(context.Background(), "node-a", metav1.GetOptions{})
@@ -795,6 +798,29 @@ func TestSyncNodeTopologyLabelPatchesSystemDatastore(t *testing.T) {
 	}
 	if got := updated.Labels[topologySystemDSLabel]; got != "104" {
 		t.Fatalf("expected topology system datastore label 104, got %q", got)
+	}
+}
+
+func TestSyncNodeTopologyLabelPreservesReplacementAndOperatorLabels(t *testing.T) {
+	ctx := context.Background()
+	observed := corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node-a", UID: "old-node", ResourceVersion: "1",
+		Labels:      map[string]string{topologySystemDSLabel: "0"},
+		Annotations: map[string]string{nodeTopologyOwnerAnnotation: "0"},
+	}}
+	replacement := observed.DeepCopy()
+	replacement.UID = "new-node"
+	replacement.Annotations = nil
+	s := &Syncer{kube: fake.NewSimpleClientset(replacement)}
+	if _, err := s.syncNodeTopologyLabel(ctx, observed, nil); err == nil {
+		t.Fatal("expected stale node observation to fail")
+	}
+	if _, err := s.syncNodeTopologyLabel(ctx, *replacement, nil); err != nil {
+		t.Fatal(err)
+	}
+	current, err := s.kube.CoreV1().Nodes().Get(ctx, observed.Name, metav1.GetOptions{})
+	if err != nil || current.Labels[topologySystemDSLabel] != "0" {
+		t.Fatalf("expected replacement's operator label to survive: %v, %v", current, err)
 	}
 }
 

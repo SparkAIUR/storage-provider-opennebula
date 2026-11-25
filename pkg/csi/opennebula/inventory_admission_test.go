@@ -636,6 +636,11 @@ func TestProvisioningAndInventoryRejectMalformedTopologyDeclaration(t *testing.T
 		require.Equal(t, "one.datastorepool.info", method)
 		return true, "<DATASTORE_POOL>" + image + system + "</DATASTORE_POOL>", 0
 	})
+	capacity, err := p.GetCapacity(context.Background(), DatastoreSelectionConfig{
+		Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredSystemDatastores: []int{0},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 10000*1024*1024, capacity)
 	inventory, err := ReadDatastoreInventory(context.Background(), p.ctrl)
 	require.NoError(t, err)
 	require.True(t, inventory.Unverified[100])

@@ -109,7 +109,7 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		}).Build()
 	identities, err := opennebula.ParseCephBridgeIdentities("")
 	require.NoError(t, err)
-	kube := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-test", UID: "node-uid"}})
+	kube := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-test", UID: "node-uid", ResourceVersion: "1"}})
 	syncer := &Syncer{bridgeIdentities: identities, client: client, apiReader: client, kube: kube, namespace: "kube-system",
 		ctrl: goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client)}
 	return syncer, client, provider, &statusWrites
@@ -436,26 +436,35 @@ func TestDatastoreSyncRejectsStatusWriteRacingRepoint(t *testing.T) {
 	}
 }
 
-func TestNodeSyncDistinguishesZeroFromMissingSystemDatastore(t *testing.T) {
-	for _, field := range []string{"<DS_ID>0</DS_ID>", "", "<DS_ID/>", "<DS_ID>0<EXTRA/></DS_ID>"} {
+func TestNodeSyncClearsVerifiedZeroWhenDatastoreAuthorityIsLost(t *testing.T) {
+	for _, field := range []string{"", "<DS_ID/>", "<DS_ID>0<EXTRA/></DS_ID>"} {
 		t.Run(field, func(t *testing.T) {
 			ctx := context.Background()
 			syncer, client, provider, _ := statusWriteFixture(t)
 			provider.mu.Lock()
-			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ>" + field + "</HISTORY></HISTORY_RECORDS>"
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS>"
 			provider.mu.Unlock()
 			require.NoError(t, syncer.syncNodes(ctx))
 			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
 			require.NoError(t, err)
+			require.Equal(t, "0", node.Labels[topologySystemDSLabel])
+			require.Equal(t, "0", node.Annotations[nodeTopologyOwnerAnnotation])
+			node.Labels["fixture-label"] = "preserved"
+			_, err = syncer.kube.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			provider.mu.Lock()
+			provider.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ>" + field + "</HISTORY></HISTORY_RECORDS>"
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncNodes(ctx))
+			node, err = syncer.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotContains(t, node.Labels, topologySystemDSLabel)
+			require.NotContains(t, node.Annotations, nodeTopologyOwnerAnnotation)
+			require.Equal(t, "preserved", node.Labels["fixture-label"])
 			var current inventoryv1alpha1.OpenNebulaNode
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &current))
-			if field == "<DS_ID>0</DS_ID>" {
-				require.Equal(t, "0", node.Labels[topologySystemDSLabel])
-				require.Equal(t, ptr.To(0), current.Status.OpenNebula.SystemDatastoreID)
-			} else {
-				require.Empty(t, node.Labels[topologySystemDSLabel])
-				require.Nil(t, current.Status.OpenNebula.SystemDatastoreID)
-			}
+			require.Nil(t, current.Status.OpenNebula.SystemDatastoreID)
+			require.Empty(t, current.Status.Storage.TopologySystemDatastore)
 		})
 	}
 }

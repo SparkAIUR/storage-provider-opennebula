@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -71,6 +72,18 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         isinstance(receipt["consumerPods"], list) if lab else receipt["consumerPods"] is not None,
         "named FUSE consumer inventory missing",
     )
+    if lab:
+        for consumer in receipt["consumerPods"]:
+            control = consumer.get("controller") if isinstance(consumer, dict) else None
+            require(
+                isinstance(control, dict)
+                and control.get("kind") in ("Deployment", "StatefulSet")
+                and all(nonempty_text(consumer.get(key)) for key in ("namespace", "uid", "selectorKey", "selectorValue"))
+                and all(nonempty_text(value) and re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", value)
+                        for value in (consumer.get("namespace"), control.get("name")))
+                and nonempty_text(control.get("uid")),
+                "named FUSE consumer requires an exact supported controller hold",
+            )
     return True
 
 
@@ -307,6 +320,37 @@ def main():
                 "consumer replacement on node",
             )
 
+    def consumer_holds():
+        controls = {}
+        for consumer in receipt["consumerPods"]:
+            controller = consumer["controller"]
+            identity = (consumer["namespace"], controller["kind"], controller["name"])
+            if identity not in controls:
+                controls[identity] = get("-n", identity[0], "get", identity[1].lower(), identity[2])
+            workload = controls[identity]
+            meta = workload["metadata"]
+            spec = workload.get("spec", {})
+            state = workload.get("status", {})
+            selector_key, selector_value = consumer["selectorKey"], consumer["selectorValue"]
+            require(
+                workload.get("apiVersion") == "apps/v1" and workload.get("kind") == identity[1]
+                and (meta.get("namespace"), meta.get("name"), meta.get("uid")) == (identity[0], identity[2], controller["uid"])
+                and not meta.get("deletionTimestamp") and nonempty_text(meta.get("resourceVersion"))
+                and spec.get("selector", {}).get("matchLabels", {}).get(selector_key) == selector_value
+                and spec.get("template", {}).get("metadata", {}).get("labels", {}).get(selector_key) == selector_value,
+                "FUSE consumer controller identity or selector differs",
+            )
+            require(
+                type(spec.get("replicas")) is int and spec["replicas"] == 0
+                and type(meta.get("generation")) is int and state.get("observedGeneration") == meta["generation"]
+                and all(state.get(key, 0) == 0 for key in ("replicas", "readyReplicas", "availableReplicas", "terminatingReplicas")),
+                "FUSE consumer controller is not quiesced",
+            )
+        return {identity: resource["metadata"]["resourceVersion"] for identity, resource in controls.items()}
+
+    def verify_consumer_holds():
+        require(consumer_holds() == holds, "FUSE consumer controller hold changed")
+
     def peer_census(ds, approved_pod):
         census = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
         validate_peer_readiness(ds, census, args.context)
@@ -328,6 +372,7 @@ def main():
             validate_consumers_absent()
             observed_ds, pins = lab_authority(expected_ds, phase)
             require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
+        verify_consumer_holds()
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -345,6 +390,7 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
+    holds = consumer_holds() if lab else {}
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
     current_ds, current_pod, _ = live()
@@ -420,6 +466,7 @@ def main():
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
             if lab:
                 _, node_pins = lab_authority(ds, "replacement")
+                verify_consumer_holds()
             try:
                 replacement = replacement_ready(
                     pods,

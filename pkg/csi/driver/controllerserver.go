@@ -559,7 +559,7 @@ func setVolumeContextPlacement(volume *csi.Volume, backend string, datastoreID i
 	if normalizedBackend := strings.TrimSpace(backend); normalizedBackend != "" {
 		volume.VolumeContext[annotationBackend] = normalizedBackend
 	}
-	if datastoreID > 0 {
+	if datastoreID >= 0 {
 		volume.VolumeContext[annotationDatastoreID] = strconv.Itoa(datastoreID)
 	}
 	if normalizedDatastoreName := strings.TrimSpace(datastoreName); normalizedDatastoreName != "" {

@@ -682,6 +682,7 @@ class SupervisionTest(unittest.TestCase):
             "consumerPods": [{
                 "namespace": "fixture-consumers", "uid": "original-consumer",
                 "selectorKey": "app", "selectorValue": "consumer",
+                "controller": {"kind": "Deployment", "name": "consumer", "uid": "consumer-control"},
             }],
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -689,6 +690,7 @@ class SupervisionTest(unittest.TestCase):
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "hold released during replacement": "FUSE consumer controller is not quiesced",
                 "node recreated": "node UID differs",
                 "node missing": "cannot verify approved node",
                 "node uncordoned": "node must be cordoned",
@@ -719,6 +721,9 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "hold released after namespace census": "FUSE consumer controller is not quiesced",
+                "consumer returns after namespace census": "FUSE consumer controller is not quiesced",
+                "hold changed after namespace census": "FUSE consumer controller hold changed",
                 "approved pod became unready": "approved pod is no longer Ready",
                 "approved pod started terminating": "approved pod is no longer Ready",
                 "approved pod UID changed": "node pod changed during final read",
@@ -749,11 +754,13 @@ class SupervisionTest(unittest.TestCase):
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "execute with snapshotter", "foreign revision", "wrong approval",
+                "dry run", "execute", "execute with snapshotter", "no named consumers", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
+                    if scenario == "no named consumers":
+                        approved["consumerPods"] = []
                     frozen = copy.deepcopy(candidate)
                     if scenario == "execute with snapshotter":
                         frozen["images"]["csi-snapshotter"] = "registry/snapshotter@sha256:" + "7" * 64
@@ -797,6 +804,21 @@ class SupervisionTest(unittest.TestCase):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "fixture-consumers" in command:
+                            if "deployment" in command:
+                                released = (consumer_reads >= 2 and scenario == "hold released after namespace census") or (
+                                    mutate.called and scenario == "hold released during replacement"
+                                )
+                                returned = consumer_reads >= 2 and scenario == "consumer returns after namespace census"
+                                version = "9" if consumer_reads >= 2 and scenario == "hold changed after namespace census" else "8"
+                                return json.dumps({
+                                    "apiVersion": "apps/v1", "kind": "Deployment",
+                                    "metadata": {"namespace": "fixture-consumers", "name": "consumer",
+                                                 "uid": "consumer-control", "resourceVersion": version, "generation": 4},
+                                    "spec": {"replicas": 1 if released else 0,
+                                             "selector": {"matchLabels": {"app": "consumer"}},
+                                             "template": {"metadata": {"labels": {"app": "consumer"}}}},
+                                    "status": {"observedGeneration": 4, "replicas": 1 if returned else 0},
+                                })
                             consumer_reads += 1
                             if consumer_reads == 2 and scenario in ("original consumer returns", "replacement consumer returns"):
                                 self.assertEqual(last_pod_read, "approved")
