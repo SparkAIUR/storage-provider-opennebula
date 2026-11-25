@@ -726,14 +726,16 @@ class SupervisionTest(unittest.TestCase):
 
     def test_pre_activation_rejects_rc4_fio_attempts_and_unknown_owners(self):
         import io
+        from types import SimpleNamespace
         from contextlib import redirect_stdout
         from supervise_rollout import main
 
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        verified_at = dt.datetime.now(dt.timezone.utc)
         receipt = {
             "cluster": "hplzdev", "clusterUID": candidate["clusterUIDs"]["hplzdev"],
             "candidateSHA256": bundle["candidateSHA256"],
-            "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "verifiedAt": verified_at.isoformat(),
             "rc4InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "evidenceSHA256": "b" * 64,
@@ -746,7 +748,7 @@ class SupervisionTest(unittest.TestCase):
         inventory = {
             "apiVersion": "apps/v1", "kind": "Deployment",
             "metadata": {"name": "opennebula-csi-inventory", "namespace": "kube-system",
-                         "uid": "rc4-inventory", "generation": 4},
+                         "uid": "rc4-inventory", "generation": 4, "resourceVersion": "800"},
             "spec": {"replicas": 0}, "status": {"observedGeneration": 4},
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -767,6 +769,12 @@ class SupervisionTest(unittest.TestCase):
                     ("foreign owner", "cannot attribute"),
                     ("old inventory controller", "controller Pod can still start"),
                     ("unfrozen inventory deployment", "controller is not stopped"),
+                    ("controller restarted after Jobs read", "hold changed during census"),
+                    ("receipt expired during census", "quiescence evidence expired"),
+                    ("released PV missing claim", "unresolved CephFS reclaim custody"),
+                    ("terminating validation PV", "unresolved CephFS reclaim custody"),
+                    ("validation claim deleting", "unresolved CephFS reclaim custody"),
+                    ("ordinary similarly named CephFS PV", ""),
                 ):
                     with self.subTest(name=name, scenario=scenario):
                         template = {"containers": [{"name": "fio", "image": "fixture/fio",
@@ -811,16 +819,56 @@ class SupervisionTest(unittest.TestCase):
                                                   "claimName": "one-ds-bench-pvc-unrelated-01234567"}}]},
                                      "status": {"phase": "Running"}})
 
+                        claims, volumes = [], []
+                        if scenario in ("released PV missing claim", "terminating validation PV",
+                                        "validation claim deleting", "ordinary similarly named CephFS PV"):
+                            ordinary = scenario == "ordinary similarly named CephFS PV"
+                            pv_claim = "one-ds-bench-pvc-unrelated-01234567" if ordinary else claim
+                            missing = scenario == "released PV missing claim"
+                            volumes.append({
+                                "metadata": {"name": "pvc-legacy", "uid": "legacy-pv"},
+                                "spec": {"persistentVolumeReclaimPolicy": "Delete",
+                                         "claimRef": {"namespace": "inventory", "name": pv_claim, "uid": "legacy"},
+                                         "csi": {"driver": "csi.opennebula.io", "volumeHandle": "cephfs:fixture"}},
+                                "status": {"phase": "Released" if missing else "Bound"},
+                            })
+                            if scenario == "terminating validation PV":
+                                volumes[0]["metadata"]["deletionTimestamp"] = verified_at.isoformat()
+                            if not missing:
+                                claims.append({
+                                    "metadata": {"namespace": "inventory", "name": pv_claim, "uid": "legacy"},
+                                    "spec": {"volumeName": "pvc-legacy"},
+                                })
+                            if scenario == "validation claim deleting":
+                                claims[0]["metadata"]["deletionTimestamp"] = verified_at.isoformat()
+
+                        now = verified_at
+                        inventory_reads = 0
+
+                        class FixtureClock(dt.datetime):
+                            @classmethod
+                            def now(cls, tz=None):
+                                return now
+
                         def output(command, **kwargs):
+                            nonlocal now, inventory_reads
                             query = command[5:]
                             if query == ["get", "ns", "kube-system", "-o", "json"]:
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 return json.dumps(release)
                             if query == ["get", "jobs", "-A", "-o", "json"]:
-                                return json.dumps({"items": [job]})
+                                self.assertEqual(inventory_reads, 1)
+                                self.assertNotIn(scenario, ("old inventory controller", "unfrozen inventory deployment"))
+                                return json.dumps({"items": [] if scenario == "released PV missing claim" else [job]})
                             if query == ["get", "pods", "-A", "-o", "json"]:
-                                return json.dumps({"items": pods})
+                                return json.dumps({"items": pods[1:] if scenario == "released PV missing claim" else pods})
+                            if query == ["get", "pv", "-A", "-o", "json"]:
+                                return json.dumps({"items": volumes})
+                            if query == ["get", "pvc", "-A", "-o", "json"]:
+                                if scenario == "receipt expired during census":
+                                    now = verified_at + dt.timedelta(seconds=301)
+                                return json.dumps({"items": claims})
                             if query == ["-n", "inventory", "get", "pvc", claim, "-o", "json"]:
                                 return json.dumps({"metadata": {"name": claim, "namespace": "inventory", "uid": "claimed"},
                                                    "spec": {"volumeName": "pvc-claimed"}, "status": {"phase": "Bound"}})
@@ -835,9 +883,14 @@ class SupervisionTest(unittest.TestCase):
                                                    "status": {"phase": "Bound"}})
                             self.assertEqual(query, ["-n", "kube-system", "get", "deployment",
                                                      "opennebula-csi-inventory", "-o", "json"])
+                            inventory_reads += 1
+                            if scenario == "controller restarted after Jobs read" and inventory_reads == 2:
+                                workload["metadata"].update(generation=6, resourceVersion="802")
+                                workload["status"]["observedGeneration"] = 6
                             return json.dumps(workload)
 
                         with (patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output", side_effect=output),
+                              patch("supervise_rollout.dt", SimpleNamespace(datetime=FixtureClock, timezone=dt.timezone)),
                               patch("supervise_rollout.subprocess.run") as mutate, redirect_stdout(io.StringIO()) as out):
                             if error:
                                 with self.assertRaisesRegex(ValueError, error):

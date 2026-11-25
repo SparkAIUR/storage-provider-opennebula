@@ -389,12 +389,16 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			} else {
 				plan.seed = seed
 				admit := func() error {
-					if datastore.ID != seed.datastore.ID && req.Selection.Authorize != nil {
-						if err := req.Selection.Authorize(ctx, datastore.ID); err != nil {
-							return err
+					authorize := req.Selection.Authorize
+					if authorize != nil && datastore.ID != seed.datastore.ID {
+						authorize = func(ctx context.Context, sourceID int) error {
+							if err := req.Selection.Authorize(ctx, datastore.ID); err != nil {
+								return err
+							}
+							return req.Selection.Authorize(ctx, sourceID)
 						}
 					}
-					return p.authorizeCephFSWrite(ctx, req.Selection.Authorize, seed.datastore, datastore)
+					return p.authorizeCephFSWrite(ctx, authorize, seed.datastore, datastore)
 				}
 				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
 					finishAttempt()

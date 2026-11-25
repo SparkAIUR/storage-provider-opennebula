@@ -924,7 +924,7 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 }
 
 func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
-	for _, scenario := range []string{"metadata conflict", "ambiguous create", "conflicting child"} {
+	for _, scenario := range []string{"metadata conflict", "ambiguous create", "conflicting child", "consumed child deleted", "terminating unacknowledged child", "superseded request"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			request := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
@@ -936,7 +936,8 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 			ctrl, provider := benchmarkProviderFixture(t)
 			scheme := rc4FixtureScheme(t)
 			require.NoError(t, storagev1.AddToScheme(scheme))
-			deleteAttempts := 0
+			deleteAttempts, childrenCreated := 0, 0
+			lostCreate := scenario == "ambiguous create" || scenario == "conflicting child" || scenario == "terminating unacknowledged child" || scenario == "superseded request"
 			ambiguous := errors.New("benchmark child create response lost")
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).
 				WithStatusSubresource(request, &corev1.PersistentVolumeClaim{}).
@@ -944,8 +945,9 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 				WithInterceptorFuncs(interceptor.Funcs{
 					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
 						err := createBenchmarkFixtureObject(ctx, c, obj, opts...)
-						if err == nil && scenario == "ambiguous create" {
-							if _, child := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); child {
+						if _, child := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); err == nil && child {
+							childrenCreated++
+							if lostCreate && childrenCreated == 1 {
 								return ambiguous
 							}
 						}
@@ -960,7 +962,7 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 						require.Equal(t, request.UID, *preconditions.UID)
 						require.Equal(t, obj.GetResourceVersion(), *preconditions.ResourceVersion)
 						deleteAttempts++
-						if deleteAttempts != 1 || scenario == "ambiguous create" {
+						if deleteAttempts != 1 || lostCreate {
 							return c.Delete(ctx, obj, opts...)
 						}
 						edit := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
@@ -973,7 +975,7 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 			s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
 			err := s.reconcileBenchmarkRun(ctx, *request, nil, nil, nil)
-			if scenario == "ambiguous create" {
+			if lostCreate {
 				require.ErrorIs(t, err, ambiguous)
 			} else {
 				require.True(t, apierrors.IsConflict(err), "%v", err)
@@ -990,6 +992,49 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 			require.True(t, strings.HasPrefix(child.Name, "ds-111-"))
 			require.Equal(t, "1Gi", child.Spec.Size)
 			require.Empty(t, child.OwnerReferences)
+			if scenario == "consumed child deleted" || scenario == "terminating unacknowledged child" {
+				require.NoError(t, client.Delete(ctx, &child))
+				err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(&child), &child)
+				if scenario == "terminating unacknowledged child" {
+					require.NoError(t, err)
+					require.False(t, child.DeletionTimestamp.IsZero())
+					require.NoError(t, s.reconcileBenchmarkRun(ctx, child, nil, nil, nil))
+				} else {
+					require.True(t, apierrors.IsNotFound(err))
+				}
+				restarted := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
+				require.NoError(t, restarted.reconcileBenchmarkRun(ctx, *request, nil, nil, nil))
+				require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+				var claims corev1.PersistentVolumeClaimList
+				var jobs batchv1.JobList
+				require.NoError(t, client.List(ctx, &runs))
+				require.NoError(t, client.List(ctx, &claims))
+				require.NoError(t, client.List(ctx, &jobs))
+				require.Empty(t, runs.Items)
+				require.Empty(t, claims.Items)
+				require.Empty(t, jobs.Items)
+				require.Equal(t, 1, childrenCreated)
+				return
+			}
+			if scenario == "superseded request" {
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
+				request.Generation++
+				require.NoError(t, client.Update(ctx, request))
+				require.NoError(t, s.reconcileBenchmarkRun(ctx, child, nil, nil, nil))
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&child), &child))
+				require.False(t, child.DeletionTimestamp.IsZero())
+				require.NoError(t, s.reconcileBenchmarkRun(ctx, child, nil, nil, nil))
+				require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(&child), &child)))
+				require.NoError(t, s.reconcileBenchmarkRun(ctx, *request, nil, nil, nil))
+				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+				require.NoError(t, client.List(ctx, &runs))
+				require.Len(t, runs.Items, 1)
+				require.NotEqual(t, child.Name, runs.Items[0].Name)
+				require.Equal(t, 2, childrenCreated)
+				return
+			}
 			if scenario == "conflicting child" {
 				child.Spec.Size = "2Gi"
 				require.NoError(t, client.Update(ctx, &child))

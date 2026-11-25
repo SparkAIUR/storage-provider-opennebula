@@ -378,12 +378,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		})
 		if sharedErr != nil {
 			switch {
-			case claimAuthority != nil && status.Code(sharedErr) == codes.FailedPrecondition:
-				s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
-				return nil, sharedErr
-			case claimAuthority != nil && status.Code(sharedErr) == codes.Unavailable:
-				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-				return nil, sharedErr
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, provisioningConflictStatus(sharedErr)

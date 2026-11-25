@@ -122,14 +122,32 @@ func (r *KubeRuntime) readScopedValidationClaim(ctx context.Context, ref *corev1
 	if err != nil {
 		return nil, err
 	}
-	if claim.UID != ref.UID || !hasValidationClaimContract(claim) {
+	if claim.UID != ref.UID {
 		return nil, nil
 	}
 	return claim, nil
 }
 
-func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference) error {
-	if claim, _ := r.readScopedValidationClaim(ctx, ref); claim != nil {
+func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName string, datastoreID int) bool {
+	labels := claim.Labels
+	run := labels["storage-provider.opennebula.sparkaiur.io/benchmark-run"]
+	component := labels["app.kubernetes.io/component"]
+	datastore, hasDatastore := labels["storage-provider.opennebula.sparkaiur.io/datastore-id"]
+	hasExpectedDatastore := (datastoreID == 0 && !hasDatastore) || (datastoreID > 0 && datastore == strconv.Itoa(datastoreID))
+	return component == "datastore-benchmark" && run != "" && hasExpectedDatastore &&
+		len(claim.OwnerReferences) == 0 && claim.Status.Phase == corev1.ClaimBound &&
+		pvName == "pvc-"+string(claim.UID) && claim.Spec.VolumeName == pvName &&
+		inventoryv1alpha1.IsValidationClaimName(claim.Name) &&
+		claim.Name[:len(claim.Name)-8] ==
+			inventoryv1alpha1.ValidationResourcePrefix(inventoryv1alpha1.BenchmarkClaimNamePrefix, run)
+}
+
+func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName string, datastoreID int) error {
+	claim, err := r.readScopedValidationClaim(ctx, ref)
+	if err != nil {
+		return attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
+	}
+	if claim != nil && (hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName, datastoreID)) {
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	return nil

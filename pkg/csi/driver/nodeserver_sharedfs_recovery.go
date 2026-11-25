@@ -487,7 +487,8 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	if session.Unstaging {
 		return m.ns.finishSharedFilesystemUnstage(ctx, session)
 	}
-	if _, err := opennebula.DecodeSharedVolumeID(session.VolumeID); err != nil {
+	metadata, err := opennebula.DecodeSharedVolumeID(session.VolumeID)
+	if err != nil {
 		return err
 	}
 	if err := m.ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
@@ -506,7 +507,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		if err != nil {
 			return fmt.Errorf("cannot confirm recovery PV ownership: %w", err)
 		}
-		if err := runtime.checkSharedValidationClaimReference(ctx, runtimeContext.pvClaimRef); err != nil {
+		if err := runtime.checkSharedValidationClaimReference(ctx, runtimeContext.pvClaimRef, runtimeContext.PVName, metadata.DatastoreID); err != nil {
 			return err
 		}
 		for _, target := range session.PublishedTargets {

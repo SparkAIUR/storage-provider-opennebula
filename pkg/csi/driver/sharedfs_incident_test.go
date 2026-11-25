@@ -661,10 +661,15 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	id, stage, target := stageSharedFilesystemFixture(t, ns, "existing-application")
 	claim := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "inventory", Name: "one-ds-validate-pvc-store-00000000", UID: "validation-claim",
-			Annotations: map[string]string{"storage-provider.opennebula.sparkaiur.io/validation-request": "datastore/fixture"},
+			Namespace: "inventory", Name: "one-ds-bench-pvc-legacy-94cdfaff", UID: "existing-application",
+			Labels: map[string]string{
+				"app.kubernetes.io/component":                            "datastore-benchmark",
+				"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
+				"storage-provider.opennebula.sparkaiur.io/datastore-id":  "125",
+			},
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-existing-application"},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-existing-application"},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: claim.Spec.VolumeName, UID: "existing-pv"},
@@ -680,7 +685,7 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	require.NoError(t, err)
 	reqStage := newSharedFilesystemStageRequest(id, stage, "fuse")
 	reqPublish := newSharedFilesystemPublishRequest(id, stage, target)
-	claimContext := map[string]string{paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name, paramPVCUID: string(claim.UID)}
+	claimContext := map[string]string{paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name, paramPVName: pv.Name}
 	reqStage.VolumeContext = claimContext
 	reqPublish.VolumeContext = claimContext
 	_, err = ns.NodeStageVolume(ctx, reqStage)
@@ -699,7 +704,7 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	require.True(t, found)
 	require.Empty(t, session.PublishedTargets)
 	ordinary := claim.DeepCopy()
-	ordinary.Annotations = nil
+	ordinary.Labels = nil
 	_, err = ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	_, err = ns.NodeStageVolume(ctx, reqStage)

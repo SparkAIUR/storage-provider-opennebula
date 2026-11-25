@@ -542,11 +542,12 @@ func (s *ControllerServer) pvHasValidationClaimContract(ctx context.Context, pv 
 	if err != nil {
 		return false, attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
 	}
-	return claim != nil, nil
+	return claim != nil && hasValidationClaimContract(claim), nil
 }
 
 func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volumeID string) error {
-	if _, err := opennebula.DecodeSharedVolumeID(volumeID); err != nil {
+	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
+	if err != nil {
 		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -563,7 +564,7 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	if pv == nil {
 		return nil
 	}
-	return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef)
+	return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
 }
 
 func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, history VolumeHistoryRecord, imageAbsent bool, admittedBackend *string) error {

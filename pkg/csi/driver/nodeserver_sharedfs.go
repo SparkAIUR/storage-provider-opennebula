@@ -39,7 +39,8 @@ func isSharedFilesystemRequest(volumeID string, publishContext map[string]string
 }
 
 func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID string, volumeContext map[string]string) error {
-	if _, err := opennebula.DecodeSharedVolumeID(volumeID); err != nil {
+	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
+	if err != nil {
 		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -55,7 +56,7 @@ func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID s
 		Namespace: volumeContext[paramPVCNamespace],
 		Name:      volumeContext[paramPVCName],
 		UID:       types.UID(uid),
-	})
+	}, volumeContext[paramPVName], metadata.DatastoreID)
 }
 
 func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {

@@ -147,14 +147,49 @@ def require_inventory_fio_quiescent(get, jobs, pods):
         require(match[2] or inventory_fio_uses_bound_disk(get, namespace, next(iter(claims))),
                 f"inventory fio Pod {namespace}/{name} can still run")
 
+    return {(namespace, claim) for (namespace, _), (_, claims, _) in known.items() for claim in claims}
+
+
+def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
+    by_name = {(c["metadata"]["namespace"], c["metadata"]["name"]): c for c in claims}
+    name_pattern = re.compile(r"one-ds-(?:bench|validate)-pvc-[a-z0-9][a-z0-9.-]{0,39}-[0-9a-f]{8}")
+    backend_key = "storage-provider.opennebula.sparkaiur.io/backend"
+    validation_key = "storage-provider.opennebula.sparkaiur.io/validation-request"
+    for volume in volumes:
+        meta, spec = volume["metadata"], volume["spec"]
+        csi = spec.get("csi", {})
+        if (spec.get("persistentVolumeReclaimPolicy") != "Delete" or csi.get("driver") != "csi.opennebula.io"
+                or not (csi.get("volumeHandle", "").startswith("cephfs:")
+                        or csi.get("volumeAttributes", {}).get(backend_key) == "cephfs"
+                        or meta.get("annotations", {}).get(backend_key) == "cephfs")):
+            continue
+        ref = spec.get("claimRef", {})
+        key = (ref.get("namespace"), ref.get("name"))
+        claim = by_name.get(key, {})
+        cm = claim.get("metadata", {})
+        exact = (nonempty_text(ref.get("uid")) and cm.get("uid") == ref["uid"]
+                 and claim.get("spec", {}).get("volumeName") == meta["name"])
+        claim_deleting = exact and cm.get("deletionTimestamp")
+        plausible = (
+            key in fio_claims
+            or (exact and (validation_key in cm.get("annotations", {})
+                           or cm.get("labels", {}).get("app.kubernetes.io/component") == "datastore-benchmark"))
+            or (name_pattern.fullmatch(key[1] or "") and (not exact or claim_deleting))
+        )
+        outstanding = (meta.get("deletionTimestamp") or not exact or claim_deleting
+                       or volume.get("status", {}).get("phase") != "Bound")
+        require(not (plausible and outstanding),
+                f"possible RC4 validation PV {meta['name']} has unresolved CephFS reclaim custody. "
+                "Preserve the PV and backing and resolve custody under separate authority before activation")
+
 
 def require_legacy_inventory_stopped(workload, pods):
     meta, spec, status = workload["metadata"], workload["spec"], workload.get("status", {})
     require(
         workload.get("kind") == "Deployment" and workload.get("apiVersion") == "apps/v1"
         and meta.get("namespace") == "kube-system" and meta.get("name") == "opennebula-csi-inventory"
-        and nonempty_text(meta.get("uid")) and not meta.get("deletionTimestamp")
-        and type(meta.get("generation")) is int and status.get("observedGeneration") == meta["generation"]
+        and nonempty_text(meta.get("uid")) and nonempty_text(meta.get("resourceVersion"))
+        and not meta.get("deletionTimestamp") and type(meta.get("generation")) is int and status.get("observedGeneration") == meta["generation"]
         and type(spec.get("replicas")) is int and spec["replicas"] == 0
         and all(type(status.get(key, 0)) is int and status.get(key, 0) == 0
                 for key in ("replicas", "readyReplicas", "availableReplicas", "terminatingReplicas")),
@@ -171,6 +206,8 @@ def require_legacy_inventory_stopped(workload, pods):
         ),
         "an RC4 inventory controller Pod can still start fio",
     )
+    return meta["uid"], meta["generation"], meta["resourceVersion"]
+
 
 
 def validate_drain(receipt, candidate, context, node, uid, now):
@@ -416,13 +453,19 @@ def main():
 
     def inventory_fio_quiescent(*, before_activation=False):
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
-        jobs, pods = complete_census("jobs"), complete_census("pods")
         if before_activation:
             release = get(*CSI_HELM_RELEASE)
             require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
             require_legacy_resolved_chart(release, "0.6.0-rc.4", get)
-            require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods)
-        require_inventory_fio_quiescent(get, jobs, pods)
+            workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
+            hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
+        jobs, pods = complete_census("jobs"), complete_census("pods")
+        fio_claims = require_inventory_fio_quiescent(get, jobs, pods)
+        if before_activation:
+            require_inventory_reclaim_resolved(complete_census("pv"), complete_census("pvc"), fio_claims)
+            require(require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), pods) == hold,
+                    "RC4 inventory controller hold changed during census")
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
 
     if args.check_inventory_fio:
         inventory_fio_quiescent(before_activation=True)
@@ -582,6 +625,7 @@ def main():
         observed_ds, pins = lab_authority(expected_ds, phase)
         if check_peers:
             require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
+            inventory_fio_quiescent()
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -610,7 +654,6 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
-        inventory_fio_quiescent()
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
         validate_original_pod(pod, receipt, revision_hash, lab=True)

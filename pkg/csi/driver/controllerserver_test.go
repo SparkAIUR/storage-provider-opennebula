@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"k8s.io/utils/ptr"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -1584,12 +1586,18 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 	controller := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, shared, "cephfs")
 	claim := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "one-ds-bench-pvc-run-00000000", Namespace: "inventory", UID: "validation-claim",
-			Annotations: map[string]string{inventoryv1alpha1.ValidationClaimRequestAnnotation: "benchmark/1"},
+			Name: "one-ds-bench-pvc-legacy-7978faad", Namespace: "inventory", UID: "legacy-claim",
+			Labels: map[string]string{
+				"app.kubernetes.io/component":                            "datastore-benchmark",
+				"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
+				"storage-provider.opennebula.sparkaiur.io/datastore-id":  "300",
+			},
 		},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-legacy-claim", StorageClassName: ptr.To("legacy-shared")},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "existing-cephfs", UID: "existing-pv"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-legacy-claim", UID: "existing-pv"},
 		Spec: corev1.PersistentVolumeSpec{
 			ClaimRef: &corev1.ObjectReference{Name: claim.Name, Namespace: claim.Namespace, UID: claim.UID},
 			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
@@ -1598,6 +1606,13 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 		},
 	}
 	kube := fake.NewSimpleClientset(claim, pv)
+	lookupFailed := false
+	kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		if lookupFailed {
+			return true, nil, errors.New("fixture PVC lookup failure")
+		}
+		return false, nil, nil
+	})
 	controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: claim.Namespace}
 	_, err := controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
@@ -1605,11 +1620,17 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
+	lookupFailed = true
+	_, err = controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	lookupFailed = false
 	shared.AssertNotCalled(t, "PublishSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 	shared.AssertNotCalled(t, "DeleteSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 
 	ordinary := claim.DeepCopy()
-	ordinary.Annotations = nil
+	ordinary.Labels = nil
 	_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	shared.On("PublishSharedVolume", mock.Anything, sharedFilesystemTestVolumeID, false).

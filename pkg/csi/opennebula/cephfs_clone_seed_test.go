@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,7 +63,8 @@ type cephModel struct {
 	// hooks run before the model answers a command; handled results win.
 	hooks map[string]func(context.Context) ([]byte, error, bool)
 	// pool overrides the OpenNebula datastore pool rows.
-	pool string
+	pool      string
+	poolReply func(int, string) string
 }
 
 func newCephModel() *cephModel {
@@ -207,6 +209,7 @@ func (m *cephModel) hasSnapshot(name string) bool {
 
 func cephFSCloneFixture(t *testing.T, model *cephModel) *CephFSVolumeProvider {
 	t.Helper()
+	var poolReads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call struct {
 			Method string `xml:"methodName"`
@@ -222,6 +225,9 @@ func cephFSCloneFixture(t *testing.T, model *cephModel) *CephFSVolumeProvider {
 				rows = model.pool
 			}
 			model.mu.Unlock()
+			if model.poolReply != nil {
+				rows = model.poolReply(int(poolReads.Add(1)), rows)
+			}
 			ok, body = 1, "<DATASTORE_POOL>"+rows+"</DATASTORE_POOL>"
 		}
 		var escaped strings.Builder
@@ -947,17 +953,17 @@ func TestCephFSInventoryValidationDoesNotCreateAdoptOrReclaim(t *testing.T) {
 
 func TestCephFSRegistrationAcceptsMonitorMembershipReordering(t *testing.T) {
 	model := newCephModel()
+	model.poolReply = func(read int, rows string) string {
+		if read > 1 {
+			return strings.Replace(rows, "mon1,mon2", "mon2,mon1,mon1", 1)
+		}
+		return rows
+	}
 	p := cephFSCloneFixture(t, model)
 	req := SharedVolumeRequest{
 		Name: "application", Parameters: map[string]string{"sharedFilesystemPath": "/kubernetes/application"},
 		Selection: DatastoreSelectionConfig{
 			Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, Policy: DatastoreSelectionPolicyOrdered,
-			Authorize: func(context.Context, int) error {
-				model.mu.Lock()
-				defer model.mu.Unlock()
-				model.pool = strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300), "mon1,mon2", "mon2,mon1,mon1", 1)
-				return nil
-			},
 		},
 	}
 	result, err := p.CreateSharedVolume(context.Background(), req)
@@ -991,19 +997,18 @@ func TestCephFSCreateAndRegistrationRejectRepointedDatastore(t *testing.T) {
 	for _, static := range []bool{false, true} {
 		t.Run(fmt.Sprintf("static=%t", static), func(t *testing.T) {
 			model := newCephModel()
+			model.poolReply = func(read int, rows string) string {
+				if read == 2 {
+					return strings.Replace(rows, "mon1,mon2", "new-mon", 1)
+				}
+				return rows
+			}
 			p := cephFSCloneFixture(t, model)
 			req := SharedVolumeRequest{
 				Name: "fixture", SizeBytes: 1024,
 				Secrets: map[string]string{"adminID": "fixture-admin", "adminKey": "fixture-key"},
 				Selection: DatastoreSelectionConfig{
 					Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, Policy: DatastoreSelectionPolicyOrdered,
-					Authorize: func(_ context.Context, id int) error {
-						require.Equal(t, 300, id)
-						model.mu.Lock()
-						defer model.mu.Unlock()
-						model.pool = strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300), "mon1,mon2", "new-mon", 1)
-						return nil
-					},
 				},
 			}
 			if static {
@@ -1013,6 +1018,73 @@ func TestCephFSCreateAndRegistrationRejectRepointedDatastore(t *testing.T) {
 			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 			require.Nil(t, result)
 			require.Empty(t, model.mentioning("fs subvolume"))
+		})
+	}
+}
+
+func TestCephFSCreateAndRegistrationRecheckHoldAfterProviderRead(t *testing.T) {
+	for _, static := range []bool{false, true} {
+		t.Run(fmt.Sprintf("static=%t", static), func(t *testing.T) {
+			model := newCephModel()
+			var held atomic.Bool
+			model.poolReply = func(read int, rows string) string {
+				if read == 2 {
+					held.Store(true)
+				}
+				return rows
+			}
+			p := cephFSCloneFixture(t, model)
+			denied := errors.New("datastore 300 entered maintenance")
+			req := SharedVolumeRequest{
+				Name: "pvc-fixture", SizeBytes: 1024,
+				Secrets: map[string]string{"adminID": "admin", "adminKey": "key"},
+				Selection: DatastoreSelectionConfig{
+					Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
+					Authorize: func(_ context.Context, id int) error {
+						require.Equal(t, 300, id)
+						if held.Load() {
+							return denied
+						}
+						return nil
+					},
+				},
+			}
+			if static {
+				req.Parameters = map[string]string{sharedFilesystemPathParam: "/kubernetes/static"}
+			}
+			result, err := p.CreateSharedVolume(context.Background(), req)
+			require.ErrorIs(t, err, denied)
+			require.Nil(t, result)
+			require.Empty(t, model.commands)
+		})
+	}
+}
+
+func TestCephFSSeedRechecksBothHoldsAfterProviderRead(t *testing.T) {
+	for _, heldDatastore := range []int{300, 301} {
+		t.Run(fmt.Sprint(heldDatastore), func(t *testing.T) {
+			model := newCephModel()
+			model.pool = fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300) + fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301)
+			var held atomic.Bool
+			model.poolReply = func(_ int, rows string) string {
+				if model.count(seedInfo) > 0 {
+					held.Store(true)
+				}
+				return rows
+			}
+			p := cephFSCloneFixture(t, model)
+			denied := fmt.Errorf("datastore %d entered maintenance", heldDatastore)
+			req := cephFSCloneRequest(t, func(_ context.Context, id int) error {
+				if id == heldDatastore && held.Load() {
+					return denied
+				}
+				return nil
+			})
+			req.Selection.Identifiers = []string{"301"}
+			_, err := p.CloneSharedVolume(context.Background(), req)
+			require.ErrorIs(t, err, denied)
+			require.Zero(t, model.count(seedCreate))
+			require.Zero(t, model.count(cloneStart))
 		})
 	}
 }

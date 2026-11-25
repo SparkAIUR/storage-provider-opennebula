@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -49,7 +48,6 @@ const (
 	benchmarkPVCPrefix                                       = inventoryv1alpha1.BenchmarkClaimNamePrefix
 	benchmarkJobPrefix                                       = "one-ds-bench-job-"
 	benchmarkFinalizer                                       = "storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"
-	benchmarkAutoOrigin                                      = "storage-provider.opennebula.sparkaiur.io/benchmark-auto-origin"
 	benchmarkLabelComponent                                  = "app.kubernetes.io/component"
 	benchmarkLabelRun                                        = "storage-provider.opennebula.sparkaiur.io/benchmark-run"
 	benchmarkLabelDatastoreID                                = "storage-provider.opennebula.sparkaiur.io/datastore-id"
@@ -960,7 +958,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 	discoveryDone := false
 	for _, item := range runList.Items {
 		var err error
-		if !strings.EqualFold(item.Name, "auto") &&
+		if !strings.EqualFold(item.Name, "auto") && !hasString(item.Finalizers, benchmarkAutoHandoff) &&
 			(!item.DeletionTimestamp.IsZero() || item.Generation != item.Status.ObservedGeneration || !isTerminalValidationPhase(item.Status.Phase)) {
 			if !discoveryDone {
 				children, discoveryErr = s.listBenchmarkChildren(ctx)
@@ -991,6 +989,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 	if item.UID == "" {
 		return fmt.Errorf("benchmark run %s has no Kubernetes UID", item.Name)
+	}
+	if hasString(item.Finalizers, benchmarkAutoHandoff) {
+		return s.reconcileHeldAutoBenchmark(ctx, &item)
 	}
 	current := item.DeepCopy()
 	previous := item
@@ -1317,55 +1318,6 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		return err
 	}
 	return nil
-}
-
-func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
-	message := "auto benchmark runs require a nonnegative spec.datastoreID"
-	datastoreID := ptr.Deref(item.Spec.DatastoreID, -1)
-	if datastoreID >= 0 {
-		var err error
-		_, message, err = s.admitBenchmarkWrite(ctx, item, nil, nil)
-		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
-			return s.recordRejectedBenchmark(ctx, item, err.Error())
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if message != "" {
-		return s.recordRejectedBenchmark(ctx, item, message)
-	}
-	resolved := item.DeepCopy()
-	if strings.TrimSpace(resolved.Spec.Size) == "" {
-		resolved.Spec.Size = "1Gi"
-	}
-	origin := fmt.Sprintf("%s/%d", item.UID, item.Generation)
-	key := sha256.Sum256([]byte(origin))
-	created := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(),
-			Kind:       "OpenNebulaDatastoreBenchmarkRun",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        fmt.Sprintf("ds-%d-%x", datastoreID, key[:12]),
-			Annotations: map[string]string{benchmarkAutoOrigin: origin},
-		},
-		Spec: resolved.Spec,
-	}
-	expected := created.DeepCopy()
-	if err := s.client.Create(ctx, created); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			return err
-		}
-		if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(expected), created); err != nil {
-			return err
-		}
-		if created.UID == "" || !created.DeletionTimestamp.IsZero() || len(created.OwnerReferences) != 0 ||
-			created.Annotations[benchmarkAutoOrigin] != origin || !apiequality.Semantic.DeepEqual(created.Spec, expected.Spec) {
-			return fmt.Errorf("auto benchmark child %s conflicts with request %s; both resources retained", created.Name, origin)
-		}
-	}
-	return ctrlclient.IgnoreNotFound(s.client.Delete(ctx, item, ctrlclient.Preconditions{UID: &item.UID, ResourceVersion: &item.ResourceVersion}))
 }
 
 func (s *Syncer) recordRejectedBenchmark(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, message string) error {
@@ -3206,7 +3158,8 @@ func (s *Syncer) verifyBenchmarkRun(ctx context.Context, run *inventoryv1alpha1.
 		return err
 	}
 	if current.UID == "" || current.UID != run.UID || current.Generation != run.Generation || !current.DeletionTimestamp.IsZero() ||
-		!ptr.Equal(current.Spec.DatastoreID, run.Spec.DatastoreID) {
+		!ptr.Equal(current.Spec.DatastoreID, run.Spec.DatastoreID) ||
+		(run.Name == "auto" && current.ResourceVersion != run.ResourceVersion) {
 		return fmt.Errorf("benchmark run %s changed before admission", run.Name)
 	}
 	return nil

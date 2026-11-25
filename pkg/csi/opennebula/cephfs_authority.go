@@ -27,11 +27,6 @@ func cephFSBackingIdentity(ds Datastore) string {
 }
 
 func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authorize func(context.Context, int) error, target Datastore, related ...Datastore) error {
-	if authorize != nil {
-		if err := authorize(ctx, target.ID); err != nil {
-			return err
-		}
-	}
 	resolve, err := ReadProvisioningDatastoreResolver(ctx, p.ctrl)
 	if err != nil {
 		return err
@@ -43,6 +38,11 @@ func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authori
 		})
 		if err != nil || len(current) != 1 || admitted.CephFS == nil || cephFSBackingIdentity(current[0]) != cephFSBackingIdentity(admitted) {
 			return fmt.Errorf("%w: CephFS backing for datastore %d changed or could not be verified", ErrConflictingAttachmentEvidence, admitted.ID)
+		}
+	}
+	if authorize != nil {
+		if err := authorize(ctx, target.ID); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()
