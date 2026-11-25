@@ -180,6 +180,31 @@ def validate_hplzdev_candidate(candidate):
 
 
 CSI_HELM_RELEASE = ("-n", "kube-system", "get", "helmrelease", "opennebula-csi")
+CSI_CONTROL_WORKLOADS = {
+    "controller": ("-n", "kube-system", "get", "statefulset", "opennebula-csi-controller"),
+    "inventory": ("-n", "kube-system", "get", "deployment", "opennebula-csi-inventory"),
+}
+
+
+def require_rollout_minor(version, minor, *, public=False):
+    require(kubernetes_minor(version, public=public) == f"v{minor}", "unexpected Kubernetes minor")
+
+
+def control_workload_images(workload, key, images):
+    declared = workload["spec"]["template"]["spec"]["containers"]
+    containers = containers_by_name(declared) if declared else {}
+    require(
+        REQUIRED_CONTROL_CONTAINERS[key] <= containers.keys(),
+        f"required {key} containers missing from workload template",
+    )
+    pins = {name: container.get("image") for name, container in containers.items()}
+    for name, pin in pins.items():
+        expected = images.get(name)
+        require(
+            isinstance(expected, str) and IMAGE_REFERENCE.fullmatch(expected) and pin == expected,
+            f"{key} workload image pin differs for {name}",
+        )
+    return pins
 
 
 def require_hplzdev_helm_release(release, candidate):
@@ -220,11 +245,10 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     count, minor = targets[cluster]
     lab = cluster == "hplzdev"
     version = bundle["kubernetesVersion"]
-    require(
-        kubernetes_minor(version, public=public) == f"v{minor}"
-        if stable or lab else version.lstrip("v").startswith(minor + "."),
-        "unexpected Kubernetes minor",
-    )
+    if stable or lab:
+        require_rollout_minor(version, minor, public=public)
+    else:
+        require(version.lstrip("v").startswith(minor + "."), "unexpected Kubernetes minor")
     require(
         bundle["clusterUID"] == candidate["clusterUIDs"][cluster], "cluster UID differs"
     )
@@ -307,7 +331,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     workloads = {}
-    for key in ("controller", "inventory"):
+    workload_images = {}
+    for key in CSI_CONTROL_WORKLOADS:
         workload = bundle[key]
         replicas = workload["spec"].get("replicas", 1)
         if strict_pods:
@@ -331,12 +356,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         uid = workload["metadata"]["uid"]
         if strict_pods:
             require(nonempty_text(uid) and uid not in workloads, "controller/inventory workload identity is ambiguous")
-            declared = workload["spec"]["template"]["spec"]["containers"]
-            containers = containers_by_name(declared) if declared else {}
-            require(
-                REQUIRED_CONTROL_CONTAINERS[key] <= containers.keys(),
-                f"required {key} containers missing from workload template",
-            )
+            workload_images[uid] = control_workload_images(workload, key, images)
         workloads[uid] = workload
     require(bundle["controlPods"]["items"], "missing controller/inventory pods")
     counts = dict.fromkeys(workloads, 0)
@@ -358,10 +378,11 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         if strict_pods:
             require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
         actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
-        containers = containers_by_name(
-            workloads[uid]["spec"]["template"]["spec"]["containers"], strict=strict_pods,
-        )
-        expected_images = {name: container["image"] for name, container in containers.items()}
+        if strict_pods:
+            expected_images = workload_images[uid]
+        else:
+            containers = containers_by_name(workloads[uid]["spec"]["template"]["spec"]["containers"], strict=False)
+            expected_images = {name: container["image"] for name, container in containers.items()}
         require(actual_images == expected_images, "control pod template differs")
         counts[uid] += 1
     require(
@@ -702,31 +723,11 @@ def collect(context, candidate=None):
         else None,
         "cluster": context,
         "clusterUID": ns["metadata"]["uid"],
-        "kubernetesVersion": strict_json_loads(
-            subprocess.check_output(
-                [
-                    "rtk",
-                    "proxy",
-                    "kc",
-                    context,
-                    "--request-timeout=15s",
-                    "version",
-                    "-o",
-                    "json",
-                ],
-                text=True,
-                timeout=20,
-            )
-        )["serverVersion"]["gitVersion"],
+        "kubernetesVersion": get("version")["serverVersion"]["gitVersion"],
         "daemonset": get(
             "-n", "kube-system", "get", "daemonset", "opennebula-csi-node"
         ),
-        "controller": get(
-            "-n", "kube-system", "get", "statefulset", "opennebula-csi-controller"
-        ),
-        "inventory": get(
-            "-n", "kube-system", "get", "deployment", "opennebula-csi-inventory"
-        ),
+        **{key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()},
         "revisions": get("-n", "kube-system", "get", "controllerrevisions"),
         "replicaSets": get(
             "-n",

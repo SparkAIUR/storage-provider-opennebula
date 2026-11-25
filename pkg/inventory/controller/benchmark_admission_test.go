@@ -14,7 +14,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
@@ -112,6 +114,80 @@ func TestBenchmarkAdmissionRejectsInitialPressureBeforeCreatingResources(t *test
 	require.NoError(t, client.List(ctx, &pvcs))
 	require.Empty(t, jobs.Items)
 	require.Empty(t, pvcs.Items)
+}
+
+func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		name := "datastore-repoint-during-pvc-create"
+		want := "ambiguous inventory datastore authority"
+		if retained {
+			name, want = "node-pressure-during-pv-read", "node-a"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, batchv1.AddToScheme(scheme))
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "bench", Generation: 1},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+					DatastoreID: 111, StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"},
+				},
+			}
+			datastore := benchmarkAdmissionDatastore()
+			node := &inventoryv1alpha1.OpenNebulaNode{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+				Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+					Phase: inventoryv1alpha1.NodePhaseReady, DisplayState: "Ready", ActiveHotplugPressure: 7,
+					Hotplug: inventoryv1alpha1.OpenNebulaNodeHotplugStatus{Ready: true},
+				},
+			}
+			ds := datastoreSchema.Datastore{ID: 111, Name: "local"}
+			s := &Syncer{kube: fake.NewSimpleClientset(), namespace: "default"}
+			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node).WithObjects(run, node, datastore)
+			if retained {
+				resolved := s.resolveBenchmarkRun(*run, ds, nil)
+				pvc, err := s.buildBenchmarkPVC(&resolved, ds, benchmarkResourceName(benchmarkPVCPrefix, resolved))
+				require.NoError(t, err)
+				pvc.Spec.VolumeName = "bound-volume"
+				builder.WithObjects(pvc, &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "bound-volume"}})
+			}
+			changed, jobCreates := false, 0
+			client := builder.WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+					switch obj.(type) {
+					case *batchv1.Job:
+						jobCreates++
+					case *corev1.PersistentVolumeClaim:
+						require.False(t, retained)
+						require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(datastore), datastore))
+						datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(112)
+						require.NoError(t, c.Update(ctx, datastore))
+						changed = true
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					if _, pv := obj.(*corev1.PersistentVolume); pv {
+						require.True(t, retained)
+						require.NoError(t, c.Get(ctx, ctrlclient.ObjectKeyFromObject(node), node))
+						node.Status.ActiveHotplugPressure = 8
+						require.NoError(t, c.Status().Update(ctx, node))
+						changed = true
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			s.client, s.apiReader = client, client
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: ds}, nil))
+			require.True(t, changed)
+			require.Zero(t, jobCreates)
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, run.Status.Phase)
+			require.Contains(t, run.Status.Message, want)
+		})
+	}
 }
 
 func benchmarkAdmissionDatastore() *inventoryv1alpha1.OpenNebulaDatastore {

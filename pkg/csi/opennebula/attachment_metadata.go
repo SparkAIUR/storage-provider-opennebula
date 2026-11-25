@@ -59,7 +59,7 @@ func (p *PersistentDiskVolumeProvider) InspectSameNodeRetention(ctx context.Cont
 	if record.NodeID != metadata.RequestedNodeID || record.DiskID < 0 || strings.TrimSpace(record.Target) == "" || strings.TrimSpace(record.Serial) == "" {
 		return deny("VM disk identity is incomplete")
 	}
-	image, err := p.readAttachmentImageInfo(ctx, metadata.ImageID)
+	image, err := p.readAttachmentImageInfo(ctx, metadata.ImageID, "DATASTORE_ID")
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -139,7 +139,7 @@ func (p *PersistentDiskVolumeProvider) InspectSameNodeRetention(ctx context.Cont
 }
 
 func (p *PersistentDiskVolumeProvider) VerifyAttachmentBackend(ctx context.Context, volume, node string, imageID, vmID int, expected string) error {
-	image, err := p.readImageInfo(ctx, imageID)
+	image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID")
 	if err != nil {
 		return err
 	}

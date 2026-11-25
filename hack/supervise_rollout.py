@@ -15,7 +15,8 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
-    CSI_HELM_RELEASE, require_hplzdev_helm_release,
+    CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, control_workload_images,
+    require_hplzdev_helm_release, require_rollout_minor,
 )
 
 
@@ -295,6 +296,9 @@ def main():
     )
     if lab:
         require_hplzdev_helm_release(get(*CSI_HELM_RELEASE), candidate)
+        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
+        for key, query in CSI_CONTROL_WORKLOADS.items():
+            control_workload_images(get(*query), key, candidate["images"])
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(

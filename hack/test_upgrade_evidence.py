@@ -655,10 +655,15 @@ class SupervisionTest(unittest.TestCase):
                 "replacement revision changed": "replacement revision differs",
                 "replacement runtime digest changed": "not ready at candidate digest",
             }
-            live_chart_errors = {
+            live_evidence_errors = {
                 "live chart attempted RC4": "Flux chart version differs",
                 "live chart pins RC4": "Flux chart version differs",
                 "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
+                "wrong server minor": "unexpected Kubernetes minor",
+                "controller pin drift": "controller workload image pin differs for csi-provisioner",
+                "inventory pin drift": "inventory workload image pin differs for inventory-controller",
+                "missing enabled snapshotter pin": "controller workload image pin differs for csi-snapshotter",
+                "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
                 "approved pod became unready": "approved pod is no longer Ready",
@@ -678,12 +683,14 @@ class SupervisionTest(unittest.TestCase):
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "foreign revision", "wrong approval",
-                "malformed mount namespace", *before_delete_errors, *live_chart_errors, *post_delete_errors, *bad_candidates,
+                "dry run", "execute", "execute with snapshotter", "foreign revision", "wrong approval",
+                "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
                     frozen = copy.deepcopy(candidate)
+                    if scenario == "execute with snapshotter":
+                        frozen["images"]["csi-snapshotter"] = "registry/snapshotter@sha256:" + "7" * 64
                     if scenario == "mixed driver pins":
                         frozen["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
                     if scenario == "null quarantine baseline":
@@ -721,6 +728,29 @@ class SupervisionTest(unittest.TestCase):
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
+                        if command[5:] == ["version", "-o", "json"]:
+                            self.assertFalse(mutate.called)
+                            version = "v1.35.6" if scenario == "wrong server minor" else "v1.36.6"
+                            return json.dumps({"serverVersion": {"gitVersion": version}})
+                        if "statefulset" in command or "deployment" in command:
+                            self.assertFalse(mutate.called)
+                            controller = "statefulset" in command
+                            key = "controller" if controller else "inventory"
+                            kind = "statefulset" if controller else "deployment"
+                            self.assertEqual(
+                                command[5:],
+                                ["-n", "kube-system", "get", kind, f"opennebula-csi-{key}", "-o", "json"],
+                            )
+                            workload = copy.deepcopy(bundle[key])
+                            containers = workload["spec"]["template"]["spec"]["containers"]
+                            if scenario == f"{key} pin drift":
+                                name = "csi-provisioner" if controller else "inventory-controller"
+                                next(container for container in containers if container["name"] == name)["image"] = "registry/other@sha256:" + "8" * 64
+                            if controller and scenario in ("missing enabled snapshotter pin", "execute with snapshotter"):
+                                containers.append({"name": "csi-snapshotter", "image": "registry/snapshotter@sha256:" + "7" * 64})
+                            if controller and scenario == "missing required controller sidecar":
+                                containers[:] = [container for container in containers if container["name"] != "csi-resizer"]
+                            return json.dumps(workload)
                         if "helmrelease" in command:
                             self.assertEqual(
                                 command[4:],
@@ -794,8 +824,8 @@ class SupervisionTest(unittest.TestCase):
                         patch("supervise_rollout.subprocess.run") as mutate,
                         redirect_stdout(io.StringIO()) as out,
                     ):
-                        if scenario in bad_candidates or scenario in live_chart_errors:
-                            errors = bad_candidates | live_chart_errors
+                        if scenario in bad_candidates or scenario in live_evidence_errors:
+                            errors = bad_candidates | live_evidence_errors
                             for execute in (False, True):
                                 with patch("sys.argv", argv + (["--execute"] if execute else [])):
                                     with self.assertRaisesRegex(ValueError, errors[scenario]):

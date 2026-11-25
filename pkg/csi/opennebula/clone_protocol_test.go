@@ -158,6 +158,12 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.Equal(t, []int{8}, updates)
 			markers[8] = 268435456
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
+			require.ErrorIs(t, err, ErrCloneCapacity)
+			require.ErrorContains(t, err, "no independent target capacity proof for the requested range")
+			require.Nil(t, result)
+			unbounded := selection
+			unbounded.CloneLimitBytes = 0
+			result, err = restarted.CloneVolume(context.Background(), "child", "source", unbounded)
 			require.NoError(t, err)
 			require.EqualValues(t, 134217728, result.CapacityBytes)
 			require.EqualValues(t, 268435456, markers[8])
@@ -206,7 +212,8 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 			requiredMiB            int64
 			ambiguous              bool
 		}{
-			{name: "explicit zero parent and inherited marker", success: true},
+			{name: "explicit zero parent", success: true},
+			{name: "marker exceeds native and requested upper bound", ambiguous: true},
 			{name: "legacy marker alone fits larger request", requiredMiB: 256, ambiguous: true},
 			{name: "native capacity proves larger request", old: "<SIZE>128</SIZE>", replacement: "<SIZE>256</SIZE>", requiredMiB: 256, success: true},
 			{name: "missing size", old: "<SIZE>128</SIZE>"},
@@ -240,7 +247,10 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 						require.Equal(t, 8, args[1].number())
 						targetReads++
 						if targetReads == 3 {
-							observed := strings.Replace(target, "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>", 1)
+							observed := target
+							if tc.ambiguous {
+								observed = strings.Replace(target, "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>", 1)
+							}
 							return true, strings.Replace(observed, tc.old, tc.replacement, 1), 0
 						}
 						return true, target, 0

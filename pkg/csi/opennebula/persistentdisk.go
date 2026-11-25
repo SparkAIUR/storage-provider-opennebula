@@ -393,7 +393,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("source volume %q was not found", sourceVolume)
 	}
 
-	sourceImage, err := p.readImageInfo(ctx, sourceVolumeID)
+	sourceImage, err := p.readScopedImageInfo(ctx, sourceVolumeID, "ID", "NAME", "DATASTORE_ID")
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect source volume %q: %w", sourceVolume, err)
 	}
@@ -411,7 +411,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
 	if existing, lookupErr := p.lookupImageID(ctx, name); lookupErr == nil {
-		target, e := p.readImageInfo(ctx, existing)
+		target, e := p.readScopedImageInfo(ctx, existing, "ID", "NAME", "DATASTORE_ID")
 		if e != nil {
 			return nil, e
 		}
@@ -496,7 +496,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			}
 			return nil, fmt.Errorf("failed to clone volume %q into datastore %d: %w", sourceVolume, datastore.ID, err)
 		}
-		target, e := p.readImageInfo(ctx, cloneID)
+		target, e := p.readScopedImageInfo(ctx, cloneID, "ID", "NAME", "DATASTORE_ID")
 		if e != nil {
 			return nil, fmt.Errorf("clone outcome unresolved for image %d: %w", cloneID, e)
 		}
@@ -1097,7 +1097,7 @@ func linuxDiskLetters(index int) string {
 }
 
 func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.Context, volumeID, nodeID int, vmName string) (*DatastoreEnvironmentReport, error) {
-	imageInfo, err := p.readImageInfo(ctx, volumeID)
+	imageInfo, err := p.readScopedImageInfo(ctx, volumeID, "ID", "DATASTORE_ID")
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect image %d before attach: %w", volumeID, err)
 	}
@@ -1923,7 +1923,7 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 		if seen[key] {
 			return fmt.Errorf("%w: repeated image field %s", ErrConflictingAttachmentEvidence, key)
 		}
-		if slices.Contains(required, key) || (key == "PERSISTENT" && slices.Contains(required, "SIZE")) {
+		if key == "DATASTORE_ID" || slices.Contains(required, key) || (key == "PERSISTENT" && slices.Contains(required, "SIZE")) {
 			invalid := func() error {
 				return fmt.Errorf("%w: required image field %s is invalid", ErrConflictingAttachmentEvidence, key)
 			}
@@ -2395,7 +2395,11 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 }
 
 func (p *PersistentDiskVolumeProvider) observeDetachDisk(ctx context.Context, volume string, volumeID, vmID int, vmName string, expectedBackend *string, target string) (int, int64, error) {
-	image, err := p.readAttachmentImageInfo(ctx, volumeID)
+	var required []string
+	if expectedBackend != nil {
+		required = []string{"DATASTORE_ID"}
+	}
+	image, err := p.readAttachmentImageInfo(ctx, volumeID, required...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -3002,7 +3006,7 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 }
 
 func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Context, volume string, imageID int) (Datastore, error) {
-	image, err := p.readImageInfo(ctx, imageID)
+	image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID")
 	if err != nil {
 		return Datastore{}, err
 	}
@@ -3062,15 +3066,18 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	if err != nil {
 		return 0, err
 	}
-	if size < selection.CloneRequiredBytes {
-		recorded, err := effectiveImageSize(target)
-		if err == nil && recorded >= selection.CloneRequiredBytes &&
-			(selection.CloneLimitBytes <= 0 || recorded <= selection.CloneLimitBytes) {
-			return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof", ErrCloneCapacity, imageID, size, recorded)
-		}
+	if selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes {
 		return 0, ErrCloneCapacity
 	}
-	if selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes {
+	recorded, err := effectiveImageSize(target)
+	if err != nil {
+		return 0, err
+	}
+	if (size < selection.CloneRequiredBytes && recorded >= selection.CloneRequiredBytes) ||
+		(selection.CloneLimitBytes > 0 && recorded > selection.CloneLimitBytes) {
+		return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof for the requested range (required %d, limit %d); verify the target's capacity before retrying", ErrCloneCapacity, imageID, size, recorded, selection.CloneRequiredBytes, selection.CloneLimitBytes)
+	}
+	if size < selection.CloneRequiredBytes {
 		return 0, ErrCloneCapacity
 	}
 	return size, nil

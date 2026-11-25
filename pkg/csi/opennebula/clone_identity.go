@@ -80,9 +80,9 @@ func (p *PersistentDiskVolumeProvider) writeImageIdentity(ctx context.Context, i
 			return nil, err
 		}
 	}
-	var required []string
+	required := []string{"ID", "NAME", "DATASTORE_ID"}
 	if capacity > 0 {
-		required = []string{"ID", "NAME", "DATASTORE_ID", "STATE", "SIZE"}
+		required = append(required, "STATE", "SIZE")
 		if err := tpl.AddPair(requestedSizeTag, strconv.FormatInt(capacity, 10)); err != nil {
 			return nil, err
 		}
@@ -102,10 +102,12 @@ func (p *PersistentDiskVolumeProvider) writeImageIdentity(ctx context.Context, i
 	if e != nil || e2 != nil || current.ID != info.ID || current.Name != info.Name || recorded != info.ID || recordedParent != parent {
 		return nil, fmt.Errorf("image identity normalization readback differs")
 	}
+	if current.DatastoreID == nil || info.DatastoreID == nil || *current.DatastoreID != *info.DatastoreID {
+		return nil, fmt.Errorf("%w: image datastore identity normalization readback differs", ErrConflictingAttachmentEvidence)
+	}
 	if capacity > 0 {
 		markers := current.Template.GetStrs(requestedSizeTag)
-		if current.DatastoreID == nil || *current.DatastoreID != *info.DatastoreID ||
-			current.Size != info.Size || len(markers) != 1 || markers[0] != strconv.FormatInt(capacity, 10) {
+		if current.Size != info.Size || len(markers) != 1 || markers[0] != strconv.FormatInt(capacity, 10) {
 			return nil, fmt.Errorf("%w: clone target capacity normalization readback differs", ErrConflictingAttachmentEvidence)
 		}
 	}

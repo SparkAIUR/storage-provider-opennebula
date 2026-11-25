@@ -22,7 +22,8 @@ A ready target that still carries the source image ID receives its own native
 capacity marker in the same update as its lineage. The driver verifies that
 marker on readback. Existing normalized clones retain their recorded capacity.
 A legacy marker on a normalized clone may represent a legitimate expansion or
-inherited source capacity. If only that marker fits the clone request, the retry
+inherited source capacity. If only that marker meets the requested minimum, or
+if it exceeds the requested limit even though native capacity fits, the retry
 returns CSI OutOfRange with the ambiguity and leaves the existing image and
 marker intact. Clone retry does not expand the image.
 

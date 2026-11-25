@@ -896,9 +896,11 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		if err != nil {
 			return err
 		}
-		if blocked, message, healthErr := s.benchmarkAdmissionBlocked(ctx, &resolved, jobExists, verified); healthErr != nil {
-			return healthErr
-		} else if blocked {
+		admit := func() (bool, error) {
+			blocked, message, err := s.benchmarkAdmissionBlocked(ctx, &resolved, verified)
+			if !blocked || err != nil {
+				return !blocked, err
+			}
 			now := metav1.Now()
 			current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 				ObservedGeneration: resolved.Generation,
@@ -913,13 +915,20 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 				Message:            message,
 			}
 			if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFrom(item.DeepCopy())); err != nil {
-				return err
+				return false, err
 			}
 			_ = s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
-			continue
+			return false, nil
 		}
 
 		if !pvcExists && !jobExists {
+			admitted, err := admit()
+			if err != nil {
+				return err
+			}
+			if !admitted {
+				continue
+			}
 			pvcObj, buildErr := s.buildBenchmarkPVC(&resolved, ds, pvcName)
 			if buildErr != nil {
 				now := metav1.Now()
@@ -947,6 +956,13 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		selectedDatastoreID, selectedDatastoreName := s.benchmarkSelectedDatastoreForPVC(ctx, pvc)
 
 		if !jobExists {
+			admitted, err := admit()
+			if err != nil {
+				return err
+			}
+			if !admitted {
+				continue
+			}
 			if err := s.client.Create(ctx, s.buildBenchmarkJob(&resolved, jobName, pvcName)); err != nil {
 				return err
 			}
@@ -2113,10 +2129,7 @@ func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1
 	return nil
 }
 
-func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, admitted, verified bool) (bool, string, error) {
-	if admitted {
-		return false, "", nil
-	}
+func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, verified bool) (bool, string, error) {
 	message, err := s.benchmarkDatastoreAdmission(ctx, run.Spec.DatastoreID, verified)
 	if message != "" || err != nil {
 		return message != "", message, err

@@ -379,8 +379,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				return nil, release, verifyErr
 			}
 			outcome, err = p.waitForBoundClone(ctx, datastore, metadata, req.Secrets, verify, seed != nil)
-			if seed != nil && (reportedSnapshot == seed.name ||
-				(reportedSnapshot == "" && (outcome == cephFSCloneComplete || outcome == cephFSCloneTerminal))) {
+			if seed != nil && reportedSnapshot == seed.name {
 				seed.state = cephFSSeedPreexisting
 				plan.seed = seed
 			}

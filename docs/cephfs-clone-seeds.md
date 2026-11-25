@@ -80,7 +80,7 @@ The seed is kept, and the error names it, when the clone may still be pending
 or running, when a seed create was interrupted and its outcome is unknown, or
 when the seed predates this attempt and no bound clone outcome was observed (an
 earlier interrupted dispatch may still land). Source datastore holds also keep
-the seed in place. The controller logs a retained seed when the clone itself
+the seed in place. The controller logs an observed seed it leaves in place when the clone
 succeeds.
 A failed Ceph command is settled three ways: it never started, Ceph answered
 with an error (`Error E...`), or its reply was lost (caller cancellation, the

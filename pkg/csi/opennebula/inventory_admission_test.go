@@ -245,6 +245,71 @@ func TestDiskCloneSourceHoldBlocksLegacyNormalizationAcrossDatastores(t *testing
 	require.Equal(t, []int{101, 100}, checked)
 }
 
+func TestDiskCloneChecksSourceDatastoreEvidenceAndReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		writes              int
+	}{
+		{"nested", "<DATASTORE_ID>100<EXTRA/></DATASTORE_ID>", "", 0},
+		{"negative", "<DATASTORE_ID>-1</DATASTORE_ID>", "", 0},
+		{"missing", "", "", 0},
+		{"duplicate", "<DATASTORE_ID>100</DATASTORE_ID><DATASTORE_ID>100</DATASTORE_ID>", "", 0},
+		{"changed readback", "<DATASTORE_ID>0</DATASTORE_ID>", "<DATASTORE_ID>100</DATASTORE_ID>", 1},
+		{"canonical zero", "<DATASTORE_ID>0</DATASTORE_ID>", "<DATASTORE_ID>0</DATASTORE_ID>", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := func(field, identity string) string {
+				return `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE>` + field +
+					`<TEMPLATE><OWNER>csi.opennebula.io</OWNER>` + identity + `</TEMPLATE></IMAGE>`
+			}
+			writes := 0
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.imagepool.info":
+					return true, "<IMAGE_POOL>" + source(tc.before, "") + "</IMAGE_POOL>", 0
+				case "one.image.info":
+					if writes > 0 {
+						return true, source(tc.after, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"), 0
+					}
+					return true, source(tc.before, ""), 0
+				case "one.datastorepool.info":
+					return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 101, "destination") + "</DATASTORE_POOL>", 0
+				case "one.image.update":
+					writes++
+					return true, "7", 0
+				default:
+					t.Errorf("unexpected operation %s", method)
+					return false, "unexpected " + method, 0x800
+				}
+			})
+			stopBeforeDispatch := errors.New("destination held after normalization")
+			var checked []int
+			_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+				Identifiers: []string{"101"}, AllowedTypes: []string{"local"},
+				Authorize: func(_ context.Context, id int) error {
+					checked = append(checked, id)
+					if len(checked) == 3 {
+						return stopBeforeDispatch
+					}
+					return nil
+				},
+			})
+			require.Equal(t, tc.writes, writes)
+			if tc.name == "canonical zero" {
+				require.ErrorIs(t, err, stopBeforeDispatch)
+				require.Equal(t, []int{101, 0, 101}, checked)
+			} else {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				if tc.writes == 1 {
+					require.Equal(t, []int{101, 0}, checked)
+				} else {
+					require.Empty(t, checked)
+				}
+			}
+		})
+	}
+}
+
 func TestInventoryAdmissionRepeatedNamesOnlyBlockTheDefaultAlias(t *testing.T) {
 	healthy := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
 	unrelated := `<DATASTORE><ID>700</ID><NAME>a</NAME><NAME>b</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE>`

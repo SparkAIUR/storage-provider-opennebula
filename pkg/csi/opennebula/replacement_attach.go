@@ -76,7 +76,7 @@ func (p *PersistentDiskVolumeProvider) inspectReplacementAttach(ctx context.Cont
 		(expectedVMName != "" && metadata.requestedVMName != expectedVMName) {
 		return deny()
 	}
-	image, err := p.readAttachmentImageInfo(ctx, imageID)
+	image, err := p.readAttachmentImageInfo(ctx, imageID, "DATASTORE_ID")
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +234,7 @@ func (p *PersistentDiskVolumeProvider) VerifyRetiredReplacementSource(ctx contex
 		}
 	}
 	readReadyImage := func() (*img.Image, error) {
-		image, err := p.readAttachmentImageInfo(ctx, imageID)
+		image, err := p.readAttachmentImageInfo(ctx, imageID, "DATASTORE_ID")
 		if err != nil {
 			return nil, err
 		}

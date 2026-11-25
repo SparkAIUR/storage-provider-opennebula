@@ -297,7 +297,7 @@ func TestVerifyAttachmentBackendRequiresPositiveDatastoreAndDiskFacts(t *testing
 		{name: "Ceph without datastore transfer", datastore: "ceph", transfer: "ceph", expected: "ceph", failure: "lacks consistent Ceph RBD evidence"},
 		{name: "ambiguous ssh", datastore: "fs", transfer: "ssh", expected: "local", failedRead: true, failure: "cannot inspect attachment datastore"},
 		{name: "missing declared datastore", datastore: "fs", transfer: "ssh", expected: "local", missingDatastore: true, failure: "was not found"},
-		{name: "undeclared datastore", transfer: "ssh", expected: "local", failure: "no valid datastore identity"},
+		{name: "undeclared datastore", transfer: "ssh", expected: "local", failure: "required image field DATASTORE_ID is missing"},
 		{name: "unknown datastore", datastore: "unknown", transfer: "ssh", expected: "local", failure: "unsupported attachment backend"},
 		{name: "unknown transfer driver", datastore: "fs", transfer: "custom", expected: "local", failure: "transfer driver"},
 		{name: "blank transfer driver", datastore: "fs", expected: "local", failure: "transfer driver"},
