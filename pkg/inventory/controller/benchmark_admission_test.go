@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -26,7 +27,8 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "admission", Generation: 1}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local", NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
 			node := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, DisplayState: "Ready", ActiveHotplugPressure: 7, Hotplug: inventoryv1alpha1.OpenNebulaNodeHotplugStatus{Ready: true}}}
-			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node, &batchv1.Job{}).WithObjects(run, node).Build()
+			datastore := benchmarkAdmissionDatastore()
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node, datastore, &batchv1.Job{}).WithObjects(run, node, datastore).Build()
 			kube := fake.NewSimpleClientset()
 			s := &Syncer{client: client, apiReader: client, kube: kube, namespace: "default"}
 			ds := datastoreSchema.Datastore{ID: 111, Name: "local"}
@@ -46,6 +48,9 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, node))
 			node.Status.ActiveHotplugPressure = 8
 			require.NoError(t, client.Status().Update(ctx, node))
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: datastore.Name}, datastore))
+			datastore.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(112)
+			require.NoError(t, client.Update(ctx, datastore))
 			s = &Syncer{client: client, apiReader: client, kube: kube, namespace: "default"}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
@@ -58,6 +63,12 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, current.Status.Phase)
+			var jobs batchv1.JobList
+			var pvcs corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.NoError(t, client.List(ctx, &pvcs))
+			require.Empty(t, jobs.Items)
+			require.Empty(t, pvcs.Items)
 		})
 	}
 }
@@ -70,16 +81,77 @@ func TestBenchmarkAdmissionRejectsInitialPressureBeforeCreatingResources(t *test
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 	run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Generation: 1}, Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, NodeSelector: map[string]string{corev1.LabelHostname: "node-a"}}}
 	node := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, DisplayState: "Ready", ActiveHotplugPressure: 8, Hotplug: inventoryv1alpha1.OpenNebulaNodeHotplugStatus{Ready: true}}}
-	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run, node).Build()
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run, node, benchmarkAdmissionDatastore()).Build()
 	s := &Syncer{client: client, apiReader: client, kube: fake.NewSimpleClientset(), namespace: "default"}
 	require.NoError(t, s.reconcileBenchmarkRuns(ctx, map[int]datastoreSchema.Datastore{111: {ID: 111, Name: "local"}}, nil))
 	current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 	require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, current.Status.Phase)
+	require.Contains(t, current.Status.Message, "node-a")
 	var jobs batchv1.JobList
 	var pvcs corev1.PersistentVolumeClaimList
 	require.NoError(t, client.List(ctx, &jobs))
 	require.NoError(t, client.List(ctx, &pvcs))
 	require.Empty(t, jobs.Items)
 	require.Empty(t, pvcs.Items)
+}
+
+func benchmarkAdmissionDatastore() *inventoryv1alpha1.OpenNebulaDatastore {
+	item := &inventoryv1alpha1.OpenNebulaDatastore{ObjectMeta: metav1.ObjectMeta{Name: "custom-local"}}
+	item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(111)
+	item.Status.ID = ptr.To(111)
+	return item
+}
+
+func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.T) {
+	for _, name := range []string{"direct", "auto"} {
+		for _, state := range []string{"healthy", "repointed", "duplicate"} {
+			t.Run(name+"/"+state, func(t *testing.T) {
+				ctx := context.Background()
+				scheme := runtime.NewScheme()
+				require.NoError(t, corev1.AddToScheme(scheme))
+				require.NoError(t, batchv1.AddToScheme(scheme))
+				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: 111, StorageClassName: "local"},
+				}
+				datastore := benchmarkAdmissionDatastore()
+				builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).WithObjects(run)
+				switch state {
+				case "repointed":
+					datastore.Status.OpenNebula.ID = ptr.To(0)
+				case "duplicate":
+					duplicate := datastore.DeepCopy()
+					duplicate.Name = "ds-111"
+					builder.WithObjects(duplicate)
+				}
+				client := builder.WithObjects(datastore).Build()
+				s := &Syncer{client: client, apiReader: client, kube: fake.NewSimpleClientset(), namespace: "default"}
+				discovered := map[int]datastoreSchema.Datastore{111: {ID: 111, Name: "local"}}
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				if name == "auto" && state == "healthy" {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				}
+				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+				var jobs batchv1.JobList
+				var pvcs corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &runs))
+				require.NoError(t, client.List(ctx, &jobs))
+				require.NoError(t, client.List(ctx, &pvcs))
+				require.Len(t, runs.Items, 1)
+				if state == "healthy" {
+					require.Len(t, jobs.Items, 1)
+					require.Len(t, pvcs.Items, 1)
+					require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, runs.Items[0].Status.Phase)
+				} else {
+					require.Empty(t, jobs.Items)
+					require.Empty(t, pvcs.Items)
+					require.Equal(t, name, runs.Items[0].Name)
+					require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, runs.Items[0].Status.Phase)
+					require.Contains(t, runs.Items[0].Status.Message, "ambiguous inventory datastore authority")
+				}
+			})
+		}
+	}
 }

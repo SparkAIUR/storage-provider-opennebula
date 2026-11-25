@@ -746,7 +746,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             (readback["nodePods"]["items"][0]["spec"], "nodeName", None, "missing field 'nodeName'"),
             (readback["controlPods"]["items"][0]["spec"], "nodeName", "node-1", "unapproved field"),
             (inventory_meta, "labels", {"controller-revision-hash": "revision-999"}, "unapproved field"),
-            (readback["helmRelease"]["status"], "lastAttemptedRevision", "0.6.0-dev", "expected release version"),
+            (readback["helmRelease"]["status"], "lastAttemptedRevision", "0.6.0-dev", "expected release candidate version"),
         )
         for target, key, value, message in cases:
             with self.subTest(key=key, value=value):

@@ -255,9 +255,9 @@ class SupervisorRuntimeDigestTest(unittest.TestCase):
 
     def test_exact_and_aliased_runtime_ids_are_admitted(self):
         driver = self.candidate["images"]["driver"]
-        self.assertEqual(self.ready("docker-pullable://" + driver), "new-0")
+        self.assertEqual(self.ready("docker-pullable://" + driver)["metadata"]["uid"], "new-0")
         candidate = dict(self.candidate, resolvedImageDigests={driver: [H + "d" * 64]})
-        self.assertEqual(self.ready("registry/driver@" + H + "d" * 64, candidate), "new-0")
+        self.assertEqual(self.ready("registry/driver@" + H + "d" * 64, candidate)["metadata"]["uid"], "new-0")
 
     def test_replacement_requires_unambiguous_status_and_no_deletion(self):
         driver = self.candidate["images"]["driver"]

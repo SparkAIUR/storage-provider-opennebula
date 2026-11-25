@@ -3051,23 +3051,10 @@ func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID
 	if observed.Category != string(datastoreSchema.Image) {
 		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d is not an image datastore", datastoreID)}
 	}
-	for _, category := range []string{strings.TrimSpace(datastore.Type), getDatastoreAttribute(datastore, "TYPE")} {
-		if category != "" && category != "-" && normalizeDatastoreCategory(datastoreSchema.Datastore{Type: category}) != string(datastoreSchema.Image) {
-			return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d has conflicting image datastore categories", datastoreID)}
-		}
+	if observed.Backend == datastoreTypeCeph && datastore.DiskType != cephDiskTypeRBD {
+		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d lacks consistent Ceph RBD evidence", datastoreID)}
 	}
-	switch backend := normalizeAllowedDatastoreType(observed.DSMad); observed.DSMad {
-	case "ceph", "fs", "local", "fs_lvm", "fs_lvm_ssh":
-		if observed.Backend != backend || (observed.TMMad != "" && !attachmentTransferMatchesBackend(observed.TMMad, backend)) {
-			return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d drivers disagree with backend %q", datastoreID, observed.Backend)}
-		}
-		if backend == "ceph" && (observed.TMMad != "ceph" || datastore.DiskType != cephDiskTypeRBD) {
-			return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d lacks consistent Ceph RBD evidence", datastoreID)}
-		}
-		return observed, nil
-	default:
-		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d has unsupported attachment backend %q", datastoreID, observed.Backend)}
-	}
+	return observed, nil
 }
 
 // cloneTargetBoundTo reports whether an observed clone target is the exact

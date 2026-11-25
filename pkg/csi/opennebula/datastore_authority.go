@@ -142,6 +142,11 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 		return datastore, fmt.Errorf("%w: datastore %d has contradictory categories", ErrConflictingAttachmentEvidence, datastoreID)
 	}
 	category := normalizeDatastoreCategory(datastore)
+	if category == string(datastoreSchema.Image) {
+		if err := validateImageDatastoreDrivers(datastore); err != nil {
+			return datastore, err
+		}
+	}
 	if (category == string(datastoreSchema.Image) || category == string(datastoreSchema.System)) &&
 		(strings.EqualFold(strings.TrimSpace(datastore.DSMad), datastoreTypeCeph) ||
 			strings.EqualFold(strings.TrimSpace(datastore.TMMad), datastoreTypeCeph)) {
@@ -157,6 +162,50 @@ func selectDatastoreAuthority(rows []datastoreAuthorityXML, datastoreID int, req
 		}
 	}
 	return datastore, nil
+}
+
+func validateImageDatastoreDrivers(datastore datastoreSchema.Datastore) error {
+	dsMad := strings.ToLower(strings.TrimSpace(datastore.DSMad))
+	tmMad := strings.ToLower(strings.TrimSpace(datastore.TMMad))
+	backend := normalizeAllowedDatastoreType(dsMad)
+	switch dsMad {
+	case "ceph", "fs", "local", "fs_lvm", "fs_lvm_ssh":
+		if normalizeAllowedDatastoreType(inferDatastoreType(datastore)) == backend &&
+			((tmMad == "" && backend == datastoreTypeLocal) || attachmentTransferMatchesBackend(tmMad, backend)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: datastore %d has inconsistent or unsupported image drivers", ErrConflictingAttachmentEvidence, datastore.ID)
+}
+
+func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) ([]datastoreSchema.Datastore, map[int][]int, error) {
+	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
+	if err != nil {
+		return nil, nil, err
+	}
+	datastores := make([]datastoreSchema.Datastore, 0, len(rows))
+	topology := make(map[int][]int)
+	for _, row := range rows {
+		if len(row.IDs) != 1 {
+			continue
+		}
+		id, err := strconv.Atoi(strings.TrimSpace(row.IDs[0]))
+		if err != nil || id < 0 {
+			continue
+		}
+		var datastore datastoreSchema.Datastore
+		if err := xml.Unmarshal([]byte("<DATASTORE>"+row.Body+"</DATASTORE>"), &datastore); err != nil {
+			continue
+		}
+		if len(compatibleSystemDatastores(datastore)) != 0 {
+			if verified, err := selectDatastoreAuthority(rows, id, true); err == nil {
+				datastore = verified
+				topology[id], _ = verifiedSystemDatastores(verified, rows, nil)
+			}
+		}
+		datastores = append(datastores, datastore)
+	}
+	return datastores, topology, nil
 }
 
 func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {

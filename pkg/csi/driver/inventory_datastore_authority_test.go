@@ -7,6 +7,7 @@ import (
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -65,4 +66,18 @@ func TestInventoryTopologyUsesCanonicalDatastoreRecord(t *testing.T) {
 	require.Equal(t, []string{"104"}, values)
 	_, err = r.OpenNebulaDatastoreByID(context.Background(), 300)
 	require.Error(t, err)
+}
+
+func TestInventoryTopologyRetainsExplicitZeroInRecoveryAndPodAdmission(t *testing.T) {
+	ctx := context.Background()
+	runtime := topologyRuntime(t, topologyRecord("ds-0", 0, 0, 0, 106))
+	pv, pvc := newLocalPVAndPVC("zero-topology", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+		map[string]string{annotationDatastoreID: "0"})
+	values, _, err := runtime.CompatibleSystemDatastoresForRuntimeContext(ctx, volumeRuntimeContextFromPVAndPVC(pv, pvc))
+	require.NoError(t, err)
+	require.Equal(t, []string{"0", "106"}, values)
+	webhook := &LastNodePreferenceWebhook{driver: &Driver{kubeRuntime: runtime}}
+	values, _, err = webhook.compatibleSystemDatastoresForPV(ctx, pv)
+	require.NoError(t, err)
+	require.Equal(t, []string{"0", "106"}, values)
 }

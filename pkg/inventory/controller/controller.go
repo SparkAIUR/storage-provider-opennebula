@@ -233,7 +233,7 @@ func (s *Syncer) syncNodesOnce(ctx context.Context) error {
 
 func (s *Syncer) syncDatastores(ctx context.Context) error {
 	log := crlog.FromContext(ctx).WithName("inventory-datastores")
-	dsPool, err := s.ctrl.Datastores().InfoContext(ctx)
+	datastores, topology, err := opennebula.ReadDatastoreInventory(ctx, s.ctrl)
 	if err != nil {
 		return err
 	}
@@ -259,8 +259,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		pvcByNSName[pvc.Namespace+"/"+pvc.Name] = pvc
 	}
 
-	discoveredIDs := make(map[int]datastoreSchema.Datastore, len(dsPool.Datastores))
-	for _, ds := range dsPool.Datastores {
+	discoveredIDs := make(map[int]datastoreSchema.Datastore, len(datastores))
+	for _, ds := range datastores {
 		discoveredIDs[ds.ID] = ds
 		if err := s.ensureDatastoreObject(ctx, ds); err != nil {
 			return err
@@ -278,7 +278,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 	if err := s.apiReader.List(ctx, &dsList); err != nil {
 		return err
 	}
-	log.Info("reconciling datastore inventory", "discoveredCount", len(dsPool.Datastores), "objectCount", len(dsList.Items))
+	log.Info("reconciling datastore inventory", "discoveredCount", len(datastores), "objectCount", len(dsList.Items))
 
 	for _, item := range dsList.Items {
 		if item.Spec.Discovery.OpenNebulaDatastoreID == nil {
@@ -335,8 +335,9 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			)
 			continue
 		}
-		nextStatus := s.buildDatastoreStatusWithPool(item, ds, dsPool.Datastores, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
-		if normalized := normalizeDatastore(ds, dsPool.Datastores); normalized.Enabled && item.Spec.Enabled && item.Spec.Discovery.Allowed && !item.Spec.MaintenanceMode {
+		normalized := normalizeDatastore(ds, topology[ds.ID])
+		nextStatus := s.buildDatastoreStatusWithTopology(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
+		if normalized.Enabled && item.Spec.Enabled && item.Spec.Discovery.Allowed && !item.Spec.MaintenanceMode {
 			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, normalized, s.bridgeIdentities); err != nil {
 				nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
 				nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
@@ -527,11 +528,10 @@ func (s *Syncer) ensureNodeObject(ctx context.Context, node corev1.Node) error {
 }
 
 func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore, ds datastoreSchema.Datastore, pvs []corev1.PersistentVolume, pvcByNSName map[string]corev1.PersistentVolumeClaim, scs []storagev1.StorageClass, vas []storagev1.VolumeAttachment, benchmark *latestBenchmarkResult) inventoryv1alpha1.OpenNebulaDatastoreStatus {
-	return s.buildDatastoreStatusWithPool(item, ds, []datastoreSchema.Datastore{ds}, pvs, pvcByNSName, scs, vas, benchmark)
+	return s.buildDatastoreStatusWithTopology(item, ds, normalizeDatastore(ds, nil), pvs, pvcByNSName, scs, vas, benchmark)
 }
 
-func (s *Syncer) buildDatastoreStatusWithPool(item inventoryv1alpha1.OpenNebulaDatastore, ds datastoreSchema.Datastore, datastorePool []datastoreSchema.Datastore, pvs []corev1.PersistentVolume, pvcByNSName map[string]corev1.PersistentVolumeClaim, scs []storagev1.StorageClass, vas []storagev1.VolumeAttachment, benchmark *latestBenchmarkResult) inventoryv1alpha1.OpenNebulaDatastoreStatus {
-	normalized := normalizeDatastore(ds, datastorePool)
+func (s *Syncer) buildDatastoreStatusWithTopology(item inventoryv1alpha1.OpenNebulaDatastore, ds datastoreSchema.Datastore, normalized opennebula.Datastore, pvs []corev1.PersistentVolume, pvcByNSName map[string]corev1.PersistentVolumeClaim, scs []storagev1.StorageClass, vas []storagev1.VolumeAttachment, benchmark *latestBenchmarkResult) inventoryv1alpha1.OpenNebulaDatastoreStatus {
 	status := inventoryv1alpha1.OpenNebulaDatastoreStatus{
 		ObservedGeneration: item.Generation,
 		ID:                 ptr.To(normalized.ID),
@@ -1031,13 +1031,24 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 }
 
 func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, scs []storagev1.StorageClass) error {
-	if item.Spec.DatastoreID <= 0 {
+	message := "auto benchmark runs require spec.datastoreID"
+	if item.Spec.DatastoreID > 0 {
+		var err error
+		message, err = s.benchmarkDatastoreAdmission(ctx, item.Spec.DatastoreID)
+		if err != nil {
+			return err
+		}
+	}
+	if message != "" {
 		current := item.DeepCopy()
 		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 			ObservedGeneration: item.Generation,
 			Phase:              inventoryv1alpha1.ValidationPhaseFailed,
 			DatastoreID:        item.Spec.DatastoreID,
-			Message:            "auto benchmark runs require spec.datastoreID",
+			Message:            message,
+		}
+		if apiequality.Semantic.DeepEqual(item.Status, current.Status) {
+			return nil
 		}
 		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFrom(item.DeepCopy()))
 	}
@@ -1732,11 +1743,11 @@ func validationResourceName(prefix, name, nonce string) string {
 	return prefix + trimmed + "-" + suffix
 }
 
-func normalizeDatastore(ds datastoreSchema.Datastore, pool []datastoreSchema.Datastore) opennebula.Datastore {
+func normalizeDatastore(ds datastoreSchema.Datastore, compatibility []int) opennebula.Datastore {
 	result := opennebula.NormalizeDatastore(ds)
 	result.Type = normalizeDatastoreType(ds)
 	result.Backend = normalizeDatastoreBackend(ds)
-	result.CompatibleSystemDatastores = opennebula.EffectiveCompatibleSystemDatastores(ds, pool)
+	result.CompatibleSystemDatastores = compatibility
 	return result
 }
 
@@ -2083,7 +2094,26 @@ func (s *Syncer) benchmarkAdmissionBlocked(ctx context.Context, run *inventoryv1
 	if admitted {
 		return false, "", nil
 	}
+	message, err := s.benchmarkDatastoreAdmission(ctx, run.Spec.DatastoreID)
+	if message != "" || err != nil {
+		return message != "", message, err
+	}
 	return s.benchmarkPinnedNodeBlocked(ctx, run)
+}
+
+func (s *Syncer) benchmarkDatastoreAdmission(ctx context.Context, id int) (string, error) {
+	var datastores inventoryv1alpha1.OpenNebulaDatastoreList
+	if err := s.apiReader.List(ctx, &datastores); err != nil {
+		return "", err
+	}
+	record, found, err := inventorycache.ResolveDatastoreRecord(datastores.Items, id)
+	if err != nil {
+		return err.Error(), nil
+	}
+	if !found || record.Spec.Discovery.OpenNebulaDatastoreID == nil {
+		return fmt.Sprintf("opennebuladatastore with ID %d was not found", id), nil
+	}
+	return "", nil
 }
 
 func (s *Syncer) benchmarkPinnedNodeBlocked(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) (bool, string, error) {

@@ -628,3 +628,36 @@ func TestStrictCephDiskTypeAuthorityForProvisioningAndAttachment(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictImageDriversAgreeBeforeAllocation(t *testing.T) {
+	for _, tc := range []struct {
+		dsMad, tmMad string
+		rejected     bool
+	}{
+		{"fs", "ceph", true},
+		{"ceph", "ssh", true},
+		{"fs", "bogus", true},
+		{"fs", "ssh", false},
+		{"fs", "shared", false},
+		{"fs", "qcow2", false},
+		{"fs_lvm", "fs_lvm_ssh", false},
+		{"local", "local", false},
+	} {
+		t.Run(tc.dsMad+"/"+tc.tmMad, func(t *testing.T) {
+			pool := strings.NewReplacer(
+				"<DS_MAD>fs</DS_MAD>", "<DS_MAD>"+tc.dsMad+"</DS_MAD>",
+				"<TM_MAD>local</TM_MAD>", "<TM_MAD>"+tc.tmMad+"</TM_MAD>",
+				"</DATASTORE>", "<TEMPLATE><DISK_TYPE>RBD</DISK_TYPE></TEMPLATE></DATASTORE>",
+			).Replace(fmt.Sprintf(admissionLocalDatastoreXML, 100, "default"))
+			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local", "ceph"}}
+			mutations, err := createThroughAdmission(t, pool, selection)
+			if tc.rejected {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Zero(t, mutations)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, mutations)
+			}
+		})
+	}
+}

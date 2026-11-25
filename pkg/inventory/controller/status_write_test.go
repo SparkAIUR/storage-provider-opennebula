@@ -35,6 +35,7 @@ type statusWriteProvider struct {
 	freeMB            int
 	vmLCMState        int
 	datastoreIDs      []int
+	datastorePoolXML  string
 	beforeStatusPatch func(context.Context, ctrlclient.Client, ctrlclient.Object)
 }
 
@@ -59,6 +60,9 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><BRIDGE_LIST>bridge</BRIDGE_LIST></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
 			}
 			body += "</DATASTORE_POOL>"
+			if provider.datastorePoolXML != "" {
+				body = provider.datastorePoolXML
+			}
 		case "one.hostpool.info":
 			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 		case "one.vmpool.info":
@@ -184,6 +188,29 @@ func TestDatastoreSyncWritesStatusOnlyWhenObservationChanges(t *testing.T) {
 		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", conditionType)
 	}
 	require.Positive(t, transitioned)
+}
+
+func TestDatastoreSyncPersistsOnlyVerifiedSystemTopology(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, provider, _ := statusWriteFixture(t)
+	provider.mu.Lock()
+	provider.datastorePoolXML = `<DATASTORE_POOL>
+<DATASTORE><ID>100</ID><NAME>lvm</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><COMPATIBLE_SYS_DS>0,104,105,106,107</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>
+<DATASTORE><ID>200</ID><NAME>bad-image</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ceph</TM_MAD><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><COMPATIBLE_SYS_DS>106</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>
+<DATASTORE><ID>0</ID><NAME>zero</NAME><TYPE>1</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><TEMPLATE><TYPE>SYSTEM</TYPE></TEMPLATE></DATASTORE>
+<DATASTORE><ID>104</ID><NAME>conflicting</NAME><TYPE>FILE</TYPE><TM_MAD>ceph</TM_MAD><TEMPLATE><TYPE>SYSTEM</TYPE></TEMPLATE></DATASTORE>
+<DATASTORE><ID>105</ID><NAME>legitimate-ceph</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ceph</TM_MAD></DATASTORE>
+<DATASTORE><ID>106</ID><NAME>healthy</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+<DATASTORE><ID>107</ID><NAME>duplicate-a</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+<DATASTORE><ID>107</ID><NAME>duplicate-b</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD></DATASTORE>
+</DATASTORE_POOL>`
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	for id, want := range map[int][]int{100: {0, 106}, 200: nil} {
+		var item inventoryv1alpha1.OpenNebulaDatastore
+		require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: datastoreObjectName(id)}, &item))
+		require.Equal(t, want, item.Status.OpenNebula.CompatibleSystemDatastores)
+	}
 }
 
 func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {

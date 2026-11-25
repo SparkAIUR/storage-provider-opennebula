@@ -100,7 +100,8 @@ class StrictEvidenceTest(unittest.TestCase):
         replacement = wire(pods[0])
         replacement["metadata"]["uid"] = "replacement"
         replacement["metadata"]["labels"]["controller-revision-hash"] = "ds-new"
-        self.assertEqual(replacement_ready([replacement], "0", "ds", "0", "ds-new", self.candidate), "replacement")
+        replacement_pod = replacement_ready([replacement], "0", "ds", "0", "ds-new", self.candidate)
+        self.assertEqual(replacement_pod["metadata"]["uid"], "replacement")
         for path in (["status", "containerStatuses", 0, "ready"], ["metadata", "ownerReferences", 0, "controller"]):
             for invalid in INVALID_BOOLEANS:
                 with self.subTest(path=path, invalid=invalid):

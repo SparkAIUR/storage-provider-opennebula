@@ -271,8 +271,11 @@ func (r *KubeRuntime) CompatibleSystemDatastoresForRuntimeContext(ctx context.Co
 	if !strings.EqualFold(strings.TrimSpace(runtimeCtx.Backend), "local") {
 		return nil, "non-local backend is not topology restricted", nil
 	}
-	if runtimeCtx.DatastoreID <= 0 {
-		return nil, "", fmt.Errorf("missing datastore-id annotation")
+	if runtimeCtx.DatastoreID == 0 {
+		raw := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDatastoreID])
+		if id, err := strconv.Atoi(raw); err != nil || id != 0 {
+			return nil, "", fmt.Errorf("missing datastore-id annotation")
+		}
 	}
 	return r.compatibleSystemDatastoresForDatastore(ctx, runtimeCtx.DatastoreID)
 }
@@ -299,7 +302,7 @@ func (r *KubeRuntime) compatibleSystemDatastoresForDatastore(ctx context.Context
 	}
 	values := make([]string, 0, len(datastore.Status.OpenNebula.CompatibleSystemDatastores))
 	for _, id := range datastore.Status.OpenNebula.CompatibleSystemDatastores {
-		if id <= 0 {
+		if id < 0 {
 			continue
 		}
 		values = append(values, strconv.Itoa(id))

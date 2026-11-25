@@ -214,6 +214,24 @@ class EvidenceTest(unittest.TestCase):
     def test_exact_candidate_accepted(self):
         self.assertTrue(evaluate(self.bundle, self.candidate)["ready"])
 
+    def test_hplzdev_rejects_other_prereleases_even_with_matching_readback(self):
+        for version in ("0.6.0-rc.4", "0.6.0-rc.1.one.7.4.3"):
+            with self.subTest(version=version):
+                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                candidate["chartVersion"] = version
+                bundle["helmRelease"]["status"]["lastAttemptedRevision"] = version
+                bundle["candidateSHA256"] = hashlib.sha256(
+                    json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                with self.assertRaisesRegex(ValueError, "invalid candidate chartVersion for hplzdev"):
+                    evaluate(bundle, candidate)
+
+    def test_hplzdev_rejects_an_unauthorized_flux_revision(self):
+        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        bundle["helmRelease"]["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+        with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
+            evaluate(bundle, candidate)
+
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -642,6 +660,8 @@ class SupervisionTest(unittest.TestCase):
                 "null quarantine baseline": "recorded quarantine inventories are required",
                 "missing chart version": "invalid candidate chartVersion",
                 "stable chart version": "invalid candidate chartVersion",
+                "RC4 chart": "invalid candidate chartVersion for hplzdev",
+                "different provider patch": "invalid candidate chartVersion for hplzdev",
                 "invalid source commit": "invalid candidate sourceCommit",
                 "missing source tree": "invalid candidate sourceTree",
                 "missing resizer pin": "invalid candidate image pin for csi-resizer",
@@ -662,6 +682,10 @@ class SupervisionTest(unittest.TestCase):
                         del frozen["chartVersion"]
                     if scenario == "stable chart version":
                         frozen["chartVersion"] = "0.6.0"
+                    if scenario == "RC4 chart":
+                        frozen["chartVersion"] = "0.6.0-rc.4"
+                    if scenario == "different provider patch":
+                        frozen["chartVersion"] = "0.6.0-rc.1.one.7.4.3"
                     if scenario == "invalid source commit":
                         frozen["sourceCommit"] = "main"
                     if scenario == "missing source tree":

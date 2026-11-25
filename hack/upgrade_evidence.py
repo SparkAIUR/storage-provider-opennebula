@@ -18,6 +18,7 @@ from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 ROLLOUT_TARGETS = {**TARGETS, "hplzdev": (3, "1.36")}
+HPLZDEV_CHART_VERSION = "0.6.0-rc.1.one.7.4.2"
 NATIVE_GATES = (
     "createDelete",
     "attachDetach",
@@ -164,10 +165,10 @@ def validate_hplzdev_candidate(candidate):
     for field in ("sourceCommit", "sourceTree"):
         value = candidate.get(field)
         require(isinstance(value, str) and SHA.fullmatch(value), f"invalid candidate {field}")
-    try:
-        parse_candidate_chart_version(candidate.get("chartVersion"))
-    except ValueError:
-        raise EvidenceError("invalid candidate chartVersion") from None
+    require(
+        candidate.get("chartVersion") == HPLZDEV_CHART_VERSION,
+        f"invalid candidate chartVersion for hplzdev, expected {HPLZDEV_CHART_VERSION}",
+    )
     images = candidate.get("images")
     required = REQUIRED_NODE_CONTAINERS.union(*REQUIRED_CONTROL_CONTAINERS.values())
     require(isinstance(images, dict), "candidate image pins are required")

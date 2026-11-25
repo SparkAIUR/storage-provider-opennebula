@@ -405,28 +405,10 @@ func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.
 		return nil, "missing datastore-id annotation", nil
 	}
 	datastoreID, err := strconv.Atoi(rawDatastoreID)
-	if err != nil || datastoreID <= 0 {
+	if err != nil || datastoreID < 0 {
 		return nil, "", fmt.Errorf("invalid datastore-id annotation %q", rawDatastoreID)
 	}
-	datastore, err := w.driver.kubeRuntime.OpenNebulaDatastoreByID(ctx, datastoreID)
-	if err != nil {
-		return nil, "", err
-	}
-	if strings.EqualFold(strings.TrimSpace(datastore.Status.Backend), "cephfs") {
-		return nil, "shared filesystem datastores are node-agnostic", nil
-	}
-	if len(datastore.Status.OpenNebula.CompatibleSystemDatastores) == 0 {
-		return nil, fmt.Sprintf("datastore %d does not report compatible system datastores", datastoreID), nil
-	}
-	values := make([]string, 0, len(datastore.Status.OpenNebula.CompatibleSystemDatastores))
-	for _, id := range datastore.Status.OpenNebula.CompatibleSystemDatastores {
-		if id <= 0 {
-			continue
-		}
-		values = append(values, strconv.Itoa(id))
-	}
-	sort.Strings(values)
-	return values, "", nil
+	return w.driver.kubeRuntime.compatibleSystemDatastoresForDatastore(ctx, datastoreID)
 }
 
 func (w *LastNodePreferenceWebhook) lastNodePreferenceEnabled() bool {
