@@ -266,6 +266,14 @@ class EvidenceTest(unittest.TestCase):
     def test_exact_candidate_accepted(self):
         self.assertTrue(evaluate(self.bundle, self.candidate)["ready"])
 
+    def test_non_lab_readback_refuses_terminating_flux_objects(self):
+        for kind in ("helmRelease", "kustomization"):
+            with self.subTest(kind=kind):
+                bundle = copy.deepcopy(self.bundle)
+                bundle[kind]["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
+                with self.assertRaisesRegex(ValueError, "Flux objects not Ready at current generation"):
+                    evaluate(bundle, self.candidate)
+
     def test_hplzdev_rejects_other_prereleases_even_with_matching_readback(self):
         for version in ("0.6.0-rc.4", "0.6.0-rc.1.one.7.4.3"):
             with self.subTest(version=version):
@@ -287,7 +295,7 @@ class EvidenceTest(unittest.TestCase):
     def test_hplzdev_rejects_a_terminating_release_with_ready_history(self):
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
-        with self.assertRaisesRegex(ValueError, "HelmRelease is terminating"):
+        with self.assertRaisesRegex(ValueError, "Flux objects not Ready at current generation"):
             evaluate(bundle, candidate)
 
     def test_hplzdev_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
@@ -807,6 +815,9 @@ class SupervisionTest(unittest.TestCase):
                     ("inventory Pod appears during reclaim census", "controller Pod can still start"),
                     ("Helm deployment changed during census", "RC4 Helm deployment changed during census"),
                     ("HelmRelease starts terminating", "HelmRelease is terminating"),
+                    ("HelmChart starts terminating", "current Flux HelmChart does not verify"),
+                    ("HelmRepository starts terminating", "current Flux HelmChart source artifact is unverified"),
+                    ("legacy sources remain ready", ""),
                     ("HelmRelease is replaced", "RC4 Helm deployment changed during census"),
                     ("HelmRelease generation changes", "RC4 Helm deployment changed during census"),
                     ("HelmRelease spec changes", "RC4 Helm deployment changed during census"),
@@ -935,6 +946,10 @@ class SupervisionTest(unittest.TestCase):
 
                         now = verified_at
                         inventory_reads = 0
+                        legacy_chart = scenario in (
+                            "HelmChart starts terminating", "HelmRepository starts terminating", "legacy sources remain ready",
+                        )
+                        source_ref = {"kind": "HelmRepository", "name": "fixture-source"}
 
                         class FixtureClock(dt.datetime):
                             @classmethod
@@ -948,6 +963,10 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(release)
+                                if legacy_chart:
+                                    observed["spec"]["chart"]["spec"].update(
+                                        chart="opennebula-csi", version=">=0.6.0-rc.1 <0.6.0", sourceRef=source_ref)
+                                    observed["status"]["helmChart"] = "kube-system/kube-system-opennebula-csi"
                                 if inventory_reads == 2:
                                     if scenario == "Helm deployment changed during census":
                                         observed["status"]["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
@@ -964,6 +983,27 @@ class SupervisionTest(unittest.TestCase):
                                     elif scenario == "HelmRelease spec changes":
                                         observed["spec"]["interval"] = "10m"
                                 return json.dumps(observed)
+                            if query == ["-n", "kube-system", "get", "helmcharts.source.toolkit.fluxcd.io",
+                                         "kube-system-opennebula-csi", "-o", "json"]:
+                                metadata = {"namespace": "kube-system", "name": "kube-system-opennebula-csi", "generation": 1}
+                                if inventory_reads == 2 and scenario == "HelmChart starts terminating":
+                                    metadata["deletionTimestamp"] = verified_at.isoformat()
+                                return json.dumps({
+                                    "kind": "HelmChart", "metadata": metadata,
+                                    "spec": {"chart": "opennebula-csi", "version": ">=0.6.0-rc.1 <0.6.0", "sourceRef": source_ref},
+                                    "status": {"observedGeneration": 1, "conditions": [{"type": "Ready", "status": "True"}],
+                                               "artifact": {"revision": "0.6.0-rc.4"}, "observedSourceArtifactRevision": "sha256:fixture"},
+                                })
+                            if query == ["-n", "kube-system", "get", "helmrepositories.source.toolkit.fluxcd.io",
+                                         "fixture-source", "-o", "json"]:
+                                metadata = {"namespace": "kube-system", "name": "fixture-source", "generation": 1}
+                                if inventory_reads == 2 and scenario == "HelmRepository starts terminating":
+                                    metadata["deletionTimestamp"] = verified_at.isoformat()
+                                return json.dumps({
+                                    "kind": "HelmRepository", "metadata": metadata,
+                                    "status": {"observedGeneration": 1, "conditions": [{"type": "Ready", "status": "True"}],
+                                               "artifact": {"revision": "sha256:fixture"}},
+                                })
                             if query == ["get", "jobs", "-A", "-o", "json"]:
                                 self.assertEqual(inventory_reads, 1)
                                 self.assertNotIn(scenario, ("old inventory controller", "unfrozen inventory deployment"))

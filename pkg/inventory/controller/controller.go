@@ -26,6 +26,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -43,6 +44,7 @@ import (
 
 const (
 	validationNamespace                                      = "kube-system"
+	manualValidationMissingJobMessage                        = "validation held: previously started Job is missing"
 	validationPVCPrefix                                      = inventoryv1alpha1.ValidationClaimNamePrefix
 	validationJobPrefix                                      = "one-ds-validate-job-"
 	benchmarkPVCPrefix                                       = inventoryv1alpha1.BenchmarkClaimNamePrefix
@@ -307,17 +309,30 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 
 	for _, item := range dsList.Items {
 		specID := item.Spec.Discovery.OpenNebulaDatastoreID
+		datastoreID, known := inventorycache.DatastoreRecordID(&item)
+		if specID != nil {
+			datastoreID, known = *specID, true
+		}
+		if specID == nil || !inventory.UnscopedIdentity {
+			authoritative := false
+			if known {
+				record, found, err := inventorycache.ResolveDatastoreRecord(dsList.Items, datastoreID)
+				authoritative = err == nil && found && record.Name == item.Name
+			}
+			if !authoritative {
+				if item.Status.ValidationEligible {
+					status := item.DeepCopy()
+					status.Status.ValidationEligible = false
+					if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
 		if specID == nil {
-			id, known := inventorycache.DatastoreRecordID(&item)
-			if !known {
-				continue
-			}
-			record, found, err := inventorycache.ResolveDatastoreRecord(dsList.Items, id)
-			if err != nil || !found || record.Name != item.Name {
-				continue
-			}
 			status := item.DeepCopy()
-			status.Status.OpenNebula.CompatibleSystemDatastores = inventory.Topology[id]
+			status.Status.OpenNebula.CompatibleSystemDatastores = inventory.Topology[datastoreID]
 			status.Status.Usage.BoundClaims = nil
 			status.Status.ValidationEligible = false
 			if !apiequality.Semantic.DeepEqual(item.Status, status.Status) {
@@ -326,13 +341,6 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				}
 			}
 			continue
-		}
-		datastoreID := *specID
-		if !inventory.UnscopedIdentity {
-			record, found, err := inventorycache.ResolveDatastoreRecord(dsList.Items, datastoreID)
-			if err != nil || !found || record.Name != item.Name {
-				continue
-			}
 		}
 		ds, ok := discoveredIDs[datastoreID]
 		base := item.DeepCopy()
@@ -348,10 +356,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				CapacityDisplay:       unknownCapacityDisplay,
 				StorageClassesDisplay: "-",
 				MetricsDisplay:        validationMetricsDisplay(item.Status.Validation),
-				ValidationLastOutcome: validationLastOutcome(item.Status.Validation),
 				LastValidationAge:     validationAgeDisplay(item.Status.Validation),
-				LastValidationPhase:   validationPhaseDisplay(item.Status.Validation),
-				LastValidationSummary: validationSummaryDisplay(item.Status.Validation),
 				Validation:            item.Status.Validation,
 				Conditions: []metav1.Condition{
 					newCondition("Discovered", metav1.ConditionFalse, "DatastoreMissing", "Datastore was not found in OpenNebula"),
@@ -365,6 +370,10 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				status.Status.Conditions = []metav1.Condition{
 					newCondition("Discovered", metav1.ConditionFalse, "DatastoreUnverified", "OpenNebula datastore evidence is unverified"),
 				}
+			}
+			refreshValidationDisplay(&status.Status)
+			if isValidationMissingJobHeld(status.Status.Validation) {
+				meta.SetStatusCondition(&status.Status.Conditions, datastoreValidationCondition(&item, status.Status.Backend, status.Status.Validation))
 			}
 			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
 			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
@@ -391,7 +400,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			continue
 		}
 		normalized := normalizeDatastore(ds, inventory.Topology[ds.ID])
-		nextStatus := s.buildDatastoreStatus(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
+		status.Status = s.buildDatastoreStatus(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
+		nextStatus := &status.Status
 		candidate, strictlyProvisionable := inventory.Provisioning[ds.ID]
 		if normalized.Enabled && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed {
 			prerequisite := normalized
@@ -408,13 +418,12 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 						nextStatus.Conditions[i].Message = err.Error()
 					}
 				}
-			} else if strictlyProvisionable {
+			} else if strictlyProvisionable && inventorycache.CheckValidationDatastoreRecord(status, datastoreID) == nil {
 				nextStatus.ValidationEligible = s.validationEligible(item, candidate)
 			}
 		}
 		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
-		status.Status = nextStatus
-		if !apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
+		if !apiequality.Semantic.DeepEqual(item.Status, *nextStatus) {
 			log.Info("patching datastore status",
 				"datastoreObject", item.Name,
 				"datastoreID", datastoreID,
@@ -692,10 +701,8 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 		status.Health = inventoryv1alpha1.DatastoreHealthInvalid
 	}
 	status.Phase = datastorePhaseForDisplay(status.Health, item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode, referencedByStorageClass)
-	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
 	status.LastValidationAge = validationAgeDisplay(status.Validation)
-	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
-	status.LastValidationSummary = validationSummaryDisplay(status.Validation)
+	refreshValidationDisplay(&status)
 	status.StorageClassDetails = buildStorageClassDetails(scs, normalized)
 	status.Conditions = datastoreConditions(item, normalized, status, benchmark)
 	return status
@@ -1582,11 +1589,13 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	start := &ds.Status.Validation
 	if createJob && start.LastRunNonce == nonce && start.JobName == jobName &&
 		start.LastRunTime != nil && !start.LastRunTime.IsZero() {
-		const message = "validation held: previously started Job is missing"
-		if start.Message == message {
+		before := ds.DeepCopy().Status
+		start.Message = manualValidationMissingJobMessage
+		refreshValidationDisplay(&ds.Status)
+		meta.SetStatusCondition(&ds.Status.Conditions, datastoreValidationCondition(ds, ds.Status.Backend, *start))
+		if apiequality.Semantic.DeepEqual(before, ds.Status) {
 			return nil
 		}
-		start.Message = message
 		return s.client.Status().Update(ctx, ds)
 	}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
@@ -2640,9 +2649,22 @@ func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, da
 		s.validateValidationDatastorePlacement(datastore, nil) == nil
 }
 
+func isValidationMissingJobHeld(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) bool {
+	return status.Phase == inventoryv1alpha1.ValidationPhaseRunning && status.Message == manualValidationMissingJobMessage
+}
+
+func refreshValidationDisplay(status *inventoryv1alpha1.OpenNebulaDatastoreStatus) {
+	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
+	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
+	status.LastValidationSummary = validationSummaryDisplay(status.Validation)
+}
+
 func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
 	if strings.Contains(status.Message, historicalValidationMessage) {
 		return historicalValidationDisplay(status.Phase, "")
+	}
+	if isValidationMissingJobHeld(status) {
+		return "Held"
 	}
 	switch status.Phase {
 	case inventoryv1alpha1.ValidationPhaseSucceeded:
@@ -2659,6 +2681,9 @@ func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidatio
 func validationPhaseDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
 	if strings.Contains(status.Message, historicalValidationMessage) {
 		return historicalValidationDisplay(status.Phase, "")
+	}
+	if isValidationMissingJobHeld(status) {
+		return "Held"
 	}
 	if strings.TrimSpace(status.Phase) == "" {
 		return inventoryv1alpha1.ValidationPhaseIdle
@@ -2683,6 +2708,9 @@ func validationAgeDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidation
 }
 
 func validationSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
+	if isValidationMissingJobHeld(status) {
+		return status.Message
+	}
 	metrics := validationMetricsDisplay(status)
 	if strings.Contains(status.Message, historicalValidationMessage) && metrics == "-" {
 		return historicalValidationDisplay(status.Phase, "")
@@ -3586,33 +3614,6 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 	}
 
 	capacityValid := status.Capacity.TotalBytes > 0
-	validationHealth := boolCondition(status.Validation.Phase != inventoryv1alpha1.ValidationPhaseFailed)
-	validationReason := "ValidationPending"
-	validationMessage := "No successful validation result recorded"
-	switch status.Validation.Phase {
-	case inventoryv1alpha1.ValidationPhaseSucceeded:
-		validationReason = "ValidationSucceeded"
-		validationMessage = "Validation completed successfully"
-	case inventoryv1alpha1.ValidationPhaseFailed:
-		validationReason = "ValidationFailed"
-		validationMessage = strings.TrimSpace(status.Validation.Message)
-		if validationMessage == "" {
-			validationMessage = "Validation failed"
-		}
-	case inventoryv1alpha1.ValidationPhaseRunning:
-		validationReason = "ValidationPending"
-		validationMessage = "Validation job is running"
-	}
-
-	if strings.Contains(status.Validation.Message, historicalValidationMessage) {
-		validationHealth = metav1.ConditionUnknown
-		validationReason = "ValidationHistorical"
-		validationMessage = status.Validation.Message
-	} else if normalized.Backend == "cephfs" && item.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual {
-		validationHealth = metav1.ConditionUnknown
-		validationReason = "ValidationBackendUnsupported"
-		validationMessage = opennebula.ErrCephFSInventoryValidationDisabled.Error()
-	}
 
 	referenceReason := "NoStorageClassReference"
 	referenceMessage := "No StorageClass references this datastore"
@@ -3681,10 +3682,45 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 		newCondition("AttachFeasible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("NodeSystemDatastoreCompatible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("CephSecretsValid", boolCondition(secretValid), secretReason, secretMessage),
-		newCondition("ValidationHealthy", validationHealth, validationReason, validationMessage),
+		datastoreValidationCondition(&item, normalized.Backend, status.Validation),
 		newCondition("RecentBenchmarkSucceeded", boolCondition(benchmarkSucceeded), benchmarkReason, benchmarkMessage),
 		newCondition("ReferencedByStorageClass", boolCondition(status.ReferencedByStorageClass), referenceReason, referenceMessage),
 	}
+}
+
+func datastoreValidationCondition(item *inventoryv1alpha1.OpenNebulaDatastore, backend string, validation inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) metav1.Condition {
+	validationHealth := boolCondition(validation.Phase != inventoryv1alpha1.ValidationPhaseFailed)
+	validationReason := "ValidationPending"
+	validationMessage := "No successful validation result recorded"
+	switch validation.Phase {
+	case inventoryv1alpha1.ValidationPhaseSucceeded:
+		validationReason = "ValidationSucceeded"
+		validationMessage = "Validation completed successfully"
+	case inventoryv1alpha1.ValidationPhaseFailed:
+		validationReason = "ValidationFailed"
+		validationMessage = strings.TrimSpace(validation.Message)
+		if validationMessage == "" {
+			validationMessage = "Validation failed"
+		}
+	case inventoryv1alpha1.ValidationPhaseRunning:
+		validationReason = "ValidationPending"
+		validationMessage = "Validation job is running"
+	}
+
+	if strings.Contains(validation.Message, historicalValidationMessage) {
+		validationHealth = metav1.ConditionUnknown
+		validationReason = "ValidationHistorical"
+		validationMessage = validation.Message
+	} else if isValidationMissingJobHeld(validation) {
+		validationHealth = metav1.ConditionUnknown
+		validationReason = "ValidationHeld"
+		validationMessage = validation.Message
+	} else if backend == "cephfs" && item.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual {
+		validationHealth = metav1.ConditionUnknown
+		validationReason = "ValidationBackendUnsupported"
+		validationMessage = opennebula.ErrCephFSInventoryValidationDisabled.Error()
+	}
+	return newCondition("ValidationHealthy", validationHealth, validationReason, validationMessage)
 }
 
 func maintenanceMessage(message string) string {

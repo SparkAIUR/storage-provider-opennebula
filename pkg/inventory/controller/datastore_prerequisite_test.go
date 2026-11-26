@@ -14,6 +14,7 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,7 +29,7 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 		"provider-disabled", "spec-disabled", "observation-failed", "ready", "bound-IP", "unbound-IP",
 		"bound-disabled-IP", "trailing-non-IFS", "leading-non-IFS", "trailing-CR",
 		"local file", "local allowed", "local disallowed", "local topology unverified",
-		"local verified topology", "local missing topology",
+		"local verified topology", "local missing topology", "local backend mismatch",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			var hostReads, datastoreReads atomic.Int32
@@ -72,7 +73,7 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 						attributes = ""
 					}
 					system := ""
-					if scenario == "local verified topology" {
+					if scenario == "local verified topology" || scenario == "local backend mismatch" {
 						attributes = "<COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS>"
 						system = "<DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>"
 					}
@@ -104,12 +105,16 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 			scheme := runtime.NewScheme()
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			item := &inventoryv1alpha1.OpenNebulaDatastore{
-				ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
+				ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), UID: "datastore-100", Generation: 1},
 				Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
 					Enabled:    scenario != "spec-disabled",
 					Discovery:  inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: backend, Allowed: true},
 					Validation: inventoryv1alpha1.OpenNebulaDatastoreValidationSpec{Mode: inventoryv1alpha1.DatastoreValidationModeManual},
 				},
+			}
+			if scenario == "local backend mismatch" {
+				item.Name = "custom-expected-ceph"
+				item.Spec.Discovery.ExpectedBackend = "ceph-rbd"
 			}
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(item).WithObjects(item).Build()
 			identities, parseErr := opennebula.ParseCephBridgeIdentities("")
@@ -121,7 +126,7 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 				require.NoError(t, parseErr)
 			}
 			syncer := &Syncer{bridgeIdentities: identities, client: client, apiReader: client, kube: fake.NewSimpleClientset(), ctrl: goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client)}
-			syncer.validationTopologyDisabled = scenario != "local verified topology" && scenario != "local missing topology"
+			syncer.validationTopologyDisabled = scenario != "local verified topology" && scenario != "local missing topology" && scenario != "local backend mismatch"
 			syncer.validationTopologyUnverified = scenario == "local topology unverified"
 			if scenario == "local disallowed" {
 				syncer.validationAllowedTypes = []string{"ceph"}
@@ -139,6 +144,11 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 				conditions[condition.Type] = condition
 			}
 			switch scenario {
+			case "local backend mismatch":
+				require.Equal(t, inventoryv1alpha1.DatastorePhaseUnavailable, current.Status.Phase)
+				require.Equal(t, inventoryv1alpha1.DatastoreHealthBackendMismatch, current.Status.Health)
+				_, err := inventorycache.ReadValidationDatastore(context.Background(), client, 100, current)
+				require.ErrorIs(t, err, inventorycache.ErrValidationDatastoreHeld)
 			case "provider-disabled":
 				require.Equal(t, inventoryv1alpha1.DatastoreHealthInvalid, current.Status.Health)
 				require.Equal(t, "ProviderDisabled", conditions["ProvisioningEnabled"].Reason)

@@ -386,6 +386,117 @@ func TestDatastoreSyncTreatsUnscopedProviderIDAsUnverified(t *testing.T) {
 	}
 }
 
+func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T) {
+	for _, conflict := range []string{"competing explicit", "competing status only", "contradictory status only", "repointed"} {
+		t.Run(conflict, func(t *testing.T) {
+			ctx := context.Background()
+			item := benchmarkAdmissionDatastore()
+			item.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+			syncer, client, provider, writes := statusWriteFixture(t, item)
+			syncer.validationTopologyDisabled = true
+			provider.mu.Lock()
+			provider.datastoreIDs = []int{111}
+			provider.mu.Unlock()
+			require.NoError(t, syncer.syncDatastores(ctx))
+			key := ctrlclient.ObjectKeyFromObject(item)
+			require.NoError(t, client.Get(ctx, key, item))
+			require.True(t, item.Status.ValidationEligible)
+
+			if conflict == "repointed" {
+				item.Spec.Discovery.OpenNebulaDatastoreID = ptr.To(112)
+				require.NoError(t, client.Update(ctx, item))
+			} else {
+				competitor := item.DeepCopy()
+				competitor.ObjectMeta = metav1.ObjectMeta{Name: "competing-datastore", UID: "competitor", Generation: 1}
+				if conflict != "competing explicit" {
+					competitor.Spec.Discovery.OpenNebulaDatastoreID = nil
+				}
+				if conflict == "contradictory status only" {
+					competitor.Status.OpenNebula.ID = ptr.To(112)
+				}
+				require.NoError(t, client.Create(ctx, competitor))
+				competitor.Status.ValidationEligible = true
+				require.NoError(t, client.Status().Update(ctx, competitor))
+			}
+
+			var snapshots inventoryv1alpha1.OpenNebulaDatastoreList
+			require.NoError(t, client.List(ctx, &snapshots))
+			require.NoError(t, syncer.syncDatastores(ctx))
+			for _, prior := range snapshots.Items {
+				current := &inventoryv1alpha1.OpenNebulaDatastore{}
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&prior), current))
+				require.False(t, current.Status.ValidationEligible)
+				prior.Status.ValidationEligible = false
+				require.Equal(t, prior.Status, current.Status)
+				require.Equal(t, prior.Spec, current.Spec)
+			}
+			_, err := inventorycache.ReadValidationDatastore(ctx, client, 111, nil)
+			require.ErrorIs(t, err, inventorycache.ErrAmbiguousDatastoreAuthority)
+			*writes = 0
+			require.NoError(t, syncer.syncDatastores(ctx))
+			require.Zero(t, *writes)
+		})
+	}
+}
+
+func TestDatastoreSyncProjectsAndRetainsMissingValidationJobHold(t *testing.T) {
+	ctx := context.Background()
+	item := benchmarkAdmissionDatastore()
+	item.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+	item.Spec.Validation.RunNonce = "fixture"
+	item.Spec.Validation.JobTemplate.StorageClassName = "local"
+	start := metav1.NewTime(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
+	item.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
+		Phase:       inventoryv1alpha1.ValidationPhaseRunning,
+		JobName:     inventoryv1alpha1.ValidationResourceName(validationJobPrefix, item.Name, "fixture"),
+		LastRunTime: &start, LastRunNonce: "fixture", Message: "validation job created",
+	}
+	syncer, client, provider, writes := statusWriteFixture(t, item)
+	provider.mu.Lock()
+	provider.datastoreIDs = []int{111}
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	key := ctrlclient.ObjectKeyFromObject(item)
+	require.NoError(t, client.Get(ctx, key, item))
+	require.Equal(t, "Running", item.Status.LastValidationPhase)
+	require.Equal(t, "Validation job is running", conditionsByType(item.Status.Conditions)["ValidationHealthy"].Message)
+	prior := item.Status.Validation
+
+	syncer.validationEnabled = true
+	checkHeld := func() {
+		t.Helper()
+		require.NoError(t, client.Get(ctx, key, item))
+		require.Equal(t, "Held", item.Status.LastValidationPhase)
+		require.Equal(t, "Held", item.Status.ValidationLastOutcome)
+		require.Contains(t, item.Status.LastValidationSummary, "previously started Job is missing")
+		condition := conditionsByType(item.Status.Conditions)["ValidationHealthy"]
+		require.Equal(t, "ValidationHeld", condition.Reason)
+		require.Equal(t, metav1.ConditionUnknown, condition.Status)
+		require.Contains(t, condition.Message, "previously started Job is missing")
+		history := item.Status.Validation
+		history.Message = prior.Message
+		require.Equal(t, prior, history)
+	}
+	require.NoError(t, syncer.syncDatastores(ctx))
+	checkHeld()
+	*writes = 0
+	require.NoError(t, syncer.syncDatastores(ctx))
+	checkHeld()
+	require.Zero(t, *writes)
+
+	provider.mu.Lock()
+	provider.datastoreIDs = nil
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	checkHeld()
+	var jobs batchv1.JobList
+	var claims corev1.PersistentVolumeClaimList
+	require.NoError(t, client.List(ctx, &jobs))
+	require.NoError(t, client.List(ctx, &claims))
+	require.Empty(t, jobs.Items)
+	require.Empty(t, claims.Items)
+}
+
 func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {
 	for _, from := range []int{0, 101} {
 		for _, present := range []bool{false, true} {

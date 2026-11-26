@@ -137,17 +137,24 @@ func ReadValidationDatastore(ctx context.Context, reader ctrlclient.Reader, id i
 			Group: inventoryv1alpha1.SchemeGroupVersion.Group, Resource: "opennebuladatastores",
 		}, strconv.Itoa(id))
 	}
-	if statusOnlyRecord(record, id) || record.Namespace != "" || record.Name == "" ||
-		record.UID == "" || record.Generation < 1 {
-		return nil, fmt.Errorf("%w: datastore %d has no exact inventory identity", ErrAmbiguousDatastoreAuthority, id)
-	}
-	if err := datastoreHold(record.ProvisioningEnabled(), record.Spec.Discovery.Allowed, record.Status.Phase, id); err != nil {
-		return nil, fmt.Errorf("%v: %w", err, ErrValidationDatastoreHeld)
+	if err := CheckValidationDatastoreRecord(record, id); err != nil {
+		return nil, err
 	}
 	if expected != nil && (record.Name != expected.Name || record.UID != expected.UID || record.Generation != expected.Generation) {
 		return nil, fmt.Errorf("%w: datastore %d inventory authority changed", ErrAmbiguousDatastoreAuthority, id)
 	}
 	return record, nil
+}
+
+func CheckValidationDatastoreRecord(record *inventoryv1alpha1.OpenNebulaDatastore, id int) error {
+	if statusOnlyRecord(record, id) || record.Namespace != "" || record.Name == "" ||
+		record.UID == "" || record.Generation < 1 {
+		return fmt.Errorf("%w: datastore %d has no exact inventory identity", ErrAmbiguousDatastoreAuthority, id)
+	}
+	if err := datastoreHold(record.ProvisioningEnabled(), record.Spec.Discovery.Allowed, record.Status.Phase, id); err != nil {
+		return fmt.Errorf("%v: %w", err, ErrValidationDatastoreHeld)
+	}
+	return nil
 }
 
 // statusOnlyRecord reports whether record names id only through legacy status.

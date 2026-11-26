@@ -83,11 +83,12 @@ RUNTIME_IMAGE_ID = re.compile(
 
 
 def ready(obj):
-    return obj.get("status", {}).get("observedGeneration") == obj["metadata"][
-        "generation"
-    ] and any(
-        c.get("type") == "Ready" and c.get("status") == "True"
-        for c in obj.get("status", {}).get("conditions", [])
+    metadata = obj["metadata"]
+    status = obj.get("status", {})
+    return (
+        not metadata.get("deletionTimestamp")
+        and status.get("observedGeneration") == metadata["generation"]
+        and any(c.get("type") == "Ready" and c.get("status") == "True" for c in status.get("conditions", []))
     )
 
 

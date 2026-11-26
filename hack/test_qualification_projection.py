@@ -389,6 +389,18 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     self.assertEqual(result.stdout, "")
                     self.assertEqual(result.stderr, "missing or invalid captured native test evidence: createDelete\n")
 
+    def test_projection_refuses_terminating_flux_objects_in_restricted_readback(self):
+        outputs = self.root / "refused-candidate.json", self.root / "refused-projection.json"
+        for kind in ("helmRelease", "kustomization"):
+            with self.subTest(kind=kind):
+                candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
+                receipt["clusters"]["hpldb"]["readback"][kind]["metadata"]["deletionTimestamp"] = "2026-10-20T03:18:00Z"
+                self.write_restricted(candidate, receipt)
+                result = self.project_command(*outputs)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("Flux objects not Ready at current generation", result.stderr)
+                self.assertFalse(any(path.exists() for path in outputs))
+
     def test_restricted_qualification_requires_recorded_quarantine_lists(self):
         missing = object()
         inventory = ["dummy-secret-volume-hpldb"]
