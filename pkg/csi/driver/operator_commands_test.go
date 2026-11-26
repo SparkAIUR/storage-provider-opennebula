@@ -68,13 +68,17 @@ func TestInventoryBenchmarkDatastoreLookupRejectsConflictingRecords(t *testing.T
 }
 
 func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
-	for _, scenario := range []string{"poll deadline", "GET deadline", "missing job hold", "terminal"} {
+	for _, scenario := range []string{"poll deadline", "GET deadline", "missing job hold", "hold with cleanup pending", "terminal"} {
 		t.Run(scenario, func(t *testing.T) {
 			message := "StorageClass disks must use Immediate volume binding for new validation claims"
 			displayPhase := "Running"
-			if scenario == "missing job hold" {
+			held := scenario == "missing job hold" || scenario == "hold with cleanup pending"
+			if held {
 				message = "benchmark held: previously started Job is missing"
 				displayPhase = "Held"
+			}
+			if scenario == "hold with cleanup pending" {
+				message += "\nCleanup pending: benchmark PVC attribution is unverified"
 			}
 			scheme := kruntime.NewScheme()
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
@@ -101,7 +105,7 @@ func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
 					},
 				}).Build()
 			timeout := 10 * time.Second
-			if scenario == "poll deadline" || scenario == "missing job hold" {
+			if scenario == "poll deadline" || held {
 				timeout = 50 * time.Millisecond
 			}
 			var out bytes.Buffer
@@ -123,7 +127,7 @@ func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorContains(t, err, "on datastore 101")
 			require.ErrorContains(t, err, fmt.Sprintf("last phase %q", displayPhase))
-			require.ErrorContains(t, err, message)
+			require.ErrorContains(t, err, fmt.Sprintf("message %q", message))
 			require.NotContains(t, err.Error(), "private")
 			require.Empty(t, out.String())
 		})

@@ -2183,6 +2183,58 @@ func TestBenchmarkHoldsRecordedRC4ZeroStartAfterBothChildrenDisappear(t *testing
 	}
 }
 
+func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
+	for _, jobReadFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("job read fails=%t", jobReadFails), func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+			require.NoError(t, json.Unmarshal([]byte(rc4ZeroBenchmarkWire), run))
+			_, claim, _ := rc4StorageObjects(run.Status.JobName, run.Status.PVCName, "matching", "0", map[string]string{
+				benchmarkLabelComponent: benchmarkComponentValue,
+				benchmarkLabelRun:       run.Name,
+			})
+			s, client, _, writes := statusWriteFixture(t, run, claim)
+			s.namespace = claim.Namespace
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			recorded := run.Status
+			if jobReadFails {
+				timeout := apierrors.NewTimeoutError("Job read timed out", 1)
+				s.apiReader = interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+						if _, job := obj.(*batchv1.Job); job {
+							return timeout
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				require.ErrorIs(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil), timeout)
+				require.Zero(t, *writes)
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+				require.Equal(t, recorded, run.Status)
+				return
+			}
+
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Contains(t, run.Status.Message, "benchmark held: previously started Job is missing\nCleanup pending: ")
+			require.Contains(t, run.Status.Message, "is not bound to run legacy (UID legacy-run)")
+			recorded.Message, recorded.Summary = run.Status.Message, "Held"
+			require.Equal(t, recorded, run.Status)
+			var surviving corev1.PersistentVolumeClaim
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &surviving))
+			require.Equal(t, claim, &surviving)
+			var jobs batchv1.JobList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.Empty(t, jobs.Items)
+
+			*writes = 0
+			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			require.Zero(t, *writes)
+		})
+	}
+}
+
 func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "foreign result", "ambiguous result", "replacement claim", "wrong datastore"} {
 		t.Run(mode, func(t *testing.T) {

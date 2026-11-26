@@ -1005,7 +1005,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		var ownership *benchmarkOwnershipUnverified
 		if errors.As(err, &pending) || errors.As(err, &ownership) || errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			err = errors.Join(err, s.setBenchmarkCleanupMessage(ctx, &item, err.Error()))
-		} else if err == nil && strings.Contains(item.Status.Message, benchmarkCleanupPendingSeparator) {
+		} else if err == nil && strings.Contains(item.Status.Message, inventoryv1alpha1.BenchmarkCleanupPendingSeparator) {
 			err = s.setBenchmarkCleanupMessage(ctx, &item, "")
 		}
 		if err != nil {
@@ -1084,6 +1084,22 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	jobExists, jobErr := s.readBenchmarkResource(ctx, &resolved, job)
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
 	pvcExists, pvcErr := s.readBenchmarkResource(ctx, &resolved, pvc)
+	if jobErr == nil && !jobExists && current.Status.ObservedGeneration == resolved.Generation &&
+		current.Status.JobName == jobName && current.Status.PVCName == pvcName &&
+		current.Status.StartedAt != nil && !current.Status.StartedAt.IsZero() &&
+		recordedBenchmarkDatastoreMatches(current) {
+		message, pending, hasPending := strings.Cut(current.Status.Message, inventoryv1alpha1.BenchmarkCleanupPendingSeparator)
+		if message == inventoryv1alpha1.BenchmarkMissingJobHoldMessage &&
+			current.Status.Summary == inventoryv1alpha1.BenchmarkHeldDisplay {
+			return pvcErr
+		}
+		current.Status.Message = inventoryv1alpha1.BenchmarkMissingJobHoldMessage
+		if hasPending {
+			current.Status.Message += inventoryv1alpha1.BenchmarkCleanupPendingSeparator + pending
+		}
+		current.Status.Summary = inventoryv1alpha1.BenchmarkHeldDisplay
+		return errors.Join(pvcErr, s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})))
+	}
 	err := errors.Join(jobErr, pvcErr)
 	var historicalClaim *corev1.PersistentVolumeClaim
 	if err != nil {
@@ -1100,18 +1116,6 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			return err
 		}
-	}
-	if !jobExists && current.Status.ObservedGeneration == resolved.Generation &&
-		current.Status.JobName == jobName && current.Status.PVCName == pvcName &&
-		current.Status.StartedAt != nil && !current.Status.StartedAt.IsZero() &&
-		recordedBenchmarkDatastoreMatches(current) {
-		if current.Status.Message == inventoryv1alpha1.BenchmarkMissingJobHoldMessage &&
-			current.Status.Summary == inventoryv1alpha1.BenchmarkHeldDisplay {
-			return nil
-		}
-		current.Status.Message = inventoryv1alpha1.BenchmarkMissingJobHoldMessage
-		current.Status.Summary = inventoryv1alpha1.BenchmarkHeldDisplay
-		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{}))
 	}
 	held := jobExists && validationJobHeld(job, pvc)
 	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
@@ -3284,8 +3288,6 @@ func (e *benchmarkPVCDeleteDenied) Error() string {
 
 func (e *benchmarkPVCDeleteDenied) Unwrap() error { return e.cause }
 
-const benchmarkCleanupPendingSeparator = "\nCleanup pending: "
-
 func (s *Syncer) setBenchmarkCleanupMessage(ctx context.Context, item *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, pending string) error {
 	current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(item), current); err != nil {
@@ -3294,9 +3296,9 @@ func (s *Syncer) setBenchmarkCleanupMessage(ctx context.Context, item *inventory
 	if current.UID != item.UID || current.Generation != item.Generation {
 		return nil
 	}
-	message, _, _ := strings.Cut(current.Status.Message, benchmarkCleanupPendingSeparator)
+	message, _, _ := strings.Cut(current.Status.Message, inventoryv1alpha1.BenchmarkCleanupPendingSeparator)
 	if pending != "" {
-		message += benchmarkCleanupPendingSeparator + pending
+		message += inventoryv1alpha1.BenchmarkCleanupPendingSeparator + pending
 	}
 	if message == current.Status.Message {
 		return nil

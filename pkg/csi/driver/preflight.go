@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	kjson "sigs.k8s.io/json"
 )
 
 type SecretRef struct {
@@ -340,9 +341,7 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		Parameters           map[string]*string            `json:"parameters"`
 		AllowedTopologies    []corev1.TopologySelectorTerm `json:"allowedTopologies,omitempty"`
 	}
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&records); err != nil || records == nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if strictErrors, err := kjson.UnmarshalStrict([]byte(raw), &records); err != nil || len(strictErrors) != 0 || records == nil {
 		return nil, fmt.Errorf("pending StorageClasses must be a JSON array of projected StorageClasses")
 	}
 	classes := make([]storagev1.StorageClass, 0, len(records))

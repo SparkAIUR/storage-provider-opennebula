@@ -46,8 +46,9 @@ const (
 	ValidationPhaseSucceeded = "Succeeded"
 	ValidationPhaseFailed    = "Failed"
 
-	BenchmarkMissingJobHoldMessage = "benchmark held: previously started Job is missing"
-	BenchmarkHeldDisplay           = "Held"
+	BenchmarkMissingJobHoldMessage   = "benchmark held: previously started Job is missing"
+	BenchmarkHeldDisplay             = "Held"
+	BenchmarkCleanupPendingSeparator = "\nCleanup pending: "
 )
 
 type ObjectRefSummary struct {

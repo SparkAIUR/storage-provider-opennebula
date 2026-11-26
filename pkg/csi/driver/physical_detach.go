@@ -157,10 +157,8 @@ func (s *ControllerServer) checkPhysicalDetachAuthority(ctx context.Context, vol
 	} else if err != nil {
 		return attachmentEvidenceUnavailable("cannot verify detach backend", err)
 	}
-	if isCephBackend(backend) {
-		if err := validatePVImageAssertions(pv.Spec.CSI.VolumeAttributes, identity.imageID); err != nil {
-			return err
-		}
+	if err := s.verifyDetachPVImageAssertions(ctx, pv, identity.imageID, backend); err != nil {
+		return err
 	}
 	if identity.ceph && !isCephBackend(backend) {
 		return status.Error(codes.Unavailable, "Ceph backend changed before detach")

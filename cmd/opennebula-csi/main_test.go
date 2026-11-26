@@ -99,6 +99,49 @@ func TestMandatoryPreflightJobRequiresPendingStorageClasses(t *testing.T) {
 	}
 }
 
+func TestMandatoryPreflightRejectsAmbiguousStorageClassJSON(t *testing.T) {
+	const projection = `[{"metadata":{"name":"local"},"provisioner":"csi.opennebula.io","volumeBindingMode":"WaitForFirstConsumer","allowVolumeExpansion":false,"parameters":{"driver":"local"},"allowedTopologies":[{"matchLabelExpressions":[{"key":"topology.opennebula.sparkaiur.io/system-ds","values":["104"]}]}]}]`
+	for _, input := range []struct {
+		name, member, replacement string
+	}{
+		{name: "canonical projection"},
+		{name: "duplicate binding", member: `"volumeBindingMode":"WaitForFirstConsumer"`, replacement: `"volumeBindingMode":"Immediate","volumeBindingMode":"WaitForFirstConsumer"`},
+		{name: "duplicate class name", member: `"name":"local"`, replacement: `"name":"other","name":"local"`},
+		{name: "duplicate parameter", member: `"driver":"local"`, replacement: `"driver":"ceph","dr\u0069ver":"local"`},
+		{name: "duplicate topology term fields", member: `"matchLabelExpressions":`, replacement: `"matchLabelExpressions":[],"matchLabelExpressions":`},
+		{name: "duplicate topology values", member: `"values":["104"]`, replacement: `"values":["105"],"values":["104"]`},
+		{name: "case alias for metadata", member: `"metadata":`, replacement: `"Metadata":`},
+		{name: "case alias for class name", member: `"name":`, replacement: `"Name":`},
+		{name: "case alias for parameter", member: `"driver":`, replacement: `"Driver":`},
+		{name: "case alias for topology expressions", member: `"matchLabelExpressions":`, replacement: `"MatchLabelExpressions":`},
+		{name: "case alias for topology values", member: `"values":`, replacement: `"Values":`},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			payload := projection
+			if input.member != "" {
+				require.Contains(t, projection, input.member)
+				payload = strings.Replace(projection, input.member, input.replacement, 1)
+			}
+			cmd := exec.Command(os.Args[0], "preflight-current-fixture", "--mode=preflight", "--"+pendingStorageClassesFlag)
+			cmd.Env = []string{
+				config.CephBridgeIdentitiesVar + `={"version":99,"datastores":[]}`,
+				driver.PreflightPendingStorageClassesEnv + "=" + payload,
+			}
+			output, err := cmd.CombinedOutput()
+			var exitError *exec.ExitError
+			require.ErrorAs(t, err, &exitError, "%s", output)
+			require.Equal(t, 1, exitError.ExitCode(), "%s", output)
+			if input.member == "" {
+				require.Contains(t, string(output), "[PASS] pending_storageclasses: received 1 chart StorageClasses")
+				require.Contains(t, string(output), "[FAIL] ceph_bridge_identities")
+			} else {
+				require.Contains(t, string(output), "[FAIL] pending_storageclasses: expected a JSON array")
+				require.NotContains(t, string(output), "ceph_bridge_identities")
+			}
+		})
+	}
+}
+
 func TestPreflightIgnoresPendingStorageClassesWithoutFlag(t *testing.T) {
 	for _, payload := range []string{"fixture-invalid-pending-payload", "[]"} {
 		cmd := exec.Command(os.Args[0], "preflight-current-fixture", "--mode=preflight")

@@ -855,10 +855,8 @@ func (r *AttachmentReconciler) deleteStaleVolumeAttachment(ctx context.Context, 
 	if backend != "" && backend != datastore.Backend || history.Backend != "" && !strings.EqualFold(history.Backend, datastore.Backend) {
 		return fmt.Errorf("stale attachment backend differs from current or historical declarations")
 	}
-	if isCephBackend(datastore.Backend) {
-		if err := validatePVImageAssertions(pv.Spec.CSI.VolumeAttributes, imageID); err != nil {
-			return err
-		}
+	if err := r.server.verifyDetachPVImageAssertions(ctx, pv, imageID, datastore.Backend); err != nil {
+		return err
 	}
 	if err := validateAttachmentImageAssertions(va.Status.AttachmentMetadata, imageID); err != nil {
 		return err

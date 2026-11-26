@@ -94,6 +94,64 @@ func TestAttachmentReconcilerDetachesOrphanAttachment(t *testing.T) {
 	require.Equal(t, pvc.UID, events.Items[0].InvolvedObject.UID)
 }
 
+type validationDetachProvider struct {
+	*cleanupReadbackProvider
+	backend string
+}
+
+func (p validationDetachProvider) InspectVolumeDatastore(context.Context, string, int) (opennebula.Datastore, error) {
+	return opennebula.Datastore{Backend: p.backend}, nil
+}
+
+func TestAttachmentReconcilerHonorsValidationImagePin(t *testing.T) {
+	for _, backend := range []string{"local", "ceph"} {
+		for _, scenario := range []struct {
+			name, pin string
+			detach    bool
+		}{
+			{name: "exact", pin: "8", detach: true},
+			{name: "same handle replacement", pin: "7"},
+			{name: "malformed", pin: "08"},
+			{name: "unverified binding", pin: "8"},
+			{name: "legacy", detach: true},
+		} {
+			t.Run(backend+"/"+scenario.name, func(t *testing.T) {
+				ctx := context.Background()
+				const volume, imageID, vmID = "pvc-validation-uid", 8, 101
+				pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}, map[string]string{annotationBackend: backend})
+				pv.Name, pvc.Spec.VolumeName = volume, volume
+				pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+				if scenario.name != "unverified binding" {
+					pvc.UID, pv.Spec.ClaimRef.UID = "validation-uid", "validation-uid"
+				}
+				if scenario.pin != "" {
+					pv.Spec.CSI.VolumeAttributes = map[string]string{opennebula.ValidationImageIDAttribute: scenario.pin}
+				}
+				node := newReadyNode("node-a", true)
+				driver := newAttachmentTestDriver(pv, pvc, node)
+				provider := &MockOpenNebulaVolumeProviderTestify{}
+				provider.On("VolumeExists", mock.Anything, volume).Return(imageID, 1024, nil)
+				provider.On("NodeExists", mock.Anything, node.Name).Return(vmID, nil)
+				physical := &cleanupReadbackProvider{MockOpenNebulaVolumeProviderTestify: provider, attached: true, imageID: imageID, vmID: vmID}
+				if scenario.detach {
+					provider.On("DetachVolume", mock.Anything, volume, node.Name).Run(func(mock.Arguments) { physical.attached = false }).Return(nil).Once()
+					provider.On("ResolveVolumeSizeBytes", mock.Anything, volume).Return(int64(1024), nil).Once()
+				}
+				reconciler := NewAttachmentReconciler(NewControllerServer(driver, validationDetachProvider{physical, backend}, nil))
+				attachment := opennebula.ObservedAttachment{VolumeHandle: volume, ImageID: imageID, NodeName: node.Name, NodeID: vmID, Backend: backend}
+				err := reconciler.detachObservedAttachment(ctx, attachment, pv.UID, node.UID, backend, false, hotplugQueuePriorityBackground)
+				if scenario.detach {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "validation PV image pin")
+				}
+				require.Equal(t, !scenario.detach, physical.attached)
+				provider.AssertExpectations(t)
+			})
+		}
+	}
+}
+
 type staleAttachmentTestProvider struct {
 	*MockOpenNebulaVolumeProviderTestify
 }

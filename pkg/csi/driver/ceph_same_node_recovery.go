@@ -626,6 +626,20 @@ func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *core
 	return nil
 }
 
+func (s *ControllerServer) verifyDetachPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, backend string) error {
+	attributes := pv.Spec.CSI.VolumeAttributes
+	_, pinned := attributes[opennebula.ValidationImageIDAttribute]
+	if pinned {
+		if _, err := s.validationPVImagePin(ctx, pv); err != nil {
+			return err
+		}
+	}
+	if pinned || isCephBackend(backend) {
+		return validatePVImageAssertions(attributes, imageID)
+	}
+	return nil
+}
+
 func validatePVImageAssertions(attributes map[string]string, imageID int) error {
 	if raw, pinned := attributes[opennebula.ValidationImageIDAttribute]; pinned && (imageID < 0 || raw != strconv.Itoa(imageID)) {
 		return attachmentEvidenceUnavailable("validation PV image pin differs from the provider image", nil)
