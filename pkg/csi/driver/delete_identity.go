@@ -33,7 +33,7 @@ func (s *ControllerServer) ownedDeletionPV(ctx context.Context, volume string) (
 }
 
 func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume string, imageID int) (*corev1.PersistentVolume, error) {
-	pvs, err := s.ownedPVsForHandle(ctx, volume, imageID)
+	pvs, err := s.driver.kubeRuntime.ownedPVsForHandle(ctx, s.driver.name, volume, imageID)
 	if err != nil || len(pvs) == 0 {
 		return nil, err
 	}
@@ -43,12 +43,11 @@ func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume s
 	return pvs[0], nil
 }
 
-func (s *ControllerServer) ownedPVsForHandle(ctx context.Context, volume string, imageID int) ([]*corev1.PersistentVolume, error) {
-	runtime := s.driver.kubeRuntime
-	if runtime == nil || !runtime.enabled {
+func (r *KubeRuntime) ownedPVsForHandle(ctx context.Context, driver, volume string, imageID int) ([]*corev1.PersistentVolume, error) {
+	if r == nil || !r.enabled {
 		return nil, nil
 	}
-	pvs, err := runtime.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	pvs, err := r.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +55,7 @@ func (s *ControllerServer) ownedPVsForHandle(ctx context.Context, volume string,
 	for i := range pvs.Items {
 		pv := &pvs.Items[i]
 		csi := pv.Spec.CSI
-		if csi == nil || csi.Driver != s.driver.name {
+		if csi == nil || csi.Driver != driver {
 			continue
 		}
 		if csi.VolumeHandle != volume {

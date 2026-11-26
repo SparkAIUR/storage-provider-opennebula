@@ -1997,7 +1997,7 @@ func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, l
 		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 	}}
 	switch variant {
-	case "failure":
+	case "failure", "failed Pod missing data mount":
 		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
 			{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 		}}
@@ -2044,7 +2044,7 @@ func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, l
 func historicalFIOFixture(t *testing.T, jobName, claimName, mode string, wantLogs bool) kubernetes.Interface {
 	t.Helper()
 	phase := corev1.PodSucceeded
-	if mode == "failure" {
+	if mode == "failure" || mode == "failed Pod missing data mount" {
 		phase = corev1.PodFailed
 	}
 	pod := corev1.Pod{
@@ -2057,10 +2057,18 @@ func historicalFIOFixture(t *testing.T, jobName, claimName, mode string, wantLog
 		},
 		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
-		}}}, Containers: []corev1.Container{{Name: "fio"}}},
+		}}}, Containers: []corev1.Container{{Name: "fio", VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}}}},
 		Status: corev1.PodStatus{Phase: phase},
 	}
 	attempts := []corev1.Pod{pod}
+	switch mode {
+	case "Pod uses emptyDir":
+		attempts[0].Spec.Volumes[0].VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	case "Pod mounts wrong source":
+		attempts[0].Spec.Containers[0].VolumeMounts[0].Name = "other"
+	case "failed Pod missing data mount":
+		attempts[0].Spec.Containers[0].VolumeMounts = nil
+	}
 	if mode == "foreign result" {
 		attempts[0].OwnerReferences[0].UID = "other-job"
 	}
@@ -2115,7 +2123,8 @@ func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 
 func TestManualRecordsAttributableHistoricalRC4Results(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "missing time", "replacement claim", "missing recorded start", "foreign result",
-		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions"} {
+		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
+		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			ds := &inventoryv1alpha1.OpenNebulaDatastore{
@@ -2302,7 +2311,8 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 
 func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
-		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions"} {
+		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
+		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
@@ -2824,7 +2834,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 			pod := func(name string, phase corev1.PodPhase) corev1.Pod {
 				return corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 					Name: name, UID: types.UID(name), Namespace: s.namespace, OwnerReferences: []metav1.OwnerReference{owner},
-				}, Status: corev1.PodStatus{Phase: phase}}
+				}, Spec: *job.Spec.Template.Spec.DeepCopy(), Status: corev1.PodStatus{Phase: phase}}
 			}
 			foreign := pod("foreign", corev1.PodSucceeded)
 			foreign.OwnerReferences[0].UID = "previous-job"

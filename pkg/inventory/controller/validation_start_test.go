@@ -36,6 +36,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"create acknowledgement lost", "release acknowledgement lost",
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
+			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
 			"nonterminal success criteria", "nonterminal failure target", "nonterminal terminating Pod",
 			"nonterminal conflicting conditions", "nonterminal Complete with failure target",
 		} {
@@ -52,7 +53,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				}
 				ttlRemoved := strings.HasPrefix(scenario, "finished Job removed by TTL")
 				nonterminal := strings.HasPrefix(scenario, "nonterminal ")
-				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" || nonterminal
+				wrongPodStorage := scenario == "successful Job with wrong Pod claim" ||
+					scenario == "successful Job with wrong Pod mount" || scenario == "failed Job with missing Pod mount"
+				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" || nonterminal || wrongPodStorage
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -193,6 +196,15 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					case "successful Job with mismatched Pod":
 						pod.OwnerReferences[0].UID = "another-job"
 						s.kube = fake.NewSimpleClientset(pod)
+					case "successful Job with wrong Pod claim":
+						pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other-claim"
+					case "successful Job with wrong Pod mount":
+						pod.Spec.Containers[0].VolumeMounts[0].MountPath = "/other"
+					case "failed Job with missing Pod mount":
+						job.Status.Succeeded, job.Status.Failed = 0, 1
+						job.Status.Conditions[0].Type = batchv1.JobFailed
+						pod.Status.Phase = corev1.PodFailed
+						pod.Spec.Containers[0].VolumeMounts = nil
 					case "attributed Pod without logs":
 						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 							if r.URL.Path == "/api/v1/namespaces/default/pods" {
@@ -221,7 +233,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					case "nonterminal Complete with failure target":
 						job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
 					}
-					if nonterminal {
+					if nonterminal || wrongPodStorage {
 						waitingKube = fake.NewSimpleClientset(pod)
 						s.kube = waitingKube
 					}
@@ -240,6 +252,14 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					if nonterminal {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
 						require.Empty(t, waitingKube.Actions())
+						require.NoError(t, jobErr)
+						require.NoError(t, claimErr)
+					} else if wrongPodStorage {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+						require.Contains(t, message, "does not mount the verified claim at /data")
+						for _, action := range waitingKube.Actions() {
+							require.True(t, action.Matches("list", "pods"), "%v", action)
+						}
 						require.NoError(t, jobErr)
 						require.NoError(t, claimErr)
 					} else if scenario == "attributed Pod without logs" {

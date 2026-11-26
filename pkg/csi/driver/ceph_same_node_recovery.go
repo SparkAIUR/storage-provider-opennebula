@@ -567,7 +567,7 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	if runtime == nil || !runtime.enabled || runtime.inventoryNamespace == "" {
 		return nil
 	}
-	pvs, err := s.ownedPVsForHandle(ctx, volumeID, -1)
+	pvs, err := runtime.ownedPVsForHandle(ctx, s.driver.name, volumeID, -1)
 	if err != nil {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", err)
 	}
@@ -581,6 +581,11 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 	}
+	return runtime.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, "")
+}
+
+func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*corev1.PersistentVolume, datastoreID int, targetPV string) error {
+	foundTarget := false
 	for _, pv := range pvs {
 		ref := pv.Spec.ClaimRef
 		available := pv.Status.Phase == corev1.VolumeAvailable && pv.DeletionTimestamp.IsZero()
@@ -592,32 +597,41 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 			(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") {
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
-		scoped := runtime.scopedValidationClaimName(ref.Namespace, ref.Name)
+		scoped := r.scopedValidationClaimName(ref.Namespace, ref.Name)
 		if ref.UID == "" && available && !scoped {
 			continue
 		}
 		if strings.TrimSpace(string(ref.UID)) == "" {
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
-		if scoped {
-			if err := runtime.verifyOrdinaryStaticAliasClaim(ctx, pv, metadata.DatastoreID); err != nil {
+		if scoped || pv.Name == targetPV {
+			if err := r.verifyOrdinaryStaticAliasClaim(ctx, pv, datastoreID, scoped); err != nil {
 				return err
 			}
+			foundTarget = foundTarget || pv.Name == targetPV
 		}
+	}
+	if targetPV != "" && !foundTarget {
+		return attachmentEvidenceUnavailable("exact static recovery PV binding is unverified", nil)
 	}
 	return nil
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticAliasClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int) error {
+func (r *KubeRuntime) verifyOrdinaryStaticAliasClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int, scoped bool) error {
 	if pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
 		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
 	ref := pv.Spec.ClaimRef
-	claim, err := r.readScopedValidationClaim(ctx, ref)
-	if err != nil || claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name ||
-		claim.Status.Phase != corev1.ClaimBound || !claim.DeletionTimestamp.IsZero() || claim.Spec.VolumeName != pv.Name ||
-		hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) || claim.Spec.Selector == nil {
+	claim, replaced, err := r.attachmentClaim(ctx, pv)
+	if err != nil || replaced || claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name ||
+		claim.Status.Phase != corev1.ClaimBound || !claim.DeletionTimestamp.IsZero() {
 		return attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
+	}
+	if !scoped {
+		return nil
+	}
+	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) || claim.Spec.Selector == nil {
+		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
 	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
 	if err != nil || selector.Empty() || !selector.Matches(labels.Set(pv.Labels)) {

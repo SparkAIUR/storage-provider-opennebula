@@ -19,8 +19,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	mount "k8s.io/mount-utils"
 )
 
@@ -48,11 +52,18 @@ func TestSharedFilesystemStalePublishDoesNotReenterVolumeLock(t *testing.T) {
 
 func sharedFilesystemFixturePaths(t *testing.T, ns *NodeServer, label string) (string, string, string) {
 	t.Helper()
+	return sharedFilesystemFixturePathsForMode(t, ns, label, opennebula.SharedVolumeModeDynamic)
+}
+
+func sharedFilesystemFixturePathsForMode(t *testing.T, ns *NodeServer, label string, mode opennebula.SharedVolumeMode) (string, string, string) {
+	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	id, err := opennebula.EncodeSharedVolumeID(opennebula.SharedVolumeMetadata{
-		DatastoreID: 125, Mode: opennebula.SharedVolumeModeDynamic, FSName: "cephfs-prod", Subpath: "/kubernetes/dynamic/" + label, SubvolumeName: label,
-	})
+	metadata := opennebula.SharedVolumeMetadata{DatastoreID: 125, Mode: mode, FSName: "cephfs-prod", Subpath: "/kubernetes/" + string(mode) + "/" + label}
+	if mode == opennebula.SharedVolumeModeDynamic {
+		metadata.SubvolumeName = label
+	}
+	id, err := opennebula.EncodeSharedVolumeID(metadata)
 	require.NoError(t, err)
 	sum := sha256.Sum256([]byte(id))
 	stage := filepath.Join(root, "plugins/kubernetes.io/csi/csi.opennebula.io", hex.EncodeToString(sum[:]), "globalmount")
@@ -407,6 +418,80 @@ func TestSharedFilesystemLegacySessionRecoversMissingStage(t *testing.T) {
 	ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
 	require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(context.Background(), id))
 	require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+}
+
+func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
+	for _, scenario := range []string{"released alias", "prebound alias", "validation alias", "claim rebound", "different bound PV", "dynamic alias", "PV list denied"} {
+		t.Run(scenario, func(t *testing.T) {
+			withSharedFilesystemTestPaths(t)
+			ctx := context.Background()
+			ns := getTestNodeServer(nil)
+			mode := opennebula.SharedVolumeModeStatic
+			if scenario == "dynamic alias" {
+				mode = opennebula.SharedVolumeModeDynamic
+			}
+			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "active", mode)
+			_, err := ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
+			require.NoError(t, err)
+			_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
+			require.NoError(t, err)
+			active, claim := newLocalPVAndPVC(id, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
+			active.Name, active.UID = "pvc-active", "active-pv"
+			claim.Name, claim.UID = "active-claim", "active-claim-uid"
+			active.Spec.ClaimRef.Name, active.Spec.ClaimRef.UID = claim.Name, claim.UID
+			active.Status.Phase, claim.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+			claim.Spec.VolumeName = active.Name
+			prior := active.DeepCopy()
+			prior.Name, prior.UID, prior.Status.Phase = "old-pv", "old-pv-uid", corev1.VolumeReleased
+			prior.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+			prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "apps", Name: "previous", UID: "previous-claim"}
+			switch scenario {
+			case "prebound alias":
+				prior.Status.Phase = corev1.VolumeAvailable
+				prior.Spec.ClaimRef.UID = ""
+			case "validation alias":
+				prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "inventory", Name: "one-ds-validate-pvc-fixture-fed9e7e2", UID: "validation"}
+			case "claim rebound":
+				claim.Spec.VolumeName = prior.Name
+			case "different bound PV":
+				active.Name, claim.Spec.VolumeName = "another-bound-pv", "another-bound-pv"
+			}
+			kube := fake.NewSimpleClientset(active, prior, claim, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Namespace: claim.Namespace, Name: "active", UID: "pod-active",
+			}})
+			if scenario == "PV list denied" {
+				kube.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "", fmt.Errorf("fixture node role denies PV list"))
+				})
+			}
+			ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
+			probe, fuse := ns.sharedFS.probe, ns.sharedFS.fuse
+			remounts := 0
+			ns.sharedFS.probe = func(ctx context.Context, path string) error {
+				if remounts == 0 && path == stage {
+					return syscall.ENOTCONN
+				}
+				return probe(ctx, path)
+			}
+			ns.sharedFS.fuse = func(ctx context.Context, session sharedFilesystemSession, args []string) error {
+				remounts++
+				return fuse(ctx, session, args)
+			}
+			err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
+			if scenario == "released alias" || scenario == "prebound alias" {
+				require.NoError(t, err)
+				require.Equal(t, 1, remounts)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+			} else {
+				require.Error(t, err)
+				require.Zero(t, remounts)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+				if scenario == "PV list denied" {
+					require.ErrorContains(t, err, "live PV list")
+				}
+			}
+		})
+	}
 }
 
 func TestSharedFilesystemUnstageReplaysAfterRestart(t *testing.T) {
