@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -27,6 +28,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"resume held Job", "resume after PV metadata update", "resume after PV rebinding",
 			"resume after PV starts terminating", "replacement Job after restart",
 			"create acknowledgement lost", "release acknowledgement lost",
+			"finished Job removed by TTL",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
 				ctx := context.Background()
@@ -38,6 +40,11 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "fio-start", Generation: 1, UID: "fixture-run",
 						Finalizers: []string{benchmarkFinalizer}},
 					Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+				}
+				ttlRemoved := scenario == "finished Job removed by TTL"
+				if ttlRemoved {
+					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
+					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
 				}
 				ctrl, provider := benchmarkProviderFixture(t)
 				s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
@@ -67,8 +74,11 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				var creates, attempts, starts, pvReads int
 				resuming := strings.HasPrefix(scenario, "resume ")
 				interruptedStart := resuming || scenario == "replacement Job after restart"
-				client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).
-					WithStatusSubresource(run, ds, &batchv1.Job{}).WithObjects(ds, run, claim, pv).
+				scheme := rc4FixtureScheme(t)
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+					WithStatusSubresource(run, ds, &batchv1.Job{}, claim).
+					WithObjects(ds, run, claim, pv, benchmarkFixtureClass("local", 111)).
 					WithInterceptorFuncs(interceptor.Funcs{
 						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 							if err := c.Get(ctx, key, obj, opts...); err != nil {
@@ -154,12 +164,59 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				}
 
 				err = reconcile(s)
-				if scenario == "unchanged" {
+				if scenario == "unchanged" || ttlRemoved {
 					require.NoError(t, err)
 				} else {
 					require.Error(t, err)
 				}
 				require.Equal(t, 1, creates)
+				if ttlRemoved {
+					var jobs batchv1.JobList
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Len(t, jobs.Items, 1)
+					finished := &jobs.Items[0]
+					finishedUID := finished.UID
+					require.Equal(t, ptr.To(int32(0)), finished.Spec.TTLSecondsAfterFinished)
+					require.Equal(t, 1, starts)
+					var claimed corev1.PersistentVolumeClaim
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &claimed))
+					receipt := string(finishedUID) + "/started"
+					require.Equal(t, receipt, claimed.Annotations[validationStartJobUID])
+					finished.Status.Succeeded = 1
+					finished.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+					require.NoError(t, client.Status().Update(ctx, finished))
+					require.NoError(t, client.Delete(ctx, finished))
+					require.ErrorContains(t, reconcile(s), "already holds an exact fio Job identity")
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Empty(t, jobs.Items)
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &claimed))
+					require.Equal(t, claim.UID, claimed.UID)
+					require.Equal(t, receipt, claimed.Annotations[validationStartJobUID])
+					require.Equal(t, 1, creates)
+					require.Equal(t, 1, starts)
+
+					var name string
+					if workflow == "manual" {
+						require.NoError(t, cancel(client))
+						name = inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "new-request")
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+						run.Generation++
+						run.Spec.Size = "2Gi"
+						require.NoError(t, client.Update(ctx, run))
+						name = inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
+					}
+					require.NotEqual(t, claim.Name, name)
+					require.NoError(t, reconcile(s))
+					bindBenchmarkFixtureClaim(t, provider, client, name, 111)
+					require.NoError(t, reconcile(s))
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Len(t, jobs.Items, 1)
+					require.NotEqual(t, finishedUID, jobs.Items[0].UID)
+					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
+					require.Equal(t, 2, starts)
+					return
+				}
 				if resuming || scenario == "replacement Job after restart" ||
 					scenario == "create acknowledgement lost" || scenario == "release acknowledgement lost" {
 					interruptedStart = false

@@ -420,7 +420,7 @@ def require_rollout_helm_release(release, candidate, *, lab):
                  and ready_condition.get("reason") == "Progressing")),
         "current Flux HelmRelease attempt failed, stalled, or is unverified",
     )
-    return version
+    return version, deployed[0]["version"], config_digest
 
 
 def require_legacy_resolved_chart(release, deployed_version, get):

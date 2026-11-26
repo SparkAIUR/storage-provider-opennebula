@@ -31,6 +31,13 @@ func validationJobHeld(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) bo
 		job.Annotations[validationStartAuthorized] != string(job.UID))
 }
 
+func requireUnpinnedValidationClaim(claim *corev1.PersistentVolumeClaim) error {
+	if _, pinned := claim.Annotations[validationStartJobUID]; pinned {
+		return fmt.Errorf("PVC %s/%s already holds an exact fio Job identity; resources retained", claim.Namespace, claim.Name)
+	}
+	return nil
+}
+
 func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
 	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
 	authorize func() error) error {
@@ -51,12 +58,6 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		return fmt.Errorf("fio start identity is incomplete for PVC %s/%s", claim.Namespace, claim.Name)
 	}
 	if create {
-		if uid, pinned := claim.Annotations[validationStartJobUID]; pinned {
-			original, started := strings.CutSuffix(uid, validationStartedSuffix)
-			if !started || original == "" {
-				return fmt.Errorf("PVC %s/%s already holds an exact fio Job identity", claim.Namespace, claim.Name)
-			}
-		}
 		expected.DeepCopyInto(job)
 		if err := s.client.Create(ctx, job); err != nil {
 			return err

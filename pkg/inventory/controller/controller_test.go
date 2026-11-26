@@ -273,6 +273,23 @@ func TestBuildDatastoreStatusStorageClassDetails(t *testing.T) {
 	require.False(t, s.buildDatastoreStatus(item, ds, unverified, nil, nil, nil, nil, nil).ValidationEligible)
 	disabled := &Syncer{validationTopologyDisabled: true}
 	require.True(t, disabled.buildDatastoreStatus(item, ds, unverified, nil, nil, nil, nil, nil).ValidationEligible)
+	verified := normalizeDatastore(ds, []int{104})
+	for _, tc := range []struct {
+		name   string
+		syncer Syncer
+		want   bool
+	}{
+		{name: "local explicitly allowed", syncer: Syncer{validationAllowedTypes: []string{"local"}}, want: true},
+		{name: "Ceph only", syncer: Syncer{validationAllowedTypes: []string{"ceph"}}},
+		{name: "topology setting unverified", syncer: Syncer{validationTopologyDisabled: true, validationTopologyUnverified: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.syncer.buildDatastoreStatus(item, ds, verified, nil, nil, nil, nil, nil)
+			require.Equal(t, tc.want, status.ValidationEligible)
+			require.Equal(t, "IMAGE", status.Type)
+			require.Equal(t, "IMAGE", status.OpenNebula.Type)
+		})
+	}
 	if len(status.StorageClassDetails) != 1 {
 		t.Fatalf("expected one storage class detail, got %d", len(status.StorageClassDetails))
 	}

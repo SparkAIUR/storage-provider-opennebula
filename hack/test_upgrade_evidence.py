@@ -769,6 +769,7 @@ class SupervisionTest(unittest.TestCase):
         }
         release = copy.deepcopy(bundle["helmRelease"])
         release["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+        release["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
         release["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
         release["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
         inventory = {
@@ -798,6 +799,7 @@ class SupervisionTest(unittest.TestCase):
                     ("unfrozen inventory deployment", "controller is not stopped"),
                     ("controller restarted after Jobs read", "hold changed during census"),
                     ("inventory Pod appears during reclaim census", "controller Pod can still start"),
+                    ("Helm deployment changed during census", "RC4 Helm deployment changed during census"),
                     ("receipt expired during census", "quiescence evidence expired"),
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
@@ -935,7 +937,11 @@ class SupervisionTest(unittest.TestCase):
                             if query == ["get", "ns", "kube-system", "-o", "json"]:
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
-                                return json.dumps(release)
+                                observed = copy.deepcopy(release)
+                                if scenario == "Helm deployment changed during census" and inventory_reads == 2:
+                                    observed["status"]["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
+                                    observed["status"]["history"][0].update(version=5, configDigest="sha256:" + "b" * 64)
+                                return json.dumps(observed)
                             if query == ["get", "jobs", "-A", "-o", "json"]:
                                 self.assertEqual(inventory_reads, 1)
                                 self.assertNotIn(scenario, ("old inventory controller", "unfrozen inventory deployment"))
@@ -1006,6 +1012,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
 """
 
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        bundle["helmRelease"]["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
         ds = bundle["daemonset"]
         ds["metadata"]["resourceVersion"] = "1"
         current = bundle["revisions"]["items"][0]
@@ -1078,6 +1085,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement started terminating during authority read": "node pod changed during replacement",
                 "replacement revision drifts during hold read": "candidate revision not owned",
                 "replacement chart drifts during hold read": "Flux chart version differs",
+                "replacement valuesFrom redeployed": "rollout inputs changed during replacement",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
                 "replacement control readiness lost during final authority read": "pod Ready condition is not True",
@@ -1107,6 +1115,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing inventory fio proof": "RC4 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
+                "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
+                "approved Helm revision changed": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "peer unready during inventory census": "another node unavailable",
                 "peer readiness lost during final authority read": "another node unavailable",
@@ -1408,6 +1418,14 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 observed["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
                             elif scenario == "live chart generation unobserved":
                                 observed["metadata"]["generation"] += 1
+                            elif authority_reads[phase] == 2 and scenario in (
+                                f"{phase} valuesFrom redeployed", "approved Helm revision changed",
+                            ):
+                                status = observed["status"]
+                                status["history"][0]["version"] = 5
+                                if scenario.endswith("valuesFrom redeployed"):
+                                    status["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
+                                    status["history"][0]["configDigest"] = "sha256:" + "b" * 64
                             generation = observed["status"]["observedGeneration"]
                             observed["status"]["conditions"] = [
                                 {"type": "Ready", "status": "Unknown", "reason": "Progressing",
@@ -1550,6 +1568,14 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             self.assertEqual(record["pod"], "plugin-0")
                             self.assertEqual(record["revision"], "ds-new")
                             self.assertEqual(record["daemonSetUID"], ds["metadata"]["uid"])
+                            if scenario == "execute":
+                                authority = [
+                                    [resource["metadata"]["uid"], resource["metadata"]["generation"], resource["spec"]]
+                                    for resource in (bundle["controller"], bundle["inventory"], bundle["helmRelease"], ds)
+                                ] + [["0.6.0-rc.1.one.7.4.2", 4, "sha256:" + "a" * 64]]
+                                self.assertEqual(record["authoritySHA256"], hashlib.sha256(
+                                    json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()
+                                ).hexdigest())
                             self.assertEqual(record["deleteOptions"], json.loads(mutate.call_args.kwargs["input"]))
                             self.assertEqual(record["authorizedAt"], (started + dt.timedelta(seconds=5)).isoformat())
                             self.assertEqual(record["acknowledgedAt"], record["authorizedAt"])

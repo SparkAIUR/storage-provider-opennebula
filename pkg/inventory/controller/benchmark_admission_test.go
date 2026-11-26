@@ -53,20 +53,16 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			discovered := map[int]datastoreSchema.Datastore{111: ds}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			bindBenchmarkFixtureClaim(t, provider, client, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), 111)
-			require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 			current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
-			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
-			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
-			jobName := current.Status.JobName
-			if restartAt != "running" {
-				current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
-				require.NoError(t, client.Status().Update(ctx, current))
-			}
-			switch restartAt {
-			case "after-pvc-healthy", "after-pvc-unverified", "after-pvc-repointed":
-				require.NoError(t, client.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "default"}}))
-			}
+			jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
 			if restartAt == "running" || restartAt == "before-status" {
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
+				if restartAt == "before-status" {
+					current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{}
+					require.NoError(t, client.Status().Update(ctx, current))
+				}
 				require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, node))
 				node.Status.ActiveHotplugPressure = 8
 				require.NoError(t, client.Status().Update(ctx, node))

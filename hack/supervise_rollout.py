@@ -507,12 +507,16 @@ def main():
                 f"incomplete inventory fio {resource} census")
         return response["items"]
 
+    def rc4_deployment():
+        release = get(*CSI_HELM_RELEASE)
+        deployment = require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
+        require_legacy_resolved_chart(release, deployment[0], get)
+        return deployment
+
     def inventory_fio_quiescent(*, before_activation=False):
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         if before_activation:
-            release = get(*CSI_HELM_RELEASE)
-            require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
-            require_legacy_resolved_chart(release, "0.6.0-rc.4", get)
+            deployment = rc4_deployment()
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
         jobs, pods = complete_census("jobs"), complete_census("pods")
@@ -523,6 +527,7 @@ def main():
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
                     "RC4 inventory controller hold changed during census")
+            require(rc4_deployment() == deployment, "RC4 Helm deployment changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
 
     if args.check_inventory_fio:
@@ -580,7 +585,7 @@ def main():
         for key, workload in workloads.items():
             control_workload_images(workload, key, candidate["images"])
         release = get(*CSI_HELM_RELEASE)
-        require_rollout_helm_release(release, candidate, lab=True)
+        deployment = require_rollout_helm_release(release, candidate, lab=True)
         observed_ds, pins = lab_node_authority(expected_ds, phase)
         inputs = [*workloads.values(), release, observed_ds]
         authority = []
@@ -590,6 +595,7 @@ def main():
             require(nonempty_text(uid) and type(generation) is int and not metadata.get("deletionTimestamp"),
                     f"rollout input identity is unverified during {phase}")
             authority.append((uid, generation, resource["spec"]))
+        authority.append(deployment)
         if frozen_authority is None:
             frozen_authority = authority
         require(authority == frozen_authority, f"rollout inputs changed during {phase}")
@@ -741,7 +747,7 @@ def main():
     else:
         validate_consumers_absent()
         release = get(*CSI_HELM_RELEASE)
-        version = require_rollout_helm_release(release, candidate, lab=False)
+        version, _, _ = require_rollout_helm_release(release, candidate, lab=False)
         require_legacy_resolved_chart(release, version, get)
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)

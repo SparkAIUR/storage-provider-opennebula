@@ -684,7 +684,9 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 		status.Health = inventoryv1alpha1.DatastoreHealthInvalid
 	}
 	status.Phase = datastorePhaseForDisplay(status.Health, item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode, referencedByStorageClass)
-	status.ValidationEligible = s.validationEligible(item, normalized)
+	placement := normalized
+	placement.Type = opennebula.NormalizeDatastore(ds).Type
+	status.ValidationEligible = s.validationEligible(item, placement)
 	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
 	status.LastValidationAge = validationAgeDisplay(status.Validation)
 	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
@@ -1187,6 +1189,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		pvc = pvcObj
 	}
 
+	if !jobExists {
+		if err := requireUnpinnedValidationClaim(pvc); err != nil {
+			return err
+		}
+	}
 	if !jobExists || held {
 		backing, backingName, proofErr := s.boundValidationDatastore(ctx, pvc, datastoreID)
 		if proofErr != nil {
@@ -1544,7 +1551,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return s.client.Status().Update(ctx, ds)
 	}
 	jobErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
-	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
+	createJob := apierrors.IsNotFound(jobErr)
+	if jobErr != nil && !createJob {
 		return jobErr
 	}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
@@ -1578,7 +1586,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return err
 	}
 	held := jobErr == nil && validationJobHeld(job, pvc)
-	if apierrors.IsNotFound(jobErr) || held {
+	if createJob {
+		if err := requireUnpinnedValidationClaim(pvc); err != nil {
+			return err
+		}
+	}
+	if createJob || held {
 		if !manualValidationOwnsResource(ds, pvc) {
 			if held {
 				return fmt.Errorf("held validation Job %s has no current request claim", jobName)
@@ -1605,7 +1618,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			return recordWait(err)
 		}
 		expectedJob := s.buildValidationJob(ds, jobName, pvcName)
-		if err := s.startValidationJob(ctx, job, expectedJob, !held, pvc, backing, ds.Generation, func() error {
+		if err := s.startValidationJob(ctx, job, expectedJob, createJob, pvc, backing, ds.Generation, func() error {
 			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, *id); err != nil {
 				return err
 			}
@@ -2589,9 +2602,10 @@ func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchma
 }
 
 func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, datastore opennebula.Datastore) bool {
-	return datastore.Enabled && datastore.Backend != "cephfs" && ds.ProvisioningEnabled() && ds.Spec.Discovery.Allowed &&
+	return datastore.Enabled && datastore.Backend != "cephfs" && datastore.Type != "cephfs" &&
+		ds.ProvisioningEnabled() && ds.Spec.Discovery.Allowed &&
 		ds.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual &&
-		(s.validationTopologyDisabled || opennebula.DatastoreSatisfiesStorageClassTopology(datastore, nil))
+		s.validateValidationDatastorePlacement(datastore, nil) == nil
 }
 
 func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
@@ -2778,18 +2792,25 @@ func (s *Syncer) validateNewValidationStorageClass(sc *storagev1.StorageClass, d
 }
 
 func (s *Syncer) validateValidationClassPlacement(sc *storagev1.StorageClass, datastore opennebula.Datastore) error {
+	if err := s.validateValidationDatastorePlacement(datastore, sc.AllowedTopologies); err != nil {
+		return fmt.Errorf("StorageClass %s %w", sc.Name, err)
+	}
+	return nil
+}
+
+func (s *Syncer) validateValidationDatastorePlacement(datastore opennebula.Datastore, terms []corev1.TopologySelectorTerm) error {
 	allowed := s.validationAllowedTypes
 	if allowed == nil {
 		allowed = []string{"local", "ceph", "cephfs"}
 	}
 	if !opennebula.DatastoreTypeAllowed(datastore, allowed) {
-		return fmt.Errorf("StorageClass %s selects a datastore backend not allowed by the CSI controller", sc.Name)
+		return errors.New("selects a datastore backend not allowed by the CSI controller")
 	}
 	if s.validationTopologyUnverified {
-		return fmt.Errorf("StorageClass %s controller topology gate is unverified", sc.Name)
+		return errors.New("controller topology gate is unverified")
 	}
-	if !s.validationTopologyDisabled && !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, sc.AllowedTopologies) {
-		return fmt.Errorf("StorageClass %s topology does not match verified system datastores for datastore %d", sc.Name, datastore.ID)
+	if !s.validationTopologyDisabled && !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, terms) {
+		return fmt.Errorf("topology does not match verified system datastores for datastore %d", datastore.ID)
 	}
 	return nil
 }
