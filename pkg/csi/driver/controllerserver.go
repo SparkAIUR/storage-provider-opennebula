@@ -460,7 +460,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			result, err := s.volumeProvider.CloneVolume(sourceCtx, name, sourceID, selection)
 			if err != nil {
 				switch {
-				case selection.VerifyProvisionedTopology && status.Code(err) == codes.Unavailable:
+				case status.Code(err) == codes.Unavailable:
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, err
 				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
@@ -549,12 +549,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, err
 			}
-			if !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
-				return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
-			}
-			if s.driver.featureGates.TopologyAccessibility {
-				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
-			}
 			if claimAuthority != nil {
 				verifier, ok := s.volumeProvider.(opennebula.ValidationDiskVerifier)
 				if !ok {
@@ -563,10 +557,24 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				if err := verifier.VerifyValidationDisk(ctx, volumeID, datastore.ID, claimAuthority.claimUID); err != nil {
 					return nil, validationClaimStatus(err)
 				}
+				current, err := s.inspectVolumeDatastore(ctx, name, volumeID)
+				if err != nil {
+					return nil, err
+				}
+				if current.ID != datastore.ID || current.Name != datastore.Name || current.Backend != datastore.Backend {
+					return nil, status.Error(codes.Unavailable, "existing validation disk placement changed during image verification")
+				}
+				datastore = current
 				if err := selection.Authorize(ctx, datastore.ID); err != nil {
 					return nil, err
 				}
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
+			}
+			if !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
+				return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
+			}
+			if s.driver.featureGates.TopologyAccessibility {
+				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
 			}
 			if err := selection.CheckSelectedTopology(ctx); err != nil {
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
@@ -593,7 +601,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		case claimAuthority != nil && status.Code(err) == codes.FailedPrecondition:
 			s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
 			return nil, err
-		case (claimAuthority != nil || selection.VerifyProvisionedTopology) && status.Code(err) == codes.Unavailable:
+		case status.Code(err) == codes.Unavailable:
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 			return nil, err
 		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):

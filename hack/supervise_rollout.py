@@ -26,6 +26,8 @@ INVENTORY_FIO_JOBS = {
     "one-ds-validate-job-": "one-ds-validate-pvc-",
     "one-ds-bench-job-": "one-ds-bench-pvc-",
 }
+MANUAL_FIO_JOB = "one-ds-validate-job-"
+MANUAL_FIO_CLAIM = re.compile(r"one-ds-validate-pvc-[a-z0-9][a-z0-9.-]{0,39}-[0-9a-f]{8}")
 
 
 def validate_inventory_fio_receipt(receipt, candidate, now):
@@ -55,17 +57,12 @@ def inventory_fio_claims(pod_spec):
     }
 
 
-def inventory_fio_uses_bound_disk(get, namespace, claim_name):
-    try:
-        claim = get("-n", namespace, "get", "pvc", claim_name)
-        volume_name = claim["spec"].get("volumeName")
-        if not nonempty_text(volume_name):
-            return False
-        volume = get("get", "pv", volume_name)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+def inventory_fio_uses_bound_disk(claim, volume, namespace, claim_name):
+    if not claim or not volume:
         return False
     cm, vm = claim["metadata"], volume["metadata"]
     uid = cm.get("uid")
+    volume_name = claim["spec"].get("volumeName")
     spec = volume["spec"]
     ref, csi = spec.get("claimRef", {}), spec.get("csi", {})
     backend = csi.get("volumeAttributes", {}).get("storage-provider.opennebula.sparkaiur.io/backend")
@@ -82,12 +79,20 @@ def inventory_fio_uses_bound_disk(get, namespace, claim_name):
     )
 
 
-def require_inventory_fio_quiescent(get, jobs, pods):
+def require_inventory_fio_quiescent(jobs, pods, volumes, claims):
     def job_prefix(name):
         return next((prefix for prefix in INVENTORY_FIO_JOBS if name.startswith(prefix)), None)
 
     def benchmark_label(meta):
         return meta.get("labels", {}).get("app.kubernetes.io/component") == "datastore-benchmark"
+
+    volumes_by_name = {v["metadata"]["name"]: v for v in volumes}
+    claims_by_name = {(c["metadata"]["namespace"], c["metadata"]["name"]): c for c in claims}
+
+    def uses_bound_disk(namespace, name):
+        claim = claims_by_name.get((namespace, name), {})
+        volume = volumes_by_name.get(claim.get("spec", {}).get("volumeName"))
+        return inventory_fio_uses_bound_disk(claim, volume, namespace, name)
 
     known = {}
     for job in jobs:
@@ -115,9 +120,10 @@ def require_inventory_fio_quiescent(get, jobs, pods):
             and all(type(status.get(field, 0)) is int and status.get(field, 0) == 0
                     for field in ("active", "ready", "terminating"))
             and (len(terminal) == 1
-                 or (not terminal and job["spec"].get("suspend") is True and "Suspended" in conditions))
+                 or (prefix != MANUAL_FIO_JOB and not terminal
+                     and job["spec"].get("suspend") is True and "Suspended" in conditions))
         )
-        disk = not job_quiescent and inventory_fio_uses_bound_disk(get, namespace, next(iter(claims)))
+        disk = not job_quiescent and uses_bound_disk(namespace, next(iter(claims)))
         require(job_quiescent or disk, f"inventory fio Job {namespace}/{name} can still run or retry")
         known[identity] = (uid, claims, disk)
 
@@ -145,7 +151,7 @@ def require_inventory_fio_quiescent(get, jobs, pods):
         )
         if not meta.get("deletionTimestamp") and pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
             continue
-        require(match[2] or inventory_fio_uses_bound_disk(get, namespace, next(iter(claims))),
+        require(match[2] or uses_bound_disk(namespace, next(iter(claims))),
                 f"inventory fio Pod {namespace}/{name} can still run")
 
     return {(namespace, claim) for (namespace, _), (_, claims, _) in known.items() for claim in claims}
@@ -194,6 +200,12 @@ def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
         )
         if exact:
             bound.add(key)
+        manual = MANUAL_FIO_CLAIM.fullmatch(key[1] or "") or (
+            key in fio_claims and (key[1] or "").startswith(INVENTORY_FIO_JOBS[MANUAL_FIO_JOB])
+        )
+        require(not manual or inventory_fio_uses_bound_disk(claim, volume, *key),
+                f"possible RC4 manual validation PV {meta['name']} has unresolved CephFS reclaim custody or may resume fio. "
+                "Preserve the PV and claim and resolve custody under separate authority before activation")
         if not cephfs:
             continue
         plausible = (
@@ -208,7 +220,7 @@ def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
         spec = claim["spec"]
         if key in bound or not validation_claim(key, claim["metadata"]):
             continue
-        if spec.get("volumeMode") == "Block":
+        if spec.get("volumeMode") == "Block" and not spec.get("volumeName"):
             continue
         require(False, f"possible RC4 validation PVC {key[0]}/{key[1]} can provision unresolved CephFS reclaim. "
                 "Resolve custody under separate authority before activation")
@@ -491,8 +503,9 @@ def main():
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
         jobs, pods = complete_census("jobs"), complete_census("pods")
-        fio_claims = require_inventory_fio_quiescent(get, jobs, pods)
-        require_inventory_reclaim_resolved(complete_census("pv"), complete_census("pvc"), fio_claims)
+        volumes, claims = complete_census("pv"), complete_census("pvc")
+        fio_claims = require_inventory_fio_quiescent(jobs, pods, volumes, claims)
+        require_inventory_reclaim_resolved(volumes, claims, fio_claims)
         if before_activation:
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
@@ -649,7 +662,7 @@ def main():
             observed_ds, _ = lab_node_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before, get("-n", "kube-system", "get", "pods", "-l", selector)["items"])
             validate_consumers_absent()
-            inventory_fio_quiescent()
+        inventory_fio_quiescent()
         if holds:
             verify_consumer_holds()
             lab_authority(expected_ds, phase)

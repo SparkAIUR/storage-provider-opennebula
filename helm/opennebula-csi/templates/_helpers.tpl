@@ -467,9 +467,11 @@ Create chart name and version as used by the chart label.
 {{- end -}}
 
 {{- define "opennebula-csi.validationControllerSelectionEnv" -}}
+{{- $root := .root -}}
+{{- $sharedRefsOnly := .sharedRefsOnly -}}
 {{- $keys := list "ONE_CSI_ALLOWED_DATASTORE_TYPES" "ONE_CSI_DATASTORE_SELECTION_POLICY" "ONE_CSI_FEATURE_GATES" -}}
-{{- $shared := include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "controller") | fromYamlArray -}}
-{{- $inventory := (get .Values "inventoryController") | default dict -}}
+{{- $shared := include "opennebula-csi.driverCommonEnv" (dict "context" $root "component" "controller") | fromYamlArray -}}
+{{- $inventory := (get $root.Values "inventoryController") | default dict -}}
 {{- $inventoryRefs := list -}}
 {{- $sharedRefs := list -}}
 {{- range $index, $entries := list $shared ((get $inventory "extraEnv") | default list) -}}
@@ -483,7 +485,7 @@ Create chart name and version as used by the chart label.
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $controller := concat $shared (.Values.controller.extraEnv | default list) -}}
+{{- $controller := concat $shared ($root.Values.controller.extraEnv | default list) -}}
 {{- $aliases := list -}}
 {{- range $key := $keys -}}
   {{- $name := replace "ONE_CSI_" "ONE_CSI_VALIDATION_CONTROLLER_" $key -}}
@@ -495,7 +497,11 @@ Create chart name and version as used by the chart label.
       {{- $ref := get $env "valueFrom" -}}
       {{- $configMap := and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "configMapKeyRef") -}}
       {{- $alias := dict "name" $name "value" "unverified" -}}
-      {{- if and $configMap (not $value) (has (pick $configMap "name" "key") $inventoryRefs) (or (ne $key "ONE_CSI_FEATURE_GATES") (has (pick $configMap "name" "key") $sharedRefs)) -}}
+      {{- $authorizedRefs := $inventoryRefs -}}
+      {{- if or $sharedRefsOnly (eq $key "ONE_CSI_FEATURE_GATES") -}}
+        {{- $authorizedRefs = $sharedRefs -}}
+      {{- end -}}
+      {{- if and $configMap (not $value) (has (pick $configMap "name" "key") $authorizedRefs) -}}
         {{- $alias = dict "name" $name "valueFrom" $ref -}}
         {{- if (get $configMap "optional") -}}
           {{- if not $entries -}}{{- $entries = list (dict "name" $name "value" "") -}}{{- end -}}

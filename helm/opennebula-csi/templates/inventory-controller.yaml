@@ -68,7 +68,7 @@ spec:
             {{- with $inventoryExtraEnv }}
 {{ toYaml . | nindent 12 }}
             {{- end }}
-            {{- with include "opennebula-csi.validationControllerSelectionEnv" . }}
+            {{- with include "opennebula-csi.validationControllerSelectionEnv" (dict "root" .) }}
               {{- . | nindent 12 }}
             {{- end }}
           {{- with $inventoryResources }}

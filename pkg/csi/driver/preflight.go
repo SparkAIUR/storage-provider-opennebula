@@ -272,7 +272,11 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 			appendResult("servicemonitor_crd", "skip", "ServiceMonitor CRD validation was not requested")
 		}
 
-		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, resolve, appendResult)
+		validationResolve := resolve
+		if !r.Options.RequirePendingStorageClasses {
+			validationResolve, _ = opennebula.ReadProvisioningDatastoreResolver(ctx, ctrl)
+		}
+		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, resolve, validationResolve, appendResult)
 		return PreflightReport{
 			Passed:         !failed,
 			Results:        results,
@@ -600,6 +604,7 @@ type preflightStorageClass struct {
 	datastores                   []opennebula.Datastore
 	unsupportedPolicy            bool
 	disjointTopology             bool
+	validationDatastore          *opennebula.Datastore
 	validationSettingsUnverified bool
 }
 
@@ -610,7 +615,7 @@ func preflightStorageClassName(name string, pending bool) string {
 	return name
 }
 
-func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, resolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error), appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
+func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, resolve, validationResolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error), appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
 	live, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		appendResult("cephfs_kernel_mount_prereqs", "skip", "live StorageClass list unavailable")
@@ -675,15 +680,24 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		} else if storageClassRequestsSharedFilesystem(entry.class.Parameters) && !anyCandidateBackend(entry.datastores, "cephfs") {
 			incompatibleSharedFilesystem = append(incompatibleSharedFilesystem, name)
 		}
-		if len(entry.datastores) == 1 {
-			datastore := entry.datastores[0]
+		identifier := strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreIDs])
+		if id, err := strconv.Atoi(identifier); err == nil && id >= 0 && strconv.Itoa(id) == identifier && validationResolve != nil {
+			candidates, err := validationResolve(opennebula.DatastoreSelectionConfig{
+				Identifiers: []string{identifier}, AllowedTypes: []string{"local", "ceph", "cephfs"},
+				Policy: opennebula.DatastoreSelectionPolicyLeastUsed,
+			})
+			if err != nil || len(candidates) != 1 {
+				continue
+			}
+			datastore := candidates[0]
+			entry.validationDatastore = &datastore
 			policy := strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreSelectionPolicy])
 			if policy == "" {
 				policy = validationPolicy
 			}
 			_, policyErr := opennebula.NewDatastoreSelector(opennebula.DatastoreSelectionPolicy(policy))
 			entry.validationSettingsUnverified = validationErr != nil || policyErr != nil ||
-				!opennebula.DatastoreTypeAllowed(datastore, validationTypes) || (!topologyVerified && len(entry.class.AllowedTopologies) > 0)
+				!opennebula.DatastoreTypeAllowed(datastore, validationTypes) || !topologyVerified
 			entry.disjointTopology = topologyVerified && topologyEnabled &&
 				!opennebula.DatastoreSatisfiesStorageClassTopology(datastore, entry.class.AllowedTopologies)
 		}
@@ -838,16 +852,15 @@ func (r *PreflightRunner) validateCephFSKernelMounterRuntime() error {
 }
 
 func (entry preflightStorageClass) validationSupport(backend string) string {
-	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
+	datastore := entry.validationDatastore
+	if backend == "cephfs" || (datastore != nil && datastore.Backend == "cephfs") || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
-	if entry.unsupportedPolicy || entry.disjointTopology || entry.validationSettingsUnverified || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
+	if entry.disjointTopology || entry.validationSettingsUnverified || datastore == nil || !entry.class.DeletionTimestamp.IsZero() ||
 		volumeBindingMode(entry.class) != storagev1.VolumeBindingImmediate {
 		return "unverified"
 	}
-	datastore := entry.datastores[0]
-	if (datastore.Backend == "local" || datastore.Backend == "ceph") &&
-		strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreIDs]) == strconv.Itoa(datastore.ID) {
+	if datastore.Backend == "local" || datastore.Backend == "ceph" {
 		return "manual"
 	}
 	return "unverified"

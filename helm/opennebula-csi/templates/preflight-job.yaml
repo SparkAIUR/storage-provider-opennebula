@@ -83,11 +83,11 @@ spec:
             - "--v={{ .Values.driver.logLevel }}"
           env:
 {{ include "opennebula-csi.driverCommonEnv" . | nindent 12 }}
-          {{- if .Values.preflight.failReleaseOnError }}
-            {{- with include "opennebula-csi.preflightCensusEnv" . }}
+            {{- with include "opennebula-csi.validationControllerSelectionEnv" (dict "root" . "sharedRefsOnly" (not .Values.preflight.failReleaseOnError)) }}
               {{- . | nindent 12 }}
             {{- end }}
-            {{- with include "opennebula-csi.validationControllerSelectionEnv" . }}
+          {{- if .Values.preflight.failReleaseOnError }}
+            {{- with include "opennebula-csi.preflightCensusEnv" . }}
               {{- . | nindent 12 }}
             {{- end }}
             {{- $pending := list }}

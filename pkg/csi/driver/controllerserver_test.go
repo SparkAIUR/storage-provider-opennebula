@@ -533,6 +533,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"benchmark dynamic CephFS", false, 111, 111, codes.FailedPrecondition},
 		{"manual dynamic CephFS", true, 111, 111, codes.FailedPrecondition},
 		{"reuse authorized", false, 111, 111, codes.OK},
+		{"reuse topology changed after image pin", false, 111, 111, codes.Unavailable},
 		{"reuse foreign disk", false, 111, 111, codes.FailedPrecondition},
 		{"reuse authority unavailable", false, 111, 111, codes.Unavailable},
 		{"reuse wrong datastore", false, 111, 111, codes.FailedPrecondition},
@@ -647,6 +648,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			var allocations atomic.Int32
 			if reuse {
 				existing := datastore
+				existing.CompatibleSystemDatastores = []int{200}
 				if tc.name == "reuse wrong datastore" {
 					existing.ID = 222
 				}
@@ -657,7 +659,20 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				if tc.name == "reuse foreign disk" {
 					proofErr = status.Error(codes.FailedPrecondition, "no disposable image ownership")
 				}
-				provider.On("VerifyValidationDisk", mock.Anything, 7, existing.ID, "claim-uid").Return(proofErr).Once()
+				proof := provider.On("VerifyValidationDisk", mock.Anything, 7, existing.ID, "claim-uid").Return(proofErr).Once()
+				if proofErr == nil {
+					var verified bool
+					proof.Run(func(mock.Arguments) { verified = true })
+					current := existing
+					switch tc.name {
+					case "reuse authorized":
+						current.CompatibleSystemDatastores = []int{200, 201}
+					case "reuse topology changed after image pin":
+						current.CompatibleSystemDatastores = []int{201}
+					}
+					provider.On("InspectVolumeDatastore", mock.Anything, volumeName, 7).Return(current, nil).Once().
+						Run(func(mock.Arguments) { assert.True(t, verified, "final placement read must follow image-pin proof") })
+				}
 			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
 				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
@@ -734,6 +749,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			controller.driver.kubeRuntime = &KubeRuntime{
 				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
+			var topology *csi.TopologyRequirement
+			if tc.name == "reuse topology changed after image pin" || tc.name == "reuse authorized" {
+				controller.driver.featureGates.TopologyAccessibility = true
+				topology = &csi.TopologyRequirement{Requisite: []*csi.Topology{topologyForSystemDatastore("200")}}
+			}
 			client := reviewControllerClient(t, controller)
 			params := map[string]string{
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
@@ -752,9 +772,20 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
 				}},
-				Parameters: params,
+				Parameters:                params,
+				AccessibilityRequirements: topology,
 			})
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.name == "reuse topology changed after image pin" {
+				require.Nil(t, response)
+				require.ErrorContains(t, err, "existing disk datastore is unverified for the required system datastores")
+			}
+			if tc.name == "reuse authorized" {
+				accessible := response.GetVolume().GetAccessibleTopology()
+				require.Len(t, accessible, 2)
+				require.Equal(t, map[string]string{opennebula.SystemDatastoreTopologyKey: "200"}, accessible[0].GetSegments())
+				require.Equal(t, map[string]string{opennebula.SystemDatastoreTopologyKey: "201"}, accessible[1].GetSegments())
+			}
 			if tc.code == codes.OK {
 				require.Equal(t, volumeName, response.GetVolume().GetVolumeId())
 				if strings.HasPrefix(tc.name, "ordinary ") {

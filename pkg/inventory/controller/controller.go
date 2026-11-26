@@ -2696,7 +2696,7 @@ func (s *Syncer) validateValidationClassPlacement(sc *storagev1.StorageClass, da
 	if !opennebula.DatastoreTypeAllowed(datastore, allowed) {
 		return fmt.Errorf("StorageClass %s selects a datastore backend not allowed by the CSI controller", sc.Name)
 	}
-	if len(sc.AllowedTopologies) > 0 && s.validationTopologyUnverified {
+	if s.validationTopologyUnverified {
 		return fmt.Errorf("StorageClass %s controller topology gate is unverified", sc.Name)
 	}
 	if !s.validationTopologyDisabled && !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, sc.AllowedTopologies) {

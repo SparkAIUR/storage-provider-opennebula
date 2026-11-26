@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -622,8 +623,17 @@ func TestMandatoryPreflightMirrorsControllerDatastoreKeyRefs(t *testing.T) {
 	delete(values, "controller")
 	baseline, err := renderUpgradeChart(t, values)
 	require.NoError(t, err)
-	require.NotEmpty(t, baseline[preflight])
-	require.Equal(t, baseline[preflight], advisory[preflight])
+	const policyAlias = "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY"
+	ordinary := func(rendered map[string]string, policy string) batchv1.Job {
+		t.Helper()
+		var job batchv1.Job
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[preflight]), &job))
+		container := &job.Spec.Template.Spec.Containers[0]
+		require.Contains(t, container.Env, corev1.EnvVar{Name: policyAlias, Value: policy})
+		container.Env = slices.DeleteFunc(container.Env, func(env corev1.EnvVar) bool { return env.Name == policyAlias })
+		return job
+	}
+	require.Equal(t, ordinary(baseline, "least-used"), ordinary(advisory, "unverified"))
 }
 
 func TestMandatoryPreflightRejectsPodDependentDatastoreInputs(t *testing.T) {
@@ -969,7 +979,6 @@ func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *
 	}
 	require.Equal(t, "local", inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES"])
 	require.Equal(t, "ordred", inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY"])
-	require.True(t, config.TopologyAccessibility(inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES"]))
 	projected, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
 	require.NoError(t, err)
 	require.Len(t, projected, len(classes))
@@ -988,6 +997,7 @@ func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *
 	for _, allowed := range []string{"local", "ceph"} {
 		t.Run(allowed, func(t *testing.T) {
 			t.Setenv(preflightCensusAllowedTypes, allowed)
+			t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", allowed)
 			t.Setenv(preflightCensusDatastorePolicy, inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY"])
 			cfg := config.LoadConfiguration()
 			runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: true, PendingStorageClasses: projected})
@@ -1008,24 +1018,70 @@ func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *
 			}
 		})
 	}
-	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("topology=%t", enabled), func(t *testing.T) {
-			t.Setenv(preflightCensusAllowedTypes, "local")
-			t.Setenv(preflightCensusDatastorePolicy, "ordered")
-			t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES", fmt.Sprintf("topologyAccessibility=%t", enabled))
-			cfg := config.LoadConfiguration()
-			runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: true, PendingStorageClasses: projected})
-			for _, client := range []*fake.Clientset{fake.NewSimpleClientset(live...), fake.NewSimpleClientset()} {
-				summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
-				require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
-				require.Len(t, summaries, len(classes))
-				for _, summary := range summaries {
-					want := "manual"
-					if enabled && summary.Name != "compatible" {
-						want = "unverified"
+	for _, tc := range []struct {
+		name, types, policy, gate, disjoint, compatible string
+		mandatory                                       bool
+	}{
+		{"mandatory disabled topology", "local", "ordered", "false", "manual", "manual", true},
+		{"mandatory enabled topology", "local", "ordered", "true", "unverified", "manual", true},
+		{"advisory disabled topology", "local", "ordered", "false", "manual", "manual", false},
+		{"advisory enabled topology", "local", "ordered", "true", "unverified", "manual", false},
+		{"advisory excludes local", "ceph", "ordered", "false", "unverified", "unverified", false},
+		{"advisory unknown policy", "local", "unverified", "false", "unverified", "manual", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered, err := renderUpgradeChart(t, map[string]any{
+				"inventoryController": map[string]any{"enabled": true},
+				"controller": preflightControllerEnvValues(t,
+					corev1.EnvVar{Name: config.AllowedDatastoreTypesVar, Value: tc.types},
+					corev1.EnvVar{Name: config.DatastorePolicyVar, Value: tc.policy},
+					corev1.EnvVar{Name: config.FeatureGatesVar, Value: "topologyAccessibility=" + tc.gate}),
+				"preflight":      map[string]any{"enabled": true, "failReleaseOnError": tc.mandatory},
+				"storageClasses": classes,
+			})
+			require.NoError(t, err)
+			var job batchv1.Job
+			var inventory appsv1.Deployment
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/inventory-controller.yaml"]), &inventory))
+			for workload, env := range map[string][]corev1.EnvVar{
+				"preflight": job.Spec.Template.Spec.Containers[0].Env,
+				"inventory": inventory.Spec.Template.Spec.Containers[0].Env,
+			} {
+				t.Run(workload, func(t *testing.T) {
+					aliases := map[string]string{}
+					for _, e := range env {
+						if strings.HasPrefix(e.Name, "ONE_CSI_VALIDATION_CONTROLLER_") {
+							require.Nil(t, e.ValueFrom)
+							t.Setenv(e.Name, e.Value)
+							aliases[e.Name] = e.Value
+						}
 					}
-					require.Equal(t, want, summary.ValidationSupport, summary.Name)
-				}
+					require.Len(t, aliases, 3)
+					cfg := config.LoadConfiguration()
+					cfg.OverrideVal(config.AllowedDatastoreTypesVar, "local,ceph")
+					runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: tc.mandatory, PendingStorageClasses: projected})
+					clients := []*fake.Clientset{fake.NewSimpleClientset(live...)}
+					if tc.mandatory {
+						clients = append(clients, fake.NewSimpleClientset())
+					}
+					for _, client := range clients {
+						summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
+						if tc.mandatory {
+							require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
+						} else {
+							require.NotContains(t, checks, "storageclass_datastore_resolution")
+						}
+						require.Len(t, summaries, len(classes))
+						for _, summary := range summaries {
+							if summary.Name == "compatible" {
+								require.Equal(t, tc.compatible, summary.ValidationSupport)
+							} else {
+								require.Equal(t, tc.disjoint, summary.ValidationSupport, summary.Name)
+							}
+						}
+					}
+				})
 			}
 		})
 	}

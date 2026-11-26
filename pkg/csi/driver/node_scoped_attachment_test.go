@@ -5442,6 +5442,10 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"allocate", "provider moved", "one.hostpool.info", 1},
 		{"clone dispatch", "provider moved", "one.hostpool.info", 1},
 		{"clone source metadata", "provider moved", "one.hostpool.info", 1},
+		{"allocate", "bridge changed", "one.hostpool.info", 1},
+		{"allocate", "bridge changed with topology disabled", "one.hostpool.info", 1},
+		{"clone dispatch", "bridge changed", "one.hostpool.info", 1},
+		{"clone source metadata", "bridge changed", "one.hostpool.info", 1},
 		{"allocate", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
 		{"clone dispatch", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
 		{"reuse", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
@@ -5493,7 +5497,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			if ceph {
 				driver.PluginConfig.OverrideVal(config.AllowedDatastoreTypesVar, "ceph")
 			}
-			driver.featureGates.TopologyAccessibility = true
+			driver.featureGates.TopologyAccessibility = tc.change != "bridge changed with topology disabled"
 			nodes := driver.kubeRuntime.client.CoreV1().Nodes()
 			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
 			var reads atomic.Int32
@@ -5518,7 +5522,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					current.UID = "replacement-node"
 					_, err := nodes.Create(ctx, current, metav1.CreateOptions{})
 					require.NoError(t, err)
-				case "provider moved", "provider expanded":
+				case "provider moved", "provider expanded", "bridge changed", "bridge changed with topology disabled":
 					changedProvider.Store(true)
 				case "claim replacement", "unselected claim replaced during lookup", "reselection", "reselection during final pool read":
 					current := claim.DeepCopy()
@@ -5542,9 +5546,13 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			wire.alterDatastorePool = func(body string) string {
 				compatible := "200"
 				if changedProvider.Load() {
-					compatible = "201"
-					if tc.change == "provider expanded" {
+					switch {
+					case strings.HasPrefix(tc.change, "bridge changed"):
+						body = strings.Replace(body, "<BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST>", "<BRIDGE_LIST>unmapped.example.invalid</BRIDGE_LIST>", 1)
+					case tc.change == "provider expanded":
 						compatible = "200,201"
+					default:
+						compatible = "201"
 					}
 				}
 				transfer := "ssh"
@@ -5612,7 +5620,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 				if tc.read == 0 {
 					require.ErrorContains(t, err, "volume request does not match the selected claim incarnation")
-				} else if tc.change == "provider moved" {
+				} else if tc.change == "provider moved" || strings.HasPrefix(tc.change, "bridge changed") {
 					require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
 				} else {
 					require.ErrorContains(t, err, "selected claim or node topology changed")
