@@ -85,23 +85,34 @@ type Options struct {
 }
 
 type Syncer struct {
-	client                 ctrlclient.Client
-	apiReader              ctrlclient.Reader
-	scheme                 *runtime.Scheme
-	kube                   kubernetes.Interface
-	ctrl                   *goca.Controller
-	bridgeIdentities       opennebula.CephBridgeIdentities
-	namespace              string
-	resyncDatastores       time.Duration
-	resyncNodes            time.Duration
-	validationEnabled      bool
-	defaultValidationImage string
-	hotplugDiagnosisConfig opennebula.HotplugDiagnosisConfig
-	syncDatastoresFn       func(context.Context) error
-	syncNodesFn            func(context.Context) error
+	client                  ctrlclient.Client
+	apiReader               ctrlclient.Reader
+	scheme                  *runtime.Scheme
+	kube                    kubernetes.Interface
+	ctrl                    *goca.Controller
+	bridgeIdentities        opennebula.CephBridgeIdentities
+	namespace               string
+	resyncDatastores        time.Duration
+	resyncNodes             time.Duration
+	validationEnabled       bool
+	defaultValidationImage  string
+	validationAllowedTypes  []string
+	validationDefaultPolicy string
+	hotplugDiagnosisConfig  opennebula.HotplugDiagnosisConfig
+	syncDatastoresFn        func(context.Context) error
+	syncNodesFn             func(context.Context) error
 }
 
 func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error {
+	selectionConfig, err := cfg.WithControllerValidationSelection()
+	if err != nil {
+		return fmt.Errorf("load controller datastore settings for inventory validation: %w", err)
+	}
+	allowedTypes, _ := selectionConfig.GetStringSlice(config.AllowedDatastoreTypesVar)
+	if len(allowedTypes) == 0 {
+		allowedTypes = []string{"local"}
+	}
+	defaultPolicy, _ := selectionConfig.GetString(config.DatastorePolicyVar)
 	rawIdentities, _ := cfg.GetString(config.CephBridgeIdentitiesVar)
 	bridgeIdentities, err := opennebula.ParseCephBridgeIdentities(rawIdentities)
 	if err != nil {
@@ -155,18 +166,20 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 
 	providerClient := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
 	syncer := &Syncer{
-		client:                 mgr.GetClient(),
-		bridgeIdentities:       bridgeIdentities,
-		apiReader:              mgr.GetAPIReader(),
-		scheme:                 scheme,
-		kube:                   kube,
-		ctrl:                   goca.NewController(providerClient.Client),
-		namespace:              options.Namespace,
-		resyncDatastores:       time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
-		resyncNodes:            time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
-		validationEnabled:      options.ValidationEnabled,
-		defaultValidationImage: options.DefaultImage,
-		hotplugDiagnosisConfig: loadInventoryHotplugDiagnosisConfig(cfg),
+		client:                  mgr.GetClient(),
+		bridgeIdentities:        bridgeIdentities,
+		apiReader:               mgr.GetAPIReader(),
+		scheme:                  scheme,
+		kube:                    kube,
+		ctrl:                    goca.NewController(providerClient.Client),
+		namespace:               options.Namespace,
+		resyncDatastores:        time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
+		resyncNodes:             time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
+		validationEnabled:       options.ValidationEnabled,
+		defaultValidationImage:  options.DefaultImage,
+		validationAllowedTypes:  allowedTypes,
+		validationDefaultPolicy: defaultPolicy,
+		hotplugDiagnosisConfig:  loadInventoryHotplugDiagnosisConfig(cfg),
 	}
 
 	if err := mgr.Add(syncer); err != nil {
@@ -1033,7 +1046,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		datastoreName, backend = ds.Name, normalizeDatastoreBackend(ds)
 	}
 
-	resolved := s.resolveBenchmarkRun(item, backend, scs)
+	resolved := s.resolveBenchmarkRun(item, backend)
 	jobName := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, resolved)
 	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved)
 
@@ -1069,7 +1082,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return err
 		}
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) (bool, error) {
+	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkClass)
 		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return false, s.recordBenchmarkBackingWait(ctx, current, &item, err)
@@ -1082,7 +1095,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			if backend == "ceph" {
 				backend = "ceph-rbd"
 			}
-			resolved = s.resolveBenchmarkRun(item, backend, scs)
+			resolved = s.resolveBenchmarkRun(item, backend)
 			return true, nil
 		}
 		now := metav1.Now()
@@ -1105,19 +1118,29 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !pvcExists && !jobExists {
-		if resolved.Spec.StorageClassName == "" {
+		var class *storagev1.StorageClass
+		if name := resolved.Spec.StorageClassName; strings.TrimSpace(name) != "" {
+			var err error
+			class, err = s.readValidationStorageClass(ctx, name, datastoreID)
+			if err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+		} else if len(scs) == 0 {
 			if backend == "cephfs" {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, opennebula.ErrCephFSInventoryValidationDisabled)
 			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(datastoreID))
 		}
-		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, datastoreID)
-		if err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
 		var classErr error
-		admitted, err := admit(nil, func() error {
-			classErr = s.recheckValidationStorageClass(ctx, class, datastoreID)
+		admitted, err := admit(nil, func(datastore opennebula.Datastore) error {
+			if class == nil {
+				class = s.defaultBenchmarkStorageClass(scs, datastore)
+				if class == nil {
+					classErr = noImmediateBenchmarkClass(datastoreID)
+					return classErr
+				}
+			}
+			classErr = s.recheckValidationStorageClass(ctx, class, datastore)
 			return classErr
 		})
 		if classErr != nil {
@@ -1129,6 +1152,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if !admitted {
 			return nil
 		}
+		resolved.Spec.StorageClassName = class.Name
 		pvcObj, buildErr := s.buildBenchmarkPVC(&resolved, backend, pvcName)
 		if buildErr != nil {
 			now := metav1.Now()
@@ -1333,12 +1357,9 @@ func (s *Syncer) recordRejectedBenchmark(ctx context.Context, item *inventoryv1a
 	return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item, ctrlclient.MergeFromWithOptimisticLock{}))
 }
 
-func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string, scs []storagev1.StorageClass) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
+func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
 	resolved := *item.DeepCopy()
 	applyBenchmarkProfileDefaults(&resolved)
-	if resolved.Spec.DatastoreID != nil && strings.TrimSpace(resolved.Spec.StorageClassName) == "" {
-		resolved.Spec.StorageClassName = defaultBenchmarkStorageClassName(scs, *resolved.Spec.DatastoreID)
-	}
 	if strings.TrimSpace(resolved.Spec.Size) == "" {
 		resolved.Spec.Size = "1Gi"
 	}
@@ -1461,7 +1482,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func() error) error {
+	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) error {
 		_, _, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
 		if err != nil {
 			return err
@@ -1493,8 +1514,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if err := admit(nil, func() error {
-			return s.recheckValidationStorageClass(ctx, class, *id)
+		if err := admit(nil, func(datastore opennebula.Datastore) error {
+			return s.recheckValidationStorageClass(ctx, class, datastore)
 		}); err != nil {
 			return recordWait(err)
 		}
@@ -2552,18 +2573,16 @@ func benchmarkCompletedAfter(left, right *metav1.Time) bool {
 	return left.Time.After(right.Time)
 }
 
-func defaultBenchmarkStorageClassName(scs []storagev1.StorageClass, datastoreID int) string {
-	names := make([]string, 0)
-	for _, sc := range scs {
-		if validateNewValidationStorageClass(&sc, datastoreID) == nil {
-			names = append(names, sc.Name)
+func (s *Syncer) defaultBenchmarkStorageClass(scs []storagev1.StorageClass, datastore opennebula.Datastore) *storagev1.StorageClass {
+	var selected *storagev1.StorageClass
+	for i := range scs {
+		sc := &scs[i]
+		if (selected == nil || sc.Name < selected.Name) && s.validateNewValidationStorageClass(sc, datastore.ID) == nil &&
+			s.validateValidationClassPlacement(sc, datastore) == nil {
+			selected = sc
 		}
 	}
-	sort.Strings(names)
-	if len(names) == 0 {
-		return ""
-	}
-	return names[0]
+	return selected
 }
 
 func humanizeDurationSince(ts time.Time) string {
@@ -2643,7 +2662,7 @@ func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool 
 	return false
 }
 
-func validateNewValidationStorageClass(sc *storagev1.StorageClass, datastoreID int) error {
+func (s *Syncer) validateNewValidationStorageClass(sc *storagev1.StorageClass, datastoreID int) error {
 	if storageClassSignalsCephFS(*sc) {
 		return fmt.Errorf("StorageClass %s: %w", sc.Name, opennebula.ErrCephFSInventoryValidationDisabled)
 	}
@@ -2654,8 +2673,26 @@ func validateNewValidationStorageClass(sc *storagev1.StorageClass, datastoreID i
 	if volumeBindingMode(sc) != storagev1.VolumeBindingImmediate {
 		return fmt.Errorf("StorageClass %s must use Immediate volume binding for new validation claims; choose an Immediate StorageClass for datastore %d", sc.Name, datastoreID)
 	}
-	if _, err := opennebula.NewDatastoreSelector(opennebula.DatastoreSelectionPolicy(sc.Parameters["datastoreSelectionPolicy"])); err != nil {
+	policy := strings.TrimSpace(sc.Parameters["datastoreSelectionPolicy"])
+	if policy == "" {
+		policy = s.validationDefaultPolicy
+	}
+	if _, err := opennebula.NewDatastoreSelector(opennebula.DatastoreSelectionPolicy(policy)); err != nil {
 		return fmt.Errorf("StorageClass %s has an unsupported datastore selection policy", sc.Name)
+	}
+	return nil
+}
+
+func (s *Syncer) validateValidationClassPlacement(sc *storagev1.StorageClass, datastore opennebula.Datastore) error {
+	allowed := s.validationAllowedTypes
+	if allowed == nil {
+		allowed = []string{"local", "ceph", "cephfs"}
+	}
+	if !opennebula.DatastoreTypeAllowed(datastore, allowed) {
+		return fmt.Errorf("StorageClass %s selects a datastore backend not allowed by the CSI controller", sc.Name)
+	}
+	if !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, sc.AllowedTopologies) {
+		return fmt.Errorf("StorageClass %s topology does not match verified system datastores for datastore %d", sc.Name, datastore.ID)
 	}
 	return nil
 }
@@ -2679,21 +2716,21 @@ func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, da
 	if sc.UID == "" {
 		return nil, fmt.Errorf("StorageClass %s has no Kubernetes UID", name)
 	}
-	if err := validateNewValidationStorageClass(&sc, datastoreID); err != nil {
+	if err := s.validateNewValidationStorageClass(&sc, datastoreID); err != nil {
 		return nil, err
 	}
 	return &sc, nil
 }
 
-func (s *Syncer) recheckValidationStorageClass(ctx context.Context, admitted *storagev1.StorageClass, datastoreID int) error {
-	current, err := s.readValidationStorageClass(ctx, admitted.Name, datastoreID)
+func (s *Syncer) recheckValidationStorageClass(ctx context.Context, admitted *storagev1.StorageClass, datastore opennebula.Datastore) error {
+	current, err := s.readValidationStorageClass(ctx, admitted.Name, datastore.ID)
 	if err != nil {
 		return err
 	}
 	if current.UID != admitted.UID {
 		return fmt.Errorf("StorageClass %s identity changed before claim creation", admitted.Name)
 	}
-	return nil
+	return s.validateValidationClassPlacement(current, datastore)
 }
 
 func (s *Syncer) verifyValidationClaim(ctx context.Context, claim *corev1.PersistentVolumeClaim) error {
@@ -3134,10 +3171,10 @@ func (s *Syncer) cleanupBenchmarkRunChildren(ctx context.Context, run, previous 
 	return s.cleanupUnrecordedBenchmarkResources(ctx, run, children, currentJob, currentPVC)
 }
 
-func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func() error) (opennebula.Datastore, *inventoryv1alpha1.OpenNebulaDatastore, string, error) {
+func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func(opennebula.Datastore) error) (opennebula.Datastore, *inventoryv1alpha1.OpenNebulaDatastore, string, error) {
 	datastore, providerErr := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id)
-	if checkClass != nil {
-		if err := checkClass(); err != nil {
+	if checkClass != nil && providerErr == nil && datastore.Backend != "cephfs" {
+		if err := checkClass(datastore); err != nil {
 			return opennebula.Datastore{}, nil, "", err
 		}
 	}
@@ -3161,7 +3198,7 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkCla
 	return datastore, record, "", nil
 }
 
-func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func() error) (opennebula.Datastore, string, error) {
+func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) (opennebula.Datastore, string, error) {
 	id := ptr.Deref(run.Spec.DatastoreID, -1)
 	if id < 0 {
 		return opennebula.Datastore{}, "benchmark runs require a nonnegative spec.datastoreID", nil

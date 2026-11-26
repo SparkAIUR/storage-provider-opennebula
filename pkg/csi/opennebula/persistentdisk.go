@@ -170,7 +170,14 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			}
 			validationImageID = &imageID
 		}
-		if err := selection.CheckSelectedTopology(ctx); err != nil {
+		if selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0 {
+			image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE")
+			if err != nil || cloneTargetBoundTo(image, imageID, name, datastore.ID) != nil || image.StateRaw != int(img.Ready) {
+				return nil, status.Error(codes.Unavailable, "allocated disk identity or readiness is unverified")
+			}
+		}
+		datastore, err = p.readyDiskDatastore(ctx, datastore, selection)
+		if err != nil {
 			return nil, err
 		}
 		return &VolumeCreateResult{
@@ -461,10 +468,14 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
-				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, authorize); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.readyCloneAuthorizer(candidate, selection, authorize)); e != nil {
 					return nil, e
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
+				if e != nil {
+					return nil, e
+				}
+				candidate, e = p.readyDiskDatastore(ctx, candidate, selection)
 				if e != nil {
 					return nil, e
 				}
@@ -545,11 +556,15 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, authorize); e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.readyCloneAuthorizer(datastore, selection, authorize)); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
 		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)
+		if e != nil {
+			return nil, e
+		}
+		datastore, e = p.readyDiskDatastore(ctx, datastore, selection)
 		if e != nil {
 			return nil, e
 		}
@@ -3128,6 +3143,41 @@ func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, 
 	return attachmentDatastoreFromPool(pool, datastoreID)
 }
 
+func (p *PersistentDiskVolumeProvider) readProvisionedDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
+	if !selection.VerifyProvisionedTopology && len(selection.RequiredSystemDatastores) == 0 {
+		return expected, nil
+	}
+	selection.Identifiers = []string{strconv.Itoa(expected.ID)}
+	datastores, err := p.resolveProvisioningDatastores(ctx, selection)
+	if err != nil || len(datastores) != 1 || datastores[0].ID != expected.ID || datastores[0].Backend != expected.Backend {
+		return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
+	}
+	return datastores[0], nil
+}
+
+func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
+	datastore, err := p.readProvisionedDiskDatastore(ctx, expected, selection)
+	if err != nil {
+		return Datastore{}, err
+	}
+	return datastore, selection.CheckSelectedTopology(ctx)
+}
+
+func (p *PersistentDiskVolumeProvider) readyCloneAuthorizer(expected Datastore, selection DatastoreSelectionConfig, authorize func(context.Context, int) error) func(context.Context, int) error {
+	if !selection.VerifyProvisionedTopology && len(selection.RequiredSystemDatastores) == 0 {
+		return authorize
+	}
+	return func(ctx context.Context, id int) error {
+		if _, err := p.readProvisionedDiskDatastore(ctx, expected, selection); err != nil {
+			return err
+		}
+		if authorize != nil {
+			return authorize(ctx, id)
+		}
+		return nil
+	}
+}
+
 func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID int) (Datastore, error) {
 	datastore, err := selectDatastoreAuthority(datastores, datastoreID, false)
 	if err != nil {
@@ -3156,6 +3206,10 @@ func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID
 
 func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Context, imageID int, name string, datastoreID, sourceID int, selection DatastoreSelectionConfig) (int64, error) {
 	target, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE", "SIZE")
+	if (selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0) &&
+		(err != nil || cloneTargetBoundTo(target, imageID, name, datastoreID) != nil || target.StateRaw != int(img.Ready)) {
+		return 0, status.Error(codes.Unavailable, "cloned disk identity or readiness is unverified")
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -3185,9 +3239,6 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	}
 	if size < selection.CloneRequiredBytes {
 		return 0, ErrCloneCapacity
-	}
-	if err := selection.CheckSelectedTopology(ctx); err != nil {
-		return 0, err
 	}
 	return size, nil
 }

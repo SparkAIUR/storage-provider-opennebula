@@ -78,7 +78,7 @@ const (
 	restartOptimizationAnnotationValue = "sticky-local-restart-v1"
 	lastNodePreferenceDisabledValue    = "disabled"
 
-	topologySystemDSLabel = "topology.opennebula.sparkaiur.io/system-ds"
+	topologySystemDSLabel = opennebula.SystemDatastoreTopologyKey
 )
 
 type validationClaimAuthority struct {

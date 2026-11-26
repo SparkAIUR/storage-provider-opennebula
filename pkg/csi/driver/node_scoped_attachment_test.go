@@ -87,6 +87,7 @@ type nodeAttachmentProtocol struct {
 	duplicateImage      bool
 	missingImage        bool
 	allowImageAllocate  bool
+	allowImageClone     bool
 	missingImageID      int
 	allowImageDelete    bool
 	hideImageName       bool
@@ -484,6 +485,15 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 				state.missingImage = false
 				state.mutations = append(state.mutations, "allocate:100")
 				body = strconv.Itoa(imageID)
+			case "one.image.clone":
+				require.True(t, state.allowImageClone)
+				require.Empty(t, state.extraImages)
+				require.Equal(t, 7, number(1))
+				require.Equal(t, 100, number(3))
+				state.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`, call.Params[2].Value.String)
+				state.imageInfoByID = map[int]string{8: state.extraImages}
+				state.mutations = append(state.mutations, "clone:7:100")
+				body = "8"
 			default:
 				t.Errorf("unexpected XML-RPC method %s", call.Method)
 				ok, body, code = 0, "unexpected", 0x800
@@ -492,7 +502,7 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 		var escaped strings.Builder
 		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
 		bodyTag := "string"
-		if (call.Method == "one.vm.detach" && ok == 1 && state.detachReply != "string") || (call.Method == "one.image.allocate" && ok == 1) {
+		if ok == 1 && ((call.Method == "one.vm.detach" && state.detachReply != "string") || call.Method == "one.image.allocate" || call.Method == "one.image.clone") {
 			bodyTag = "int"
 		}
 		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>%d</boolean></value><value><%s>%s</%s></value><value><int>%d</int></value></data></array></value></param></params></methodResponse>`, ok, bodyTag, escaped.String(), bodyTag, code)
@@ -5424,15 +5434,25 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"allocate", "label change", "one.datastorepool.info", 2},
 		{"allocation readback", "label change", "one.image.info", 1},
 		{"allocation readback", "reselection", "one.image.info", 1},
+		{"allocation readback", "provider moved", "one.image.info", 1},
+		{"allocation readback", "provider expanded", "one.image.info", 1},
+		{"allocation readback", "reselection during final pool read", "one.datastorepool.info", 3},
 		{"allocate", "already replaced claim", "", 0},
+		{"allocate", "unselected replacement", "", 0},
 		{"reuse", "label withdrawal", "one.datastorepool.info", 2},
 		{"reuse", "already replaced claim", "", 0},
+		{"reuse", "unselected replacement", "", 0},
 		{"reuse", "wrong explicit UID", "", 0},
 		{"reuse", "custom volume name", "one.datastorepool.info", 2},
 		{"clone source metadata", "claim replacement", "one.datastorepool.info", 2},
 		{"clone dispatch", "node replacement", "one.datastorepool.info", 2},
 		{"clone dispatch", "already replaced claim", "", 0},
+		{"clone dispatch", "unselected replacement", "", 0},
+		{"clone dispatch", "blank replacement", "", 0},
+		{"clone fresh target", "provider moved", "one.image.info", 4},
 		{"clone target metadata", "label withdrawal", "one.image.info", 5},
+		{"clone target metadata", "provider moved", "one.image.info", 4},
+		{"clone readback", "provider moved", "one.image.info", 4},
 		{"clone readback", "reselection", "one.image.info", 5},
 		{"clone readback", "unchanged", "one.image.info", 5},
 	} {
@@ -5452,14 +5472,20 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				Name: "application", Namespace: "default", UID: requestUID,
 				Annotations: map[string]string{annotationSelectedNode: node.Name},
 			}}
-			if tc.change == "already replaced claim" {
+			if tc.change == "already replaced claim" || strings.HasSuffix(tc.change, "replacement") && tc.read == 0 {
 				claim.UID = "4cf63eb2-1aef-4d30-b3e4-df686630ef51"
+			}
+			if tc.change == "unselected replacement" || tc.change == "wrong explicit UID" {
+				delete(claim.Annotations, annotationSelectedNode)
+			} else if tc.change == "blank replacement" {
+				claim.Annotations[annotationSelectedNode] = ""
 			}
 			driver := newStickyTestDriver(t, node, other, claim)
 			driver.featureGates.TopologyAccessibility = true
 			nodes := driver.kubeRuntime.client.CoreV1().Nodes()
 			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
 			var reads atomic.Int32
+			var changedProvider atomic.Bool
 			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
 				if method != tc.method || reads.Add(1) != int32(tc.read) {
 					return
@@ -5480,7 +5506,9 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					current.UID = "replacement-node"
 					_, err := nodes.Create(ctx, current, metav1.CreateOptions{})
 					require.NoError(t, err)
-				case "claim replacement", "reselection":
+				case "provider moved", "provider expanded":
+					changedProvider.Store(true)
+				case "claim replacement", "reselection", "reselection during final pool read":
 					current := claim.DeepCopy()
 					if tc.change == "claim replacement" {
 						require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
@@ -5499,7 +5527,15 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			wire.marker = capacity
 			wire.imageName = name
 			wire.alterDatastorePool = func(body string) string {
-				return strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>200</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
+				compatible := "200"
+				if changedProvider.Load() {
+					compatible = "201"
+					if tc.change == "provider expanded" {
+						compatible = "200,201"
+					}
+				}
+				body = strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>"+compatible+"</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
+				return strings.Replace(body, "</DATASTORE_POOL>", `<DATASTORE><ID>201</ID><NAME>another-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 1)
 			}
 			if tc.path == "allocate" || tc.path == "allocation readback" {
 				wire.missingImage = true
@@ -5510,6 +5546,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			}
 			isClone := strings.HasPrefix(tc.path, "clone")
 			if isClone {
+				wire.allowImageClone = tc.path == "clone fresh target"
 				wire.imageName = "source"
 				wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
 				if tc.path != "clone source metadata" {
@@ -5543,15 +5580,21 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
 			reply, err := client.CreateVolume(ctx, req)
 			require.GreaterOrEqual(t, int(reads.Load()), tc.read)
-			if tc.change == "unchanged" || tc.change == "custom volume name" {
+			if tc.change == "unchanged" || tc.change == "custom volume name" || tc.change == "provider expanded" {
 				require.NoError(t, err)
 				require.Equal(t, name, reply.GetVolume().GetVolumeId())
 				require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
-				require.Equal(t, []*csi.Topology{topologyForSystemDatastore("200")}, reply.GetVolume().GetAccessibleTopology())
+				wantTopology := []*csi.Topology{topologyForSystemDatastore("200")}
+				if tc.change == "provider expanded" {
+					wantTopology = append(wantTopology, topologyForSystemDatastore("201"))
+				}
+				require.Equal(t, wantTopology, reply.GetVolume().GetAccessibleTopology())
 			} else {
 				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 				if tc.read == 0 {
 					require.ErrorContains(t, err, "volume request does not match the selected claim incarnation")
+				} else if tc.change == "provider moved" {
+					require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
 				} else {
 					require.ErrorContains(t, err, "selected claim or node topology changed")
 				}
@@ -5566,15 +5609,25 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					_, err := nodes.Update(ctx, node, metav1.UpdateOptions{})
 					require.NoError(t, err)
 				}
+				changedProvider.Store(false)
 				retried, err := client.CreateVolume(ctx, req)
 				require.NoError(t, err)
 				require.Equal(t, name, retried.GetVolume().GetVolumeId())
 				require.Equal(t, []*csi.Topology{topologyForSystemDatastore("200")}, retried.GetVolume().GetAccessibleTopology())
 			}
+			if tc.path == "clone fresh target" {
+				id, size, err := provider.VolumeExists(ctx, name)
+				require.NoError(t, err)
+				require.Equal(t, 8, id)
+				require.Equal(t, capacity, size)
+			}
+
 			wire.mu.Lock()
 			defer wire.mu.Unlock()
 			if tc.path == "allocation readback" {
 				require.Equal(t, []string{"allocate:100"}, wire.mutations)
+			} else if tc.path == "clone fresh target" {
+				require.Equal(t, []string{"clone:7:100"}, wire.mutations)
 			} else {
 				require.Empty(t, wire.mutations)
 			}

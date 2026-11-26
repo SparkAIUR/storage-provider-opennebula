@@ -894,6 +894,7 @@ func TestPendingStorageClassProjectionOmitsUnusedData(t *testing.T) {
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "bounded"}, Provisioner: DefaultDriverName,
 			VolumeBindingMode: &waiting, AllowVolumeExpansion: boolPtrPreflight(true),
+			AllowedTopologies: []corev1.TopologySelectorTerm{{}},
 			Parameters: map[string]string{
 				storageClassParamDatastoreIDs:                "300",
 				storageClassParamDatastoreSelectionPolicy:    "ordered",
@@ -934,6 +935,77 @@ func TestPendingStorageClassProjectionLimitIncludesDollarEscaping(t *testing.T) 
 	require.ErrorContains(t, err, "configured storageClasses projection is too large for mandatory preflight")
 	require.ErrorContains(t, err, "exceeds the 96 KiB (98304 bytes) limit")
 	require.Regexp(t, "encoded size [0-9]+ bytes", err.Error())
+}
+
+func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *testing.T) {
+	terms := func(values ...string) []any {
+		return []any{map[string]any{"matchLabelExpressions": []any{
+			map[string]any{"key": opennebula.SystemDatastoreTopologyKey, "values": values},
+		}}}
+	}
+	classes := []any{
+		map[string]any{"name": "disjoint", "parameters": map[string]any{"datastoreIDs": "100"}, "allowedTopologies": terms("105")},
+		map[string]any{"name": "compatible", "parameters": map[string]any{"datastoreIDs": "100", "datastoreSelectionPolicy": "ordered"}, "allowedTopologies": terms("104", "105")},
+		map[string]any{"name": "unsupported-term", "parameters": map[string]any{"datastoreIDs": "100"}, "allowedTopologies": []any{map[string]any{"matchLabelExpressions": []any{
+			map[string]any{"key": "fixture.example/zone", "values": []string{"private-zone"}},
+		}}}},
+	}
+	rendered, err := renderUpgradeChart(t, map[string]any{
+		"inventoryController": map[string]any{"enabled": true},
+		"controller": preflightControllerEnvValues(t, corev1.EnvVar{Name: config.AllowedDatastoreTypesVar, Value: "local"},
+			corev1.EnvVar{Name: config.DatastorePolicyVar, Value: "ordred"}),
+		"preflight":      map[string]any{"enabled": true, "failReleaseOnError": true},
+		"storageClasses": classes,
+	})
+	require.NoError(t, err)
+	var deployment appsv1.Deployment
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/inventory-controller.yaml"]), &deployment))
+	inventorySelectionEnv := map[string]string{}
+	for _, entry := range deployment.Spec.Template.Spec.Containers[0].Env {
+		if strings.HasPrefix(entry.Name, "ONE_CSI_VALIDATION_CONTROLLER_") {
+			require.Nil(t, entry.ValueFrom)
+			inventorySelectionEnv[entry.Name] = entry.Value
+		}
+	}
+	require.Equal(t, map[string]string{"ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES": "local", "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY": "ordred"}, inventorySelectionEnv)
+	projected, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
+	require.NoError(t, err)
+	require.Len(t, projected, len(classes))
+	require.Equal(t, []corev1.TopologySelectorTerm{{}}, projected[2].AllowedTopologies)
+
+	var live []runtime.Object
+	for _, document := range releaseutil.SplitManifests(rendered["opennebula-csi/templates/csi-storageclass.yaml"]) {
+		var class storagev1.StorageClass
+		require.NoError(t, yaml.UnmarshalStrict([]byte(document), &class))
+		live = append(live, &class)
+	}
+	pool := []datastoreSchema.Datastore{
+		newPreflightDatastore(100, "images", "fs", "ssh", "IMAGE", map[string]string{"COMPATIBLE_SYS_DS": "104"}),
+		newPreflightDatastore(104, "system", "", "ssh", "SYSTEM", nil),
+	}
+	for _, allowed := range []string{"local", "ceph"} {
+		t.Run(allowed, func(t *testing.T) {
+			t.Setenv(preflightCensusAllowedTypes, allowed)
+			t.Setenv(preflightCensusDatastorePolicy, inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY"])
+			cfg := config.LoadConfiguration()
+			runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: true, PendingStorageClasses: projected})
+			for _, client := range []*fake.Clientset{fake.NewSimpleClientset(live...), fake.NewSimpleClientset()} {
+				summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
+				require.Equal(t, "fail", checks["storageclass_datastore_resolution"].Outcome)
+				require.Len(t, summaries, len(classes))
+				for _, summary := range summaries {
+					want := "unverified"
+					if summary.Name == "compatible" && allowed == "local" {
+						want = "manual"
+					}
+					require.Equal(t, want, summary.ValidationSupport, summary.Name)
+					if summary.Name == "disjoint" && allowed == "local" {
+						require.Contains(t, summary.Warnings, "storage class topology does not match verified system datastores")
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {

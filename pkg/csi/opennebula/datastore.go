@@ -9,9 +9,39 @@ import (
 	"strings"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	corev1 "k8s.io/api/core/v1"
 )
 
 const mib = 1024 * 1024
+const SystemDatastoreTopologyKey = "topology.opennebula.sparkaiur.io/system-ds"
+
+func ParseSystemDatastoreTopologyID(value string) (int, bool) {
+	id, err := strconv.Atoi(value)
+	return id, err == nil && id >= 0 && strconv.Itoa(id) == value
+}
+
+func DatastoreSatisfiesStorageClassTopology(datastore Datastore, terms []corev1.TopologySelectorTerm) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	var required []int
+	for _, term := range terms {
+		if len(term.MatchLabelExpressions) != 1 || term.MatchLabelExpressions[0].Key != SystemDatastoreTopologyKey {
+			continue
+		}
+		for _, value := range term.MatchLabelExpressions[0].Values {
+			if id, ok := ParseSystemDatastoreTopologyID(value); ok {
+				required = append(required, id)
+			}
+		}
+	}
+	return len(required) > 0 && DatastoreSatisfiesRequiredSystemDatastores(datastore, required)
+}
+
+func DatastoreTypeAllowed(datastore Datastore, types []string) bool {
+	_, ok := normalizeAllowedDatastoreTypes(types)[datastore.Type]
+	return ok
+}
 
 type DatastoreSelectionPolicy string
 
@@ -24,6 +54,7 @@ const (
 type DatastoreSelectionConfig struct {
 	Authorize                 func(context.Context, int) error
 	RecheckSelectedTopology   func(context.Context) error
+	VerifyProvisionedTopology bool
 	CloneRequiredBytes        int64
 	CloneLimitBytes           int64
 	Identifiers               []string

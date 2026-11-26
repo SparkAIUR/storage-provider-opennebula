@@ -183,7 +183,7 @@ func TestBenchmarkAdmissionRechecksAfterPVCAndPVWork(t *testing.T) {
 			}
 			builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, node, &corev1.PersistentVolumeClaim{}).WithObjects(run, node, datastore, benchmarkFixtureClass("local", 111))
 			if retained {
-				resolved := s.resolveBenchmarkRun(*run, "local", nil)
+				resolved := s.resolveBenchmarkRun(*run, "local")
 				pvc, err := s.buildBenchmarkPVC(&resolved, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved))
 				require.NoError(t, err)
 				pvc.UID = "retained-pvc"
@@ -359,7 +359,10 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				dynamic.Parameters["driver"] = "cephfs"
 				badPolicy := benchmarkFixtureClass("d-invalid-policy", 111)
 				badPolicy.Parameters["datastoreSelectionPolicy"] = "ordred"
+				disjoint := benchmarkFixtureClass("e-disjoint", 111)
+				disjoint.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: opennebula.SystemDatastoreTopologyKey, Values: []string{"105"}}}}}
 				immediate := benchmarkFixtureClass("z-immediate", 111)
+				immediate.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: opennebula.SystemDatastoreTopologyKey, Values: []string{"104"}}}}}
 				immediate.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				immediate.Parameters["datastoreSelectionPolicy"] = " ORDERED "
 				if !eligible {
@@ -371,11 +374,12 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				require.NoError(t, storagev1.AddToScheme(scheme))
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
-					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, dynamic, badPolicy, immediate).
+					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, dynamic, badPolicy, disjoint, immediate).
 					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
-				ctrl, _ := benchmarkProviderFixture(t)
+				ctrl, provider := benchmarkProviderFixture(t)
+				provider.datastorePoolXML = `<DATASTORE_POOL><DATASTORE><ID>111</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><STATE>0</STATE><TEMPLATE><COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE><DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
-				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *badPolicy, *immediate}
+				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *badPolicy, *disjoint, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				if name == "auto" {
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
@@ -404,7 +408,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "initial unsupported policy", "replacement static path", "replacement unsupported policy", "maintenance during final class read", "replacement after final class read"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "initial unsupported policy", "initial inherited unsupported policy", "disjoint topology", "backend excluded", "replacement static path", "replacement unsupported policy", "maintenance during final class read", "replacement after final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -424,6 +428,8 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 				case "initial unsupported policy":
 					class.Parameters["datastoreSelectionPolicy"] = "ordred"
+				case "disjoint topology":
+					class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{{Key: opennebula.SystemDatastoreTopologyKey, Values: []string{"105"}}}}}
 				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, corev1.AddToScheme(scheme))
@@ -463,9 +469,15 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					}).Build()
 				ctrl, provider := benchmarkProviderFixture(t)
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+				if change == "initial inherited unsupported policy" {
+					s.validationDefaultPolicy = "ordred"
+				}
+				if change == "backend excluded" {
+					s.validationAllowedTypes = []string{"local"}
+				}
 				provider.mu.Lock()
 				provider.beforeDatastoreRead = func() {
-					if change == "initial static path" || change == "maintenance during final class read" || change == "replacement after final class read" || changed {
+					if strings.HasPrefix(change, "initial ") || change == "disjoint topology" || change == "backend excluded" || change == "maintenance during final class read" || change == "replacement after final class read" || changed {
 						return
 					}
 					changed = true
@@ -505,7 +517,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				require.Equal(t, !strings.HasPrefix(change, "initial "), changed)
+				require.Equal(t, !strings.HasPrefix(change, "initial ") && change != "disjoint topology" && change != "backend excluded", changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
 				if change == "replacement after final class read" {
@@ -536,8 +548,12 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
 				} else if change == "different binding mode" || change == "initial delayed class" {
 					require.Contains(t, message, "must use Immediate volume binding")
-				} else if change == "initial unsupported policy" || change == "replacement unsupported policy" {
+				} else if strings.HasSuffix(change, "unsupported policy") {
 					require.Contains(t, message, "unsupported datastore selection policy")
+				} else if change == "disjoint topology" {
+					require.Contains(t, message, "topology does not match verified system datastores")
+				} else if change == "backend excluded" {
+					require.Contains(t, message, "backend not allowed by the CSI controller")
 				} else {
 					require.Contains(t, message, "identity changed before claim creation")
 				}

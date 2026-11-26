@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -259,13 +260,10 @@ func (r *KubeRuntime) selectedNodeForPVC(ctx context.Context, namespace, name, e
 	if pvc.Name != name || pvc.Namespace != namespace || !pvc.DeletionTimestamp.IsZero() {
 		return "", "", fmt.Errorf("claim incarnation is unverified")
 	}
-	value, selected := pvc.Annotations[annotationSelectedNode]
 	if expectedUID != "" && expectedUID != string(pvc.UID) {
-		if selected {
-			return "", "", errSelectedClaimIncarnation
-		}
-		return "", "", fmt.Errorf("claim incarnation is unverified")
+		return "", "", errSelectedClaimIncarnation
 	}
+	value, selected := pvc.Annotations[annotationSelectedNode]
 	if selected && (value == "" || value != strings.TrimSpace(value)) {
 		return "", "", fmt.Errorf("claim has an invalid selected node annotation")
 	}
@@ -341,7 +339,7 @@ func liveNodeSystemDatastore(node *corev1.Node) (string, error) {
 		return "", fmt.Errorf("node %s: %w", node.Name, errNodeSystemDatastoreConflict)
 	}
 	if value := node.Labels[topologySystemDSLabel]; value != "" {
-		if _, ok := parseSystemDatastoreTopologyID(value); !ok {
+		if _, ok := opennebula.ParseSystemDatastoreTopologyID(value); !ok {
 			return "", fmt.Errorf("node %s reports an invalid system datastore label", node.Name)
 		}
 		return value, nil

@@ -1279,9 +1279,10 @@ func TestCreateVolumeIncludesAccessibleTopologyWhenEnabled(t *testing.T) {
 		"",
 		map[string]string{},
 		opennebula.DatastoreSelectionConfig{
-			Identifiers:  []string{"100"},
-			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
-			AllowedTypes: []string{"local"},
+			VerifyProvisionedTopology: true,
+			Identifiers:               []string{"100"},
+			Policy:                    opennebula.DatastoreSelectionPolicyLeastUsed,
+			AllowedTypes:              []string{"local"},
 		},
 	).Return(&opennebula.VolumeCreateResult{
 		Datastore: opennebula.Datastore{
@@ -1341,6 +1342,7 @@ func TestCreateVolumePassesSelectedTopologyToDatastoreSelection(t *testing.T) {
 	}
 
 	expectedSelection := opennebula.DatastoreSelectionConfig{
+		VerifyProvisionedTopology: true,
 		Identifiers:               []string{"131"},
 		Policy:                    opennebula.DatastoreSelectionPolicyLeastUsed,
 		AllowedTypes:              []string{"local"},

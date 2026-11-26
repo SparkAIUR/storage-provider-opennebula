@@ -66,17 +66,21 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volu
 	if namespace == "" || claim == "" || s == nil || s.driver == nil {
 		return selectedNodeTopology{}, fmt.Errorf("claim identity is incomplete for disk topology")
 	}
-	selectedNode, claimUID, err := s.driver.kubeRuntime.selectedNodeForPVC(ctx, namespace, claim, params[paramPVCUID])
+	expectedUID := params[paramPVCUID]
+	if suffix, ok := strings.CutPrefix(volumeName, "pvc-"); ok {
+		if uid, err := uuid.Parse(suffix); err == nil && uid.String() == suffix {
+			if expectedUID != "" && expectedUID != suffix {
+				return selectedNodeTopology{}, errSelectedClaimIncarnation
+			}
+			expectedUID = suffix
+		}
+	}
+	selectedNode, claimUID, err := s.driver.kubeRuntime.selectedNodeForPVC(ctx, namespace, claim, expectedUID)
 	if err != nil {
 		return selectedNodeTopology{}, fmt.Errorf("cannot verify claim selection: %w", err)
 	}
 	if selectedNode == "" {
 		return selectedNodeTopology{}, nil
-	}
-	if suffix, ok := strings.CutPrefix(volumeName, "pvc-"); ok {
-		if uid, err := uuid.Parse(suffix); err == nil && uid.String() == suffix && suffix != claimUID {
-			return selectedNodeTopology{}, errSelectedClaimIncarnation
-		}
 	}
 	node, err := s.driver.kubeRuntime.GetNode(ctx, selectedNode)
 	if err != nil {
@@ -89,7 +93,7 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volu
 	if err != nil {
 		return selectedNodeTopology{}, fmt.Errorf("cannot verify selected node topology: %w", err)
 	}
-	id, ok := parseSystemDatastoreTopologyID(value)
+	id, ok := opennebula.ParseSystemDatastoreTopologyID(value)
 	if !ok {
 		return selectedNodeTopology{}, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
 	}
@@ -107,7 +111,7 @@ func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {
 		if len(segments) != 1 {
 			continue
 		}
-		id, ok := parseSystemDatastoreTopologyID(segments[topologySystemDSLabel])
+		id, ok := opennebula.ParseSystemDatastoreTopologyID(segments[topologySystemDSLabel])
 		if !ok {
 			continue
 		}
@@ -164,13 +168,8 @@ func accessibleTopologyForDatastore(datastore opennebula.Datastore) []*csi.Topol
 	return topologies
 }
 
-func parseSystemDatastoreTopologyID(value string) (int, bool) {
-	id, err := strconv.Atoi(value)
-	return id, err == nil && id >= 0 && strconv.Itoa(id) == value
-}
-
 func topologyForSystemDatastore(value string) *csi.Topology {
-	if _, ok := parseSystemDatastoreTopologyID(value); !ok {
+	if _, ok := opennebula.ParseSystemDatastoreTopologyID(value); !ok {
 		return nil
 	}
 

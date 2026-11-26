@@ -18,6 +18,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	utilexec "k8s.io/utils/exec"
 
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -329,10 +330,11 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		Metadata struct {
 			Name string `json:"name"`
 		} `json:"metadata"`
-		Provisioner          string                       `json:"provisioner"`
-		VolumeBindingMode    *storagev1.VolumeBindingMode `json:"volumeBindingMode"`
-		AllowVolumeExpansion *bool                        `json:"allowVolumeExpansion"`
-		Parameters           map[string]*string           `json:"parameters"`
+		Provisioner          string                        `json:"provisioner"`
+		VolumeBindingMode    *storagev1.VolumeBindingMode  `json:"volumeBindingMode"`
+		AllowVolumeExpansion *bool                         `json:"allowVolumeExpansion"`
+		Parameters           map[string]*string            `json:"parameters"`
+		AllowedTopologies    []corev1.TopologySelectorTerm `json:"allowedTopologies,omitempty"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -362,6 +364,12 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		if record.Parameters == nil {
 			return nil, fmt.Errorf("pending StorageClass at index %d requires a parameters object", index)
 		}
+		for _, term := range record.AllowedTopologies {
+			if len(term.MatchLabelExpressions) > 1 || (len(term.MatchLabelExpressions) == 1 &&
+				term.MatchLabelExpressions[0].Key != opennebula.SystemDatastoreTopologyKey) {
+				return nil, fmt.Errorf("pending StorageClass at index %d has an unsupported topology projection", index)
+			}
+		}
 		parameters := make(map[string]string, len(record.Parameters))
 		for key, value := range record.Parameters {
 			switch key {
@@ -386,7 +394,7 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		classes = append(classes, storagev1.StorageClass{
 			ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: record.Provisioner,
 			VolumeBindingMode: record.VolumeBindingMode, AllowVolumeExpansion: record.AllowVolumeExpansion,
-			Parameters: parameters,
+			Parameters: parameters, AllowedTopologies: record.AllowedTopologies,
 		})
 	}
 	return classes, nil
@@ -591,6 +599,7 @@ type preflightStorageClass struct {
 	pending           bool
 	datastores        []opennebula.Datastore
 	unsupportedPolicy bool
+	disjointTopology  bool
 }
 
 func preflightStorageClassName(name string, pending bool) string {
@@ -628,13 +637,13 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	censusConfig := r.Config
 	if r.Options.RequirePendingStorageClasses {
 		censusConfig, err = r.Config.WithDatastoreEnvAliases(preflightCensusDefaultDatastores, preflightCensusAllowedTypes, preflightCensusDatastorePolicy)
-		if err != nil {
-			appendResult("storageclass_datastore_resolution", "fail", "failed to load datastore configuration for the StorageClass audit")
-			return nil
-		}
+	}
+	if err != nil {
+		appendResult("storageclass_datastore_resolution", "fail", "failed to load datastore configuration for the StorageClass audit")
+		return nil
 	}
 	driver := &Driver{PluginConfig: censusConfig}
-	var unresolved, mixed, incompatibleSharedFilesystem, unsupportedPolicy []string
+	var unresolved, mixed, incompatibleSharedFilesystem, unsupportedPolicy, disjointTopology []string
 	for i := range census {
 		entry := &census[i]
 		name := preflightStorageClassName(entry.class.Name, entry.pending)
@@ -657,6 +666,12 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		} else if storageClassRequestsSharedFilesystem(entry.class.Parameters) && !anyCandidateBackend(entry.datastores, "cephfs") {
 			incompatibleSharedFilesystem = append(incompatibleSharedFilesystem, name)
 		}
+		if len(entry.datastores) > 0 && !slices.ContainsFunc(entry.datastores, func(datastore opennebula.Datastore) bool {
+			return opennebula.DatastoreSatisfiesStorageClassTopology(datastore, entry.class.AllowedTopologies)
+		}) {
+			entry.disjointTopology = true
+			disjointTopology = append(disjointTopology, name)
+		}
 	}
 	if r.Options.RequirePendingStorageClasses {
 		var failures []string
@@ -671,6 +686,9 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 		if len(unsupportedPolicy) > 0 {
 			failures = append(failures, "StorageClasses use an unsupported datastore selection policy: "+strings.Join(unsupportedPolicy, ", "))
+		}
+		if len(disjointTopology) > 0 {
+			failures = append(failures, "StorageClass topology does not match verified system datastores: "+strings.Join(disjointTopology, ", "))
 		}
 		if len(failures) != 0 {
 			appendResult("storageclass_datastore_resolution", "fail", strings.Join(failures, "; "))
@@ -747,6 +765,9 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 		if entry.unsupportedPolicy {
 			summary.Warnings = append(summary.Warnings, "unsupported datastore selection policy")
 		}
+		if entry.disjointTopology {
+			summary.Warnings = append(summary.Warnings, "storage class topology does not match verified system datastores")
+		}
 		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 		}
@@ -808,7 +829,7 @@ func (entry preflightStorageClass) validationSupport(backend string) string {
 	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
-	if entry.unsupportedPolicy || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
+	if entry.unsupportedPolicy || entry.disjointTopology || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
 		volumeBindingMode(entry.class) != storagev1.VolumeBindingImmediate {
 		return "unverified"
 	}

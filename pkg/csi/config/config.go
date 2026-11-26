@@ -361,6 +361,10 @@ func (c CSIPluginConfig) WithDatastoreEnvAliases(defaultsEnv, allowedTypesEnv, p
 	return CSIPluginConfig{viper: view}, nil
 }
 
+func (c CSIPluginConfig) WithControllerValidationSelection() (CSIPluginConfig, error) {
+	return c.WithDatastoreEnvAliases("", "ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY")
+}
+
 // Following methods are for abstracting the viper library
 // and provide a cleaner interface for getting configuration values.
 

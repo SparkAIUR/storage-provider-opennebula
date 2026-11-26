@@ -475,6 +475,32 @@ Create chart name and version as used by the chart label.
 {{- if .digest -}}{{ .repository }}@{{ .digest }}{{- else -}}{{ .repository }}:{{ .tag }}{{- end -}}
 {{- end -}}
 
+{{- define "opennebula-csi.validationControllerSelectionEnv" -}}
+{{- $keys := list "ONE_CSI_ALLOWED_DATASTORE_TYPES" "ONE_CSI_DATASTORE_SELECTION_POLICY" -}}
+{{- $effective := dict -}}
+{{- $common := include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "controller") | fromYamlArray -}}
+{{- range $env := concat $common (.Values.controller.extraEnv | default list) -}}
+  {{- if has $env.name $keys -}}{{- $_ := set $effective $env.name $env -}}{{- end -}}
+{{- end -}}
+{{- $aliases := list -}}
+{{- range $key := $keys -}}
+  {{- if hasKey $effective $key -}}
+    {{- $env := get $effective $key -}}
+    {{- $alias := dict "name" (replace "ONE_CSI_" "ONE_CSI_VALIDATION_CONTROLLER_" $key) "value" "unverified" -}}
+    {{- $value := get $env "value" -}}
+    {{- $valueFrom := get $env "valueFrom" -}}
+    {{- if and (kindIs "map" $valueFrom) (eq (len $valueFrom) 1) (get $valueFrom "configMapKeyRef") (not $value) -}}
+      {{- $_ := unset $alias "value" -}}
+      {{- $_ := set $alias "valueFrom" $valueFrom -}}
+    {{- else if and (not $valueFrom) (kindIs "string" $value) (not (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value))) -}}
+      {{- $_ := set $alias "value" $value -}}
+    {{- end -}}
+    {{- $aliases = append $aliases $alias -}}
+  {{- end -}}
+{{- end -}}
+{{- with $aliases -}}{{- toYaml . -}}{{- end -}}
+{{- end -}}
+
 {{- define "opennebula-csi.preflightImage" -}}
 {{- $image := .Values.preflight.image -}}
 {{- if or $image.repository $image.tag -}}

@@ -440,8 +440,8 @@ func TestBenchmarkHelpers(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "0-multi"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111,222"}},
 	}
-	if got := defaultBenchmarkStorageClassName(scs, 111); got != "a" {
-		t.Fatalf("expected sorted default storage class, got %q", got)
+	if got := (&Syncer{}).defaultBenchmarkStorageClass(scs, opennebula.Datastore{ID: 111, Type: "local"}); got == nil || got.Name != "a" {
+		t.Fatalf("expected sorted default storage class, got %+v", got)
 	}
 	run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "ds-111-20260326", Generation: 7},
@@ -463,7 +463,7 @@ func TestResolveBenchmarkRunDefaultsCephFSAccessModesAndDeadline(t *testing.T) {
 			DatastoreID: ptr.To(300),
 		},
 	}
-	resolved := s.resolveBenchmarkRun(item, "cephfs", nil)
+	resolved := s.resolveBenchmarkRun(item, "cephfs")
 	if len(resolved.Spec.AccessModes) != 1 || resolved.Spec.AccessModes[0] != corev1.ReadWriteMany {
 		t.Fatalf("expected cephfs default benchmark access mode RWX, got %#v", resolved.Spec.AccessModes)
 	}
@@ -484,7 +484,7 @@ func TestResolveBenchmarkRunAppliesRWXContentionProfile(t *testing.T) {
 			Profile:     "rwx-contention",
 		},
 	}
-	resolved := s.resolveBenchmarkRun(item, "cephfs", nil)
+	resolved := s.resolveBenchmarkRun(item, "cephfs")
 	if len(resolved.Spec.AccessModes) != 1 || resolved.Spec.AccessModes[0] != corev1.ReadWriteMany {
 		t.Fatalf("expected RWX profile access mode, got %#v", resolved.Spec.AccessModes)
 	}

@@ -108,12 +108,34 @@ spec:
                   {{- $_ := set $params . "present" }}
                 {{- end }}
               {{- end }}
-              {{- $pending = append $pending (dict
+              {{- $topologies := list }}
+              {{- range $term := $class.allowedTopologies }}
+                {{- $expressions := $term.matchLabelExpressions | default list }}
+                {{- $projected := dict }}
+                {{- if eq (len $expressions) 1 }}
+                  {{- $expression := first $expressions }}
+                  {{- if eq $expression.key "topology.opennebula.sparkaiur.io/system-ds" }}
+                    {{- $values := list }}
+                    {{- range $value := $expression.values }}
+                      {{- if and (kindIs "string" $value) (regexMatch "^(0|[1-9][0-9]*)$" $value) }}
+                        {{- $values = append $values $value }}
+                      {{- end }}
+                    {{- end }}
+                    {{- $projected = dict "matchLabelExpressions" (list (dict "key" $expression.key "values" $values)) }}
+                  {{- end }}
+                {{- end }}
+                {{- $topologies = append $topologies $projected }}
+              {{- end }}
+              {{- $projectedClass := dict
                 "metadata" (dict "name" (dig "metadata" "name" "" $class))
                 "provisioner" $class.provisioner
                 "volumeBindingMode" $class.volumeBindingMode
                 "allowVolumeExpansion" $class.allowVolumeExpansion
-                "parameters" $params) }}
+                "parameters" $params }}
+              {{- if $topologies }}
+                {{- $_ := set $projectedClass "allowedTopologies" $topologies }}
+              {{- end }}
+              {{- $pending = append $pending $projectedClass }}
             {{- end }}
             {{- $encoded := $pending | toJson | replace "$" "$$" }}
             {{- $limit := 98304 }}

@@ -439,6 +439,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return response, nil
 	}
 	backend = "disk"
+	selection.VerifyProvisionedTopology = s.driver.featureGates.TopologyAccessibility
 
 	if contentSource != nil {
 		switch source := contentSource.Type.(type) {
@@ -459,7 +460,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			result, err := s.volumeProvider.CloneVolume(sourceCtx, name, sourceID, selection)
 			if err != nil {
 				switch {
-				case selection.RecheckSelectedTopology != nil && status.Code(err) == codes.Unavailable:
+				case selection.VerifyProvisionedTopology && status.Code(err) == codes.Unavailable:
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, err
 				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
@@ -592,7 +593,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		case claimAuthority != nil && status.Code(err) == codes.FailedPrecondition:
 			s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
 			return nil, err
-		case (claimAuthority != nil || selection.RecheckSelectedTopology != nil) && status.Code(err) == codes.Unavailable:
+		case (claimAuthority != nil || selection.VerifyProvisionedTopology) && status.Code(err) == codes.Unavailable:
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 			return nil, err
 		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
