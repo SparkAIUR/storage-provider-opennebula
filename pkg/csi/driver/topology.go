@@ -10,7 +10,6 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
-	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 )
 
@@ -98,19 +97,14 @@ func (d *Driver) nodeAccessibleTopology(ctx context.Context) []*csi.Topology {
 	}
 
 	var value string
-	if d.kubeRuntime != nil {
-		node, err := d.kubeRuntime.GetNode(ctx, d.nodeID)
-		if err == nil {
-			if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
-				return nil
-			}
-			value = node.Labels[topologySystemDSLabel]
+	if d.kubeRuntime != nil && d.kubeRuntime.enabled {
+		var err error
+		value, err = d.kubeRuntime.NodeSystemDatastore(ctx, d.nodeID)
+		if err != nil {
+			return nil
 		}
-	}
-	if value, ok := d.PluginConfig.GetString(config.NodeTopologySystemDSVar); ok {
-		if topology := topologyForSystemDatastore(value); topology != nil {
-			return []*csi.Topology{topology}
-		}
+	} else {
+		value, _ = d.PluginConfig.GetString(config.NodeTopologySystemDSVar)
 	}
 
 	if topology := topologyForSystemDatastore(value); topology != nil {

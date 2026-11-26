@@ -5394,7 +5394,7 @@ func TestControllerPublishRecordsCancellationOutcome(t *testing.T) {
 }
 
 func TestCreateVolumeRetryReturnsObservedBackend(t *testing.T) {
-	for _, mode := range []string{"valid", "ambiguous-selected-name", "unrelated-ambiguous-transfer"} {
+	for _, mode := range []string{"valid", "ambiguous-selected-name", "unrelated-ambiguous-transfer", "unverified-compatible-system"} {
 		t.Run(mode, func(t *testing.T) {
 			testCreateVolumeRetryReturnsObservedBackend(t, mode)
 		})
@@ -5421,6 +5421,10 @@ func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 		wire.alterDatastorePool = func(body string) string {
 			return strings.Replace(body, "</DATASTORE_POOL>", "<DATASTORE><ID>300</ID><NAME>unrelated</NAME><TM_MAD>ssh</TM_MAD><TM_MAD>ceph</TM_MAD></DATASTORE></DATASTORE_POOL>", 1)
 		}
+	case "unverified-compatible-system":
+		wire.alterDatastorePool = func(body string) string {
+			return strings.Replace(body, "<ID>200</ID><NAME>system</NAME>", "<ID>201</ID><NAME>system</NAME>", 1)
+		}
 	}
 	wire.mu.Unlock()
 	client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
@@ -5444,7 +5448,11 @@ func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 	require.Equal(t, "100", reply.Volume.VolumeContext[annotationDatastoreID])
 	require.Equal(t, "images", reply.Volume.VolumeContext[annotationDatastoreName])
 	require.NotContains(t, reply.Volume.VolumeContext, annotationSelectionPolicy)
-	require.Empty(t, reply.Volume.AccessibleTopology)
+	if mode == "unverified-compatible-system" {
+		require.Empty(t, reply.Volume.AccessibleTopology)
+	} else {
+		require.Equal(t, []*csi.Topology{{Segments: map[string]string{topologySystemDSLabel: "200"}}}, reply.Volume.AccessibleTopology)
+	}
 	require.Equal(t, "test-claim-uid", reply.Volume.VolumeContext[volumeContextUUID])
 }
 

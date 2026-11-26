@@ -477,7 +477,7 @@ When `topologyAccessibility=true`:
 
 - the plugin advertises CSI `VOLUME_ACCESSIBILITY_CONSTRAINTS`
 - the node plugin reads the Kubernetes Node label `topology.opennebula.sparkaiur.io/system-ds`
-- `NodeGetInfo` reports that label as the node’s accessible topology segment
+- `NodeGetInfo` and selected-node provisioning use the same live Node topology lookup
 - `CreateVolume` returns `accessible_topology` from the selected datastore's effective compatible system datastores
 - disk provisioning honors CSI Requisite as a placement constraint. A verified selected node narrows that constraint. Without a selected node, CSI Preferred orders eligible datastores and allows fallback to the remaining eligible datastores
 
@@ -486,7 +486,7 @@ Operational requirements:
 - when enabled, the inventory controller maintains `topology.opennebula.sparkaiur.io/system-ds` from each node VM's system datastore; otherwise maintain this label yourself
 - when verified provider topology conflicts with a label whose ownership cannot be established, inventory preserves the label and sets `topology.opennebula.sparkaiur.io/system-ds-conflict`. CSI suppresses that node's topology and rejects it for topology-dependent placement until the conflict is reconciled
 - ensure the node DaemonSet service account can `get` `nodes`
-- if you need an override during testing, set `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS` through `driver.env`
+- for standalone tests without a Kubernetes runtime or selected PVCs, `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS` can supply a canonical datastore ID. In-cluster tests should set the Node label
 
 Example objects:
 

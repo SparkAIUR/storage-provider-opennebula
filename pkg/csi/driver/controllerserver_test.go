@@ -831,7 +831,10 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 	}{
 		{name: "canonical label", label: "104", want: "104", requiredID: 104},
 		{name: "exact zero agreement", label: "0", override: "0", want: "0"},
-		{name: "override conflicts with selection", label: "104", override: "0", want: "0", requiredID: 104, conflict: true},
+		{name: "live label takes precedence over override", label: "104", override: "0", want: "104", requiredID: 104},
+		{name: "requisite conflicts with selected node", label: "104", override: "0", want: "104", requiredID: 104, conflict: true},
+		{name: "absent live evidence suppresses override", override: "0"},
+		{name: "malformed live evidence suppresses override", label: "0104", override: "104"},
 		{name: "noncanonical label", label: "0104"},
 		{name: "noncanonical override", override: "0104"},
 		{name: "whitespace is not canonical", override: " 104 "},
@@ -879,13 +882,17 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 				provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
 					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
 			}
+			requisite := topology
+			if tc.conflict {
+				requisite = &csi.Topology{Segments: map[string]string{topologySystemDSLabel: "0"}}
+			}
 			created, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
 				Name: name, Parameters: map[string]string{
 					storageClassParamDatastoreIDs: "100", paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace,
 					paramPVCUID: string(claim.UID), paramPVName: name,
 				},
 				AccessibilityRequirements: &csi.TopologyRequirement{
-					Requisite: []*csi.Topology{topology},
+					Requisite: []*csi.Topology{requisite},
 					Preferred: []*csi.Topology{topology},
 				},
 				VolumeCapabilities: []*csi.VolumeCapability{{

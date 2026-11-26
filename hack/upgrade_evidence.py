@@ -187,6 +187,14 @@ CSI_CONTROL_WORKLOADS = {
 }
 
 
+CSI_REVISIONS = ("-n", "kube-system", "get", "controllerrevisions")
+CSI_CONTROL_REPLICA_SETS = ("-n", "kube-system", "get", "replicasets", "-l", "app.kubernetes.io/instance=opennebula-csi")
+CSI_CONTROL_PODS = (
+    "-n", "kube-system", "get", "pods", "-l",
+    "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)",
+)
+
+
 def require_rollout_minor(version, minor, *, public=False):
     require(kubernetes_minor(version, public=public) == f"v{minor}", "unexpected Kubernetes minor")
 
@@ -206,6 +214,108 @@ def control_workload_images(workload, key, images):
             f"{key} workload image pin differs for {name}",
         )
     return pins
+
+
+def owned_by_workload(resource, workload):
+    owners = [o for o in resource["metadata"].get("ownerReferences", []) if o.get("controller") is True]
+    expected = workload["metadata"]
+    return (
+        len(owners) == 1
+        and (owners[0].get("apiVersion"), owners[0].get("kind"), owners[0].get("name"), owners[0].get("uid"))
+        == (workload["apiVersion"], workload["kind"], expected["name"], expected["uid"])
+        and resource["metadata"].get("namespace") == expected["namespace"]
+    )
+
+
+def without_template_hash(template):
+    metadata = template.get("metadata", {})
+    labels = {key: value for key, value in metadata.get("labels", {}).items() if key != "pod-template-hash"}
+    return {**template, "metadata": {**metadata, "labels": labels}}
+
+
+def check_rollout_control_pods(workloads, revisions, replica_sets, pods, candidate):
+    for census in (revisions, replica_sets, pods):
+        require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
+                "incomplete control workload census")
+    images = candidate["images"]
+    owners = {}
+    workload_uids = set()
+    for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
+        workload = workloads[key]
+        meta, spec, status = workload["metadata"], workload["spec"], workload.get("status", {})
+        uid, generation = meta.get("uid"), meta.get("generation")
+        require(
+            (workload.get("apiVersion"), workload.get("kind"), meta.get("namespace"), meta.get("name"))
+            == ("apps/v1", kind, "kube-system", CSI_CONTROL_WORKLOADS[key][-1])
+            and nonempty_text(uid) and uid not in workload_uids and not meta.get("deletionTimestamp"),
+            f"{key} workload identity is unverified",
+        )
+        workload_uids.add(uid)
+        replicas = spec.get("replicas", 1)
+        require(
+            type(generation) is int and generation > 0 and status.get("observedGeneration") == generation
+            and type(replicas) is int and replicas > 0
+            and all(type(status.get(field)) is int and status[field] == replicas for field in ("readyReplicas", "updatedReplicas")),
+            f"{key} workload revision is not ready",
+        )
+        pins = control_workload_images(workload, key, images)
+        if key == "controller":
+            revision = status.get("updateRevision")
+            require(nonempty_text(revision) and status.get("currentRevision") == revision, "controller revision has not converged")
+            current = [r for r in revisions["items"] if r["metadata"].get("name") == revision]
+            require(
+                len(current) == 1 and current[0].get("apiVersion") == "apps/v1" and current[0].get("kind") == "ControllerRevision"
+                and nonempty_text(current[0]["metadata"].get("uid")) and not current[0]["metadata"].get("deletionTimestamp")
+                and owned_by_workload(current[0], workload),
+                "current controller revision is unowned or ambiguous",
+            )
+            template = current[0].get("data", {}).get("spec", {}).get("template", {})
+            require(template.get("$patch") == "replace"
+                    and {k: v for k, v in template.items() if k != "$patch"} == spec["template"],
+                    "current controller revision differs from its workload template")
+            owner, label, label_value = workload, "controller-revision-hash", revision
+        else:
+            revision_key = "deployment.kubernetes.io/revision"
+            revision = meta.get("annotations", {}).get(revision_key)
+            require(isinstance(revision, str) and re.fullmatch(r"[1-9][0-9]*", revision), "inventory deployment revision is unverified")
+            current = [r for r in replica_sets["items"] if owned_by_workload(r, workload)
+                       and r["metadata"].get("annotations", {}).get(revision_key) == revision]
+            require(len(current) == 1, "current inventory ReplicaSet is unowned or ambiguous")
+            owner = current[0]
+            label = "pod-template-hash"
+            template = owner["spec"]["template"]
+            label_value = template.get("metadata", {}).get("labels", {}).get(label)
+            require(
+                owner.get("apiVersion") == "apps/v1" and owner.get("kind") == "ReplicaSet"
+                and nonempty_text(owner["metadata"].get("name")) and nonempty_text(owner["metadata"].get("uid"))
+                and not owner["metadata"].get("deletionTimestamp") and nonempty_text(label_value)
+                and owner["spec"].get("selector", {}).get("matchLabels", {}).get(label) == label_value
+                and without_template_hash(template) == without_template_hash(spec["template"]),
+                "current inventory ReplicaSet differs from its workload template",
+            )
+        owner_uid = owner["metadata"]["uid"]
+        require(owner_uid not in owners, "control pod ownership is ambiguous")
+        owners[owner_uid] = (owner, label, label_value, pins, replicas)
+
+    counts = dict.fromkeys(owners, 0)
+    pod_uids = set()
+    for pod in pods["items"]:
+        metadata = pod["metadata"]
+        uid = metadata.get("uid")
+        require(nonempty_text(uid) and uid not in pod_uids and not metadata.get("deletionTimestamp"),
+                "control pod UID is missing or ambiguous, or pod terminating")
+        pod_uids.add(uid)
+        references = [r.get("uid") for r in metadata.get("ownerReferences", []) if r.get("controller") is True]
+        require(len(references) == 1 and references[0] in owners, "unowned control pod or old inventory ReplicaSet")
+        owner_uid = references[0]
+        owner, label, label_value, pins, _ = owners[owner_uid]
+        require(owned_by_workload(pod, owner), "unowned control pod")
+        require(metadata.get("labels", {}).get(label) == label_value, "old control pod revision")
+        require(check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=True) == pins,
+                "control pod template differs")
+        counts[owner_uid] += 1
+    require(all(counts[uid] == evidence[4] for uid, evidence in owners.items()),
+            "controller/inventory pod coverage differs")
 
 
 def exact_rollout_chart_pin(desired):
@@ -471,68 +581,70 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             require(actual_images == node_pins, "node pod template differs")
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
-    workloads = {}
-    workload_images = {}
-    for key in CSI_CONTROL_WORKLOADS:
-        workload = bundle[key]
-        replicas = workload["spec"].get("replicas", 1)
-        if strict_pods:
-            require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
-        require(
-            workload["status"].get("observedGeneration")
-            == workload["metadata"]["generation"],
-            "stale workload",
-        )
-        ready_replicas = workload["status"].get("readyReplicas", 0)
-        require(
-            ready_replicas == replicas and (not strict_pods or type(ready_replicas) is int),
-            "workload unready",
-        )
-        if strict_pods and key == "inventory":
-            updated_replicas = workload["status"].get("updatedReplicas")
-            require(
-                type(updated_replicas) is int and updated_replicas == replicas,
-                "inventory rollout incomplete",
-            )
-        uid = workload["metadata"]["uid"]
-        if strict_pods:
-            require(nonempty_text(uid) and uid not in workloads, "controller/inventory workload identity is ambiguous")
-            workload_images[uid] = control_workload_images(workload, key, images)
-        workloads[uid] = workload
-    require(bundle["controlPods"]["items"], "missing controller/inventory pods")
-    counts = dict.fromkeys(workloads, 0)
-    replica_set_list = bundle["replicaSets"]["items"]
-    replicasets = {r["metadata"]["uid"]: r for r in replica_set_list}
     if lab:
-        require(len(replicasets) == len(replica_set_list) and all(map(nonempty_text, replicasets)), "ReplicaSet identity is ambiguous")
-    for pod in bundle["controlPods"]["items"]:
-        uid = control_pod_workload_uid(pod, replicasets)
-        require(uid in workloads, "unowned control pod")
-        if uid == bundle["controller"]["metadata"]["uid"]:
+        check_rollout_control_pods({key: bundle[key] for key in CSI_CONTROL_WORKLOADS},
+                                   bundle["revisions"], bundle["replicaSets"], bundle["controlPods"], candidate)
+    else:
+        workloads = {}
+        workload_images = {}
+        for key in CSI_CONTROL_WORKLOADS:
+            workload = bundle[key]
+            replicas = workload["spec"].get("replicas", 1)
+            if strict_pods:
+                require(type(replicas) is int and replicas > 0, "workload must have positive replicas")
             require(
-                pod["metadata"]["labels"].get("controller-revision-hash")
-                == bundle["controller"]["status"]["updateRevision"],
-                "old controller revision",
+                workload["status"].get("observedGeneration")
+                == workload["metadata"]["generation"],
+                "stale workload",
             )
-        elif public:
-            require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
-        if strict_pods:
-            require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
-        actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
-        if strict_pods:
-            expected_images = workload_images[uid]
-        else:
-            containers = containers_by_name(workloads[uid]["spec"]["template"]["spec"]["containers"], strict=False)
-            expected_images = {name: container["image"] for name, container in containers.items()}
-        require(actual_images == expected_images, "control pod template differs")
-        counts[uid] += 1
-    require(
-        all(
-            counts[uid] == workload["spec"].get("replicas", 1)
-            for uid, workload in workloads.items()
-        ),
-        "controller/inventory pod coverage differs",
-    )
+            ready_replicas = workload["status"].get("readyReplicas", 0)
+            require(
+                ready_replicas == replicas and (not strict_pods or type(ready_replicas) is int),
+                "workload unready",
+            )
+            if strict_pods and key == "inventory":
+                updated_replicas = workload["status"].get("updatedReplicas")
+                require(
+                    type(updated_replicas) is int and updated_replicas == replicas,
+                    "inventory rollout incomplete",
+                )
+            uid = workload["metadata"]["uid"]
+            if strict_pods:
+                require(nonempty_text(uid) and uid not in workloads, "controller/inventory workload identity is ambiguous")
+                workload_images[uid] = control_workload_images(workload, key, images)
+            workloads[uid] = workload
+        require(bundle["controlPods"]["items"], "missing controller/inventory pods")
+        counts = dict.fromkeys(workloads, 0)
+        replica_set_list = bundle["replicaSets"]["items"]
+        replicasets = {r["metadata"]["uid"]: r for r in replica_set_list}
+        for pod in bundle["controlPods"]["items"]:
+            uid = control_pod_workload_uid(pod, replicasets)
+            require(uid in workloads, "unowned control pod")
+            if uid == bundle["controller"]["metadata"]["uid"]:
+                require(
+                    pod["metadata"]["labels"].get("controller-revision-hash")
+                    == bundle["controller"]["status"]["updateRevision"],
+                    "old controller revision",
+                )
+            elif public:
+                require("labels" not in pod["metadata"], "inventory pod contains an unapproved field")
+            if strict_pods:
+                require(not pod["metadata"].get("deletionTimestamp"), "pod terminating")
+            actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
+            if strict_pods:
+                expected_images = workload_images[uid]
+            else:
+                containers = containers_by_name(workloads[uid]["spec"]["template"]["spec"]["containers"], strict=False)
+                expected_images = {name: container["image"] for name, container in containers.items()}
+            require(actual_images == expected_images, "control pod template differs")
+            counts[uid] += 1
+        require(
+            all(
+                counts[uid] == workload["spec"].get("replicas", 1)
+                for uid, workload in workloads.items()
+            ),
+            "controller/inventory pod coverage differs",
+        )
     require(
         ready(bundle["helmRelease"]) and ready(bundle["kustomization"]),
         "Flux objects not Ready at current generation",
@@ -869,15 +981,8 @@ def collect(context, candidate=None):
             "-n", "kube-system", "get", "daemonset", "opennebula-csi-node"
         ),
         **{key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()},
-        "revisions": get("-n", "kube-system", "get", "controllerrevisions"),
-        "replicaSets": get(
-            "-n",
-            "kube-system",
-            "get",
-            "replicasets",
-            "-l",
-            "app.kubernetes.io/instance=opennebula-csi",
-        ),
+        "revisions": get(*CSI_REVISIONS),
+        "replicaSets": get(*CSI_CONTROL_REPLICA_SETS),
         "nodePods": get(
             "-n",
             "kube-system",
@@ -886,14 +991,7 @@ def collect(context, candidate=None):
             "-l",
             "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component=node",
         ),
-        "controlPods": get(
-            "-n",
-            "kube-system",
-            "get",
-            "pods",
-            "-l",
-            "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)",
-        ),
+        "controlPods": get(*CSI_CONTROL_PODS),
         "helmRelease": get(*CSI_HELM_RELEASE),
         "kustomization": get(
             "-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"

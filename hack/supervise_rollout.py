@@ -16,7 +16,8 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
-    CSI_CONTROL_WORKLOADS, CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, control_workload_images,
+    CSI_CONTROL_WORKLOADS, CSI_CONTROL_PODS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
+    CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods,
     require_legacy_resolved_chart, require_rollout_helm_release, require_rollout_minor,
 )
 
@@ -547,15 +548,13 @@ def main():
 
     def lab_authority(expected_ds, phase):
         nonlocal frozen_authority
-        inputs = []
-        for key, query in CSI_CONTROL_WORKLOADS.items():
-            workload = get(*query)
-            control_workload_images(workload, key, candidate["images"])
-            inputs.append(workload)
+        workloads = {key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()}
+        check_rollout_control_pods(workloads, get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS),
+                                   get(*CSI_CONTROL_PODS), candidate)
         release = get(*CSI_HELM_RELEASE)
         require_rollout_helm_release(release, candidate, lab=True)
         observed_ds, pins = lab_node_authority(expected_ds, phase)
-        inputs.extend((release, observed_ds))
+        inputs = [*workloads.values(), release, observed_ds]
         authority = []
         for resource in inputs:
             metadata = resource["metadata"]

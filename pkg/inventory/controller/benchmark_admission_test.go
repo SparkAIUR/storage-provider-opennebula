@@ -277,6 +277,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 			claim.UID = "bound-fixture"
 			class := benchmarkFixtureClass("local", 111)
 			class.Parameters["datastoreIDs"] = tc.selector
+			class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1.AddToScheme(scheme))
 			require.NoError(t, batchv1.AddToScheme(scheme))
@@ -349,6 +350,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
 				}
 				delayed := benchmarkFixtureClass("a-delayed", 111)
+				delayed.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 				static := benchmarkFixtureClass("b-static", 111)
 				static.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				static.Parameters["sharedFilesystemPath"] = "/application"
@@ -399,7 +401,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial static path", "replacement static path", "maintenance during final class read", "replacement after final class read"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "replacement static path", "maintenance during final class read", "replacement after final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -412,8 +414,11 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 				}
 				class := benchmarkFixtureClass("local", 111)
-				if change == "initial static path" {
+				switch change {
+				case "initial static path":
 					class.Parameters["sharedFilesystemPath"] = "/application"
+				case "initial delayed class":
+					class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, corev1.AddToScheme(scheme))
@@ -472,7 +477,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 						replacement.Parameters["sharedFilesystemPath"] = "/application"
 					}
 					if change == "different binding mode" {
-						replacement.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+						replacement.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 					}
 					replaceErr = client.Create(ctx, replacement)
 				}
@@ -492,7 +497,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				require.Equal(t, change != "initial static path", changed)
+				require.Equal(t, change != "initial static path" && change != "initial delayed class", changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
 				if change == "replacement after final class read" {
@@ -521,8 +526,10 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					require.Contains(t, message, "CephFS inventory fio is disabled in RC1")
 				} else if change == "different datastore" {
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
+				} else if change == "different binding mode" || change == "initial delayed class" {
+					require.Contains(t, message, "must use Immediate volume binding")
 				} else {
-					require.Contains(t, message, "identity or binding mode changed")
+					require.Contains(t, message, "identity changed before claim creation")
 				}
 				var claims corev1.PersistentVolumeClaimList
 				require.NoError(t, client.List(ctx, &claims))
@@ -590,7 +597,9 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 				}
 				builder.WithObjects(pv)
 			}
-			client := builder.WithObjects(ds, claim, benchmarkFixtureClass("local", 111)).
+			class := benchmarkFixtureClass("local", 111)
+			class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
+			client := builder.WithObjects(ds, claim, class).
 				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 					if _, pv := obj.(*corev1.PersistentVolume); pv && tc.name == "competing authority during PV read" {
 						competitor := benchmarkAdmissionDatastore()
@@ -667,6 +676,8 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 	require.Empty(t, claim.OwnerReferences)
+	forbidPVCDelete := true
+	pvcDeleteAttempts := 0
 	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds).WithObjects(ds, claim, job, pv).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
 			if _, deletingDatastore := obj.(*inventoryv1alpha1.OpenNebulaDatastore); deletingDatastore {
@@ -676,7 +687,12 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 			require.NotNil(t, preconditions)
 			require.Equal(t, obj.GetUID(), *preconditions.UID)
 			require.Equal(t, obj.GetResourceVersion(), *preconditions.ResourceVersion)
-			require.IsType(t, &batchv1.Job{}, obj)
+			if _, isClaim := obj.(*corev1.PersistentVolumeClaim); isClaim {
+				pvcDeleteAttempts++
+				if forbidPVCDelete {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, obj.GetName(), errors.New("fixture permission denied"))
+				}
+			}
 			return c.Delete(ctx, obj, opts...)
 		}}).Build()
 	s.client, s.apiReader = client, client
@@ -687,12 +703,23 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	require.ErrorContains(t, err, "verify its request attribution to OpenNebulaDatastore")
 	require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, ds.Status.Validation.Phase)
 	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKey{Namespace: "default", Name: jobName}, job)))
-	require.ErrorContains(t, s.reconcileValidation(ctx, ds), "manual cleanup required")
-	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-	require.NoError(t, client.Delete(ctx, ds))
+	require.True(t, apierrors.IsForbidden(err))
+	require.Equal(t, 1, pvcDeleteAttempts)
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
 	require.Empty(t, claim.OwnerReferences)
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
+
+	forbidPVCDelete = false
+	pv.Spec.ClaimRef.UID = "wrong-claim"
+	require.NoError(t, client.Update(ctx, pv))
+	require.ErrorContains(t, s.reconcileValidation(ctx, ds), "does not verify its binding")
+	require.Equal(t, 1, pvcDeleteAttempts)
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+	pv.Spec.ClaimRef.UID = claim.UID
+	require.NoError(t, client.Update(ctx, pv))
+	require.NoError(t, s.reconcileValidation(ctx, ds))
+	require.Equal(t, 2, pvcDeleteAttempts)
+	require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)))
 }
 
 func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
@@ -1245,7 +1272,7 @@ func benchmarkFixtureClass(name string, id int) *storagev1.StorageClass {
 	return &storagev1.StorageClass{
 		ObjectMeta:        metav1.ObjectMeta{Name: name, UID: types.UID(name + "-class")},
 		Provisioner:       "csi.opennebula.io",
-		VolumeBindingMode: ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+		VolumeBindingMode: ptr.To(storagev1.VolumeBindingImmediate),
 		Parameters:        map[string]string{"datastoreIDs": fmt.Sprint(id)},
 	}
 }

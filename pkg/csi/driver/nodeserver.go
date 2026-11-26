@@ -1275,7 +1275,7 @@ func (ns *NodeServer) getBlockVolumeSizeWithExec(volumePath string, executor uti
 	return sizeBytes, nil
 }
 
-func (ns *NodeServer) NodeGetInfo(_ context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
+func (ns *NodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
 	klog.V(1).InfoS("NodeGetInfo called", "req", protosanitizer.StripSecrets(req).String())
 
 	nodeId := ns.Driver.nodeID
@@ -1288,7 +1288,7 @@ func (ns *NodeServer) NodeGetInfo(_ context.Context, req *csi.NodeGetInfoRequest
 		NodeId:            nodeId,
 		MaxVolumesPerNode: maxVolumesPerNode,
 	}
-	if accessibleTopology := ns.Driver.nodeAccessibleTopology(context.Background()); len(accessibleTopology) > 0 {
+	if accessibleTopology := ns.Driver.nodeAccessibleTopology(ctx); len(accessibleTopology) > 0 {
 		response.AccessibleTopology = accessibleTopology[0]
 	}
 

@@ -1105,20 +1105,19 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !pvcExists && !jobExists {
-		automaticClass := strings.TrimSpace(item.Spec.StorageClassName) == ""
-		if automaticClass && resolved.Spec.StorageClassName == "" {
+		if resolved.Spec.StorageClassName == "" {
 			if backend == "cephfs" {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, opennebula.ErrCephFSInventoryValidationDisabled)
 			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, noImmediateBenchmarkClass(datastoreID))
 		}
-		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, datastoreID, automaticClass)
+		class, err := s.readValidationStorageClass(ctx, resolved.Spec.StorageClassName, datastoreID)
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		var classErr error
 		admitted, err := admit(nil, func() error {
-			classErr = s.recheckValidationStorageClass(ctx, class, datastoreID, automaticClass)
+			classErr = s.recheckValidationStorageClass(ctx, class, datastoreID)
 			return classErr
 		})
 		if classErr != nil {
@@ -1490,12 +1489,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		class, err := s.readValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id, false)
+		class, err := s.readValidationStorageClass(ctx, ptr.Deref(pvcObj.Spec.StorageClassName, ""), *id)
 		if err != nil {
 			return recordWait(err)
 		}
 		if err := admit(nil, func() error {
-			return s.recheckValidationStorageClass(ctx, class, *id, false)
+			return s.recheckValidationStorageClass(ctx, class, *id)
 		}); err != nil {
 			return recordWait(err)
 		}
@@ -1718,10 +1717,10 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 	}
 	for _, object := range owned {
 		key := ctrlclient.ObjectKeyFromObject(object)
-		if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
-			return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify its request attribution to OpenNebulaDatastore %s (UID %s) and remove the exact claim", key, ds.Name, ds.UID)
-		}
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
+			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
+				return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify its request attribution to OpenNebulaDatastore %s (UID %s) and remove the exact claim: %w", key, ds.Name, ds.UID, err)
+			}
 			return fmt.Errorf("cleanup manual validation resource %s: %w", key, err)
 		}
 		if err := s.apiReader.Get(ctx, key, object); !apierrors.IsNotFound(err) {
@@ -2658,7 +2657,7 @@ func volumeBindingMode(sc *storagev1.StorageClass) storagev1.VolumeBindingMode {
 	return ptr.Deref(sc.VolumeBindingMode, storagev1.VolumeBindingImmediate)
 }
 
-func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, datastoreID int, requireImmediate bool) (*storagev1.StorageClass, error) {
+func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, datastoreID int) (*storagev1.StorageClass, error) {
 	if name == "" {
 		return nil, fmt.Errorf("an explicit StorageClass is required for datastore %d", datastoreID)
 	}
@@ -2675,19 +2674,19 @@ func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, da
 	if !validationStorageClassSelects(&sc, datastoreID) {
 		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
 	}
-	if requireImmediate && volumeBindingMode(&sc) != storagev1.VolumeBindingImmediate {
-		return nil, noImmediateBenchmarkClass(datastoreID)
+	if volumeBindingMode(&sc) != storagev1.VolumeBindingImmediate {
+		return nil, fmt.Errorf("StorageClass %s must use Immediate volume binding for new validation claims; choose an Immediate StorageClass for datastore %d", sc.Name, datastoreID)
 	}
 	return &sc, nil
 }
 
-func (s *Syncer) recheckValidationStorageClass(ctx context.Context, admitted *storagev1.StorageClass, datastoreID int, requireImmediate bool) error {
-	current, err := s.readValidationStorageClass(ctx, admitted.Name, datastoreID, requireImmediate)
+func (s *Syncer) recheckValidationStorageClass(ctx context.Context, admitted *storagev1.StorageClass, datastoreID int) error {
+	current, err := s.readValidationStorageClass(ctx, admitted.Name, datastoreID)
 	if err != nil {
 		return err
 	}
-	if current.UID != admitted.UID || volumeBindingMode(current) != volumeBindingMode(admitted) {
-		return fmt.Errorf("StorageClass %s identity or binding mode changed before claim creation", admitted.Name)
+	if current.UID != admitted.UID {
+		return fmt.Errorf("StorageClass %s identity changed before claim creation", admitted.Name)
 	}
 	return nil
 }

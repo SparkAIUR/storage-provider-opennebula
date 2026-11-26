@@ -506,12 +506,13 @@ func TestBuildBenchmarkPVCRejectsUnsupportedAccessMode(t *testing.T) {
 	s := &Syncer{}
 	run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 		Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{"ReadWriteOncePod"},
+			DatastoreID: ptr.To(111),
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
 		},
 	}
-	if _, err := s.buildBenchmarkPVC(run, "local", "pvc"); err == nil {
-		t.Fatal("expected unsupported access mode to fail")
-	}
+	pvc, err := s.buildBenchmarkPVC(run, "local", "pvc")
+	require.ErrorContains(t, err, "unsupported PVC access mode \"ReadWriteOncePod\"")
+	require.Nil(t, pvc)
 }
 
 func TestBuildValidationCommandMergesPartialOverrides(t *testing.T) {

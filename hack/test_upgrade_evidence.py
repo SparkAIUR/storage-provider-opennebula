@@ -77,10 +77,46 @@ def hplzdev_evidence(candidate, bundle):
         pod["status"]["containerStatuses"] = [
             {"name": name, "ready": True, "imageID": pin} for name, pin in node_pins.items()
         ]
+    for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
+        workload = bundle[key]
+        workload.update(apiVersion="apps/v1", kind=kind)
+        workload["metadata"].update(name="opennebula-csi-" + key, namespace="kube-system")
+        workload["status"]["updatedReplicas"] = 1
+        workload["spec"]["template"]["metadata"] = {"labels": {"app": key}}
+    controller = bundle["controller"]
+    controller_revision = "opennebula-csi-controller-current"
+    controller["status"].update(currentRevision=controller_revision, updateRevision=controller_revision)
+    inventory = bundle["inventory"]
+    revision_key = "deployment.kubernetes.io/revision"
+    inventory["metadata"]["annotations"] = {revision_key: "4"}
+    rs = {
+        "apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {
+            "namespace": "kube-system", "name": "opennebula-csi-inventory-current", "uid": "inventory-current",
+            "annotations": {revision_key: "4"}, "ownerReferences": [control_owner(inventory)],
+        },
+        "spec": {"template": copy.deepcopy(inventory["spec"]["template"]),
+                 "selector": {"matchLabels": {"app": "inventory", "pod-template-hash": "current"}}},
+    }
+    rs["spec"]["template"]["metadata"]["labels"]["pod-template-hash"] = "current"
+    bundle["replicaSets"]["items"] = [rs]
+    bundle["revisions"]["items"].append({
+        "apiVersion": "apps/v1", "kind": "ControllerRevision",
+        "metadata": {"namespace": "kube-system", "name": controller_revision, "uid": "controller-current", "ownerReferences": [control_owner(controller)]},
+        "data": {"spec": {"template": {"$patch": "replace", **copy.deepcopy(controller["spec"]["template"])}}},
+    })
+    for pod, owner, labels in zip(bundle["controlPods"]["items"], (controller, rs),
+                                  ({"controller-revision-hash": controller_revision}, {"pod-template-hash": "current"})):
+        pod["metadata"].update(namespace="kube-system", labels=labels, ownerReferences=[control_owner(owner)])
     bundle["candidateSHA256"] = hashlib.sha256(
         json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return candidate, bundle
+
+
+def control_owner(workload):
+    return {"apiVersion": workload["apiVersion"], "kind": workload["kind"],
+            **{key: workload["metadata"][key] for key in ("name", "uid")}, "controller": True}
 
 
 class EvidenceTest(unittest.TestCase):
@@ -260,18 +296,6 @@ class EvidenceTest(unittest.TestCase):
         from upgrade_evidence import main
 
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
-        inventory_rs = {
-            "metadata": {
-                "name": "opennebula-csi-inventory-fixture",
-                "uid": "inventory-fixture-rs",
-                "ownerReferences": [{"kind": "Deployment", "uid": "inventory", "controller": True}],
-            },
-        }
-        bundle["replicaSets"]["items"] = [inventory_rs]
-        bundle["controlPods"]["items"][1]["metadata"]["ownerReferences"] = [
-            {"kind": "ReplicaSet", "uid": "inventory-fixture-rs", "controller": True},
-        ]
-
         def resource(kind, key, api_version="apps/v1"):
             return {"apiVersion": api_version, "kind": kind, **bundle[key]}
 
@@ -1038,6 +1062,7 @@ class SupervisionTest(unittest.TestCase):
                 "replacement revision drifts during hold read": "candidate revision not owned",
                 "replacement chart drifts during hold read": "Flux chart version differs",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
+                "replacement inventory digest drifts": "not ready at candidate digest",
             }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
@@ -1060,6 +1085,11 @@ class SupervisionTest(unittest.TestCase):
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "peer unready during inventory census": "another node unavailable",
+                "old controller pod": "old control pod revision",
+                "foreign controller revision": "current controller revision is unowned",
+                "old inventory ReplicaSet": "unowned control pod or old inventory ReplicaSet",
+                "pending inventory pod": "pod not Running",
+                "wrong controller runtime digest": "not ready at candidate digest",
                 "hold released during approved authority read": "FUSE consumer controller is not quiesced",
                 "approved chart drifts during hold read": "Flux chart version differs",
                 "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
@@ -1219,6 +1249,41 @@ class SupervisionTest(unittest.TestCase):
                                     "spec": {"nodeName": "0"},
                                 }]})
                             return json.dumps({"items": []})
+                        if command[5:] == ["-n", "kube-system", "get", "controllerrevisions", "-o", "json"]:
+                            observed = copy.deepcopy(bundle["revisions"])
+                            if scenario == "execute with snapshotter":
+                                observed["items"][1]["data"]["spec"]["template"]["spec"]["containers"].append(
+                                    {"name": "csi-snapshotter", "image": frozen["images"]["csi-snapshotter"]}
+                                )
+                            if scenario == "foreign controller revision":
+                                observed["items"][1]["metadata"]["ownerReferences"][0]["uid"] = "foreign"
+                            return json.dumps(observed)
+                        if "replicasets" in command:
+                            observed = copy.deepcopy(bundle["replicaSets"])
+                            if scenario == "old inventory ReplicaSet":
+                                earlier = copy.deepcopy(observed["items"][0])
+                                earlier["metadata"].update(uid="inventory-old", name="opennebula-csi-inventory-old")
+                                earlier["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = "3"
+                                observed["items"].append(earlier)
+                            return json.dumps(observed)
+                        if "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)" in command:
+                            observed = copy.deepcopy(bundle["controlPods"])
+                            controller, inventory = observed["items"]
+                            if scenario == "execute with snapshotter":
+                                image = frozen["images"]["csi-snapshotter"]
+                                controller["spec"]["containers"].append({"name": "csi-snapshotter", "image": image})
+                                controller["status"]["containerStatuses"].append({"name": "csi-snapshotter", "ready": True, "imageID": image})
+                            if scenario == "old controller pod":
+                                controller["metadata"]["labels"]["controller-revision-hash"] = "prior"
+                            if scenario == "old inventory ReplicaSet":
+                                inventory["metadata"]["ownerReferences"][0].update(uid="inventory-old", name="opennebula-csi-inventory-old")
+                            if scenario == "pending inventory pod":
+                                inventory["status"]["phase"] = "Pending"
+                            if scenario == "wrong controller runtime digest":
+                                controller["status"]["containerStatuses"][0]["imageID"] = "registry/old@sha256:" + "8" * 64
+                            if mutate.called and scenario == "replacement inventory digest drifts":
+                                inventory["status"]["containerStatuses"][0]["imageID"] = "registry/old@sha256:" + "8" * 64
+                            return json.dumps(observed)
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if command[5:] == ["version", "-o", "json"]:
