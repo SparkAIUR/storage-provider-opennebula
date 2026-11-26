@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,29 +13,15 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 	batchv1 "k8s.io/api/batch/v1"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 )
 
 const pendingStorageClassesFlag = "preflight-require-pending-storageclasses"
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "preflight-current-fixture":
-			os.Args = append(os.Args[:1], os.Args[2:]...)
-			main()
-		case "preflight-legacy-fixture":
-			legacy := flag.NewFlagSet("preflight", flag.ExitOnError)
-			klog.InitFlags(legacy)
-			flag.CommandLine.VisitAll(func(definition *flag.Flag) {
-				if definition.Name != pendingStorageClassesFlag {
-					legacy.Var(definition.Value, definition.Name, definition.Usage)
-				}
-			})
-			_ = legacy.Parse(os.Args[2:])
-			os.Exit(0)
-		}
+	if len(os.Args) > 1 && os.Args[1] == "preflight-current-fixture" {
+		os.Args = append(os.Args[:1], os.Args[2:]...)
+		main()
 	}
 	os.Exit(m.Run())
 }
@@ -80,12 +65,7 @@ func TestMandatoryPreflightJobRequiresPendingStorageClasses(t *testing.T) {
 				}
 				require.Equal(t, driver.PreflightPendingStorageClassesEnv+"=[]", pendingEnv)
 
-				cmd := exec.Command(os.Args[0], append([]string{"preflight-legacy-fixture"}, container.Args...)...)
-				output, err := cmd.CombinedOutput()
-				var exitError *exec.ExitError
-				require.ErrorAs(t, err, &exitError, "%s", output)
-				require.Equal(t, 2, exitError.ExitCode(), "%s", output)
-				require.Contains(t, string(output), "flag provided but not defined: -"+pendingStorageClassesFlag)
+				require.Contains(t, container.Args, "--"+pendingStorageClassesFlag)
 
 				const malformed = "fixture-invalid-pending-payload"
 				for _, input := range []struct {

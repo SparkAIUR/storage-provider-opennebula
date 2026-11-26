@@ -1188,18 +1188,15 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if proofErr != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
-		admitted, err := admit(pvc, func(opennebula.Datastore) error {
-			proofErr = s.recheckValidationBacking(ctx, pvc, backing)
-			return proofErr
-		})
-		if proofErr != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
-		}
+		admitted, err := admit(pvc, nil)
 		if err != nil {
 			return err
 		}
 		if !admitted {
 			return nil
+		}
+		if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		job := s.buildBenchmarkJob(&resolved, jobName, pvcName)
 		bindValidationJobClaim(job, pvc)
@@ -1262,11 +1259,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
 			}
 		} else {
-			_, name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
+			backing, name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
 			if err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
-			if err := s.verifyValidationClaim(ctx, pvc); err != nil {
+			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
 			nextStatus.SelectedDatastoreID = ptr.To(datastoreID)
@@ -1548,9 +1545,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if err := admit(pvc, func(opennebula.Datastore) error {
-			return s.recheckValidationBacking(ctx, pvc, backing)
-		}); err != nil {
+		if err := admit(pvc, nil); err != nil {
+			return recordWait(err)
+		}
+		if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
 			return recordWait(err)
 		}
 		job = s.buildValidationJob(ds, jobName, pvcName)
@@ -1603,10 +1601,11 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 				return recordWait(logErr)
 			}
 		} else {
-			if _, _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
+			backing, _, err := s.boundValidationDatastore(ctx, pvc, *id)
+			if err != nil {
 				return recordWait(err)
 			}
-			if err := s.verifyValidationClaim(ctx, pvc); err != nil {
+			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
 				return recordWait(err)
 			}
 		}
@@ -1730,7 +1729,7 @@ func legacyValidationPair(requestCreated metav1.Time, recordedStart *metav1.Time
 }
 
 func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alpha1.OpenNebulaDatastore, objects ...ctrlclient.Object) error {
-	var owned []ctrlclient.Object
+	var owned []validationCleanupTarget
 	for _, object := range objects {
 		key := ctrlclient.ObjectKeyFromObject(object)
 		if err := s.apiReader.Get(ctx, key, object); err != nil {
@@ -1745,13 +1744,18 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 		if object.GetResourceVersion() == "" {
 			return fmt.Errorf("manual validation resource %s has no resourceVersion for cleanup", key)
 		}
-		if err := s.verifyValidationCleanupBacking(ctx, object); err != nil {
+		target, err := s.verifyValidationCleanupBacking(ctx, object)
+		if err != nil {
 			return err
 		}
-		owned = append(owned, object)
+		owned = append(owned, target)
 	}
-	for _, object := range owned {
+	for _, target := range owned {
+		object := target.object
 		key := ctrlclient.ObjectKeyFromObject(object)
+		if err := s.recheckValidationCleanupBacking(ctx, target); err != nil {
+			return err
+		}
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
 			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
 				return fmt.Errorf("manual cleanup required for validation PVC %s; have an authorized operator verify its request attribution to OpenNebulaDatastore %s (UID %s) and remove the exact claim: %w", key, ds.Name, ds.UID, err)
@@ -2783,6 +2787,13 @@ func (s *Syncer) recheckValidationBacking(ctx context.Context, pvc *corev1.Persi
 	return nil
 }
 
+func (s *Syncer) recheckValidationClaimBacking(ctx context.Context, pvc *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) error {
+	if err := s.verifyValidationClaim(ctx, pvc); err != nil {
+		return err
+	}
+	return s.recheckValidationBacking(ctx, pvc, backing)
+}
+
 func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) error {
 	pv, _, err := s.validationDatastoreBinding(ctx, pvc, requested)
 	if err != nil {
@@ -2887,20 +2898,34 @@ func (s *Syncer) checkExistingValidationBacking(ctx context.Context, pvc *corev1
 	return nil
 }
 
-func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) error {
+type validationCleanupTarget struct {
+	object ctrlclient.Object
+	pv     *corev1.PersistentVolume
+}
+
+func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) (validationCleanupTarget, error) {
+	target := validationCleanupTarget{object: object}
 	pvc, claim := object.(*corev1.PersistentVolumeClaim)
 	if !claim {
-		return nil
+		return target, nil
 	}
 	if pvc.Spec.VolumeName == "" && pvc.Status.Phase != corev1.ClaimBound && pvc.Status.Phase != corev1.ClaimLost {
-		return s.checkExistingValidationBacking(ctx, pvc)
+		return target, s.checkExistingValidationBacking(ctx, pvc)
 	}
 	id, err := strconv.Atoi(pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
 	if err != nil || id < 0 {
-		return fmt.Errorf("PVC %s/%s has no verified datastore for cleanup; resources retained", pvc.Namespace, pvc.Name)
+		return target, fmt.Errorf("PVC %s/%s has no verified datastore for cleanup; resources retained", pvc.Namespace, pvc.Name)
 	}
-	_, _, err = s.boundValidationDatastore(ctx, pvc, id)
-	return err
+	pv, _, err := s.boundValidationDatastore(ctx, pvc, id)
+	target.pv = &pv
+	return target, err
+}
+
+func (s *Syncer) recheckValidationCleanupBacking(ctx context.Context, target validationCleanupTarget) error {
+	if target.pv == nil {
+		return nil
+	}
+	return s.recheckValidationClaimBacking(ctx, target.object.(*corev1.PersistentVolumeClaim), *target.pv)
 }
 
 func selectedDatastoreFromPV(pv corev1.PersistentVolume) (int, string, bool) {
@@ -3050,15 +3075,22 @@ func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1
 }
 
 func (s *Syncer) deleteBenchmarkResources(ctx context.Context, owned []ctrlclient.Object) error {
+	targets := make([]validationCleanupTarget, 0, len(owned))
 	for _, object := range owned {
 		if object.GetUID() == "" || object.GetResourceVersion() == "" {
 			return fmt.Errorf("benchmark resource %s/%s has no UID or resourceVersion for cleanup", object.GetNamespace(), object.GetName())
 		}
-		if err := s.verifyValidationCleanupBacking(ctx, object); err != nil {
+		target, err := s.verifyValidationCleanupBacking(ctx, object)
+		if err != nil {
 			return err
 		}
+		targets = append(targets, target)
 	}
-	for _, object := range owned {
+	for _, target := range targets {
+		object := target.object
+		if err := s.recheckValidationCleanupBacking(ctx, target); err != nil {
+			return err
+		}
 		if err := cleanupValidationResource(ctx, s.client, object); err != nil {
 			if _, claim := object.(*corev1.PersistentVolumeClaim); claim && apierrors.IsForbidden(err) {
 				return &benchmarkPVCDeleteDenied{claim: ctrlclient.ObjectKeyFromObject(object), cause: err}

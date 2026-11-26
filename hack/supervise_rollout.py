@@ -746,13 +746,14 @@ def main():
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)
         require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")
+    authorized_at = dt.datetime.now(dt.timezone.utc)
     validate_drain(
         receipt,
         candidate,
         args.context,
         args.node,
         pod["metadata"]["uid"],
-        dt.datetime.now(dt.timezone.utc),
+        authorized_at,
     )
     options = {
         "apiVersion": "v1",
@@ -787,6 +788,18 @@ def main():
             check=True,
             timeout=20,
         )
+        if lab:
+            deletion = {
+                "kind": "OpenNebulaFuseDeletion/v1", "cluster": args.context,
+                "clusterUID": receipt["clusterUID"], "candidateSHA256": receipt["candidateSHA256"],
+                "node": args.node, "nodeUID": receipt["nodeUID"], "nodePodUID": receipt["nodePodUID"],
+                "pod": action["pod"], "deleteOptions": options, "revision": revision_hash,
+                "daemonSetUID": ds["metadata"]["uid"], "drainSHA256": evidence_digest(receipt),
+                "authoritySHA256": evidence_digest(frozen_authority), "holdsSHA256": evidence_digest(list(holds.items())),
+                "authorizedAt": authorized_at.isoformat(),
+                "acknowledgedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+            print(canonical_json(deletion), file=sys.stderr, flush=True)
         deadline = time.monotonic() + 1800
         try:
             while True:

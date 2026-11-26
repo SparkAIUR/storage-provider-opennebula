@@ -123,6 +123,9 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		!apiequality.Semantic.DeepEqual(child.Spec, spec) {
 		return fmt.Errorf("auto benchmark child %s conflicts with request %s; both resources retained", name, origin)
 	}
+	if err := verifyHeldAutoBenchmarkGeneration(child); err != nil {
+		return err
+	}
 	current := item.DeepCopy()
 	current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 		ObservedGeneration: item.Generation,
@@ -182,6 +185,9 @@ func (s *Syncer) reconcileHeldAutoBenchmark(ctx context.Context, child *inventor
 		return err
 	}
 	if child.DeletionTimestamp.IsZero() {
+		if err := verifyHeldAutoBenchmarkGeneration(child); err != nil {
+			return err
+		}
 		return ctrlclient.IgnoreNotFound(s.client.Delete(ctx, child, ctrlclient.Preconditions{UID: &child.UID, ResourceVersion: &child.ResourceVersion}))
 	}
 	return s.releaseAutoBenchmarkHandoff(ctx, child)
@@ -191,7 +197,17 @@ func (s *Syncer) releaseAutoBenchmarkHandoff(ctx context.Context, child *invento
 	if !hasString(child.Finalizers, benchmarkAutoHandoff) {
 		return nil
 	}
+	if err := verifyHeldAutoBenchmarkGeneration(child); err != nil {
+		return err
+	}
 	current := child.DeepCopy()
 	current.Finalizers = removeString(current.Finalizers, benchmarkAutoHandoff)
 	return ctrlclient.IgnoreNotFound(s.client.Patch(ctx, current, ctrlclient.MergeFromWithOptions(child, ctrlclient.MergeFromWithOptimisticLock{})))
+}
+
+func verifyHeldAutoBenchmarkGeneration(child *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
+	if child.Generation != 1 && hasString(child.Finalizers, benchmarkAutoHandoff) {
+		return fmt.Errorf("auto benchmark child %s changed from its creation generation; resources retained", child.Name)
+	}
+	return nil
 }

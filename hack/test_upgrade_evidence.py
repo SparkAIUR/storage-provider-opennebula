@@ -1069,6 +1069,10 @@ class SupervisionTest(unittest.TestCase):
                 "replacement inventory digest drifts": "not ready at candidate digest",
                 "replacement control readiness lost during final authority read": "pod Ready condition is not True",
             }
+            post_delete_interruptions = {
+                "replacement list fails": subprocess.CalledProcessError,
+                "replacement polling interrupted": KeyboardInterrupt,
+            }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
                 "live chart pins RC4": "Flux chart version differs",
@@ -1139,7 +1143,8 @@ class SupervisionTest(unittest.TestCase):
             for scenario in (
                 "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
                 "no named consumers", "foreign revision", "wrong approval",
-                "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors, *bad_candidates,
+                "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors,
+                *post_delete_interruptions, *bad_candidates,
             ):
                 with self.subTest(scenario=scenario):
                     approved = copy.deepcopy(receipt)
@@ -1208,6 +1213,15 @@ class SupervisionTest(unittest.TestCase):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
+                        if mutate.called:
+                            records = stderr.getvalue().splitlines()
+                            self.assertEqual(len(records), 1)
+                            self.assertEqual(json.loads(records[0])["nodePodUID"], "approved-0")
+                            if scenario in post_delete_interruptions:
+                                self.assertIn("pods", command)
+                                if scenario == "replacement list fails":
+                                    raise subprocess.CalledProcessError(1, command)
+                                raise KeyboardInterrupt()
                         combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command
                         if combined and scenario in ("drain expires during final census", "replacement proof expires during final census"):
                             if mutate.called == scenario.startswith("replacement"):
@@ -1499,6 +1513,24 @@ class SupervisionTest(unittest.TestCase):
                         redirect_stdout(io.StringIO()) as out,
                         redirect_stderr(io.StringIO()) as stderr,
                     ):
+                        def acknowledged_delete():
+                            mutate.assert_called_once()
+                            record = json.loads(stderr.getvalue().splitlines()[0])
+                            self.assertEqual(record["kind"], "OpenNebulaFuseDeletion/v1")
+                            self.assertEqual(record["cluster"], "hplzdev")
+                            self.assertEqual(record["clusterUID"], "fixture-lab-uid")
+                            self.assertEqual(record["candidateSHA256"], approved["candidateSHA256"])
+                            self.assertEqual(record["drainSHA256"], hashlib.sha256(
+                                json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()
+                            ).hexdigest())
+                            self.assertEqual(record["nodeUID"], "node-0")
+                            self.assertEqual(record["pod"], "plugin-0")
+                            self.assertEqual(record["revision"], "ds-new")
+                            self.assertEqual(record["daemonSetUID"], ds["metadata"]["uid"])
+                            self.assertEqual(record["deleteOptions"], json.loads(mutate.call_args.kwargs["input"]))
+                            self.assertEqual(record["authorizedAt"], (started + dt.timedelta(seconds=5)).isoformat())
+                            self.assertEqual(record["acknowledgedAt"], record["authorizedAt"])
+
                         if scenario in bad_candidates or scenario in live_evidence_errors:
                             errors = bad_candidates | live_evidence_errors
                             for execute in (False, True):
@@ -1518,14 +1550,22 @@ class SupervisionTest(unittest.TestCase):
                                 main()
                             mutate.assert_not_called()
                             self.assertEqual(out.getvalue(), "")
+                            self.assertEqual(stderr.getvalue(), "")
+                            continue
+                        if scenario in post_delete_interruptions:
+                            with self.assertRaises(post_delete_interruptions[scenario]):
+                                main()
+                            acknowledged_delete()
+                            self.assertEqual(out.getvalue(), "")
+                            self.assertEqual(len(stderr.getvalue().splitlines()), 1)
                             continue
                         if scenario in post_delete_errors:
                             with self.assertRaisesRegex(ValueError, post_delete_errors[scenario]):
                                 main()
-                            mutate.assert_called_once()
+                            acknowledged_delete()
                             self.assertEqual(out.getvalue(), "")
                             if scenario in ("slow replacement", "replacement proof expires during final census"):
-                                stopped = json.loads(stderr.getvalue())
+                                stopped = json.loads(stderr.getvalue().splitlines()[1])
                                 self.assertTrue(stopped["executed"])
                                 self.assertFalse(stopped["replacementVerified"])
                                 self.assertNotIn("replacementUID", stopped)
@@ -1537,10 +1577,9 @@ class SupervisionTest(unittest.TestCase):
                                 }])
                                 self.assertIn("retain the rollout freeze, consumer holds", stopped["nextGate"])
                             else:
-                                self.assertEqual(stderr.getvalue(), "")
+                                self.assertEqual(len(stderr.getvalue().splitlines()), 1)
                             continue
                         main()
-                        self.assertEqual(stderr.getvalue(), "")
                         action = json.loads(out.getvalue())
                         self.assertEqual(
                             action["deleteOptions"]["preconditions"],
@@ -1550,8 +1589,10 @@ class SupervisionTest(unittest.TestCase):
                         if scenario == "dry run":
                             mutate.assert_not_called()
                             self.assertFalse(action["executed"])
+                            self.assertEqual(stderr.getvalue(), "")
                         else:
-                            mutate.assert_called_once()
+                            acknowledged_delete()
+                            self.assertEqual(len(stderr.getvalue().splitlines()), 1)
                             delete = mutate.call_args
                             self.assertEqual(delete.args[0][5:], ["delete", "--raw", "/api/v1/namespaces/kube-system/pods/plugin-0", "-f", "-"])
                             self.assertEqual(json.loads(delete.kwargs["input"]), action["deleteOptions"])

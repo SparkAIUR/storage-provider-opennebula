@@ -845,15 +845,18 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 	}
 }
 
-func TestValidationJobRechecksPVAfterProviderRead(t *testing.T) {
+func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 	for _, workflow := range []string{"benchmark", "manual"} {
-		for _, tc := range []struct{ change, want string }{
-			{"unchanged", ""},
-			{"terminating", "does not verify its binding"},
-			{"rebound", "does not verify its binding"},
-			{"changed image pin", "changed after backing verification"},
+		for _, tc := range []struct{ stage, change, want string }{
+			{"provider", "unchanged", ""},
+			{"provider", "terminating", "does not verify its binding"},
+			{"provider", "rebound", "does not verify its binding"},
+			{"provider", "changed image pin", "changed after backing verification"},
+			{"final authority", "terminating", "does not verify its binding"},
+			{"current result", "terminating", "does not verify its binding"},
+			{"cleanup", "changed image pin", "changed after backing verification"},
 		} {
-			t.Run(workflow+"/"+tc.change, func(t *testing.T) {
+			t.Run(workflow+"/"+tc.stage+"/"+tc.change, func(t *testing.T) {
 				ctx := context.Background()
 				scheme := runtime.NewScheme()
 				require.NoError(t, corev1.AddToScheme(scheme))
@@ -881,11 +884,87 @@ func TestValidationJobRechecksPVAfterProviderRead(t *testing.T) {
 				claim.UID = "claim-kept"
 				pv := benchmarkFixtureBind(provider, claim, 111)
 				pv.Finalizers = []string{"fixture.test/hold"}
-				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, ds, claim).
-					WithObjects(ds, run, claim, pv, benchmarkFixtureClass("local", 111)).
-					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
+				mutations := 0
+				changePV := func(c ctrlclient.Client) error {
+					mutations++
+					if tc.change == "terminating" {
+						return c.Delete(ctx, pv.DeepCopy())
+					}
+					var current corev1.PersistentVolume
+					if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &current); err != nil {
+						return err
+					}
+					if tc.change == "rebound" {
+						current.Spec.ClaimRef.UID = "another-claim"
+					} else {
+						current.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute] = "987"
+					}
+					return c.Update(ctx, &current)
+				}
+				builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, ds, claim)
+				if tc.stage == "current result" || tc.stage == "cleanup" {
+					var job *batchv1.Job
+					if workflow == "manual" {
+						job = s.buildValidationJob(ds, inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "fixture"), claim.Name)
+					} else {
+						job = s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
+					}
+					job.UID, job.Status.Succeeded = "completed-job", 1
+					bindValidationJobClaim(job, claim)
+					builder.WithObjects(job)
+					if tc.stage == "cleanup" {
+						ds.Status.Validation.LastRunNonce = ds.Spec.Validation.RunNonce
+						ds.Status.Validation.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
+						run.Status.ObservedGeneration = run.Generation
+						run.Status.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
+						run.Status.DatastoreID = run.Spec.DatastoreID
+					}
+				}
+				armed := false
+				var authorityReads, claimReads, claimDeletes int
+				client := builder.WithObjects(ds, run, claim, pv, benchmarkFixtureClass("local", 111)).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Create: createBenchmarkFixtureObject,
+						List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+							if err := c.List(ctx, list, opts...); err != nil {
+								return err
+							}
+							if _, ok := list.(*inventoryv1alpha1.OpenNebulaDatastoreList); ok && tc.stage == "final authority" {
+								authorityReads++
+								if authorityReads == 2 {
+									return changePV(c)
+								}
+							}
+							return nil
+						},
+						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, object ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+							if err := c.Get(ctx, key, object, opts...); err != nil {
+								return err
+							}
+							if _, ok := object.(*corev1.PersistentVolumeClaim); ok && armed && tc.stage == "current result" {
+								claimReads++
+								if claimReads == 2 {
+									return changePV(c)
+								}
+							}
+							return nil
+						},
+						Delete: func(ctx context.Context, c ctrlclient.WithWatch, object ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+							if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+								claimDeletes++
+							}
+							if err := c.Delete(ctx, object, opts...); err != nil {
+								return err
+							}
+							if _, job := object.(*batchv1.Job); job && tc.stage == "cleanup" {
+								return changePV(c)
+							}
+							return nil
+						},
+					}).Build()
 				s.client, s.apiReader = client, client
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
 				observedClaim := claim.DeepCopy()
 				var reads int
@@ -893,41 +972,31 @@ func TestValidationJobRechecksPVAfterProviderRead(t *testing.T) {
 				provider.mu.Lock()
 				provider.beforeDatastoreRead = func() {
 					reads++
-					if reads != 1 || tc.change == "unchanged" {
-						return
+					if reads == 1 && tc.stage == "provider" && tc.change != "unchanged" {
+						mutationErr = changePV(client)
 					}
-					if tc.change == "terminating" {
-						mutationErr = client.Delete(ctx, pv.DeepCopy())
-						return
-					}
-					var current corev1.PersistentVolume
-					if mutationErr = client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &current); mutationErr != nil {
-						return
-					}
-					if tc.change == "rebound" {
-						current.Spec.ClaimRef.UID = "another-claim"
-					} else {
-						current.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute] = "987"
-					}
-					mutationErr = client.Update(ctx, &current)
 				}
 				provider.mu.Unlock()
 
+				armed = true
 				var message string
 				if workflow == "manual" {
-					require.NoError(t, s.reconcileValidation(ctx, ds))
+					err = s.reconcileValidation(ctx, ds)
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 					message = ds.Status.Validation.Message
 				} else {
-					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+					err = s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil)
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				observedReads, updateErr := reads, mutationErr
+				observedReads, updateErr, pvMutations := reads, mutationErr, mutations
 				provider.mu.Unlock()
-				require.Equal(t, 1, observedReads)
+				if tc.stage == "provider" || tc.stage == "final authority" {
+					require.Equal(t, 1, observedReads)
+				}
 				require.NoError(t, updateErr)
+				require.Zero(t, claimDeletes)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
 				require.Equal(t, observedClaim, claim)
 				var currentPV corev1.PersistentVolume
@@ -937,11 +1006,25 @@ func TestValidationJobRechecksPVAfterProviderRead(t *testing.T) {
 				var jobs batchv1.JobList
 				require.NoError(t, client.List(ctx, &jobs))
 				if tc.want == "" {
+					require.NoError(t, err)
+					require.Zero(t, pvMutations)
 					require.Len(t, jobs.Items, 1)
 					require.Equal(t, string(claim.UID), jobs.Items[0].Spec.Template.Annotations[validationClaimUIDAnnotation])
 					require.Contains(t, message, "job created")
-				} else {
+					return
+				}
+				require.Equal(t, 1, pvMutations)
+				if tc.stage == "cleanup" {
+					require.ErrorContains(t, err, tc.want)
 					require.Empty(t, jobs.Items)
+				} else {
+					require.NoError(t, err)
+					if tc.stage == "current result" {
+						require.Len(t, jobs.Items, 1)
+						require.Equal(t, int32(1), jobs.Items[0].Status.Succeeded)
+					} else {
+						require.Empty(t, jobs.Items)
+					}
 					require.Contains(t, message, "waiting for datastore verification")
 					require.Contains(t, message, tc.want)
 				}
@@ -1236,7 +1319,10 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 }
 
 func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
-	for _, scenario := range []string{"child first", "parent first", "accepted child disappeared", "accepted child replaced"} {
+	for _, scenario := range []string{
+		"child first", "parent first", "accepted child disappeared", "accepted child replaced",
+		"edited child parent first", "edited child first", "edited child without parent", "edited terminating child without parent",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			parent := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
@@ -1300,6 +1386,40 @@ func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 			require.NoError(t, client.Update(ctx, parent))
 
 			restarted := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+			if strings.HasPrefix(scenario, "edited ") {
+				accepted.Generation++
+				accepted.Spec.Size = "2Gi"
+				require.NoError(t, client.Update(ctx, &accepted))
+				withoutParent := strings.HasSuffix(scenario, "without parent")
+				terminating := scenario == "edited terminating child without parent"
+				if withoutParent {
+					require.NoError(t, client.Delete(ctx, parent))
+				}
+				if terminating {
+					require.NoError(t, client.Delete(ctx, &accepted))
+				}
+				require.NoError(t, client.Get(ctx, acceptedKey, &accepted))
+				first := accepted
+				if scenario == "edited child parent first" {
+					first = *parent
+				}
+				err := restarted.reconcileBenchmarkRun(ctx, first, nil, nil, nil)
+				require.ErrorContains(t, err, "changed from its creation generation")
+				require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+				require.NoError(t, client.Get(ctx, acceptedKey, &accepted))
+				require.Contains(t, accepted.Finalizers, benchmarkAutoHandoff)
+				require.EqualValues(t, 2, accepted.Generation)
+				require.Equal(t, "2Gi", accepted.Spec.Size)
+				require.Equal(t, terminating, !accepted.DeletionTimestamp.IsZero())
+				if !withoutParent {
+					require.NoError(t, client.Get(ctx, parentKey, parent))
+					require.EqualValues(t, 1, parent.Status.ObservedGeneration)
+				}
+				var claims corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &claims))
+				require.Empty(t, claims.Items)
+				return
+			}
 			if scenario == "child first" {
 				require.NoError(t, restarted.reconcileBenchmarkRun(ctx, accepted, nil, nil, nil))
 			}
