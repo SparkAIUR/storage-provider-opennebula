@@ -988,7 +988,8 @@ class SupervisionTest(unittest.TestCase):
 
     def test_hplzdev_replaces_only_the_approved_pod_at_the_current_revision(self):
         import io
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
+        from types import SimpleNamespace
         from supervise_rollout import main
 
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
@@ -1037,6 +1038,8 @@ class SupervisionTest(unittest.TestCase):
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement proof expires during final census": "mount/process evidence expired",
+                "slow replacement": "RC4 inventory fio quiescence evidence expired",
                 "manual Retain PV appears after delete": "may resume fio",
                 "replacement daemonset changes during final hold": "does not match current daemonset template",
                 "replacement unready during final hold read": "node pod changed during replacement",
@@ -1081,6 +1084,7 @@ class SupervisionTest(unittest.TestCase):
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "drain expires during final census": "mount/process evidence expired",
                 "bound legacy Delete PV after chart": "unresolved CephFS reclaim custody",
                 "manual Retain PV after chart": "may resume fio",
                 "missing inventory fio proof": "RC4 inventory fio quiescence evidence missing",
@@ -1178,6 +1182,14 @@ class SupervisionTest(unittest.TestCase):
                         approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
 
+                    started = dt.datetime.fromisoformat(approved["verifiedAt"])
+                    now = started + dt.timedelta(seconds=5)
+
+                    class FixtureClock(dt.datetime):
+                        @classmethod
+                        def now(cls, tz=None):
+                            return now
+
                     node_reads = 0
                     template_drift = revision_drift = node_drift = False
                     last_pod_read = None
@@ -1192,10 +1204,16 @@ class SupervisionTest(unittest.TestCase):
                     control_unready = False
 
                     def output(command, **kwargs):
+                        nonlocal now
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command
+                        if combined and scenario in ("drain expires during final census", "replacement proof expires during final census"):
+                            if mutate.called == scenario.startswith("replacement"):
+                                now = started + dt.timedelta(seconds=301)
+                        if mutate.called and scenario == "slow replacement":
+                            now = started + dt.timedelta(seconds=360)
                         control_items = []
                         manual = scenario == "manual Retain PV after chart" or (
                             scenario == "manual Retain PV appears after delete" and mutate.called
@@ -1308,7 +1326,8 @@ class SupervisionTest(unittest.TestCase):
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if command[5:] == ["version", "-o", "json"]:
-                            self.assertFalse(mutate.called)
+                            if scenario != "slow replacement":
+                                self.assertFalse(mutate.called)
                             version = "v1.35.6" if scenario == "wrong server minor" else "v1.36.6"
                             return json.dumps({"serverVersion": {"gitVersion": version}})
                         if "statefulset" in command or "deployment" in command:
@@ -1477,7 +1496,9 @@ class SupervisionTest(unittest.TestCase):
                         patch("sys.argv", argv + ([] if scenario == "dry run" else ["--execute"])),
                         patch("supervise_rollout.subprocess.check_output", side_effect=output),
                         patch("supervise_rollout.subprocess.run") as mutate,
+                        patch("supervise_rollout.dt", SimpleNamespace(datetime=FixtureClock, timezone=dt.timezone)),
                         redirect_stdout(io.StringIO()) as out,
+                        redirect_stderr(io.StringIO()) as stderr,
                     ):
                         if scenario in bad_candidates or scenario in live_evidence_errors:
                             errors = bad_candidates | live_evidence_errors
@@ -1504,6 +1525,37 @@ class SupervisionTest(unittest.TestCase):
                                 main()
                             mutate.assert_called_once()
                             self.assertEqual(out.getvalue(), "")
+                            if scenario == "slow replacement":
+                                deletion = json.loads(stderr.getvalue())
+                                self.assertEqual(deletion["deleteOptions"], json.loads(mutate.call_args.kwargs["input"]))
+                                self.assertEqual(deletion["nodePodUID"], "approved-0")
+                                self.assertEqual(deletion["revision"], "ds-new")
+                                record, refreshed = Path(tmp) / "deletion.json", Path(tmp) / "replacement.json"
+                                record.write_text(json.dumps(deletion))
+                                fresh = dict(approved, kind="OpenNebulaFuseReplacement/v1",
+                                             revision="ds-new", replacementPodUID="replacement-0", verifiedAt=now.isoformat(),
+                                             deletionSHA256=hashlib.sha256(json.dumps(
+                                                 deletion, sort_keys=True, separators=(",", ":")
+                                             ).encode()).hexdigest())
+                                del fresh["operatorApproval"]
+                                continuation = argv + ["--verify-replacement", str(record), "--replacement-drain", str(refreshed)]
+                                for fields, error in (
+                                    ({"nodeUID": "another-node"}, "replacement receipt identity differs"),
+                                    ({"deletionSHA256": "e" * 64}, "replacement receipt identity differs"),
+                                    ({"replacementPodUID": "another-pod"}, "replacement Pod UID differs"),
+                                    ({"verifiedAt": (started + dt.timedelta(seconds=15)).isoformat()}, "mount/process evidence expired"),
+                                ):
+                                    refreshed.write_text(json.dumps(fresh | fields))
+                                    with patch("sys.argv", continuation), self.assertRaisesRegex(ValueError, error):
+                                        main()
+                                refreshed.write_text(json.dumps(fresh))
+                                with patch("sys.argv", continuation + ["--execute"]), self.assertRaisesRegex(ValueError, "read-only"):
+                                    main()
+                                with patch("sys.argv", continuation):
+                                    main()
+                                self.assertEqual(json.loads(out.getvalue())["replacementUID"], "replacement-0")
+                                self.assertFalse(json.loads(out.getvalue())["executed"])
+                                mutate.assert_called_once()
                             continue
                         main()
                         action = json.loads(out.getvalue())

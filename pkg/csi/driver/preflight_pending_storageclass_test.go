@@ -359,9 +359,10 @@ func TestPreflightFeasibilitySelectionPreservesStorageClassDefaults(t *testing.T
 	}
 }
 
-func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
-	var extraRows atomic.Value
+func TestPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
+	var extraRows, liveClasses atomic.Value
 	extraRows.Store("")
+	liveClasses.Store("[]")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var call struct {
 			Method string `xml:"methodName"`
@@ -401,7 +402,7 @@ func TestMandatoryPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, err := w.Write([]byte(`{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":[]}`))
+		_, err := fmt.Fprintf(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":%s}`, liveClasses.Load().(string))
 		require.NoError(t, err)
 	}))
 	t.Cleanup(kube.Close)
@@ -565,6 +566,31 @@ ONE_CSI_DATASTORE_SELECTION_POLICY: autopilot
 			require.Equal(t, tc.localOutcome, checks["local_immediate_binding"].Outcome)
 		})
 	}
+	t.Run("advisory resolves duplicate rows only for reporting", func(t *testing.T) {
+		liveClasses.Store(`[{"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"advisory-local"},"provisioner":"csi.opennebula.io","volumeBindingMode":"Immediate","parameters":{"datastoreIDs":"100"}}]`)
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, provider.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "fixture:fixture")
+		cfg.OverrideVal(config.CephBridgeIdentitiesVar, "")
+		cfg.OverrideVal(config.AllowedDatastoreTypesVar, "local")
+		cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, "warn")
+		t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", "local")
+		t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY", "ordered")
+		t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES", "topologyAccessibility=true")
+		exec := &testingexec.FakeExec{LookPathFunc: func(path string) (string, error) { return path, nil }}
+		runner := NewPreflightRunner(cfg, exec, PreflightOptions{Datastores: []string{"100"}})
+		for _, tc := range []struct{ rows, verdict string }{
+			{"", "manual"},
+			{fmt.Sprintf(defaultRow, 100), "unverified"},
+		} {
+			extraRows.Store(tc.rows)
+			report := runner.Run(context.Background())
+			require.True(t, report.Passed, "%+v", report.Results)
+			require.Len(t, report.StorageClasses, 1)
+			require.Equal(t, "local", report.StorageClasses[0].Backend)
+			require.Equal(t, tc.verdict, report.StorageClasses[0].ValidationSupport)
+		}
+	})
 }
 
 func TestMandatoryPreflightMirrorsControllerDatastoreKeyRefs(t *testing.T) {

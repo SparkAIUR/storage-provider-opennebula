@@ -506,7 +506,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			return nil, err
 		}
 		if selection.Authorize != nil {
-			if _, err := p.readProvisionedDiskDatastore(ctx, datastore, selection); err != nil {
+			if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveProvisioningDatastores); err != nil {
 				return nil, err
 			}
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
@@ -3143,17 +3143,19 @@ func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, 
 	return attachmentDatastoreFromPool(pool, datastoreID)
 }
 
-func (p *PersistentDiskVolumeProvider) readProvisionedDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
+func ReadProvisionedDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig, resolve func(context.Context, DatastoreSelectionConfig) ([]Datastore, error)) (Datastore, error) {
 	selection.Identifiers = []string{strconv.Itoa(expected.ID)}
-	datastores, err := p.resolveProvisioningDatastores(ctx, selection)
-	if err != nil || len(datastores) != 1 || !sameProvisionedDiskDatastore(expected, datastores[0]) {
+	datastores, err := resolve(ctx, selection)
+	if err != nil || len(datastores) != 1 || !datastores[0].Enabled ||
+		!sameProvisionedDiskDatastore(expected, datastores[0]) ||
+		!DatastoreSatisfiesRequiredSystemDatastores(datastores[0], selection.RequiredSystemDatastores) {
 		return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
 	}
 	return datastores[0], nil
 }
 
 func sameProvisionedDiskDatastore(expected, observed Datastore) bool {
-	if observed.ID != expected.ID || observed.Name != expected.Name || observed.Backend != expected.Backend ||
+	if observed.ID != expected.ID || observed.Name != expected.Name || observed.Type != expected.Type || observed.Backend != expected.Backend ||
 		observed.Category != expected.Category || observed.DSMad != expected.DSMad || observed.TMMad != expected.TMMad ||
 		observed.DiskType != expected.DiskType {
 		return false
@@ -3167,7 +3169,7 @@ func sameProvisionedDiskDatastore(expected, observed Datastore) bool {
 }
 
 func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
-	datastore, err := p.readProvisionedDiskDatastore(ctx, expected, selection)
+	datastore, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores)
 	if err != nil {
 		return Datastore{}, err
 	}
@@ -3176,7 +3178,7 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 
 func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig, authorize func(context.Context, int) error) func(context.Context, int) error {
 	return func(ctx context.Context, id int) error {
-		if _, err := p.readProvisionedDiskDatastore(ctx, expected, selection); err != nil {
+		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores); err != nil {
 			return err
 		}
 		if id != expected.ID && selection.Authorize != nil && (selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0) {

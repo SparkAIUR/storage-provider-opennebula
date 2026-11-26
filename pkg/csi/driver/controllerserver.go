@@ -544,34 +544,33 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				"volume with the same name already exists but is not ready")
 		}
 		if int64(volumeSize) == requiredBytes {
-			datastore, err := s.inspectVolumeDatastore(ctx, name, volumeID)
-			if err != nil {
-				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-				return nil, err
-			}
+			var datastore opennebula.Datastore
 			if claimAuthority != nil {
 				verifier, ok := s.volumeProvider.(opennebula.ValidationDiskVerifier)
 				if !ok {
 					return nil, status.Error(codes.FailedPrecondition, "provider cannot verify disposable validation disk identity")
 				}
-				if err := verifier.VerifyValidationDisk(ctx, volumeID, datastore.ID, claimAuthority.claimUID); err != nil {
+				if err := verifier.VerifyValidationDisk(ctx, volumeID, claimAuthority.datastoreID, claimAuthority.claimUID); err != nil {
 					return nil, validationClaimStatus(err)
 				}
-				current, err := s.inspectVolumeDatastore(ctx, name, volumeID)
+				datastore, err = opennebula.ReadProvisionedDiskDatastore(ctx, candidates[0], selection, s.volumeProvider.ResolveProvisioningDatastores)
 				if err != nil {
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, err
 				}
-				if current.ID != datastore.ID || current.Name != datastore.Name || current.Backend != datastore.Backend {
-					return nil, status.Error(codes.Unavailable, "existing validation disk placement changed during image verification")
-				}
-				datastore = current
 				if err := selection.Authorize(ctx, datastore.ID); err != nil {
 					return nil, err
 				}
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
-			}
-			if !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
-				return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
+			} else {
+				datastore, err = s.inspectVolumeDatastore(ctx, name, volumeID)
+				if err != nil {
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, err
+				}
+				if !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
+					return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
+				}
 			}
 			if s.driver.featureGates.TopologyAccessibility {
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
