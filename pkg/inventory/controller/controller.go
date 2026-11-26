@@ -328,9 +328,9 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				status.Status.Usage.BoundClaims = nil
 			}
 			status.Status.ValidationEligible = false
-			feasibility := meta.FindStatusCondition(status.Status.Conditions, "ProvisioningFeasible")
-			if feasibility == nil || feasibility.Status != metav1.ConditionFalse {
-				meta.SetStatusCondition(&status.Status.Conditions, newCondition("ProvisioningFeasible", metav1.ConditionFalse,
+			status.Status.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
+			for _, conditionType := range []string{"ProvisioningEnabled", "ProvisioningFeasible"} {
+				meta.SetStatusCondition(&status.Status.Conditions, newCondition(conditionType, metav1.ConditionFalse,
 					"ProvisioningBlocked", "Explicit datastore inventory authority is missing or ambiguous"))
 			}
 			if !apiequality.Semantic.DeepEqual(item.Status, status.Status) {

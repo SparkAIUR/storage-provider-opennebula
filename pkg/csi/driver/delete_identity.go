@@ -33,6 +33,17 @@ func (s *ControllerServer) ownedDeletionPV(ctx context.Context, volume string) (
 }
 
 func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume string, imageID int) (*corev1.PersistentVolume, error) {
+	pvs, err := s.ownedPVsForHandle(ctx, volume, imageID)
+	if err != nil || len(pvs) == 0 {
+		return nil, err
+	}
+	if len(pvs) != 1 {
+		return nil, fmt.Errorf("owned PV identity for deletion is ambiguous")
+	}
+	return pvs[0], nil
+}
+
+func (s *ControllerServer) ownedPVsForHandle(ctx context.Context, volume string, imageID int) ([]*corev1.PersistentVolume, error) {
 	runtime := s.driver.kubeRuntime
 	if runtime == nil || !runtime.enabled {
 		return nil, nil
@@ -41,7 +52,7 @@ func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume s
 	if err != nil {
 		return nil, err
 	}
-	var owned *corev1.PersistentVolume
+	var owned []*corev1.PersistentVolume
 	for i := range pvs.Items {
 		pv := &pvs.Items[i]
 		csi := pv.Spec.CSI
@@ -54,10 +65,10 @@ func (s *ControllerServer) ownedDeletionPVForImage(ctx context.Context, volume s
 			}
 			continue
 		}
-		if owned != nil || pv.UID == "" {
+		if pv.UID == "" {
 			return nil, fmt.Errorf("owned PV identity for deletion is ambiguous")
 		}
-		owned = pv
+		owned = append(owned, pv)
 	}
 	return owned, nil
 }

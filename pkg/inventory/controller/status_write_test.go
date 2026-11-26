@@ -388,7 +388,7 @@ func TestDatastoreSyncTreatsUnscopedProviderIDAsUnverified(t *testing.T) {
 }
 
 func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T) {
-	for _, conflict := range []string{"competing explicit", "competing status only", "contradictory status only", "repointed", "withdrawn"} {
+	for _, conflict := range []string{"competing explicit", "competing status only", "contradictory status only", "previously infeasible", "repointed", "withdrawn"} {
 		t.Run(conflict, func(t *testing.T) {
 			ctx := context.Background()
 			item := benchmarkAdmissionDatastore()
@@ -403,6 +403,13 @@ func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T
 			require.NoError(t, client.Get(ctx, key, item))
 			require.True(t, item.Status.ValidationEligible)
 			require.Equal(t, metav1.ConditionTrue, conditionsByType(item.Status.Conditions)["ProvisioningFeasible"].Status)
+			if conflict == "previously infeasible" {
+				meta.SetStatusCondition(&item.Status.Conditions, metav1.Condition{
+					Type: "ProvisioningFeasible", Status: metav1.ConditionFalse, Reason: "ProviderPrerequisiteUnknown",
+					Message: "fixture observation unavailable", LastTransitionTime: metav1.NewTime(time.Unix(1, 0)),
+				})
+				require.NoError(t, client.Status().Update(ctx, item))
+			}
 
 			if conflict == "repointed" || conflict == "withdrawn" {
 				item.Spec.Discovery.OpenNebulaDatastoreID = nil
@@ -413,7 +420,7 @@ func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T
 			} else {
 				competitor := item.DeepCopy()
 				competitor.ObjectMeta = metav1.ObjectMeta{Name: "competing-datastore", UID: "competitor", Generation: 1}
-				if conflict != "competing explicit" {
+				if conflict == "competing status only" || conflict == "contradictory status only" {
 					competitor.Spec.Discovery.OpenNebulaDatastoreID = nil
 				}
 				if conflict == "contradictory status only" {
@@ -431,14 +438,24 @@ func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T
 				current := &inventoryv1alpha1.OpenNebulaDatastore{}
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&prior), current))
 				require.False(t, current.Status.ValidationEligible)
-				feasibility := conditionsByType(current.Status.Conditions)["ProvisioningFeasible"]
-				require.Equal(t, metav1.ConditionFalse, feasibility.Status)
-				require.Equal(t, "ProvisioningBlocked", feasibility.Reason)
-				require.False(t, feasibility.LastTransitionTime.IsZero())
-				meta.SetStatusCondition(&prior.Status.Conditions, feasibility)
+				require.Equal(t, inventoryv1alpha1.DatastorePhaseUnavailable, current.Status.Phase)
+				conditions := conditionsByType(current.Status.Conditions)
+				for _, conditionType := range []string{"ProvisioningEnabled", "ProvisioningFeasible"} {
+					condition := conditions[conditionType]
+					require.Equal(t, metav1.ConditionFalse, condition.Status)
+					require.Equal(t, "ProvisioningBlocked", condition.Reason)
+					require.Contains(t, condition.Message, "authority")
+					require.False(t, condition.LastTransitionTime.IsZero())
+					if conflict == "previously infeasible" && prior.Name == item.Name && conditionType == "ProvisioningFeasible" {
+						require.True(t, condition.LastTransitionTime.Equal(ptr.To(metav1.NewTime(time.Unix(1, 0)))))
+					}
+					meta.SetStatusCondition(&prior.Status.Conditions, condition)
+				}
+				prior.Status.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
 				prior.Status.ValidationEligible = false
 				require.Equal(t, prior.Status, current.Status)
 				require.Equal(t, prior.Spec, current.Spec)
+				require.Equal(t, prior.UID, current.UID)
 			}
 			_, err := inventorycache.ReadValidationDatastore(ctx, client, 111, nil)
 			require.ErrorIs(t, err, inventorycache.ErrAmbiguousDatastoreAuthority)
@@ -452,7 +469,10 @@ func TestDatastoreSyncClearsEligibilityWhenInventoryAuthorityIsLost(t *testing.T
 				require.NoError(t, syncer.syncDatastores(ctx))
 				require.NoError(t, client.Get(ctx, key, item))
 				require.True(t, item.Status.ValidationEligible)
-				require.Equal(t, metav1.ConditionTrue, conditionsByType(item.Status.Conditions)["ProvisioningFeasible"].Status)
+				require.Equal(t, inventoryv1alpha1.DatastorePhaseAvailable, item.Status.Phase)
+				conditions := conditionsByType(item.Status.Conditions)
+				require.Equal(t, metav1.ConditionTrue, conditions["ProvisioningEnabled"].Status)
+				require.Equal(t, metav1.ConditionTrue, conditions["ProvisioningFeasible"].Status)
 			}
 		})
 	}
@@ -544,8 +564,19 @@ func TestDatastoreSyncPreservesRepointedAuthority(t *testing.T) {
 				}
 				require.NoError(t, syncer.syncDatastores(ctx))
 				require.NoError(t, client.Get(ctx, key, item))
+				require.Equal(t, inventoryv1alpha1.DatastorePhaseUnavailable, item.Status.Phase)
+				before.Status.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
+				for _, conditionType := range []string{"ProvisioningEnabled", "ProvisioningFeasible"} {
+					condition := conditionsByType(item.Status.Conditions)[conditionType]
+					require.Equal(t, metav1.ConditionFalse, condition.Status)
+					require.Equal(t, "ProvisioningBlocked", condition.Reason)
+					meta.SetStatusCondition(&before.Status.Conditions, condition)
+				}
 				require.Equal(t, before.Status, item.Status)
-				require.Equal(t, before.ResourceVersion, item.ResourceVersion)
+				blockedVersion := item.ResourceVersion
+				require.NoError(t, syncer.syncDatastores(ctx))
+				require.NoError(t, client.Get(ctx, key, item))
+				require.Equal(t, blockedVersion, item.ResourceVersion)
 
 				authority := inventorycache.NewProviderForClient(client, inventorycache.AuthorityModeStrict)
 				for _, id := range []int{from, to} {

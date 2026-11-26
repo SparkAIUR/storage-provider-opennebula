@@ -559,11 +559,10 @@ def main():
             pins = rollout_node_images(ds, revision, revision_hash, candidate["images"])
         return ds, pins
 
-    def live():
-        ds, pins = daemonset_evidence()
+    def live_pod(ds):
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
         node = get("get", "node", args.node)
-        return ds, validate_live(ds, pods, node, receipt, candidate, args.context), pins
+        return validate_live(ds, pods, node, receipt, candidate, args.context)
 
     def lab_node_authority(expected_ds, phase):
         observed, pins = daemonset_evidence()
@@ -721,7 +720,11 @@ def main():
                     "old node pod remains")
         return current[0], observed_ds, pins
 
-    ds, pod, node_pins = live()
+    ds, node_pins = daemonset_evidence()
+    if lab:
+        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
+        frozen_authority, ds, _, _ = read_lab_authority(ds, "initial read")
+    pod = live_pod(ds)
     validate_drain(
         receipt,
         candidate,
@@ -730,12 +733,11 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
-    if lab:
-        frozen_authority, _, _, _ = read_lab_authority(ds, "initial read")
     holds = consumer_holds() if lab else {}
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
-    current_ds, current_pod, _ = live()
+    current_ds, _ = daemonset_evidence()
+    current_pod = live_pod(current_ds)
     require(
         current_ds["metadata"]["uid"] == ds["metadata"]["uid"]
         and current_ds["metadata"]["resourceVersion"]

@@ -1189,6 +1189,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
+                "valuesFrom redeployed during first CSI Pod census": "rollout inputs changed during drain validation",
                 "valuesFrom redeployed during inventory census": "rollout inputs changed during drain validation",
                 "approved Helm revision changed": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
@@ -1480,7 +1481,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
                             observed = copy.deepcopy(bundle["helmRelease"])
-                            if scenario == "valuesFrom redeployed during inventory census":
+                            if scenario in ("valuesFrom redeployed during first CSI Pod census",
+                                            "valuesFrom redeployed during inventory census"):
                                 if redeployed:
                                     status = observed["status"]
                                     status["history"][0]["version"] = 5
@@ -1609,6 +1611,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             last_pod_observation = observed
                             return json.dumps({"apiVersion": "v1", "kind": "Pod", **observed})
                         self.assertIn("pods", command)
+                        if not combined and scenario == "valuesFrom redeployed during first CSI Pod census":
+                            redeployed = True
                         census = copy.deepcopy(replacement if mutate.called else old)
                         if combined:
                             census[0] = copy.deepcopy(last_pod_observation)

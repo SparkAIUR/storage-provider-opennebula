@@ -15,6 +15,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,6 +23,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 )
 
@@ -565,14 +567,30 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	if runtime == nil || !runtime.enabled || runtime.inventoryNamespace == "" {
 		return nil
 	}
-	pv, err := s.ownedDeletionPV(ctx, volumeID)
+	pvs, err := s.ownedPVsForHandle(ctx, volumeID, -1)
 	if err != nil {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", err)
 	}
-	if pv == nil {
+	switch len(pvs) {
+	case 0:
 		return nil
+	case 1:
+		pv := pvs[0]
+		return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
 	}
-	return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
+	if metadata.Mode != opennebula.SharedVolumeModeStatic {
+		return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
+	}
+	for _, pv := range pvs {
+		ref := pv.Spec.ClaimRef
+		if ref == nil || len(validation.IsDNS1123Label(ref.Namespace)) != 0 ||
+			len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || strings.TrimSpace(string(ref.UID)) == "" ||
+			(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") ||
+			inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
+		}
+	}
+	return nil
 }
 
 func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, history VolumeHistoryRecord, imageAbsent bool, admittedBackend *string) error {

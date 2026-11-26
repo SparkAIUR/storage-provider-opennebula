@@ -1831,6 +1831,89 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 	shared.AssertExpectations(t)
 }
 
+func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) {
+	for _, scenario := range []string{"ordinary static path", "enrolled claim", "legacy benchmark claim",
+		"missing validation claim", "unreadable validation claim", "incomplete claim reference", "dynamic handle"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			metadata := opennebula.SharedVolumeMetadata{
+				Mode: opennebula.SharedVolumeModeStatic, DatastoreID: 300, FSName: "fixture", Subpath: "/shared/data",
+			}
+			if scenario == "dynamic handle" {
+				metadata.Mode, metadata.SubvolumeName = opennebula.SharedVolumeModeDynamic, "fixture-subvolume"
+			}
+			handle, err := opennebula.EncodeSharedVolumeID(metadata)
+			require.NoError(t, err)
+			shared := &MockSharedFilesystemProviderTestify{}
+			controller := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, shared, "cephfs")
+			prior := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "a-prior", UID: "prior-pv"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+					ClaimRef:                      &corev1.ObjectReference{Namespace: "apps", Name: "original-data", UID: "previous-claim"},
+					PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+						Driver: controller.driver.name, VolumeHandle: handle,
+					}},
+				},
+				Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+			}
+			current := prior.DeepCopy()
+			current.Name, current.UID, current.Status.Phase = "z-current", "current-pv", corev1.VolumeBound
+			claim := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "inventory", Name: "ordinary-data", UID: "current-claim"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: current.Name},
+				Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			switch scenario {
+			case "enrolled claim", "missing validation claim", "unreadable validation claim":
+				claim.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
+				claim.Annotations = map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: "300"}
+			case "legacy benchmark claim":
+				claim.Name = "one-ds-bench-pvc-legacy-7978faad"
+				claim.Labels = map[string]string{
+					"app.kubernetes.io/component":                            "datastore-benchmark",
+					"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
+					"storage-provider.opennebula.sparkaiur.io/datastore-id":  "300",
+				}
+				current.Name, claim.Spec.VolumeName = "pvc-current-claim", "pvc-current-claim"
+			case "incomplete claim reference":
+				prior.Spec.ClaimRef.UID = ""
+			}
+			current.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+			objects := []runtime.Object{prior, current}
+			if scenario != "missing validation claim" {
+				objects = append(objects, claim)
+			}
+			kube := fake.NewSimpleClientset(objects...)
+			if scenario == "unreadable validation claim" {
+				kube.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("fixture PVC lookup failure")
+				})
+			}
+			controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
+			if scenario == "ordinary static path" {
+				shared.On("PublishSharedVolume", mock.Anything, handle, false).
+					Return(map[string]string{"cephfsSubpath": "/shared/data"}, nil).Once()
+				shared.On("DeleteSharedVolume", mock.Anything, handle, mock.Anything).Return(nil).Once()
+			}
+			request := newSharedFilesystemControllerPublishReq()
+			request.VolumeId = handle
+			published, publishErr := controller.ControllerPublishVolume(ctx, request)
+			_, deleteErr := controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: handle})
+			if scenario == "ordinary static path" {
+				require.NoError(t, publishErr)
+				require.Equal(t, "/shared/data", published.GetPublishContext()["cephfsSubpath"])
+				require.NoError(t, deleteErr)
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(publishErr))
+				require.Equal(t, codes.Unavailable, status.Code(deleteErr))
+				require.Empty(t, shared.Calls)
+			}
+			shared.AssertExpectations(t)
+		})
+	}
+}
+
 func TestControllerPublishVolumeReturnsSharedFilesystemPublishContext(t *testing.T) {
 	mockProvider := new(MockOpenNebulaVolumeProviderTestify)
 	sharedProvider := new(MockSharedFilesystemProviderTestify)
