@@ -1833,6 +1833,8 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 
 func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) {
 	for _, scenario := range []string{"ordinary static path", "available alias", "outside namespace name collision",
+		"ordinary prebinding", "validation prebinding", "terminating prebinding", "scoped ordinary binding",
+		"scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim",
 		"enrolled claim", "legacy benchmark claim", "missing validation claim", "unreadable validation claim",
 		"incomplete claim reference", "bound alias without claim", "terminating available alias", "dynamic handle"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -1874,9 +1876,34 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				}
 			case "outside namespace name collision":
 				claim.Namespace, claim.Name = "apps", "one-ds-validate-pvc-fixture-fed9e7e2"
+			case "ordinary prebinding", "validation prebinding", "terminating prebinding":
+				prior.Status.Phase = corev1.VolumeAvailable
+				prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "apps", Name: "future-data"}
+				if scenario == "validation prebinding" {
+					prior.Spec.ClaimRef.Namespace = "inventory"
+					prior.Spec.ClaimRef.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
+				}
+				if scenario == "terminating prebinding" {
+					prior.DeletionTimestamp = ptr.To(metav1.Now())
+					prior.Finalizers = []string{"kubernetes.io/pv-protection"}
+				}
+			case "scoped ordinary binding", "scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim":
+				claim.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
+				if scenario != "scoped ownerless collision" {
+					current.Labels = map[string]string{"fixture.example/static-path": "data"}
+					claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"fixture.example/static-path": "data"}}
+				}
+				if scenario == "scoped selector mismatch" {
+					claim.Spec.Selector.MatchLabels["fixture.example/static-path"] = "other"
+				}
+				if scenario == "scoped nonreciprocal binding" {
+					claim.Spec.VolumeName = "other"
+				}
 			case "enrolled claim", "missing validation claim", "unreadable validation claim":
 				claim.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
 				claim.Annotations = map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: "300"}
+				current.Labels = map[string]string{"fixture.example/static-path": "data"}
+				claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"fixture.example/static-path": "data"}}
 			case "legacy benchmark claim":
 				claim.Name = "one-ds-bench-pvc-legacy-7978faad"
 				claim.Labels = map[string]string{
@@ -1891,6 +1918,9 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				prior.Spec.ClaimRef, prior.Status.Phase = nil, corev1.VolumeBound
 			}
 			current.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+			if scenario == "scoped replaced claim" {
+				current.Spec.ClaimRef.UID = "previous-claim"
+			}
 			objects := []runtime.Object{prior, current}
 			if scenario != "missing validation claim" {
 				objects = append(objects, claim)
@@ -1902,7 +1932,8 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				})
 			}
 			controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
-			ordinary := scenario == "ordinary static path" || scenario == "available alias" || scenario == "outside namespace name collision"
+			ordinary := scenario == "ordinary static path" || scenario == "available alias" ||
+				scenario == "outside namespace name collision" || scenario == "ordinary prebinding" || scenario == "scoped ordinary binding"
 			if ordinary {
 				shared.On("PublishSharedVolume", mock.Anything, handle, false).
 					Return(map[string]string{"cephfsSubpath": "/shared/data"}, nil).Once()

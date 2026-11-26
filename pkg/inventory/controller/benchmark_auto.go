@@ -77,6 +77,9 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 			return err
 		}
 	}
+	if item.Status.ObservedGeneration == item.Generation && isTerminalValidationPhase(item.Status.Phase) {
+		return nil
+	}
 	id := ptr.Deref(item.Spec.DatastoreID, -1)
 	if id < 0 {
 		return s.recordRejectedBenchmark(ctx, item, "auto benchmark runs require a nonnegative spec.datastoreID")

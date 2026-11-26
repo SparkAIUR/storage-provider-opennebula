@@ -1840,6 +1840,45 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 						require.Contains(t, runs.Items[0].Status.Message, "ambiguous inventory datastore authority")
 					}
 				}
+				if name != "auto" || state != "provider missing" {
+					return
+				}
+				failed := runs.Items[0].DeepCopy()
+				require.EqualValues(t, 1, failed.Status.ObservedGeneration)
+				provider.mu.Lock()
+				provider.datastoreIDs = []int{111}
+				provider.mu.Unlock()
+				for range 2 {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				}
+				require.NoError(t, client.List(ctx, &runs))
+				require.Len(t, runs.Items, 1)
+				require.Equal(t, failed.UID, runs.Items[0].UID)
+				require.Equal(t, failed.Status, runs.Items[0].Status)
+				require.NoError(t, client.List(ctx, &pvcs))
+				require.Empty(t, pvcs.Items)
+				require.NoError(t, client.List(ctx, &jobs))
+				require.Empty(t, jobs.Items)
+
+				next := runs.Items[0].DeepCopy()
+				next.Generation++
+				next.Spec.Size = "2Gi"
+				require.NoError(t, client.Update(ctx, next))
+				for range 2 {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				}
+				require.NoError(t, client.List(ctx, &runs))
+				require.Len(t, runs.Items, 1)
+				require.NotEqual(t, failed.UID, runs.Items[0].UID)
+				require.Equal(t, "auto-run/2", runs.Items[0].Annotations[benchmarkAutoOrigin])
+				require.Equal(t, "2Gi", runs.Items[0].Spec.Size)
+				require.NoError(t, client.List(ctx, &pvcs))
+				require.Len(t, pvcs.Items, 1)
+				bindBenchmarkFixtureClaim(t, provider, client, pvcs.Items[0].Name, 111)
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
+				require.NoError(t, client.List(ctx, &jobs))
+				require.Len(t, jobs.Items, 1)
+				require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
 			})
 		}
 	}

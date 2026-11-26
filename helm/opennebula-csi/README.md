@@ -491,9 +491,11 @@ One of `credentials.existingSecret.name` or `credentials.inlineAuth` must be set
 | `driver.kubeAPI.burst` | Default Kubernetes client burst for driver-managed API clients. Component-specific `kubeAPI` values override this. | `40` | No |
 | `driver.allowedDatastoreTypes` | Allowed backend types for provisioning. | `["local","ceph","cephfs"]` | No |
 | `driver.extraArgs` | Extra CLI args appended to both controller and node driver containers. | `[]` | No |
-| `driver.env` | Additional environment variables appended to both controller and node driver containers. Useful for advanced overrides such as `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS`. | `[]` | No |
+| `driver.env` | Additional environment variables appended to both controller and node driver containers. | `[]` | No |
 
 At least one datastore source must be configured through `driver.defaultDatastores` or StorageClass `parameters.datastoreIDs`.
+
+With the Kubernetes runtime enabled, the driver reads system datastore topology from the live Node label `topology.opennebula.sparkaiur.io/system-ds`. Use `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS` only for standalone tests without a Kubernetes runtime or selected PVCs.
 
 ### Feature Gates
 

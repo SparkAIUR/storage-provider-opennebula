@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
@@ -582,15 +583,45 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	}
 	for _, pv := range pvs {
 		ref := pv.Spec.ClaimRef
-		if ref == nil && pv.Status.Phase == corev1.VolumeAvailable && pv.DeletionTimestamp.IsZero() {
+		available := pv.Status.Phase == corev1.VolumeAvailable && pv.DeletionTimestamp.IsZero()
+		if ref == nil && available {
 			continue
 		}
 		if ref == nil || len(validation.IsDNS1123Label(ref.Namespace)) != 0 ||
-			len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || strings.TrimSpace(string(ref.UID)) == "" ||
-			(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") ||
-			runtime.scopedValidationClaimName(ref.Namespace, ref.Name) {
+			len(validation.IsDNS1123Subdomain(ref.Name)) != 0 ||
+			(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") {
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
+		scoped := runtime.scopedValidationClaimName(ref.Namespace, ref.Name)
+		if ref.UID == "" && available && !scoped {
+			continue
+		}
+		if strings.TrimSpace(string(ref.UID)) == "" {
+			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
+		}
+		if scoped {
+			if err := runtime.verifyOrdinaryStaticAliasClaim(ctx, pv, metadata.DatastoreID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *KubeRuntime) verifyOrdinaryStaticAliasClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int) error {
+	if pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
+		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
+	}
+	ref := pv.Spec.ClaimRef
+	claim, err := r.readScopedValidationClaim(ctx, ref)
+	if err != nil || claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name ||
+		claim.Status.Phase != corev1.ClaimBound || !claim.DeletionTimestamp.IsZero() || claim.Spec.VolumeName != pv.Name ||
+		hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) || claim.Spec.Selector == nil {
+		return attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
+	}
+	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
+	if err != nil || selector.Empty() || !selector.Matches(labels.Set(pv.Labels)) {
+		return attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
 	}
 	return nil
 }
