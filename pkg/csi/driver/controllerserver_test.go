@@ -667,15 +667,25 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					proof.Run(func(mock.Arguments) { verified = true })
 					current := datastore
 					current.CompatibleSystemDatastores = []int{200}
+					var resolveErr error
 					switch tc.name {
 					case "reuse authorized":
 						current.CompatibleSystemDatastores = []int{200, 201}
 					case "reuse topology changed after image pin":
-						current.CompatibleSystemDatastores = []int{201}
+						resolveErr = fmt.Errorf("datastore 111 does not support required system datastore 200")
+					}
+					candidates := []opennebula.Datastore{current}
+					if resolveErr != nil {
+						candidates = nil
 					}
 					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
-						Return([]opennebula.Datastore{current}, nil).Once().
-						Run(func(mock.Arguments) { assert.True(t, verified, "final placement read must follow image-pin proof") })
+						Return(candidates, resolveErr).Once().
+						Run(func(args mock.Arguments) {
+							assert.True(t, verified, "final placement read must follow image-pin proof")
+							if tc.name == "reuse topology changed after image pin" {
+								assert.Equal(t, []int{200}, args.Get(1).(opennebula.DatastoreSelectionConfig).RequiredSystemDatastores)
+							}
+						})
 				}
 			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()

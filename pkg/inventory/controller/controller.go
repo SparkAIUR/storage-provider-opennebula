@@ -1087,8 +1087,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return err
 		}
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) (bool, error) {
-		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkClass)
+	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
+		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkStorage)
 		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return false, s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
@@ -1184,11 +1184,17 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 
 	if !jobExists {
-		backingName, proofErr := s.boundValidationDatastore(ctx, pvc, datastoreID)
+		backing, backingName, proofErr := s.boundValidationDatastore(ctx, pvc, datastoreID)
 		if proofErr != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
-		admitted, err := admit(pvc, nil)
+		admitted, err := admit(pvc, func(opennebula.Datastore) error {
+			proofErr = s.recheckValidationBacking(ctx, pvc, backing)
+			return proofErr
+		})
+		if proofErr != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
+		}
 		if err != nil {
 			return err
 		}
@@ -1256,7 +1262,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
 			}
 		} else {
-			name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
+			_, name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
 			if err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
@@ -1487,8 +1493,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	admit := func(claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) error {
-		_, _, message, err := s.verifyValidationDatastore(ctx, *id, checkClass)
+	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) error {
+		_, _, message, err := s.verifyValidationDatastore(ctx, *id, checkStorage)
 		if err != nil {
 			return err
 		}
@@ -1538,10 +1544,13 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if !manualValidationOwnsResource(ds, pvc) {
 			return recordWait(fmt.Errorf("PVC %s/%s is not controlled by OpenNebulaDatastore %s", pvc.Namespace, pvc.Name, ds.Name))
 		}
-		if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
+		backing, _, err := s.boundValidationDatastore(ctx, pvc, *id)
+		if err != nil {
 			return recordWait(err)
 		}
-		if err := admit(pvc, nil); err != nil {
+		if err := admit(pvc, func(opennebula.Datastore) error {
+			return s.recheckValidationBacking(ctx, pvc, backing)
+		}); err != nil {
 			return recordWait(err)
 		}
 		job = s.buildValidationJob(ds, jobName, pvcName)
@@ -1594,7 +1603,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 				return recordWait(logErr)
 			}
 		} else {
-			if _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
+			if _, _, err := s.boundValidationDatastore(ctx, pvc, *id); err != nil {
 				return recordWait(err)
 			}
 			if err := s.verifyValidationClaim(ctx, pvc); err != nil {
@@ -2752,15 +2761,26 @@ func (s *Syncer) verifyValidationClaim(ctx context.Context, claim *corev1.Persis
 	return nil
 }
 
-func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (string, error) {
+func (s *Syncer) boundValidationDatastore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (corev1.PersistentVolume, string, error) {
 	pv, name, err := s.validationDatastoreBinding(ctx, pvc, requested)
 	if err != nil {
-		return "", err
+		return pv, "", err
 	}
 	if err := s.verifyDisposableValidationBacking(ctx, pvc, pv, requested); err != nil {
-		return "", err
+		return pv, "", err
 	}
-	return name, nil
+	return pv, name, nil
+}
+
+func (s *Syncer) recheckValidationBacking(ctx context.Context, pvc *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) error {
+	current, err := s.readValidationClaimPV(ctx, pvc)
+	if err != nil {
+		return err
+	}
+	if current.UID != backing.UID || backing.ResourceVersion == "" || current.ResourceVersion != backing.ResourceVersion {
+		return fmt.Errorf("PV %s changed after backing verification for PVC %s/%s", backing.Name, pvc.Namespace, pvc.Name)
+	}
+	return nil
 }
 
 func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) error {
@@ -2879,7 +2899,7 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 	if err != nil || id < 0 {
 		return fmt.Errorf("PVC %s/%s has no verified datastore for cleanup; resources retained", pvc.Namespace, pvc.Name)
 	}
-	_, err = s.boundValidationDatastore(ctx, pvc, id)
+	_, _, err = s.boundValidationDatastore(ctx, pvc, id)
 	return err
 }
 
@@ -3179,10 +3199,10 @@ func (s *Syncer) cleanupBenchmarkRunChildren(ctx context.Context, run, previous 
 	return s.cleanupUnrecordedBenchmarkResources(ctx, run, children, currentJob, currentPVC)
 }
 
-func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkClass func(opennebula.Datastore) error) (opennebula.Datastore, *inventoryv1alpha1.OpenNebulaDatastore, string, error) {
+func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkStorage func(opennebula.Datastore) error) (opennebula.Datastore, *inventoryv1alpha1.OpenNebulaDatastore, string, error) {
 	datastore, providerErr := opennebula.VerifyProvisioningDatastore(ctx, s.ctrl, id)
-	if checkClass != nil && providerErr == nil && datastore.Backend != "cephfs" {
-		if err := checkClass(datastore); err != nil {
+	if checkStorage != nil && providerErr == nil && datastore.Backend != "cephfs" {
+		if err := checkStorage(datastore); err != nil {
 			return opennebula.Datastore{}, nil, "", err
 		}
 	}
@@ -3206,12 +3226,12 @@ func (s *Syncer) verifyValidationDatastore(ctx context.Context, id int, checkCla
 	return datastore, record, "", nil
 }
 
-func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkClass func(opennebula.Datastore) error) (opennebula.Datastore, string, error) {
+func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (opennebula.Datastore, string, error) {
 	id := ptr.Deref(run.Spec.DatastoreID, -1)
 	if id < 0 {
 		return opennebula.Datastore{}, "benchmark runs require a nonnegative spec.datastoreID", nil
 	}
-	datastore, authority, message, err := s.verifyValidationDatastore(ctx, id, checkClass)
+	datastore, authority, message, err := s.verifyValidationDatastore(ctx, id, checkStorage)
 	if err != nil {
 		return opennebula.Datastore{}, "", err
 	}

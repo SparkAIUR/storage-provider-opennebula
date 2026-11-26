@@ -628,12 +628,14 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			}
 			class := benchmarkFixtureClass("local", 111)
 			class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
+			competingRecordCreated := false
 			client := builder.WithObjects(ds, claim, class).
 				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-					if _, pv := obj.(*corev1.PersistentVolume); pv && tc.name == "competing authority during PV read" {
+					if _, pv := obj.(*corev1.PersistentVolume); pv && tc.name == "competing authority during PV read" && !competingRecordCreated {
 						competitor := benchmarkAdmissionDatastore()
 						competitor.Name = "competing-record"
 						require.NoError(t, c.Create(ctx, competitor))
+						competingRecordCreated = true
 					}
 					return c.Get(ctx, key, obj, opts...)
 				}}).Build()
@@ -840,6 +842,111 @@ func TestBenchmarkAdmissionRechecksRunAndClaimAfterProviderRead(t *testing.T) {
 				require.False(t, runs.Items[0].DeletionTimestamp.IsZero())
 			}
 		})
+	}
+}
+
+func TestValidationJobRechecksPVAfterProviderRead(t *testing.T) {
+	for _, workflow := range []string{"benchmark", "manual"} {
+		for _, tc := range []struct{ change, want string }{
+			{"unchanged", ""},
+			{"terminating", "does not verify its binding"},
+			{"rebound", "does not verify its binding"},
+			{"changed image pin", "changed after backing verification"},
+		} {
+			t.Run(workflow+"/"+tc.change, func(t *testing.T) {
+				ctx := context.Background()
+				scheme := runtime.NewScheme()
+				require.NoError(t, corev1.AddToScheme(scheme))
+				require.NoError(t, batchv1.AddToScheme(scheme))
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+				ds := benchmarkAdmissionDatastore()
+				ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+				ds.Spec.Validation.RunNonce = "fixture"
+				ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: "pv-race", Generation: 1, UID: "pv-race-run", Finalizers: []string{benchmarkFinalizer}},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+				}
+				ctrl, provider := benchmarkProviderFixture(t)
+				s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
+				var claim *corev1.PersistentVolumeClaim
+				var err error
+				if workflow == "manual" {
+					claim, err = s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
+				} else {
+					claim, err = s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
+				}
+				require.NoError(t, err)
+				claim.UID = "claim-kept"
+				pv := benchmarkFixtureBind(provider, claim, 111)
+				pv.Finalizers = []string{"fixture.test/hold"}
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, ds, claim).
+					WithObjects(ds, run, claim, pv, benchmarkFixtureClass("local", 111)).
+					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
+				s.client, s.apiReader = client, client
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+				observedClaim := claim.DeepCopy()
+				var reads int
+				var mutationErr error
+				provider.mu.Lock()
+				provider.beforeDatastoreRead = func() {
+					reads++
+					if reads != 1 || tc.change == "unchanged" {
+						return
+					}
+					if tc.change == "terminating" {
+						mutationErr = client.Delete(ctx, pv.DeepCopy())
+						return
+					}
+					var current corev1.PersistentVolume
+					if mutationErr = client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &current); mutationErr != nil {
+						return
+					}
+					if tc.change == "rebound" {
+						current.Spec.ClaimRef.UID = "another-claim"
+					} else {
+						current.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute] = "987"
+					}
+					mutationErr = client.Update(ctx, &current)
+				}
+				provider.mu.Unlock()
+
+				var message string
+				if workflow == "manual" {
+					require.NoError(t, s.reconcileValidation(ctx, ds))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					message = ds.Status.Validation.Message
+				} else {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					message = run.Status.Message
+				}
+				provider.mu.Lock()
+				observedReads, updateErr := reads, mutationErr
+				provider.mu.Unlock()
+				require.Equal(t, 1, observedReads)
+				require.NoError(t, updateErr)
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+				require.Equal(t, observedClaim, claim)
+				var currentPV corev1.PersistentVolume
+				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &currentPV))
+				require.Equal(t, pv.UID, currentPV.UID)
+				require.Equal(t, tc.change == "terminating", !currentPV.DeletionTimestamp.IsZero())
+				var jobs batchv1.JobList
+				require.NoError(t, client.List(ctx, &jobs))
+				if tc.want == "" {
+					require.Len(t, jobs.Items, 1)
+					require.Equal(t, string(claim.UID), jobs.Items[0].Spec.Template.Annotations[validationClaimUIDAnnotation])
+					require.Contains(t, message, "job created")
+				} else {
+					require.Empty(t, jobs.Items)
+					require.Contains(t, message, "waiting for datastore verification")
+					require.Contains(t, message, tc.want)
+				}
+			})
+		}
 	}
 }
 

@@ -3146,9 +3146,7 @@ func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, 
 func ReadProvisionedDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig, resolve func(context.Context, DatastoreSelectionConfig) ([]Datastore, error)) (Datastore, error) {
 	selection.Identifiers = []string{strconv.Itoa(expected.ID)}
 	datastores, err := resolve(ctx, selection)
-	if err != nil || len(datastores) != 1 || !datastores[0].Enabled ||
-		!sameProvisionedDiskDatastore(expected, datastores[0]) ||
-		!DatastoreSatisfiesRequiredSystemDatastores(datastores[0], selection.RequiredSystemDatastores) {
+	if err != nil || len(datastores) != 1 || !sameProvisionedDiskDatastore(expected, datastores[0]) {
 		return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
 	}
 	return datastores[0], nil

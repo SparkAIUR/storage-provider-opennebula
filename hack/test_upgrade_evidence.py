@@ -1326,8 +1326,7 @@ class SupervisionTest(unittest.TestCase):
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if command[5:] == ["version", "-o", "json"]:
-                            if scenario != "slow replacement":
-                                self.assertFalse(mutate.called)
+                            self.assertFalse(mutate.called)
                             version = "v1.35.6" if scenario == "wrong server minor" else "v1.36.6"
                             return json.dumps({"serverVersion": {"gitVersion": version}})
                         if "statefulset" in command or "deployment" in command:
@@ -1525,39 +1524,23 @@ class SupervisionTest(unittest.TestCase):
                                 main()
                             mutate.assert_called_once()
                             self.assertEqual(out.getvalue(), "")
-                            if scenario == "slow replacement":
-                                deletion = json.loads(stderr.getvalue())
-                                self.assertEqual(deletion["deleteOptions"], json.loads(mutate.call_args.kwargs["input"]))
-                                self.assertEqual(deletion["nodePodUID"], "approved-0")
-                                self.assertEqual(deletion["revision"], "ds-new")
-                                record, refreshed = Path(tmp) / "deletion.json", Path(tmp) / "replacement.json"
-                                record.write_text(json.dumps(deletion))
-                                fresh = dict(approved, kind="OpenNebulaFuseReplacement/v1",
-                                             revision="ds-new", replacementPodUID="replacement-0", verifiedAt=now.isoformat(),
-                                             deletionSHA256=hashlib.sha256(json.dumps(
-                                                 deletion, sort_keys=True, separators=(",", ":")
-                                             ).encode()).hexdigest())
-                                del fresh["operatorApproval"]
-                                continuation = argv + ["--verify-replacement", str(record), "--replacement-drain", str(refreshed)]
-                                for fields, error in (
-                                    ({"nodeUID": "another-node"}, "replacement receipt identity differs"),
-                                    ({"deletionSHA256": "e" * 64}, "replacement receipt identity differs"),
-                                    ({"replacementPodUID": "another-pod"}, "replacement Pod UID differs"),
-                                    ({"verifiedAt": (started + dt.timedelta(seconds=15)).isoformat()}, "mount/process evidence expired"),
-                                ):
-                                    refreshed.write_text(json.dumps(fresh | fields))
-                                    with patch("sys.argv", continuation), self.assertRaisesRegex(ValueError, error):
-                                        main()
-                                refreshed.write_text(json.dumps(fresh))
-                                with patch("sys.argv", continuation + ["--execute"]), self.assertRaisesRegex(ValueError, "read-only"):
-                                    main()
-                                with patch("sys.argv", continuation):
-                                    main()
-                                self.assertEqual(json.loads(out.getvalue())["replacementUID"], "replacement-0")
-                                self.assertFalse(json.loads(out.getvalue())["executed"])
-                                mutate.assert_called_once()
+                            if scenario in ("slow replacement", "replacement proof expires during final census"):
+                                stopped = json.loads(stderr.getvalue())
+                                self.assertTrue(stopped["executed"])
+                                self.assertFalse(stopped["replacementVerified"])
+                                self.assertNotIn("replacementUID", stopped)
+                                self.assertEqual(stopped["deleteOptions"]["preconditions"],
+                                                 {"uid": "approved-0", "resourceVersion": "10"})
+                                self.assertEqual(stopped["observedNodePods"], [{
+                                    "name": "plugin-0", "uid": "replacement-0", "resourceVersion": "21",
+                                    "revision": "ds-new", "phase": "Running", "ready": True, "terminating": False,
+                                }])
+                                self.assertIn("retain the rollout freeze, consumer holds", stopped["nextGate"])
+                            else:
+                                self.assertEqual(stderr.getvalue(), "")
                             continue
                         main()
+                        self.assertEqual(stderr.getvalue(), "")
                         action = json.loads(out.getvalue())
                         self.assertEqual(
                             action["deleteOptions"]["preconditions"],

@@ -40,6 +40,16 @@ def evidence_digest(value):
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
+class ExpiredDrainEvidence(EvidenceError):
+    pass
+
+
+def require_fresh_drain(receipt, now, message):
+    stamp = dt.datetime.fromisoformat(receipt["verifiedAt"])
+    if not stamp.tzinfo or not 0 <= (now - stamp).total_seconds() <= 300:
+        raise ExpiredDrainEvidence(message)
+
+
 def validate_inventory_fio_receipt(receipt, candidate, now):
     proof = receipt.get("rc4InventoryFio")
     digest = evidence_digest(candidate)
@@ -55,9 +65,7 @@ def validate_inventory_fio_receipt(receipt, candidate, now):
         and SHA256_HEX.fullmatch(proof["evidenceSHA256"]),
         "RC4 inventory fio quiescence evidence missing or unverified",
     )
-    stamp = dt.datetime.fromisoformat(receipt["verifiedAt"])
-    require(stamp.tzinfo and 0 <= (now - stamp).total_seconds() <= 300,
-            "RC4 inventory fio quiescence evidence expired")
+    require_fresh_drain(receipt, now, "RC4 inventory fio quiescence evidence expired")
 
 
 def inventory_fio_claims(pod_spec):
@@ -281,15 +289,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         receipt["operatorApproval"] == f"replace {context}/{node}/{uid}",
         "explicit one-node approval missing",
     )
-    return validate_drain_evidence(receipt, candidate, now, lab=lab)
-
-
-def validate_drain_evidence(receipt, candidate, now, *, lab):
-    stamp = dt.datetime.fromisoformat(receipt["verifiedAt"])
-    require(
-        stamp.tzinfo and 0 <= (now - stamp).total_seconds() <= 300,
-        "mount/process evidence expired",
-    )
+    require_fresh_drain(receipt, now, "mount/process evidence expired")
     for key in (
         "hostMountNamespace",
         "pluginMountNamespace",
@@ -333,54 +333,6 @@ def validate_drain_evidence(receipt, candidate, now, *, lab):
                 "named FUSE consumer requires an exact supported controller hold",
             )
     return True
-
-
-def hplzdev_delete_options(uid, version):
-    return {"apiVersion": "v1", "kind": "DeleteOptions",
-            "preconditions": {"uid": uid, "resourceVersion": version}, "gracePeriodSeconds": 30}
-
-
-def validate_replacement_receipt(proof, action, original, candidate, node, now):
-    uid = original["nodePodUID"]
-    identity = {
-        "cluster": "hplzdev", "clusterUID": candidate["clusterUIDs"]["hplzdev"],
-        "candidateSHA256": evidence_digest(candidate), "node": node,
-        "nodeUID": original["nodeUID"], "nodePodUID": uid,
-        "revision": candidate["nodeRevisions"]["hplzdev"],
-    }
-    options = action.get("deleteOptions", {})
-    version = options.get("preconditions", {}).get("resourceVersion")
-    require(
-        action.get("kind") == "OpenNebulaFuseDeletion/v1"
-        and all(action.get(key) == value for key, value in identity.items())
-        and action.get("drainSHA256") == evidence_digest(original)
-        and nonempty_text(action.get("daemonSetUID"))
-        and isinstance(action.get("authoritySHA256"), str) and SHA256_HEX.fullmatch(action["authoritySHA256"])
-        and isinstance(action.get("holdsSHA256"), str) and SHA256_HEX.fullmatch(action["holdsSHA256"])
-        and nonempty_text(action.get("pod"))
-        and nonempty_text(version) and options == hplzdev_delete_options(uid, version),
-        "acknowledged deletion identity differs",
-    )
-    authorized, acknowledged, verified = (
-        dt.datetime.fromisoformat(value) for value in (
-            action["authorizedAt"], action["acknowledgedAt"], proof["verifiedAt"],
-        )
-    )
-    require(
-        all(stamp.tzinfo for stamp in (authorized, acknowledged, verified))
-        and authorized <= acknowledged <= verified,
-        "replacement evidence must follow the acknowledged deletion",
-    )
-    validate_drain(original, candidate, "hplzdev", node, uid, authorized)
-    require(
-        proof.get("kind") == "OpenNebulaFuseReplacement/v1"
-        and all(proof.get(key) == value for key, value in identity.items())
-        and proof.get("deletionSHA256") == evidence_digest(action)
-        and nonempty_text(proof.get("replacementPodUID")) and proof["replacementPodUID"] != uid
-        and proof.get("consumerPods") == original["consumerPods"],
-        "replacement receipt identity differs from acknowledged deletion",
-    )
-    validate_drain_evidence(proof, candidate, now, lab=True)
 
 
 def pod_ready(pod):
@@ -517,16 +469,8 @@ def main():
     p.add_argument("--check-inventory-fio", action="store_true")
     p.add_argument("--candidate", type=Path, required=True)
     p.add_argument("--drain", type=Path, required=True)
-    p.add_argument("--verify-replacement", type=Path, metavar="DELETION_RECORD")
-    p.add_argument("--replacement-drain", type=Path)
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
-    resume = args.verify_replacement is not None
-    require(resume == (args.replacement_drain is not None),
-            "replacement verification requires both the deletion record and replacement receipt")
-    if resume:
-        require(args.context == "hplzdev" and not (args.execute or args.check_inventory_fio),
-                "replacement continuation is read-only and hplzdev-only")
     if args.check_inventory_fio:
         require(args.context == "hplzdev" and not args.execute, "inventory fio check is read-only and hplzdev-only")
     else:
@@ -541,13 +485,6 @@ def main():
         validate_hplzdev_candidate(candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
     receipt = strict_json_loads(args.drain.read_bytes())
-    if resume:
-        deletion = strict_json_loads(args.verify_replacement.read_bytes())
-        proof = strict_json_loads(args.replacement_drain.read_bytes())
-        validate_replacement_receipt(proof, deletion, receipt, candidate, args.node, dt.datetime.now(dt.timezone.utc))
-    else:
-        proof = receipt
-
     def kc(*words):
         return subprocess.check_output(
             ["rtk", "proxy", "kc", args.context, "--request-timeout=15s", *words],
@@ -571,7 +508,7 @@ def main():
         return response["items"]
 
     def inventory_fio_quiescent(*, before_activation=False):
-        validate_inventory_fio_receipt(proof, candidate, dt.datetime.now(dt.timezone.utc))
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         if before_activation:
             release = get(*CSI_HELM_RELEASE)
             require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
@@ -586,7 +523,7 @@ def main():
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
                     "RC4 inventory controller hold changed during census")
-        validate_inventory_fio_receipt(proof, candidate, dt.datetime.now(dt.timezone.utc))
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
 
     if args.check_inventory_fio:
         inventory_fio_quiescent(before_activation=True)
@@ -654,9 +591,6 @@ def main():
                     f"rollout input identity is unverified during {phase}")
             authority.append((uid, generation, resource["spec"]))
         if frozen_authority is None:
-            if resume:
-                require(evidence_digest(authority) == deletion["authoritySHA256"],
-                        "rollout inputs differ from the acknowledged deletion")
             frozen_authority = authority
         require(authority == frozen_authority, f"rollout inputs changed during {phase}")
         return observed_ds, pins, workloads
@@ -776,38 +710,6 @@ def main():
                     "old node pod remains")
         return current[0], observed_ds, pins
 
-    def confirm_replacement(replacement, ds):
-        observed, approved_ds, pins = decision_pod(replacement, ds, "replacement")
-        verified = replacement_ready(
-            [observed], receipt["nodePodUID"], approved_ds["metadata"]["uid"], args.node,
-            revision_hash, candidate, pins,
-        )
-        if resume:
-            require(verified["metadata"]["uid"] == proof["replacementPodUID"],
-                    "replacement Pod UID differs from the receipt")
-        validate_drain_evidence(proof, candidate, dt.datetime.now(dt.timezone.utc), lab=True)
-        return verified
-
-    next_gate = (
-        "Verify mount ownership, CSI registration and disposable read/write; restore only named consumers, then obtain approval for the next node."
-    )
-    if resume:
-        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
-        ds, pins = daemonset_evidence()
-        require(ds["metadata"]["uid"] == deletion["daemonSetUID"],
-                "daemonset differs from the acknowledged deletion")
-        holds = consumer_holds()
-        require(evidence_digest(list(holds.items())) == deletion["holdsSHA256"],
-                "FUSE consumer holds differ from the acknowledged deletion")
-        validate_consumers_absent()
-        pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-        ready = replacement_ready(pods, receipt["nodePodUID"], ds["metadata"]["uid"], args.node,
-                                  revision_hash, candidate, pins)
-        replacement = confirm_replacement(ready, ds)
-        print(json.dumps({"node": args.node, "replacementUID": replacement["metadata"]["uid"],
-                          "executed": False, "nextGate": next_gate}, indent=2))
-        return
-
     ds, pod, node_pins = live()
     validate_drain(
         receipt,
@@ -844,14 +746,13 @@ def main():
         pod = read_same_pod(current_pod)
         validate_original_pod(pod, receipt, revision_hash, lab=False)
         require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")
-    authorized_at = dt.datetime.now(dt.timezone.utc)
     validate_drain(
         receipt,
         candidate,
         args.context,
         args.node,
         pod["metadata"]["uid"],
-        authorized_at,
+        dt.datetime.now(dt.timezone.utc),
     )
     options = {
         "apiVersion": "v1",
@@ -860,7 +761,7 @@ def main():
         "gracePeriodSeconds": 30,
     }
     if lab:
-        options = hplzdev_delete_options(receipt["nodePodUID"], pod["metadata"]["resourceVersion"])
+        options["preconditions"]["resourceVersion"] = pod["metadata"]["resourceVersion"]
     action = {
         "node": args.node,
         "pod": pod["metadata"]["name"],
@@ -886,46 +787,62 @@ def main():
             check=True,
             timeout=20,
         )
-        if lab:
-            deletion = {
-                "kind": "OpenNebulaFuseDeletion/v1", "cluster": args.context,
-                "clusterUID": receipt["clusterUID"], "candidateSHA256": receipt["candidateSHA256"],
-                "node": args.node, "nodeUID": receipt["nodeUID"], "nodePodUID": receipt["nodePodUID"],
-                "pod": action["pod"], "deleteOptions": options, "revision": revision_hash,
-                "daemonSetUID": ds["metadata"]["uid"], "drainSHA256": evidence_digest(receipt),
-                "authoritySHA256": evidence_digest(frozen_authority), "holdsSHA256": evidence_digest(list(holds.items())),
-                "authorizedAt": authorized_at.isoformat(),
-                "acknowledgedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-            }
-            print(canonical_json(deletion), file=sys.stderr, flush=True)
         deadline = time.monotonic() + 1800
-        while True:
-            pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-            if lab:
-                verify_consumer_holds()
-                _, node_pins = lab_node_authority(ds, "replacement")
-            try:
-                replacement = replacement_ready(
-                    pods,
-                    pod["metadata"]["uid"],
-                    ds["metadata"]["uid"],
-                    args.node,
-                    revision_hash,
-                    candidate,
-                    node_pins,
-                )
-            except ValueError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "replacement not verified within 30m; stop and retain evidence"
+        try:
+            while True:
+                pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
+                if lab:
+                    require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "RC4 inventory fio quiescence evidence expired")
+                    verify_consumer_holds()
+                    _, node_pins = lab_node_authority(ds, "replacement")
+                try:
+                    replacement = replacement_ready(
+                        pods,
+                        pod["metadata"]["uid"],
+                        ds["metadata"]["uid"],
+                        args.node,
+                        revision_hash,
+                        candidate,
+                        node_pins,
                     )
-                time.sleep(5)
-                continue
-            if lab:
-                replacement = confirm_replacement(replacement, ds)
-            action["replacementUID"] = replacement["metadata"]["uid"]
-            break
-        action["nextGate"] = next_gate
+                except ValueError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "replacement not verified within 30m; stop and retain evidence"
+                        )
+                    time.sleep(5)
+                    continue
+                if lab:
+                    observed, approved_ds, node_pins = decision_pod(replacement, ds, "replacement")
+                    pods = [observed]
+                    replacement = replacement_ready(
+                        pods,
+                        receipt["nodePodUID"], approved_ds["metadata"]["uid"], args.node,
+                        revision_hash, candidate, node_pins,
+                    )
+                    require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "mount/process evidence expired")
+                action["replacementUID"] = replacement["metadata"]["uid"]
+                break
+        except ExpiredDrainEvidence:
+            observed_pods = []
+            for item in pods:
+                if item["spec"].get("nodeName") != args.node:
+                    continue
+                meta = item["metadata"]
+                observed_pods.append({
+                    "name": meta["name"], "uid": meta["uid"], "resourceVersion": meta.get("resourceVersion"),
+                    "revision": meta.get("labels", {}).get("controller-revision-hash"),
+                    "phase": item.get("status", {}).get("phase"), "ready": pod_ready(item),
+                    "terminating": bool(meta.get("deletionTimestamp")),
+                })
+            print(json.dumps({
+                **action, "replacementVerified": False, "observedNodePods": observed_pods,
+                "nextGate": "Stop and retain the rollout freeze, consumer holds and observed state for operator review.",
+            }), file=sys.stderr, flush=True)
+            raise
+        action["nextGate"] = (
+            "Verify mount ownership, CSI registration and disposable read/write; restore only named consumers, then obtain approval for the next node."
+        )
     print(json.dumps(action, indent=2))
 
 
