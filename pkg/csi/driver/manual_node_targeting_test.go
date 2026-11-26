@@ -10,6 +10,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -23,8 +25,9 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 	pvc.Annotations[annotationSelectedNode] = "node-zero"
 	node := newReadyNode("node-zero", true)
 	node.UID = "node-zero-uid"
-	delete(node.Labels, topologySystemDSLabel)
+	node.Labels = map[string]string{topologySystemDSLabel: "0"}
 	driver := newWebhookTestDriver(pv, pvc, node)
+	driver.nodeID = node.Name
 	driver.featureGates.TopologyAccessibility = true
 	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
 		topologyRecord("ds-111", 111, 111, 0),
@@ -34,6 +37,7 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 				Phase:      inventoryv1alpha1.NodePhaseReady,
 				Kubernetes: inventoryv1alpha1.OpenNebulaNodeKubernetesStatus{UID: string(node.UID)},
 				OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(0)},
+				Storage:    inventoryv1alpha1.OpenNebulaNodeStorageStatus{TopologySystemDatastore: "0"},
 			},
 		},
 	)
@@ -52,6 +56,38 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []int{0}, selected.RequiredSystemDatastores)
+
+	nodeServer := &NodeServer{Driver: driver}
+	nodeInfo, err := nodeServer.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{topologySystemDSLabel: "0"}, nodeInfo.GetAccessibleTopology().GetSegments())
+
+	nodes := driver.kubeRuntime.client.CoreV1().Nodes()
+	liveNode, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(liveNode.Labels, topologySystemDSLabel)
+	updated, err := nodes.Update(ctx, liveNode, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, node.UID, updated.UID)
+	withdrawn, err := nodeServer.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	require.NoError(t, err)
+	require.Nil(t, withdrawn.GetAccessibleTopology())
+	require.ErrorContains(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, runtimeCtx, node.Name, "target"),
+		"does not report topology system datastore compatibility")
+
+	provider := &MockOpenNebulaVolumeProviderTestify{}
+	controller.volumeProvider = provider
+	replied, err := controller.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: "pvc-" + string(pvc.UID),
+		Parameters: map[string]string{storageClassParamDatastoreIDs: "111", paramPVCName: pvc.Name,
+			paramPVCNamespace: pvc.Namespace, paramPVCUID: string(pvc.UID)},
+		AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{nodeInfo.GetAccessibleTopology()}},
+		VolumeCapabilities:        []*csi.VolumeCapability{newPublishReq("fixture", node.Name).VolumeCapability},
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.ErrorContains(t, err, "has no verified system datastore")
+	require.Nil(t, replied)
+	provider.AssertNotCalled(t, "CreateVolume")
 }
 
 func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {

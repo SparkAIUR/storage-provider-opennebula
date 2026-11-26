@@ -2568,7 +2568,7 @@ func (s *ControllerServer) restoreVolumeCapacity(ctx context.Context, volume str
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.Unavailable:
 		return err
-	case opennebula.IsDatastoreConfigError(err):
+	case errors.Is(err, opennebula.ErrRestorationDiskSlotChanged), opennebula.IsDatastoreConfigError(err):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:
 		return status.Errorf(codes.Internal, "failed to restore volume capacity: %v", err)

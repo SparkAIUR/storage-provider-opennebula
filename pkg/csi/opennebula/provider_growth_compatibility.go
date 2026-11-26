@@ -37,6 +37,9 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
+		if errors.Is(err, ErrRestorationDiskSlotChanged) {
+			return "", err
+		}
 		return "", deny(err.Error())
 	}
 	target, err := observe()
@@ -115,6 +118,9 @@ func (p *PersistentDiskVolumeProvider) observeGrowthTarget(ctx context.Context, 
 		return "", 0, fmt.Errorf("ambiguous attachment identity: %w", err)
 	}
 	if slot != diskID {
+		if vmName != "" {
+			return "", 0, restorationDiskSlotError(diskID, slot)
+		}
 		return "", 0, fmt.Errorf("attachment identity changed")
 	}
 	observed, err := attachmentDiskRecord(info, info.Template.GetDisks(), *selected, imageID)

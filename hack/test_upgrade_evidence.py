@@ -73,6 +73,7 @@ def hplzdev_evidence(candidate, bundle):
     revision["data"] = {"spec": {"template": {"$patch": "replace", **copy.deepcopy(template)}}}
     for pod in bundle["nodePods"]["items"]:
         pod["metadata"]["name"] = "plugin-" + pod["spec"]["nodeName"]
+        pod["metadata"]["labels"]["app.kubernetes.io/component"] = "node"
         pod["spec"]["containers"] = copy.deepcopy(containers)
         pod["status"]["containerStatuses"] = [
             {"name": name, "ready": True, "imageID": pin} for name, pin in node_pins.items()
@@ -105,8 +106,9 @@ def hplzdev_evidence(candidate, bundle):
         "metadata": {"namespace": "kube-system", "name": controller_revision, "uid": "controller-current", "ownerReferences": [control_owner(controller)]},
         "data": {"spec": {"template": {"$patch": "replace", **copy.deepcopy(controller["spec"]["template"])}}},
     })
-    for pod, owner, labels in zip(bundle["controlPods"]["items"], (controller, rs),
-                                  ({"controller-revision-hash": controller_revision}, {"pod-template-hash": "current"})):
+    for pod, owner, component, labels in zip(bundle["controlPods"]["items"], (controller, rs), ("controller", "inventory-controller"),
+                                             ({"controller-revision-hash": controller_revision}, {"pod-template-hash": "current"})):
+        labels["app.kubernetes.io/component"] = component
         pod["metadata"].update(namespace="kube-system", labels=labels, ownerReferences=[control_owner(owner)])
     bundle["candidateSHA256"] = hashlib.sha256(
         json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
@@ -999,7 +1001,8 @@ class SupervisionTest(unittest.TestCase):
         replacement = bundle["nodePods"]["items"]
         replacement[0]["metadata"].update(uid="replacement-0", resourceVersion="21")
         old = copy.deepcopy(replacement)
-        old[0]["metadata"].update(uid="approved-0", resourceVersion="10", labels={"controller-revision-hash": "old"})
+        old[0]["metadata"].update(uid="approved-0", resourceVersion="10")
+        old[0]["metadata"]["labels"]["controller-revision-hash"] = "old"
         node = {
             "metadata": {"uid": "node-0", "name": "0"},
             "spec": {"unschedulable": True},
@@ -1063,6 +1066,7 @@ class SupervisionTest(unittest.TestCase):
                 "replacement chart drifts during hold read": "Flux chart version differs",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
+                "replacement control readiness lost during final authority read": "pod Ready condition is not True",
             }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
@@ -1085,6 +1089,9 @@ class SupervisionTest(unittest.TestCase):
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "peer unready during inventory census": "another node unavailable",
+                "peer readiness lost during final authority read": "another node unavailable",
+                "target changed during final census": "node pod changed during drain validation",
+                "approved control readiness lost during final authority read": "pod Ready condition is not True",
                 "old controller pod": "old control pod revision",
                 "foreign controller revision": "current controller revision is unowned",
                 "old inventory ReplicaSet": "unowned control pod or old inventory ReplicaSet",
@@ -1175,17 +1182,22 @@ class SupervisionTest(unittest.TestCase):
                     node_reads = 0
                     template_drift = revision_drift = node_drift = False
                     last_pod_read = None
+                    last_pod_observation = None
                     pod_drift = False
                     consumer_reads = 0
                     peer_drift = False
                     rollout_drift = False
                     hold_released = False
                     final_hold_phase = None
+                    authority_reads = {"approved": 0, "replacement": 0}
+                    control_unready = False
 
                     def output(command, **kwargs):
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
-                        nonlocal rollout_drift, hold_released, final_hold_phase
+                        nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
+                        combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command
+                        control_items = []
                         if command[5:] in (["get", "jobs", "-A", "-o", "json"], ["get", "pods", "-A", "-o", "json"]):
                             return json.dumps({"items": []})
                         if command[5:] == ["get", "pv", "-A", "-o", "json"]:
@@ -1266,7 +1278,7 @@ class SupervisionTest(unittest.TestCase):
                                 earlier["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = "3"
                                 observed["items"].append(earlier)
                             return json.dumps(observed)
-                        if "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)" in command:
+                        if combined or "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)" in command:
                             observed = copy.deepcopy(bundle["controlPods"])
                             controller, inventory = observed["items"]
                             if scenario == "execute with snapshotter":
@@ -1283,7 +1295,12 @@ class SupervisionTest(unittest.TestCase):
                                 controller["status"]["containerStatuses"][0]["imageID"] = "registry/old@sha256:" + "8" * 64
                             if mutate.called and scenario == "replacement inventory digest drifts":
                                 inventory["status"]["containerStatuses"][0]["imageID"] = "registry/old@sha256:" + "8" * 64
-                            return json.dumps(observed)
+                            if control_unready:
+                                unready = inventory if mutate.called else controller
+                                unready["status"]["conditions"][0]["status"] = "False"
+                            if not combined:
+                                return json.dumps(observed)
+                            control_items = observed["items"]
                         if "ns" in command:
                             return json.dumps({"metadata": {"uid": "fixture-lab-uid"}})
                         if command[5:] == ["version", "-o", "json"]:
@@ -1313,6 +1330,12 @@ class SupervisionTest(unittest.TestCase):
                         if "helmrelease" in command:
                             phase = "replacement" if mutate.called else "approved"
                             final_hold_phase = phase
+                            authority_reads[phase] += 1
+                            if authority_reads[phase] == 2:
+                                if scenario == f"{phase} control readiness lost during final authority read":
+                                    control_unready = True
+                                if phase == "approved" and scenario == "peer readiness lost during final authority read":
+                                    peer_drift = True
                             if scenario == f"hold released during {phase} authority read":
                                 hold_released = True
                             self.assertEqual(
@@ -1427,9 +1450,14 @@ class SupervisionTest(unittest.TestCase):
                                 observed["metadata"]["labels"]["controller-revision-hash"] = "other"
                             if mutate.called and scenario == "replacement runtime digest changed":
                                 observed["status"]["containerStatuses"][0]["imageID"] = "registry/driver@sha256:" + "1" * 64
-                            return json.dumps(observed)
+                            last_pod_observation = observed
+                            return json.dumps({"apiVersion": "v1", "kind": "Pod", **observed})
                         self.assertIn("pods", command)
                         census = copy.deepcopy(replacement if mutate.called else old)
+                        if combined:
+                            census[0] = copy.deepcopy(last_pod_observation)
+                            if scenario == "target changed during final census":
+                                census[0]["metadata"]["resourceVersion"] = "35"
                         if not mutate.called and last_pod_read == "approved":
                             if peer_drift or scenario == "final peer pod unready":
                                 census[1]["status"]["conditions"][0]["status"] = "False"
@@ -1439,7 +1467,7 @@ class SupervisionTest(unittest.TestCase):
                                 census[1]["metadata"]["ownerReferences"][0]["uid"] = "other"
                             elif scenario == "peer goes unready during consumer read" and consumer_reads == 2:
                                 census[1]["status"]["conditions"][0]["status"] = "False"
-                        return json.dumps({"items": census})
+                        return json.dumps({"items": census + control_items})
 
                     with (
                         patch("sys.argv", argv + ([] if scenario == "dry run" else ["--execute"])),

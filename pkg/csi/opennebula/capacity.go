@@ -2,6 +2,7 @@ package opennebula
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -14,6 +15,12 @@ import (
 )
 
 const requestedSizeTag = "CSI_REQUESTED_SIZE_BYTES"
+
+var ErrRestorationDiskSlotChanged = errors.New("restoration disk slot differs")
+
+func restorationDiskSlotError(expected, observed int) error {
+	return fmt.Errorf("%w: expected %d, observed %d", ErrRestorationDiskSlotChanged, expected, observed)
+}
 
 func effectiveImageSize(info *img.Image) (int64, error) {
 	size := int64(info.Size) * sizeConversion
@@ -51,7 +58,7 @@ func (p *PersistentDiskVolumeProvider) completedDiskSize(ctx context.Context, vm
 	}
 	if selectedID != diskID {
 		if vmName != "" {
-			return 0, fmt.Errorf("restoration disk slot changed from %d to %d", diskID, selectedID)
+			return 0, restorationDiskSlotError(diskID, selectedID)
 		}
 		return 0, fmt.Errorf("%w: resize identity changed: image %d vm %d disk %d now in slot %d", ErrConflictingAttachmentEvidence, imageID, vmID, diskID, selectedID)
 	}

@@ -5639,12 +5639,10 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 			require.NoError(t, err)
 			reply, err := reviewControllerClient(t, server).ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
 			switch mutation {
-			case "slot-replacement", "slot-relocation":
+			case "slot-replacement", "slot-relocation", "marker-slot-relocation":
 				require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
-				require.ErrorContains(t, err, "restoration disk slot differs")
-			case "marker-slot-relocation":
-				require.ErrorContains(t, err, "restoration disk slot differs")
-
+				require.ErrorContains(t, err, "restoration disk slot differs: expected 2, observed 3")
+				require.NotContains(t, err.Error(), "7.4.1+")
 			case "image-drift":
 				require.Equal(t, codes.Unavailable, status.Code(err))
 				require.ErrorContains(t, err, "publish mutation image identity is unverified")

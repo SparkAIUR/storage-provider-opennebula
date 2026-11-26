@@ -184,18 +184,20 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, selector, parameter, value, backend, verdict string
+		delayed                                            bool
 	}{
-		{"verified disk", "100", "", "", "local", "manual"},
-		{"implicit disk", "", "", "", "local", "unverified"},
-		{"disk alias", "default", "", "", "local", "unverified"},
-		{"unresolved", "999", "", "", "unknown", "unverified"},
-		{"multiple disks", "100,101", "", "", "local", "unverified"},
-		{"mixed", "100,300", "", "", "mixed", "unverified"},
-		{"all CephFS", "300,301", "", "", "cephfs", "inventory-fio-disabled"},
-		{"explicit CephFS unresolved", "999", "driver", "cephfs", "cephfs", "inventory-fio-disabled"},
-		{"explicit CephFS mixed", "100,300", "driver", "CephFS", "mixed", "inventory-fio-disabled"},
-		{"CephFS path unresolved", "999", "sharedFilesystemPath", "/application", "unknown", "inventory-fio-disabled"},
-		{"CephFS group unresolved", "999", "sharedFilesystemSubvolumeGroup", "application", "unknown", "inventory-fio-disabled"},
+		{"verified disk", "100", "", "", "local", "manual", false},
+		{"delayed disk", "100", "", "", "local", "unverified", true},
+		{"implicit disk", "", "", "", "local", "unverified", false},
+		{"disk alias", "default", "", "", "local", "unverified", false},
+		{"unresolved", "999", "", "", "unknown", "unverified", false},
+		{"multiple disks", "100,101", "", "", "local", "unverified", false},
+		{"mixed", "100,300", "", "", "mixed", "unverified", false},
+		{"all CephFS", "300,301", "", "", "cephfs", "inventory-fio-disabled", true},
+		{"explicit CephFS unresolved", "999", "driver", "cephfs", "cephfs", "inventory-fio-disabled", false},
+		{"explicit CephFS mixed", "100,300", "driver", "CephFS", "mixed", "inventory-fio-disabled", false},
+		{"CephFS path unresolved", "999", "sharedFilesystemPath", "/application", "unknown", "inventory-fio-disabled", false},
+		{"CephFS group unresolved", "999", "sharedFilesystemSubvolumeGroup", "application", "unknown", "inventory-fio-disabled", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.LoadConfiguration()
@@ -204,11 +206,21 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 			if tc.parameter != "" {
 				parameters[tc.parameter] = tc.value
 			}
-			client := fake.NewSimpleClientset(&storagev1.StorageClass{
+			live := &storagev1.StorageClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "validation-class"}, Provisioner: DefaultDriverName,
 				Parameters: parameters,
+			}
+			if tc.delayed {
+				mode := storagev1.VolumeBindingWaitForFirstConsumer
+				live.VolumeBindingMode = &mode
+			}
+			pending := live.DeepCopy()
+			pending.Name = "pending-validation-class"
+			client := fake.NewSimpleClientset(live)
+			runner := NewPreflightRunner(cfg, nil, PreflightOptions{
+				RequirePendingStorageClasses: true, PendingStorageClassesConfigured: true,
+				PendingStorageClasses: []storagev1.StorageClass{*pending},
 			})
-			runner := NewPreflightRunner(cfg, nil, PreflightOptions{})
 			summaries, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
 				newPreflightDatastore(100, "default", "fs", "local", "IMAGE", nil),
 				newPreflightDatastore(101, "other", "fs", "local", "IMAGE", nil),
@@ -221,14 +233,22 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 			require.NoError(t, writePreflightReport(report, "json", &out))
 			var decoded PreflightReport
 			require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
-			require.Len(t, decoded.StorageClasses, 1)
-			require.Equal(t, tc.verdict, decoded.StorageClasses[0].ValidationSupport)
-			require.Equal(t, tc.backend, decoded.StorageClasses[0].Backend)
+			require.Len(t, decoded.StorageClasses, 2)
+			require.False(t, decoded.StorageClasses[0].Pending)
+			require.True(t, decoded.StorageClasses[1].Pending)
+			for _, summary := range decoded.StorageClasses {
+				require.Equal(t, tc.verdict, summary.ValidationSupport)
+				require.Equal(t, tc.backend, summary.Backend)
+			}
 			out.Reset()
 			require.NoError(t, writePreflightReport(report, "text", &out))
-			fields := strings.Fields(out.String())
-			require.Contains(t, fields, "validation="+tc.verdict)
-			require.Contains(t, fields, "backend="+tc.backend)
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			require.Len(t, lines, 3)
+			for _, line := range lines[1:] {
+				fields := strings.Fields(line)
+				require.Contains(t, fields, "validation="+tc.verdict)
+				require.Contains(t, fields, "backend="+tc.backend)
+			}
 		})
 	}
 }

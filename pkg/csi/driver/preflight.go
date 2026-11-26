@@ -796,7 +796,8 @@ func (entry preflightStorageClass) validationSupport(backend string) string {
 	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
-	if len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() {
+	if len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
+		volumeBindingMode(entry.class) != storagev1.VolumeBindingImmediate {
 		return "unverified"
 	}
 	datastore := entry.datastores[0]

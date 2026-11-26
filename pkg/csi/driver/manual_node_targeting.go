@@ -12,7 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 )
 
@@ -338,28 +337,6 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 			return "", fmt.Errorf("node %s reports an invalid system datastore label", nodeName)
 		}
 		return value, nil
-	}
-	if r.inventoryClient == nil {
-		return "", nil
-	}
-	openNebulaNode := &inventoryv1alpha1.OpenNebulaNode{}
-	if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: nodeName}, openNebulaNode); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	if uid := openNebulaNode.Status.Kubernetes.UID; uid == "" || uid != string(node.UID) || !openNebulaNode.DeletionTimestamp.IsZero() {
-		return "", fmt.Errorf("inventory topology for node %s does not match its current UID", nodeName)
-	}
-	if value := openNebulaNode.Status.Storage.TopologySystemDatastore; value != "" {
-		if _, ok := parseSystemDatastoreTopologyID(value); !ok {
-			return "", fmt.Errorf("inventory for node %s reports an invalid system datastore topology value", nodeName)
-		}
-		return value, nil
-	}
-	if id := openNebulaNode.Status.OpenNebula.SystemDatastoreID; id != nil && *id >= 0 {
-		return strconv.Itoa(*id), nil
 	}
 	return "", nil
 }

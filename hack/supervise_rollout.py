@@ -16,8 +16,8 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate,
-    CSI_CONTROL_WORKLOADS, CSI_CONTROL_PODS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
-    CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods,
+    CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
+    CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods, control_workload_images,
     require_legacy_resolved_chart, require_rollout_helm_release, require_rollout_minor,
 )
 
@@ -508,6 +508,8 @@ def main():
         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi"
     )
 
+    decision_selector = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)"
+
     revision_hash = candidate["nodeRevisions"][args.context]
 
     def daemonset_evidence():
@@ -549,8 +551,8 @@ def main():
     def lab_authority(expected_ds, phase):
         nonlocal frozen_authority
         workloads = {key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()}
-        check_rollout_control_pods(workloads, get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS),
-                                   get(*CSI_CONTROL_PODS), candidate)
+        for key, workload in workloads.items():
+            control_workload_images(workload, key, candidate["images"])
         release = get(*CSI_HELM_RELEASE)
         require_rollout_helm_release(release, candidate, lab=True)
         observed_ds, pins = lab_node_authority(expected_ds, phase)
@@ -565,7 +567,7 @@ def main():
         if frozen_authority is None:
             frozen_authority = authority
         require(authority == frozen_authority, f"rollout inputs changed during {phase}")
-        return observed_ds, pins
+        return observed_ds, pins, workloads
 
     def read_same_pod(previous):
         name = previous["metadata"]["name"]
@@ -629,8 +631,7 @@ def main():
     def verify_consumer_holds():
         require(consumer_holds() == holds, "FUSE consumer controller hold changed")
 
-    def peer_census(ds, approved_pod):
-        census = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
+    def peer_census(ds, approved_pod, census):
         validate_peer_readiness(ds, census, args.context)
         require(
             any(
@@ -646,23 +647,39 @@ def main():
         before = read_same_pod(previous)
         if check_peers:
             observed_ds, _ = lab_node_authority(expected_ds, phase)
-            peers = peer_census(observed_ds, before)
+            peers = peer_census(observed_ds, before, get("-n", "kube-system", "get", "pods", "-l", selector)["items"])
             validate_consumers_absent()
             inventory_fio_quiescent()
         if holds:
             verify_consumer_holds()
             lab_authority(expected_ds, phase)
             verify_consumer_holds()
-        observed_ds, pins = lab_authority(expected_ds, phase)
-        if check_peers:
-            require(peer_census(observed_ds, before) == peers, "peer pods changed during drain validation")
+        revisions, replica_sets = get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS)
+        observed_ds, pins, workloads = lab_authority(expected_ds, phase)
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
             nonempty_text(version) and pod == before,
             f"node pod changed during {phase}",
         )
-        return pod, observed_ds, pins
+        census = get("-n", "kube-system", "get", "pods", "-l", decision_selector)
+        require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
+                "incomplete final CSI pod census")
+        nodes, controls = [], []
+        for item in census["items"]:
+            component = item["metadata"].get("labels", {}).get("app.kubernetes.io/component")
+            if component == "node":
+                nodes.append(item)
+            else:
+                controls.append(item)
+        check_rollout_control_pods(workloads, revisions, replica_sets, {"items": controls}, candidate)
+        current = [item for item in nodes if item["spec"].get("nodeName") == args.node]
+        require(len(current) == 1 and all(current[0][key] == pod[key] for key in ("metadata", "spec", "status")),
+                f"node pod changed during {phase}")
+        if check_peers:
+            require(pod_ready(current[0]), "approved pod is no longer Ready")
+            require(peer_census(observed_ds, pod, nodes) == peers, "peer pods changed during drain validation")
+        return current[0], observed_ds, pins
 
     ds, pod, node_pins = live()
     validate_drain(
