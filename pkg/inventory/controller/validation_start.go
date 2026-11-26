@@ -100,13 +100,6 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 	return s.confirmValidationJobStart(ctx, started, claim)
 }
 
-func (s *Syncer) recheckValidationStartBinding(ctx context.Context, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) error {
-	if err := s.recheckValidationBacking(ctx, claim, backing); err != nil {
-		return err
-	}
-	return s.verifyValidationClaim(ctx, claim)
-}
-
 func (s *Syncer) confirmValidationJobStart(ctx context.Context, job *batchv1.Job, claim *corev1.PersistentVolumeClaim) error {
 	if _, gated := job.Spec.Template.Annotations[validationStartBinding]; !gated ||
 		validationJobHeld(job, claim) || claim.Annotations[validationStartJobUID] != string(job.UID) {

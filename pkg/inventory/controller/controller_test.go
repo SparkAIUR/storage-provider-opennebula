@@ -260,7 +260,7 @@ func TestBuildDatastoreStatusStorageClassDetails(t *testing.T) {
 		FreeMB:  512,
 	}
 	immediate := storagev1.VolumeBindingImmediate
-	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, []storagev1.StorageClass{{
+	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, []int{104}), nil, nil, []storagev1.StorageClass{{
 		ObjectMeta:           metav1.ObjectMeta{Name: "opennebula-local"},
 		Parameters:           map[string]string{"datastoreIDs": "111"},
 		VolumeBindingMode:    &immediate,
@@ -269,6 +269,10 @@ func TestBuildDatastoreStatusStorageClassDetails(t *testing.T) {
 	if !status.ValidationEligible {
 		t.Fatal("expected validation to be eligible for local datastore")
 	}
+	unverified := normalizeDatastore(ds, nil)
+	require.False(t, s.buildDatastoreStatus(item, ds, unverified, nil, nil, nil, nil, nil).ValidationEligible)
+	disabled := &Syncer{validationTopologyDisabled: true}
+	require.True(t, disabled.buildDatastoreStatus(item, ds, unverified, nil, nil, nil, nil, nil).ValidationEligible)
 	if len(status.StorageClassDetails) != 1 {
 		t.Fatalf("expected one storage class detail, got %d", len(status.StorageClassDetails))
 	}

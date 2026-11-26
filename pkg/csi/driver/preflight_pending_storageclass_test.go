@@ -244,7 +244,7 @@ func TestPendingStorageClassEnvironmentPreservesLiteralDollars(t *testing.T) {
 func TestPreflightRejectsMalformedPendingStorageClasses(t *testing.T) {
 	const private = "private-parameter-value"
 	const valid = `{"metadata":{"name":"fixture.example"},"provisioner":"csi.opennebula.io","volumeBindingMode":"Immediate","allowVolumeExpansion":false,"parameters":{}}`
-	for _, tc := range []struct {
+	invalid := []struct {
 		name string
 		raw  string
 	}{
@@ -271,7 +271,21 @@ func TestPreflightRejectsMalformedPendingStorageClasses(t *testing.T) {
 		{"null parameter", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{"datastoreIDs":null}`, 1) + "]"},
 		{"non-projected field", "[" + strings.Replace(valid, `"parameters":{}`, `"parameters":{},"mountOptions":["`+private+`"]`, 1) + "]"},
 		{"trailing JSON", "[" + valid + "] {}"},
+	}
+	for _, parameter := range []string{
+		"csi.storage.k8s.io/provisioner-secret-name", "csi.storage.k8s.io/provisioner-secret-namespace",
+		"csi.storage.k8s.io/node-stage-secret-name", "csi.storage.k8s.io/node-stage-secret-namespace",
+		"csi.storage.k8s.io/controller-expand-secret-name", "csi.storage.k8s.io/controller-expand-secret-namespace",
 	} {
+		for _, value := range []string{`"` + private + `"`, `""`, `" present "`, "null"} {
+			parameters := fmt.Sprintf(`"parameters":{%q:%s}`, parameter, value)
+			invalid = append(invalid, struct{ name, raw string }{
+				parameter + "=" + value,
+				"[" + strings.Replace(valid, `"parameters":{}`, parameters, 1) + "]",
+			})
+		}
+	}
+	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
 			pending, err := ParsePendingStorageClasses(tc.raw)
 			require.Error(t, err)

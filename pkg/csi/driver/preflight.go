@@ -377,23 +377,22 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 		parameters := make(map[string]string, len(record.Parameters))
 		for key, value := range record.Parameters {
 			switch key {
-			case storageClassParamSharedFilesystemPath, storageClassParamSharedFilesystemGroup:
-				if value == nil || *value != "present" {
-					return nil, fmt.Errorf("pending StorageClass at index %d has an invalid shared-filesystem presence marker", index)
-				}
-				parameters[key] = *value
-			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
-				preflightBackendDriverParameter, storageClassParamCephFSMounter,
+			case storageClassParamSharedFilesystemPath, storageClassParamSharedFilesystemGroup,
 				preflightProvisionerSecretNameParameter, preflightProvisionerSecretNSParameter,
 				preflightNodeStageSecretNameParameter, preflightNodeStageSecretNSParameter,
 				preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter:
+				if value == nil || *value != "present" {
+					return nil, fmt.Errorf("pending StorageClass at index %d has an invalid presence marker", index)
+				}
+			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
+				preflightBackendDriverParameter, storageClassParamCephFSMounter:
 				if value == nil {
 					return nil, fmt.Errorf("pending StorageClass at index %d has a non-string parameter", index)
 				}
-				parameters[key] = *value
 			default:
 				return nil, fmt.Errorf("pending StorageClass at index %d has an unsupported parameter", index)
 			}
+			parameters[key] = *value
 		}
 		classes = append(classes, storagev1.StorageClass{
 			ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: record.Provisioner,

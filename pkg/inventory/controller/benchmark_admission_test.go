@@ -915,7 +915,9 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 			{"provider", "changed image pin", "changed after backing verification"},
 			{"final authority", "terminating", "does not verify its binding"},
 			{"current result", "terminating", "does not verify its binding"},
+			{"current result", "claim terminating", "changed during datastore verification"},
 			{"cleanup", "changed image pin", "changed after backing verification"},
+			{"cleanup", "claim terminating", "changed during datastore verification"},
 		} {
 			t.Run(workflow+"/"+tc.stage+"/"+tc.change, func(t *testing.T) {
 				ctx := context.Background()
@@ -943,6 +945,9 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 				}
 				require.NoError(t, err)
 				claim.UID = "claim-kept"
+				if tc.change == "claim terminating" {
+					claim.Finalizers = []string{"kubernetes.io/pvc-protection"}
+				}
 				pv := benchmarkFixtureBind(provider, claim, 111)
 				pv.Finalizers = []string{"fixture.test/hold"}
 				mutations := 0
@@ -982,7 +987,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					}
 				}
 				armed := false
-				var authorityReads, claimReads, claimDeletes int
+				var authorityReads, claimReads, pvReads, claimDeletes int
 				client := builder.WithObjects(ds, run, claim, pv, benchmarkFixtureClass("local", 111)).
 					WithInterceptorFuncs(interceptor.Funcs{
 						Create: createBenchmarkFixtureObject,
@@ -1002,10 +1007,17 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 							if err := c.Get(ctx, key, object, opts...); err != nil {
 								return err
 							}
-							if _, ok := object.(*corev1.PersistentVolumeClaim); ok && armed && tc.stage == "current result" {
+							if _, ok := object.(*corev1.PersistentVolumeClaim); ok && armed && tc.stage == "current result" && tc.change != "claim terminating" {
 								claimReads++
 								if claimReads == 2 {
 									return changePV(c)
+								}
+							}
+							if _, ok := object.(*corev1.PersistentVolume); ok && armed && tc.change == "claim terminating" {
+								pvReads++
+								if pvReads == 2 {
+									mutations++
+									return c.Delete(ctx, claim.DeepCopy())
 								}
 							}
 							return nil
@@ -1017,7 +1029,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 							if err := c.Delete(ctx, object, opts...); err != nil {
 								return err
 							}
-							if _, job := object.(*batchv1.Job); job && tc.stage == "cleanup" {
+							if _, job := object.(*batchv1.Job); job && tc.stage == "cleanup" && tc.change != "claim terminating" {
 								return changePV(c)
 							}
 							return nil
@@ -1051,7 +1063,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				observedReads, updateErr, pvMutations := reads, mutationErr, mutations
+				observedReads, updateErr, observedMutations := reads, mutationErr, mutations
 				provider.mu.Unlock()
 				if tc.stage == "provider" || tc.stage == "final authority" {
 					if tc.want == "" {
@@ -1064,7 +1076,9 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 				require.Zero(t, claimDeletes)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
 				require.Equal(t, observedClaim.UID, claim.UID)
-				if tc.want != "" {
+				if tc.change == "claim terminating" {
+					require.False(t, claim.DeletionTimestamp.IsZero())
+				} else if tc.want != "" {
 					require.Equal(t, observedClaim, claim)
 				}
 				var currentPV corev1.PersistentVolume
@@ -1075,7 +1089,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 				require.NoError(t, client.List(ctx, &jobs))
 				if tc.want == "" {
 					require.NoError(t, err)
-					require.Zero(t, pvMutations)
+					require.Zero(t, observedMutations)
 					require.Len(t, jobs.Items, 1)
 					require.Equal(t, string(claim.UID), jobs.Items[0].Spec.Template.Annotations[validationClaimUIDAnnotation])
 					require.Equal(t, string(jobs.Items[0].UID)+"/started", claim.Annotations[validationStartJobUID])
@@ -1083,7 +1097,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					require.Contains(t, message, "job created")
 					return
 				}
-				require.Equal(t, 1, pvMutations)
+				require.Equal(t, 1, observedMutations)
 				if tc.stage == "cleanup" {
 					require.ErrorContains(t, err, tc.want)
 					require.Empty(t, jobs.Items)
@@ -1092,6 +1106,14 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					if tc.stage == "current result" {
 						require.Len(t, jobs.Items, 1)
 						require.Equal(t, int32(1), jobs.Items[0].Status.Succeeded)
+						if workflow == "manual" {
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, ds.Status.Validation.Phase)
+						} else {
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
+							latest, err := s.loadLatestBenchmarkResults(ctx)
+							require.NoError(t, err)
+							require.Empty(t, latest)
+						}
 					} else {
 						require.Empty(t, jobs.Items)
 					}

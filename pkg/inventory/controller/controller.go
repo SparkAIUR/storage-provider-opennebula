@@ -684,7 +684,7 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 		status.Health = inventoryv1alpha1.DatastoreHealthInvalid
 	}
 	status.Phase = datastorePhaseForDisplay(status.Health, item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode, referencedByStorageClass)
-	status.ValidationEligible = normalized.Enabled && validationEligible(item, normalized.Backend)
+	status.ValidationEligible = s.validationEligible(item, normalized)
 	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
 	status.LastValidationAge = validationAgeDisplay(status.Validation)
 	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
@@ -1220,7 +1220,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			if message != "" {
 				return errors.New(message)
 			}
-			if err := s.recheckValidationStartBinding(ctx, pvc, backing); err != nil {
+			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
 				return err
 			}
 			return s.verifyBenchmarkRun(ctx, &resolved)
@@ -1612,7 +1612,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			if err := admit(pvc, nil); err != nil {
 				return err
 			}
-			if err := s.recheckValidationStartBinding(ctx, pvc, backing); err != nil {
+			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
 				return err
 			}
 			current, err := inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, ds)
@@ -2588,9 +2588,10 @@ func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchma
 	return fmt.Sprintf("R:%s W:%s p99:%s", compactIOPS(status.Result.ReadIops), compactIOPS(status.Result.WriteIops), humanizeLatency(status.Result.LatencyP99Micros))
 }
 
-func validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, backend string) bool {
-	return backend != "cephfs" && ds.ProvisioningEnabled() && ds.Spec.Discovery.Allowed &&
-		ds.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual
+func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, datastore opennebula.Datastore) bool {
+	return datastore.Enabled && datastore.Backend != "cephfs" && ds.ProvisioningEnabled() && ds.Spec.Discovery.Allowed &&
+		ds.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual &&
+		(s.validationTopologyDisabled || opennebula.DatastoreSatisfiesStorageClassTopology(datastore, nil))
 }
 
 func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
@@ -2866,7 +2867,10 @@ func (s *Syncer) recheckValidationClaimBacking(ctx context.Context, pvc *corev1.
 	if err := s.verifyValidationClaim(ctx, pvc); err != nil {
 		return err
 	}
-	return s.recheckValidationBacking(ctx, pvc, backing)
+	if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+		return err
+	}
+	return s.verifyValidationClaim(ctx, pvc)
 }
 
 func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) error {
