@@ -1189,6 +1189,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
+                "valuesFrom redeployed during inventory census": "rollout inputs changed during drain validation",
                 "approved Helm revision changed": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "peer unready during inventory census": "another node unavailable",
@@ -1220,6 +1221,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "final peer pod unready": "another node unavailable",
                 "final peer pod missing": "eligible pod coverage differs",
                 "final peer pod unowned": "unowned node pod",
+                "peer replaced between censuses": "peer pods changed during drain validation",
                 "original consumer returns": "consumer still running",
                 "replacement consumer returns": "consumer replacement on node",
                 "peer goes unready during consumer read": "another node unavailable",
@@ -1238,7 +1240,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             }
             for scenario in (
                 "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
-                "no named consumers", "foreign revision", "wrong approval",
+                "no named consumers", "peer metadata changes between censuses", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors,
                 *post_delete_interruptions, *bad_candidates,
             ):
@@ -1301,13 +1303,14 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     rollout_drift = False
                     hold_released = False
                     final_hold_phase = None
-                    authority_reads = {"approved": 0, "replacement": 0}
+                    authority_reads = {"initial": 0, "approved": 0, "replacement": 0}
+                    redeployed = False
                     control_unready = False
 
                     def output(command, **kwargs):
                         nonlocal now
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
-                        nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation
+                        nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation, redeployed
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if mutate.called:
                             records = stderr.getvalue().splitlines()
@@ -1345,6 +1348,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if command[5:] == ["get", "pvc", "-A", "-o", "json"]:
                             if scenario == "peer unready during inventory census":
                                 peer_drift = True
+                            if scenario == "valuesFrom redeployed during inventory census":
+                                redeployed = True
                             claims = [{
                                 "metadata": {"namespace": "inventory", "name": claim_name,
                                              "uid": "legacy-claim", "labels": {} if manual else {
@@ -1460,7 +1465,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 containers[:] = [container for container in containers if container["name"] != "csi-resizer"]
                             return json.dumps(workload)
                         if "helmrelease" in command:
-                            phase = "replacement" if mutate.called else "approved"
+                            phase = "replacement" if mutate.called else last_pod_read or "initial"
                             final_hold_phase = phase
                             authority_reads[phase] += 1
                             if authority_reads[phase] == 2:
@@ -1475,6 +1480,13 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
                             observed = copy.deepcopy(bundle["helmRelease"])
+                            if scenario == "valuesFrom redeployed during inventory census":
+                                if redeployed:
+                                    status = observed["status"]
+                                    status["history"][0]["version"] = 5
+                                    status["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
+                                    status["history"][0]["configDigest"] = "sha256:" + "b" * 64
+                                return json.dumps(observed)
                             if scenario == "live chart deployed RC4":
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                             elif scenario == "live chart pins RC4" or (rollout_drift and scenario == "approved chart drifts during hold read"):
@@ -1602,6 +1614,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             census[0] = copy.deepcopy(last_pod_observation)
                             if scenario == "target changed during final census":
                                 census[0]["metadata"]["resourceVersion"] = "35"
+                            if not mutate.called and scenario == "peer metadata changes between censuses":
+                                census[1]["metadata"].update(resourceVersion="35", annotations={"fixture.example/observed": "true"})
+                            if not mutate.called and scenario == "peer replaced between censuses":
+                                census[1]["metadata"].update(uid="replacement-peer", resourceVersion="35")
                         if not mutate.called and last_pod_read == "approved":
                             if peer_drift or scenario == "final peer pod unready":
                                 census[1]["status"]["conditions"][0]["status"] = "False"

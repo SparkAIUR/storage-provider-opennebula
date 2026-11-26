@@ -627,15 +627,12 @@ func (s *ControllerServer) verifyPVImageAssertions(ctx context.Context, pv *core
 }
 
 func (s *ControllerServer) verifyDetachPVImageAssertions(ctx context.Context, pv *corev1.PersistentVolume, imageID int, backend string) error {
-	attributes := pv.Spec.CSI.VolumeAttributes
-	_, pinned := attributes[opennebula.ValidationImageIDAttribute]
-	if pinned {
-		if _, err := s.validationPVImagePin(ctx, pv); err != nil {
-			return err
-		}
+	pin, err := s.validationPVImagePin(ctx, pv)
+	if err != nil {
+		return err
 	}
-	if pinned || isCephBackend(backend) {
-		return validatePVImageAssertions(attributes, imageID)
+	if pin != nil || isCephBackend(backend) {
+		return validatePVImageAssertions(pv.Spec.CSI.VolumeAttributes, imageID)
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -108,12 +109,15 @@ func TestAttachmentReconcilerHonorsValidationImagePin(t *testing.T) {
 		for _, scenario := range []struct {
 			name, pin string
 			detach    bool
+			enrolled  bool
 		}{
-			{name: "exact", pin: "8", detach: true},
+			{name: "exact", pin: "8", detach: true, enrolled: true},
+			{name: "enrolled missing pin", enrolled: true},
 			{name: "same handle replacement", pin: "7"},
 			{name: "malformed", pin: "08"},
 			{name: "unverified binding", pin: "8"},
 			{name: "legacy", detach: true},
+			{name: "ordinary claim", detach: true},
 		} {
 			t.Run(backend+"/"+scenario.name, func(t *testing.T) {
 				ctx := context.Background()
@@ -121,6 +125,13 @@ func TestAttachmentReconcilerHonorsValidationImagePin(t *testing.T) {
 				pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}, map[string]string{annotationBackend: backend})
 				pv.Name, pvc.Spec.VolumeName = volume, volume
 				pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+				if scenario.name != "ordinary claim" {
+					pvc.Name = "one-ds-bench-pvc-fixture-fed9e7e2"
+					pv.Spec.ClaimRef.Name = pvc.Name
+				}
+				if scenario.enrolled {
+					pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation] = "100"
+				}
 				if scenario.name != "unverified binding" {
 					pvc.UID, pv.Spec.ClaimRef.UID = "validation-uid", "validation-uid"
 				}
@@ -129,6 +140,7 @@ func TestAttachmentReconcilerHonorsValidationImagePin(t *testing.T) {
 				}
 				node := newReadyNode("node-a", true)
 				driver := newAttachmentTestDriver(pv, pvc, node)
+				driver.kubeRuntime.inventoryNamespace = pvc.Namespace
 				provider := &MockOpenNebulaVolumeProviderTestify{}
 				provider.On("VolumeExists", mock.Anything, volume).Return(imageID, 1024, nil)
 				provider.On("NodeExists", mock.Anything, node.Name).Return(vmID, nil)
@@ -142,6 +154,8 @@ func TestAttachmentReconcilerHonorsValidationImagePin(t *testing.T) {
 				err := reconciler.detachObservedAttachment(ctx, attachment, pv.UID, node.UID, backend, false, hotplugQueuePriorityBackground)
 				if scenario.detach {
 					require.NoError(t, err)
+				} else if scenario.enrolled {
+					require.ErrorContains(t, err, "validation PV image pin is missing")
 				} else {
 					require.ErrorContains(t, err, "validation PV image pin")
 				}

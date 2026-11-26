@@ -580,10 +580,7 @@ def main():
         validate_approved_node(node, receipt, lab=True)
         return observed, pins
 
-    frozen_authority = None
-
-    def lab_authority(expected_ds, phase):
-        nonlocal frozen_authority
+    def read_lab_authority(expected_ds, phase):
         workloads = {key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()}
         for key, workload in workloads.items():
             control_workload_images(workload, key, candidate["images"])
@@ -599,8 +596,10 @@ def main():
                     f"rollout input identity is unverified during {phase}")
             authority.append((uid, generation, resource["spec"]))
         authority.append(deployment)
-        if frozen_authority is None:
-            frozen_authority = authority
+        return authority, observed_ds, pins, workloads
+
+    def lab_authority(expected_ds, phase):
+        authority, observed_ds, pins, workloads = read_lab_authority(expected_ds, phase)
         require(authority == frozen_authority, f"rollout inputs changed during {phase}")
         return observed_ds, pins, workloads
 
@@ -676,7 +675,10 @@ def main():
             ),
             "approved pod missing from final census",
         )
-        return {peer["spec"]["nodeName"]: peer for peer in census}
+        identities = {peer["spec"]["nodeName"]: peer["metadata"].get("uid") for peer in census}
+        require(all(nonempty_text(uid) for uid in identities.values()) and len(set(identities.values())) == len(identities),
+                "peer pod identity is unverified")
+        return identities
 
     def decision_pod(previous, expected_ds, phase, *, check_peers=False):
         before = read_same_pod(previous)
@@ -728,6 +730,8 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
+    if lab:
+        frozen_authority, _, _, _ = read_lab_authority(ds, "initial read")
     holds = consumer_holds() if lab else {}
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.

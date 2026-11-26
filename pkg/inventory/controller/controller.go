@@ -313,28 +313,26 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		if specID != nil {
 			datastoreID, known = *specID, true
 		}
+		authoritative := true
 		if specID == nil || !inventory.UnscopedIdentity {
-			authoritative := false
+			authoritative = false
 			if known {
 				record, found, err := inventorycache.ResolveDatastoreRecord(dsList.Items, datastoreID)
 				authoritative = err == nil && found && record.Name == item.Name
 			}
-			if !authoritative {
-				if item.Status.ValidationEligible {
-					status := item.DeepCopy()
-					status.Status.ValidationEligible = false
-					if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-						return err
-					}
-				}
-				continue
-			}
 		}
-		if specID == nil {
+		if !authoritative || specID == nil {
 			status := item.DeepCopy()
-			status.Status.OpenNebula.CompatibleSystemDatastores = inventory.Topology[datastoreID]
-			status.Status.Usage.BoundClaims = nil
+			if authoritative {
+				status.Status.OpenNebula.CompatibleSystemDatastores = inventory.Topology[datastoreID]
+				status.Status.Usage.BoundClaims = nil
+			}
 			status.Status.ValidationEligible = false
+			feasibility := meta.FindStatusCondition(status.Status.Conditions, "ProvisioningFeasible")
+			if feasibility == nil || feasibility.Status != metav1.ConditionFalse {
+				meta.SetStatusCondition(&status.Status.Conditions, newCondition("ProvisioningFeasible", metav1.ConditionFalse,
+					"ProvisioningBlocked", "Explicit datastore inventory authority is missing or ambiguous"))
+			}
 			if !apiequality.Semantic.DeepEqual(item.Status, status.Status) {
 				if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 					return err
