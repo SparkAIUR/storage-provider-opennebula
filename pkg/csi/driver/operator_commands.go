@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -244,7 +245,10 @@ func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig
 	if err != nil {
 		return err
 	}
+	return runInventoryValidation(ctx, client, opts, w)
+}
 
+func runInventoryValidation(ctx context.Context, client ctrlclient.Client, opts InventoryValidateOptions, w io.Writer) error {
 	ds, err := findDatastoreByID(ctx, client, opts.DatastoreID)
 	if err != nil {
 		return err
@@ -272,19 +276,31 @@ func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig
 	deadlineCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
 
+	var phase, message string
+	timeout := func() error {
+		err := fmt.Errorf("timed out waiting for validation run %s on datastore %d: %w", runName, opts.DatastoreID, context.DeadlineExceeded)
+		if phase == "" && message == "" {
+			return err
+		}
+		return fmt.Errorf("%w (last phase %q, message %q)", err, phase, message)
+	}
 	for {
 		current := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := client.Get(deadlineCtx, ctrlclient.ObjectKey{Name: runName}, current); err != nil {
+			if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+				return timeout()
+			}
 			return err
 		}
-		switch current.Status.Phase {
+		phase, message = current.Status.Phase, current.Status.Message
+		switch phase {
 		case inventoryv1alpha1.ValidationPhaseSucceeded, inventoryv1alpha1.ValidationPhaseFailed:
 			result := inventoryValidateResult{
 				DatastoreID: current.Status.DatastoreID,
 				Name:        ds.Status.Name,
-				Phase:       current.Status.Phase,
+				Phase:       phase,
 				Summary:     benchmarkSummaryForCommand(current.Status),
-				Message:     current.Status.Message,
+				Message:     message,
 				RunName:     runName,
 				RunNonce:    runName,
 			}
@@ -294,7 +310,10 @@ func RunInventoryValidateCommand(ctx context.Context, cfg config.CSIPluginConfig
 		}
 		select {
 		case <-deadlineCtx.Done():
-			return fmt.Errorf("timed out waiting for validation run %s on datastore %d", runName, opts.DatastoreID)
+			if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
+				return timeout()
+			}
+			return deadlineCtx.Err()
 		case <-time.After(5 * time.Second):
 		}
 	}

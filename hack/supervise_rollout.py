@@ -702,15 +702,13 @@ def main():
     )
     if lab:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
-        pod, approved_ds, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
+        pod, _, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]
             == current_pod["metadata"]["labels"]["controller-revision-hash"],
             "approved pod revision changed",
         )
-        require(pod_ready(pod), "approved pod is no longer Ready")
-        require(pod_owned_by(pod, approved_ds["metadata"]["uid"]), "unowned node pod")
     else:
         validate_consumers_absent()
         release = get(*CSI_HELM_RELEASE)

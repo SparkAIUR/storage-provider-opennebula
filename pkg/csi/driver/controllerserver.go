@@ -455,6 +455,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			result, err := s.volumeProvider.CloneVolume(sourceCtx, name, sourceID, selection)
 			if err != nil {
 				switch {
+				case selection.RecheckSelectedTopology != nil && status.Code(err) == codes.Unavailable:
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, err
 				case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, provisioningConflictStatus(err)
@@ -560,6 +563,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				}
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
 			}
+			if err := selection.CheckSelectedTopology(ctx); err != nil {
+				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+				return nil, err
+			}
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, "")
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 			klog.V(3).InfoS("Volume already exists with the same size",
@@ -581,7 +588,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		case claimAuthority != nil && status.Code(err) == codes.FailedPrecondition:
 			s.driver.metrics.RecordOperation("create_volume", backend, "failed_precondition", time.Since(started))
 			return nil, err
-		case claimAuthority != nil && status.Code(err) == codes.Unavailable:
+		case (claimAuthority != nil || selection.RecheckSelectedTopology != nil) && status.Code(err) == codes.Unavailable:
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 			return nil, err
 		case errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
@@ -1359,7 +1366,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 			switch {
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.Unavailable, status.Code(err) == codes.FailedPrecondition:
 				return attachFailure(err)
-			case opennebula.IsDatastoreConfigError(err):
+			case errors.Is(err, opennebula.ErrRestorationDiskSlotChanged), opennebula.IsDatastoreConfigError(err):
 				return attachFailure(status.Error(codes.FailedPrecondition, err.Error()))
 			case opennebula.IsDatastoreCapacityError(err):
 				return attachFailure(status.Error(codes.ResourceExhausted, err.Error()))

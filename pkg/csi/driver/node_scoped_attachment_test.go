@@ -5401,6 +5401,128 @@ func TestCreateVolumeRetryReturnsObservedBackend(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
+	for _, tc := range []struct {
+		path, change, method string
+		read                 int
+	}{
+		{"allocate", "label change", "one.datastorepool.info", 2},
+		{"reuse", "label withdrawal", "one.datastorepool.info", 2},
+		{"clone source metadata", "claim replacement", "one.datastorepool.info", 2},
+		{"clone dispatch", "node replacement", "one.datastorepool.info", 2},
+		{"clone target metadata", "label withdrawal", "one.image.info", 5},
+		{"clone readback", "reselection", "one.image.info", 5},
+		{"clone readback", "unchanged", "one.image.info", 5},
+	} {
+		t.Run(tc.path+"/"+tc.change, func(t *testing.T) {
+			ctx := context.Background()
+			const name = "pvc-application-uid"
+			const capacity = 128 * 1024 * 1024
+			node := newReadyNode("worker", true)
+			node.Labels = map[string]string{topologySystemDSLabel: "200"}
+			other := newReadyNode("another-worker", true)
+			other.Labels = map[string]string{topologySystemDSLabel: "200"}
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "application", Namespace: "default", UID: "application-uid",
+				Annotations: map[string]string{annotationSelectedNode: node.Name},
+			}}
+			driver := newStickyTestDriver(t, node, other, claim)
+			driver.featureGates.TopologyAccessibility = true
+			nodes := driver.kubeRuntime.client.CoreV1().Nodes()
+			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
+			var reads atomic.Int32
+			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if method != tc.method || reads.Add(1) != int32(tc.read) {
+					return
+				}
+				switch tc.change {
+				case "label change", "label withdrawal":
+					current := node.DeepCopy()
+					if tc.change == "label change" {
+						current.Labels[topologySystemDSLabel] = "201"
+					} else {
+						delete(current.Labels, topologySystemDSLabel)
+					}
+					_, err := nodes.Update(ctx, current, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				case "node replacement":
+					require.NoError(t, nodes.Delete(ctx, node.Name, metav1.DeleteOptions{}))
+					current := node.DeepCopy()
+					current.UID = "replacement-node"
+					_, err := nodes.Create(ctx, current, metav1.CreateOptions{})
+					require.NoError(t, err)
+				case "claim replacement", "reselection":
+					current := claim.DeepCopy()
+					if tc.change == "claim replacement" {
+						require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+						current.UID = "replacement-claim"
+						_, err := claims.Create(ctx, current, metav1.CreateOptions{})
+						require.NoError(t, err)
+					} else {
+						current.Annotations[annotationSelectedNode] = other.Name
+						_, err := claims.Update(ctx, current, metav1.UpdateOptions{})
+						require.NoError(t, err)
+					}
+				}
+			})
+			wire.mu.Lock()
+			wire.disks = map[int]int{}
+			wire.marker = capacity
+			wire.imageName = name
+			wire.alterDatastorePool = func(body string) string {
+				return strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>200</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
+			}
+			if tc.path == "allocate" {
+				wire.missingImage = true
+			}
+			isClone := strings.HasPrefix(tc.path, "clone")
+			if isClone {
+				wire.imageName = "source"
+				wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
+				if tc.path != "clone source metadata" {
+					wire.imageTemplateFields += "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
+				}
+				if tc.path == "clone readback" || tc.path == "clone target metadata" {
+					lineage := "<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID>"
+					if tc.path == "clone target metadata" {
+						lineage = "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
+					}
+					wire.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, name, lineage)
+					wire.imageInfoByID = map[int]string{8: wire.extraImages}
+				}
+			}
+			wire.mu.Unlock()
+			req := &csi.CreateVolumeRequest{
+				Name: name, CapacityRange: &csi.CapacityRange{RequiredBytes: capacity},
+				VolumeCapabilities: []*csi.VolumeCapability{newPublishReq(name, node.Name).VolumeCapability},
+				Parameters: map[string]string{storageClassParamDatastoreIDs: "100", paramPVCName: claim.Name,
+					paramPVCNamespace: claim.Namespace, paramPVName: name},
+				AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{topologyForSystemDatastore("200")}},
+			}
+			if isClone {
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"},
+				}}
+			}
+			reply, err := reviewControllerClient(t, NewControllerServer(driver, provider, nil)).CreateVolume(ctx, req)
+			require.GreaterOrEqual(t, int(reads.Load()), tc.read)
+			if tc.change == "unchanged" {
+				require.NoError(t, err)
+				require.Equal(t, name, reply.GetVolume().GetVolumeId())
+				require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
+				require.Equal(t, []*csi.Topology{topologyForSystemDatastore("200")}, reply.GetVolume().GetAccessibleTopology())
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				require.ErrorContains(t, err, "selected claim or node topology changed")
+				require.Nil(t, reply)
+			}
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			require.Empty(t, wire.mutations)
+		})
+	}
+}
+
 func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 	t.Helper()
 	ctx := context.Background()
@@ -5574,7 +5696,7 @@ func TestLegacyDiskCleanupVerifiesUndeclaredBackend(t *testing.T) {
 }
 
 func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
-	for _, mutation := range []string{"attach", "retry-attach", "resize", "post-attach-resize", "marker", "image-drift", "vm-drift", "slot-relocation", "slot-replacement", "marker-slot-relocation", "resize-final-read", "marker-final-read"} {
+	for _, mutation := range []string{"attach", "retry-attach", "resize", "post-attach-resize", "marker", "image-drift", "vm-drift", "slot-relocation", "slot-replacement", "marker-slot-relocation", "fresh-attach-slot-relocation", "census-slot-relocation", "resize-final-read", "marker-final-read"} {
 		t.Run(mutation, func(t *testing.T) {
 			ctx := context.Background()
 			const volume = "volume-test"
@@ -5610,6 +5732,16 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 					}
 					replaced.Store(true)
 				}
+				if method == "one.system.version" && (mutation == "fresh-attach-slot-relocation" || mutation == "census-slot-relocation") {
+					if mutation == "fresh-attach-slot-relocation" {
+						wire.diskSlot = "3"
+					} else {
+						wire.alterOriginalPoolVM = func(body string) string {
+							return strings.Replace(body, "<DISK_ID>2</DISK_ID>", "<DISK_ID>3</DISK_ID>", 1)
+						}
+					}
+					replaced.Store(true)
+				}
 				if mutation == "marker-slot-relocation" && method == "one.image.info" && len(wire.mutations) == 1 {
 					wire.diskSlot = "3"
 					replaced.Store(true)
@@ -5628,7 +5760,7 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 			wire.mu.Lock()
 			wire.ceph, wire.version = true, "7.4.0"
 			wire.disks[41] = 128
-			if mutation == "attach" || mutation == "retry-attach" || mutation == "post-attach-resize" {
+			if mutation == "attach" || mutation == "retry-attach" || mutation == "post-attach-resize" || mutation == "fresh-attach-slot-relocation" {
 				delete(wire.disks, 41)
 			}
 			wire.rejectFirstAttach = mutation == "retry-attach"
@@ -5639,7 +5771,7 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 			require.NoError(t, err)
 			reply, err := reviewControllerClient(t, server).ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
 			switch mutation {
-			case "slot-replacement", "slot-relocation", "marker-slot-relocation":
+			case "slot-replacement", "slot-relocation", "marker-slot-relocation", "fresh-attach-slot-relocation", "census-slot-relocation":
 				require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 				require.ErrorContains(t, err, "restoration disk slot differs: expected 2, observed 3")
 				require.NotContains(t, err.Error(), "7.4.1+")
@@ -5663,7 +5795,7 @@ func TestControllerPublishRechecksNodeAtProviderMutations(t *testing.T) {
 			switch mutation {
 			case "marker", "marker-slot-relocation", "marker-final-read":
 				require.Equal(t, []string{"resize:41:256"}, wire.mutations)
-			case "post-attach-resize":
+			case "post-attach-resize", "fresh-attach-slot-relocation":
 				require.Equal(t, []string{"attach:41:false"}, wire.mutations)
 			default:
 				require.Empty(t, wire.mutations)

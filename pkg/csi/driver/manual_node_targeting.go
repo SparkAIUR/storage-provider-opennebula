@@ -248,27 +248,25 @@ func (r *KubeRuntime) GetNode(ctx context.Context, nodeName string) (*corev1.Nod
 	return r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 }
 
-func (r *KubeRuntime) SelectedNodeForPVC(ctx context.Context, namespace, name, expectedUID string) (string, error) {
+func (r *KubeRuntime) selectedNodeForPVC(ctx context.Context, namespace, name, expectedUID string) (string, string, error) {
 	if r == nil || !r.enabled {
-		return "", fmt.Errorf("kubernetes runtime is not enabled")
-	}
-	namespace = strings.TrimSpace(namespace)
-	name = strings.TrimSpace(name)
-	if namespace == "" || name == "" {
-		return "", nil
+		return "", "", fmt.Errorf("kubernetes runtime is not enabled")
 	}
 	pvc, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if !pvc.DeletionTimestamp.IsZero() || (expectedUID != "" && expectedUID != string(pvc.UID)) {
-		return "", fmt.Errorf("claim incarnation is unverified")
+	if pvc.Name != name || pvc.Namespace != namespace || !pvc.DeletionTimestamp.IsZero() || (expectedUID != "" && expectedUID != string(pvc.UID)) {
+		return "", "", fmt.Errorf("claim incarnation is unverified")
 	}
 	value, selected := pvc.Annotations[annotationSelectedNode]
 	if selected && (value == "" || value != strings.TrimSpace(value)) {
-		return "", fmt.Errorf("claim has an invalid selected node annotation")
+		return "", "", fmt.Errorf("claim has an invalid selected node annotation")
 	}
-	return value, nil
+	if selected && pvc.UID == "" {
+		return "", "", fmt.Errorf("selected claim has no Kubernetes UID")
+	}
+	return value, string(pvc.UID), nil
 }
 
 func (r *KubeRuntime) CompatibleSystemDatastoresForRuntimeContext(ctx context.Context, runtimeCtx *VolumeRuntimeContext) ([]string, string, error) {
@@ -326,15 +324,19 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 	if err != nil {
 		return "", err
 	}
+	return liveNodeSystemDatastore(node)
+}
+
+func liveNodeSystemDatastore(node *corev1.Node) (string, error) {
 	if !node.DeletionTimestamp.IsZero() {
-		return "", fmt.Errorf("node %s is terminating", nodeName)
+		return "", fmt.Errorf("node %s is terminating", node.Name)
 	}
 	if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
-		return "", fmt.Errorf("node %s: %w", nodeName, errNodeSystemDatastoreConflict)
+		return "", fmt.Errorf("node %s: %w", node.Name, errNodeSystemDatastoreConflict)
 	}
 	if value := node.Labels[topologySystemDSLabel]; value != "" {
 		if _, ok := parseSystemDatastoreTopologyID(value); !ok {
-			return "", fmt.Errorf("node %s reports an invalid system datastore label", nodeName)
+			return "", fmt.Errorf("node %s reports an invalid system datastore label", node.Name)
 		}
 		return value, nil
 	}

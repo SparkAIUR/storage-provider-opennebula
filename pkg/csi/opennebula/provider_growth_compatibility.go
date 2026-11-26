@@ -170,6 +170,7 @@ func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, i
 	metadata := VolumeAttachmentMetadata{ImageStateRaw: image.StateRaw, ImageRunningVMs: image.RunningVMs,
 		ImageVMIDs: image.VMs.ID, RequestedNodeID: vmID, AttachedToRequestedNode: true}
 	var selected *shared.Disk
+	var selectedSlot int
 	for _, info := range vms {
 		_, attached, err := publishDiskFromVM(&info, imageID, info.ID)
 		if errors.Is(err, ErrAttachmentNotFound) {
@@ -183,11 +184,14 @@ func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, i
 			return err
 		}
 		metadata.DiskRecords = append(metadata.DiskRecords, record)
-		if record == observed {
+		if record.NodeID == vmID {
 			if info.StateRaw != directVM.StateRaw || info.LCMStateRaw != directVM.LCMStateRaw {
 				return fmt.Errorf("%w: selected VM lifecycle state differs from the owner census", ErrConflictingAttachmentEvidence)
 			}
-			selected = attached
+			selectedSlot = record.DiskID
+			if record == observed {
+				selected = attached
+			}
 		}
 	}
 	if err := metadata.VerifyOwnership(); err != nil {
@@ -197,6 +201,9 @@ func (p *PersistentDiskVolumeProvider) verifyGrowthCensus(ctx context.Context, i
 		return fmt.Errorf("%w: explicit growth requires a single VM attachment", ErrConflictingAttachmentEvidence)
 	}
 	if selected == nil {
+		if identity.name != "" && selectedSlot != observed.DiskID {
+			return restorationDiskSlotError(observed.DiskID, selectedSlot)
+		}
 		return fmt.Errorf("%w: selected disk differs from the owner census", ErrConflictingAttachmentEvidence)
 	}
 	for _, field := range []shared.DiskKeys{"SIZE", "SIZE_PREV", "RESIZE", "PERSISTENT", "CLONE", "TM_MAD", "LN_TARGET"} {

@@ -11,10 +11,17 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var errNodeSystemDatastoreConflict = errors.New("node system datastore label conflicts with verified OpenNebula topology")
 var errUnsatisfiableCSIRequisite = errors.New("no CSI requisite topology term can be satisfied by OpenNebula")
+
+type selectedNodeTopology struct {
+	claimUID, nodeName, nodeUID string
+	systemDatastore             int
+}
 
 func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, selection opennebula.DatastoreSelectionConfig, params map[string]string, requirements *csi.TopologyRequirement) (opennebula.DatastoreSelectionConfig, error) {
 	if s == nil || s.driver == nil || !s.driver.featureGates.TopologyAccessibility {
@@ -26,45 +33,60 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 		return selection, errUnsatisfiableCSIRequisite
 	}
 	selection.RequiredSystemDatastores = required
-	systemDS, ok, err := s.selectedNodeSystemDatastore(ctx, params)
+	selected, err := s.selectedNodeSystemDatastore(ctx, params)
 	if err != nil {
 		return selection, err
 	}
-	if ok {
+	if selected.nodeName != "" {
+		systemDS := selected.systemDatastore
 		if len(required) > 0 && !slices.Contains(required, systemDS) {
 			return selection, fmt.Errorf("selected node system datastore %d is outside CSI requisite system datastores %v", systemDS, required)
 		}
 		selection.RequiredSystemDatastores = []int{systemDS}
+		selection.RecheckSelectedTopology = func(ctx context.Context) error {
+			current, err := s.selectedNodeSystemDatastore(ctx, params)
+			if err != nil || current != selected {
+				return status.Error(codes.Unavailable, "selected claim or node topology changed or could not be verified; retry provisioning")
+			}
+			return nil
+		}
 	} else {
 		selection.PreferredSystemDatastores = systemDatastoresFromTopologies(requirements.GetPreferred())
 	}
 	return selection, nil
 }
 
-func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) (int, bool, error) {
+func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) (selectedNodeTopology, error) {
 	namespace, claim := strings.TrimSpace(params[paramPVCNamespace]), strings.TrimSpace(params[paramPVCName])
 	if namespace == "" && claim == "" {
-		return 0, false, nil
+		return selectedNodeTopology{}, nil
 	}
 	if namespace == "" || claim == "" || s == nil || s.driver == nil {
-		return 0, false, fmt.Errorf("claim identity is incomplete for disk topology")
+		return selectedNodeTopology{}, fmt.Errorf("claim identity is incomplete for disk topology")
 	}
-	selectedNode, err := s.driver.kubeRuntime.SelectedNodeForPVC(ctx, namespace, claim, params[paramPVCUID])
+	selectedNode, claimUID, err := s.driver.kubeRuntime.selectedNodeForPVC(ctx, namespace, claim, params[paramPVCUID])
 	if err != nil {
-		return 0, false, fmt.Errorf("cannot verify claim selection: %w", err)
+		return selectedNodeTopology{}, fmt.Errorf("cannot verify claim selection: %w", err)
 	}
 	if selectedNode == "" {
-		return 0, false, nil
+		return selectedNodeTopology{}, nil
 	}
-	systemDS, err := s.driver.kubeRuntime.NodeSystemDatastore(ctx, selectedNode)
+	node, err := s.driver.kubeRuntime.GetNode(ctx, selectedNode)
 	if err != nil {
-		return 0, false, fmt.Errorf("cannot verify selected node topology: %w", err)
+		return selectedNodeTopology{}, fmt.Errorf("cannot verify selected node topology: %w", err)
 	}
-	id, ok := parseSystemDatastoreTopologyID(systemDS)
+	if node.Name != selectedNode || node.UID == "" {
+		return selectedNodeTopology{}, fmt.Errorf("selected node %s has no verified Kubernetes identity", selectedNode)
+	}
+	value, err := liveNodeSystemDatastore(node)
+	if err != nil {
+		return selectedNodeTopology{}, fmt.Errorf("cannot verify selected node topology: %w", err)
+	}
+	id, ok := parseSystemDatastoreTopologyID(value)
 	if !ok {
-		return 0, false, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
+		return selectedNodeTopology{}, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
 	}
-	return id, true, nil
+	return selectedNodeTopology{claimUID, selectedNode, string(node.UID), id}, nil
 }
 
 func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {

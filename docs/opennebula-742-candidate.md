@@ -161,8 +161,9 @@ Recurring writes remain in these paths.
 - A successful VM lookup refreshes the node's hotplug diagnosis. Changes to its observation time or age still cause a status write.
 - The sync reads the hotplug observation ConfigMap once at the start. For each successful VM lookup, it reads the ConfigMap again and attempts to persist the refreshed observation.
 - The last validation age display can change on resync for both discovered and missing datastores, even when provider data is unchanged. It uses the last completion time or, if none is recorded, the last run time.
-- A running manual validation still sends a status update when the validation Job and status are unchanged.
-- Benchmark reconciliation still sends status patches for a missing datastore, a steady running Job and an invalid auto benchmark, even when the resulting status is unchanged.
+- Benchmark reconciliation still sends a status patch for a steady running Job, even when its status is unchanged.
+
+An unchanged running manual validation, rejected auto benchmark, or benchmark waiting for datastore verification skips the status write. A request with a missing datastore can record a terminal failure or wait for backing verification.
 
 Reducing the node diagnosis or observation writes changes what operators see in those fields and needs its own reviewed change with write-count tests.
 

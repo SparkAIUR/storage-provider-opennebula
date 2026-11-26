@@ -125,6 +125,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		tpl.Add(imk.DevPrefix, params["devPrefix"])
 	}
 
+	authorize := selection.diskAuthorizer()
 	var insufficientCapacity []string
 	attemptedDatastores := make([]int, 0, len(candidates))
 	for _, datastore := range candidates {
@@ -138,8 +139,8 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		if err := ProvisioningFeasible(ctx, p.ctrl, datastore, p.bridgeIdentities); err != nil {
 			return nil, err
 		}
-		if selection.Authorize != nil {
-			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+		if authorize != nil {
+			if err := authorize(ctx, datastore.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -429,6 +430,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, err
 	}
 
+	authorize := selection.diskAuthorizer()
 	if name == sourceVolume {
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
@@ -456,7 +458,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
-				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, selection.Authorize); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, authorize); e != nil {
 					return nil, e
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
@@ -496,14 +498,14 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, err
 			}
 		}
-		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, selection.Authorize)
+		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, authorize)
 		if err != nil {
 			return nil, err
 		}
 		// Source normalization can take provider round trips; recheck
 		// destination authority at the dispatch boundary.
-		if selection.Authorize != nil {
-			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+		if authorize != nil {
+			if err := authorize(ctx, datastore.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -540,7 +542,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, selection.Authorize); e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, authorize); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -3180,6 +3182,9 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	}
 	if size < selection.CloneRequiredBytes {
 		return 0, ErrCloneCapacity
+	}
+	if err := selection.CheckSelectedTopology(ctx); err != nil {
+		return 0, err
 	}
 	return size, nil
 }

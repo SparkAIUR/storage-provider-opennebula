@@ -488,11 +488,11 @@ func TestNodeDeviceDiscoveryTimeoutCapsToHotplugTimeout(t *testing.T) {
 
 func selectConflictingTopologyNode(cs *ControllerServer) map[string]string {
 	cs.driver.featureGates.TopologyAccessibility = true
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "selected-topology-node", Labels: map[string]string{
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "selected-topology-node", UID: "selected-node-uid", Labels: map[string]string{
 		topologySystemDSLabel: "104", inventoryv1alpha1.NodeSystemDatastoreConflictLabel: "true",
 	}}}
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "default", Name: "topology-claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
+		Namespace: "default", Name: "topology-claim", UID: "selected-claim-uid", Annotations: map[string]string{annotationSelectedNode: node.Name},
 	}}
 	cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
 	return map[string]string{storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name}
@@ -955,12 +955,13 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 			const volume = "topology-volume"
 			params := map[string]string{storageClassParamDatastoreIDs: "100"}
 			if tc.selected != "" {
-				node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{topologySystemDSLabel: tc.selected}}}
+				node := newReadyNode("worker", true)
+				node.Labels = map[string]string{topologySystemDSLabel: tc.selected}
 				if tc.selected == "unlabeled" {
 					node.Labels = nil
 				}
 				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-					Namespace: "default", Name: "claim", Annotations: map[string]string{annotationSelectedNode: node.Name},
+					Namespace: "default", Name: "claim", UID: "selected-claim-uid", Annotations: map[string]string{annotationSelectedNode: node.Name},
 				}}
 				client := fake.NewSimpleClientset(node, claim)
 				cs.driver.kubeRuntime = &KubeRuntime{client: client, enabled: true}

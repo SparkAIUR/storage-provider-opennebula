@@ -21,6 +21,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestValidationSummaryForCommandPrefersDisplaySummary(t *testing.T) {
@@ -61,6 +64,64 @@ func TestInventoryBenchmarkDatastoreLookupRejectsConflictingRecords(t *testing.T
 		runtime := topologyRuntime(t, healthy, other)
 		_, err := findDatastoreByID(ctx, runtime.inventoryClient, 101)
 		require.ErrorIs(t, err, inventorycache.ErrAmbiguousDatastoreAuthority)
+	}
+}
+
+func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
+	for _, scenario := range []string{"poll deadline", "GET deadline", "terminal"} {
+		t.Run(scenario, func(t *testing.T) {
+			const message = "StorageClass disks must use Immediate volume binding for new validation claims"
+			scheme := kruntime.NewScheme()
+			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+			gets := 0
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(topologyRecord("ds-101", 101, 101)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						run := obj.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun)
+						gets++
+						if gets == 2 {
+							return fmt.Errorf("private API request details: %w", context.DeadlineExceeded)
+						}
+						run.Status.Phase = inventoryv1alpha1.ValidationPhaseRunning
+						if scenario == "terminal" {
+							run.Status.Phase = inventoryv1alpha1.ValidationPhaseFailed
+						}
+						run.Status.DatastoreID = ptr.To(101)
+						run.Status.Message = message
+						run.Status.FailureLog = "private fio output"
+						return nil
+					},
+				}).Build()
+			timeout := 10 * time.Second
+			if scenario == "poll deadline" {
+				timeout = 50 * time.Millisecond
+			}
+			var out bytes.Buffer
+			err := runInventoryValidation(context.Background(), client, InventoryValidateOptions{DatastoreID: 101, StorageClass: "disks", Timeout: timeout}, &out)
+			if scenario == "terminal" {
+				require.NoError(t, err)
+				var result inventoryValidateResult
+				require.NoError(t, json.Unmarshal(out.Bytes(), &result))
+				require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, result.Phase)
+				require.Equal(t, message, result.Message)
+				require.NotContains(t, out.String(), "private fio output")
+				return
+			}
+			if scenario == "GET deadline" {
+				require.Equal(t, 2, gets)
+			} else {
+				require.Equal(t, 1, gets)
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "on datastore 101")
+			require.ErrorContains(t, err, `last phase "Running"`)
+			require.ErrorContains(t, err, message)
+			require.NotContains(t, err.Error(), "private")
+			require.Empty(t, out.String())
+		})
 	}
 }
 
