@@ -109,6 +109,66 @@ func TestStorageClassReconcileRejectsUnboundDesiredHashBeforeBatchActions(t *tes
 	}
 }
 
+func TestStorageClassReconcileRejectsAmbiguousPayloadBeforeBatchActions(t *testing.T) {
+	const payload = `[
+		{"name":"valid-first","releaseName":"rel","releaseNamespace":"default"},
+		{
+			"name":"existing","releaseName":"rel","releaseNamespace":"default",
+			"annotations":{"example.invalid/Owner":"storage"},
+			"labels":{"example.invalid/Team":"storage","example.invalid/team":"platform"},
+			"parameters":{"datastoreIDs":"102"},
+			"allowedTopologies":[{"matchLabelExpressions":[{"key":"example.invalid/zone","values":["west"]}]}]
+		}
+	]`
+	for _, tc := range []struct {
+		name, member, replacement string
+	}{
+		{name: "canonical payload"},
+		{name: "duplicate class name", member: `"name":"existing"`, replacement: `"name":"other","name":"existing"`},
+		{name: "aliased class name", member: `"name":"existing"`, replacement: `"Name":"existing"`},
+		{name: "duplicate annotation", member: `"example.invalid/Owner":"storage"`, replacement: `"example.invalid/Owner":"other","example.invalid/Owner":"storage"`},
+		{name: "duplicate label", member: `"example.invalid/Team":"storage"`, replacement: `"example.invalid/Team":"other","example.invalid/Team":"storage"`},
+		{name: "duplicate parameter", member: `"datastoreIDs":"102"`, replacement: `"datastoreIDs":"999","datastore\u0049Ds":"102"`},
+		{name: "duplicate topology term member", member: `"matchLabelExpressions":`, replacement: `"matchLabelExpressions":[],"matchLabelExpressions":`},
+		{name: "duplicate topology expression values", member: `"values":["west"]`, replacement: `"values":["east"],"values":["west"]`},
+		{name: "aliased topology expression key", member: `"key":"example.invalid/zone"`, replacement: `"Key":"example.invalid/zone"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			raw := payload
+			if tc.member != "" {
+				require.Contains(t, raw, tc.member)
+				raw = strings.Replace(raw, tc.member, tc.replacement, 1)
+			}
+			live := ownedOutdatedStorageClass(t, "existing")
+			input := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sc-reconcile"},
+				Data:       map[string]string{storageClassReconcileDataKey: raw},
+			}
+			client := fake.NewSimpleClientset(live, input)
+			opts := StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name}
+			var out bytes.Buffer
+			err := RunStorageClassReconcile(ctx, client, opts, &out)
+			if tc.member != "" {
+				require.ErrorContains(t, err, "failed to decode storageclass reconcile payload")
+				require.Empty(t, out.String())
+				require.Len(t, client.Actions(), 1)
+				require.True(t, client.Actions()[0].Matches("get", "configmaps"))
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, out.String(), "storageclass valid-first: created")
+			require.Contains(t, out.String(), "storageclass existing: recreated")
+			after, err := client.StorageV1().StorageClasses().Get(ctx, "existing", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, "102", after.Parameters["datastoreIDs"])
+			require.Equal(t, "storage", after.Annotations["example.invalid/Owner"])
+			require.Equal(t, "storage", after.Labels["example.invalid/Team"])
+			require.Equal(t, "platform", after.Labels["example.invalid/team"])
+		})
+	}
+}
+
 func TestStorageClassReconcileValidatesEntireReplacementBatchBeforeWrites(t *testing.T) {
 	for _, tc := range []struct {
 		field  string
@@ -729,6 +789,42 @@ func TestStorageClassReconcileBlocksForeignOrPartialOwnership(t *testing.T) {
 				after, err := client.StorageV1().StorageClasses().Get(context.Background(), name, metav1.GetOptions{})
 				require.NoError(t, err)
 				require.Equal(t, before, after)
+			})
+		}
+	}
+}
+
+func TestStorageClassReconcileChecksOwnershipOnUnchangedSpec(t *testing.T) {
+	const name = "opennebula-local"
+	desired, input := renderStorageClassReconcileFixture(t, storageClassReconcileValues(name, true))
+	for _, claim := range []struct {
+		name, releaseName, releaseNamespace, outcome string
+	}{
+		{"current", "rel", storageClassFixtureHelmNamespace, "unchanged"},
+		{"foreign", "other", storageClassFixtureHelmNamespace, "blocked (foreign or partial ownership)"},
+		{"partial", "rel", "", "blocked (foreign or partial ownership)"},
+	} {
+		for _, policy := range []string{"fail", "skip"} {
+			t.Run(claim.name+"/"+policy, func(t *testing.T) {
+				live := desired[name].DeepCopy()
+				live.Annotations["meta.helm.sh/release-name"] = claim.releaseName
+				if claim.releaseNamespace == "" {
+					delete(live.Annotations, "meta.helm.sh/release-namespace")
+				} else {
+					live.Annotations["meta.helm.sh/release-namespace"] = claim.releaseNamespace
+				}
+				client := fake.NewSimpleClientset(live, input)
+				var out bytes.Buffer
+				opts := StorageClassReconcileOptions{Namespace: input.Namespace, ConfigMapName: input.Name, ManualMutationPolicy: policy}
+				err := RunStorageClassReconcile(context.Background(), client, opts, &out)
+				if claim.name != "current" && policy == "fail" {
+					require.ErrorContains(t, err, "foreign or partial ownership")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, "storageclass opennebula-local: "+claim.outcome+"\n", out.String())
+				require.Len(t, client.Actions(), 2)
+				require.True(t, client.Actions()[1].Matches("get", "storageclasses"))
 			})
 		}
 	}

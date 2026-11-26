@@ -403,6 +403,12 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		status.Status = s.buildDatastoreStatus(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
 		nextStatus := &status.Status
 		candidate, strictlyProvisionable := inventory.Provisioning[ds.ID]
+		feasibility := meta.FindStatusCondition(nextStatus.Conditions, "ProvisioningFeasible")
+		if !strictlyProvisionable && feasibility != nil && feasibility.Status == metav1.ConditionTrue {
+			feasibility.Status = metav1.ConditionFalse
+			feasibility.Reason = "ProviderDatastoreIneligible"
+			feasibility.Message = "Datastore does not meet OpenNebula CSI provisioning requirements"
+		}
 		if normalized.Enabled && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed {
 			prerequisite := normalized
 			if strictlyProvisionable {
@@ -411,12 +417,10 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, prerequisite, s.bridgeIdentities); err != nil {
 				nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
 				nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
-				for i := range nextStatus.Conditions {
-					if nextStatus.Conditions[i].Type == "ProvisioningFeasible" {
-						nextStatus.Conditions[i].Status = metav1.ConditionFalse
-						nextStatus.Conditions[i].Reason = "ProviderPrerequisiteUnknown"
-						nextStatus.Conditions[i].Message = err.Error()
-					}
+				if feasibility != nil {
+					feasibility.Status = metav1.ConditionFalse
+					feasibility.Reason = "ProviderPrerequisiteUnknown"
+					feasibility.Message = err.Error()
 				}
 			} else if strictlyProvisionable && inventorycache.CheckValidationDatastoreRecord(status, datastoreID) == nil {
 				nextStatus.ValidationEligible = s.validationEligible(item, candidate)

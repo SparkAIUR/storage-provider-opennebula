@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	kjson "sigs.k8s.io/json"
 )
 
 const (
@@ -201,13 +203,11 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 	}
 	owned := storageClassOwnedByRelease(live, desired.ReleaseName, desired.ReleaseNamespace)
 	ownershipBlock := storageClassHelmOwnershipBlockReason(live.ObjectMeta, desired)
-	if !owned {
-		if ownershipBlock == "" && storageClassHasCSIAnnotations(live) {
-			ownershipBlock = storageClassForeignOwnershipReason
-		}
-		if ownershipBlock != "" {
-			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
-		}
+	if !owned && ownershipBlock == "" && storageClassHasCSIAnnotations(live) {
+		ownershipBlock = storageClassForeignOwnershipReason
+	}
+	if ownershipBlock != "" {
+		return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
 	}
 	liveHash := storageClassLiveSpecHash(live)
 	if !owned && (!adoptUnannotated || liveHash != desiredHash) {
@@ -239,9 +239,6 @@ func reconcileOneStorageClass(ctx context.Context, client kubernetes.Interface, 
 		if desiredHash == appliedHash {
 			result.Action = "unchanged"
 			return result, nil
-		}
-		if ownershipBlock != "" {
-			return blockStorageClassOwnership(result, desired, policy, ownershipBlock)
 		}
 	}
 	if live.DeletionTimestamp != nil {
@@ -318,7 +315,8 @@ func decodeStorageClassReconcileDesired(raw string) ([]StorageClassReconcileDesi
 		return nil, nil
 	}
 	var desired []StorageClassReconcileDesired
-	if err := json.Unmarshal([]byte(raw), &desired); err != nil {
+	strictErrors, err := kjson.UnmarshalStrict([]byte(raw), &desired)
+	if err := errors.Join(err, errors.Join(strictErrors...)); err != nil {
 		return nil, fmt.Errorf("failed to decode storageclass reconcile payload: %w", err)
 	}
 	for i := range desired {

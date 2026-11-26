@@ -144,6 +144,17 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 				conditions[condition.Type] = condition
 			}
 			switch scenario {
+			case "local file":
+				require.Equal(t, metav1.ConditionTrue, conditions["Discovered"].Status)
+				require.Equal(t, metav1.ConditionTrue, conditions["CapacityReported"].Status)
+				require.EqualValues(t, 20000*1024*1024, current.Status.Capacity.TotalBytes)
+				require.Equal(t, metav1.ConditionTrue, conditions["ProvisioningEnabled"].Status)
+				require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningFeasible"].Status)
+				require.Equal(t, "ProviderDatastoreIneligible", conditions["ProvisioningFeasible"].Reason)
+				require.Equal(t, metav1.ConditionTrue, conditions["AttachFeasible"].Status)
+				require.Zero(t, hostReads.Load())
+			case "local allowed":
+				require.Equal(t, metav1.ConditionTrue, conditions["ProvisioningFeasible"].Status)
 			case "local backend mismatch":
 				require.Equal(t, inventoryv1alpha1.DatastorePhaseUnavailable, current.Status.Phase)
 				require.Equal(t, inventoryv1alpha1.DatastoreHealthBackendMismatch, current.Status.Health)
