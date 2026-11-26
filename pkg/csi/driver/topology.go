@@ -45,6 +45,10 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 			return selection, fmt.Errorf("selected node system datastore %d is outside CSI requisite system datastores %v", systemDS, required)
 		}
 		selection.RequiredSystemDatastores = []int{systemDS}
+	} else {
+		selection.PreferredSystemDatastores = systemDatastoresFromTopologies(requirements.GetPreferred())
+	}
+	if selected.claimUID != "" {
 		selection.RecheckSelectedTopology = func(ctx context.Context) error {
 			current, err := s.selectedNodeSystemDatastore(ctx, volumeName, params)
 			if err != nil || current != selected {
@@ -52,8 +56,6 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 			}
 			return nil
 		}
-	} else {
-		selection.PreferredSystemDatastores = systemDatastoresFromTopologies(requirements.GetPreferred())
 	}
 	return selection, nil
 }
@@ -80,7 +82,13 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volu
 		return selectedNodeTopology{}, fmt.Errorf("cannot verify claim selection: %w", err)
 	}
 	if selectedNode == "" {
-		return selectedNodeTopology{}, nil
+		if expectedUID == "" && params[paramPVName] == "" {
+			return selectedNodeTopology{}, nil
+		}
+		if claimUID == "" {
+			return selectedNodeTopology{}, fmt.Errorf("claim has no Kubernetes UID")
+		}
+		return selectedNodeTopology{claimUID: claimUID}, nil
 	}
 	node, err := s.driver.kubeRuntime.GetNode(ctx, selectedNode)
 	if err != nil {

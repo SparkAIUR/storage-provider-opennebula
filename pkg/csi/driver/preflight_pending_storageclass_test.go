@@ -967,7 +967,9 @@ func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *
 			inventorySelectionEnv[entry.Name] = entry.Value
 		}
 	}
-	require.Equal(t, map[string]string{"ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES": "local", "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY": "ordred"}, inventorySelectionEnv)
+	require.Equal(t, "local", inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES"])
+	require.Equal(t, "ordred", inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY"])
+	require.True(t, config.TopologyAccessibility(inventorySelectionEnv["ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES"]))
 	projected, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
 	require.NoError(t, err)
 	require.Len(t, projected, len(classes))
@@ -1005,6 +1007,109 @@ func TestValidationClassTopologyAndControllerSelectionSurviveChartProjection(t *
 				}
 			}
 		})
+	}
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("topology=%t", enabled), func(t *testing.T) {
+			t.Setenv(preflightCensusAllowedTypes, "local")
+			t.Setenv(preflightCensusDatastorePolicy, "ordered")
+			t.Setenv("ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES", fmt.Sprintf("topologyAccessibility=%t", enabled))
+			cfg := config.LoadConfiguration()
+			runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: true, PendingStorageClasses: projected})
+			for _, client := range []*fake.Clientset{fake.NewSimpleClientset(live...), fake.NewSimpleClientset()} {
+				summaries, checks := runPreflightStorageClassAudit(runner, client, pool)
+				require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
+				require.Len(t, summaries, len(classes))
+				for _, summary := range summaries {
+					want := "manual"
+					if enabled && summary.Name != "compatible" {
+						want = "unverified"
+					}
+					require.Equal(t, want, summary.ValidationSupport, summary.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestValidationSelectionReferencesRespectExistingAccess(t *testing.T) {
+	for _, setting := range []struct{ key, alias, fallback string }{
+		{config.AllowedDatastoreTypesVar, "ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", "local"},
+		{config.DatastorePolicyVar, "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY", "ordered"},
+	} {
+		for _, source := range []string{"existing optional ConfigMap", "new ConfigMap", "Secret"} {
+			t.Run(setting.key+"/"+source, func(t *testing.T) {
+				keyRef := map[string]any{"name": "controller-selection", "key": "selection", "optional": true}
+				sourceName := "configMapKeyRef"
+				ref := map[string]any{"configMapKeyRef": keyRef, "secretKeyRef": nil}
+				if source == "Secret" {
+					sourceName = "secretKeyRef"
+					ref = map[string]any{"secretKeyRef": keyRef, "configMapKeyRef": nil}
+				}
+				controller := map[string]any{"extraEnv": []any{map[string]any{"name": setting.key, "valueFrom": ref}}}
+				inventory := map[string]any{"enabled": true, "extraEnv": []any{map[string]any{"name": setting.key, "value": "wrong-inventory-default"}}}
+				if source == "existing optional ConfigMap" {
+					inventory["extraEnv"] = append(inventory["extraEnv"].([]any), map[string]any{
+						"name": "EXISTING_SELECTION_SOURCE", "valueFrom": map[string]any{sourceName: keyRef},
+					})
+				}
+				rendered, err := renderUpgradeChart(t, map[string]any{
+					"driver":     map[string]any{"allowedDatastoreTypes": []string{"local"}, "datastoreSelectionPolicy": "ordered"},
+					"controller": controller, "inventoryController": inventory,
+					"featureGates":   map[string]any{"topologyAccessibility": false},
+					"preflight":      map[string]any{"enabled": true, "failReleaseOnError": true},
+					"storageClasses": []any{map[string]any{"name": "validated", "parameters": map[string]any{"datastoreIDs": "100"}}},
+				})
+				require.NoError(t, err)
+				var deployment appsv1.Deployment
+				require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/inventory-controller.yaml"]), &deployment))
+				var job batchv1.Job
+				require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+				var renderedAliases [][]corev1.EnvVar
+				for _, env := range [][]corev1.EnvVar{deployment.Spec.Template.Spec.Containers[0].Env, job.Spec.Template.Spec.Containers[0].Env} {
+					var aliases []corev1.EnvVar
+					for _, entry := range env {
+						if entry.Name == setting.alias {
+							aliases = append(aliases, entry)
+						}
+						if entry.Name == "ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES" {
+							require.False(t, config.TopologyAccessibility(entry.Value))
+						}
+					}
+					renderedAliases = append(renderedAliases, aliases)
+				}
+				require.Equal(t, renderedAliases[0], renderedAliases[1])
+				aliases := renderedAliases[0]
+				want := "unverified"
+				if source == "existing optional ConfigMap" {
+					require.Len(t, aliases, 2)
+					require.Equal(t, setting.fallback, aliases[0].Value)
+					require.NotNil(t, aliases[1].ValueFrom)
+					require.Nil(t, aliases[1].ValueFrom.SecretKeyRef)
+					require.Equal(t, "selection", aliases[1].ValueFrom.ConfigMapKeyRef.Key)
+					require.True(t, *aliases[1].ValueFrom.ConfigMapKeyRef.Optional)
+					want = "manual"
+				} else {
+					require.Equal(t, []corev1.EnvVar{{Name: setting.alias, Value: "unverified"}}, aliases)
+				}
+				for _, alias := range aliases {
+					if alias.ValueFrom == nil {
+						t.Setenv(alias.Name, alias.Value)
+					}
+				}
+				cfg := config.LoadConfiguration()
+				cfg.OverrideVal(config.AllowedDatastoreTypesVar, "local")
+				cfg.OverrideVal(config.DatastorePolicyVar, "ordered")
+				projected, err := ParsePendingStorageClasses(pendingStorageClassJobInput(t, rendered))
+				require.NoError(t, err)
+				runner := NewPreflightRunner(cfg, nil, PreflightOptions{RequirePendingStorageClasses: true, PendingStorageClasses: projected})
+				summaries, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(), []datastoreSchema.Datastore{
+					newPreflightDatastore(100, "images", "fs", "ssh", "IMAGE", nil),
+				})
+				require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
+				require.Len(t, summaries, 1)
+				require.Equal(t, want, summaries[0].ValidationSupport)
+			})
+		}
 	}
 }
 

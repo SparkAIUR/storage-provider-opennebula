@@ -43,6 +43,7 @@ func loadFeatureGates(cfg config.CSIPluginConfig) FeatureGates {
 	if !ok {
 		return gates
 	}
+	gates.TopologyAccessibility = config.TopologyAccessibility(raw)
 
 	for _, pair := range strings.Split(raw, ",") {
 		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
@@ -75,8 +76,6 @@ func loadFeatureGates(cfg config.CSIPluginConfig) FeatureGates {
 			gates.LocalRWOStaleMountRecovery = enabled
 		case "localRWOAutoProtection":
 			gates.LocalRWOAutoProtection = enabled
-		case "topologyAccessibility":
-			gates.TopologyAccessibility = enabled
 		}
 	}
 

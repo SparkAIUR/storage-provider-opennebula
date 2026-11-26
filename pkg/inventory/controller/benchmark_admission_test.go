@@ -341,7 +341,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 }
 
 func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
-	for _, name := range []string{"direct", "auto"} {
+	for _, name := range []string{"direct", "auto", "topology-disabled"} {
 		for _, eligible := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/eligible=%t", name, eligible), func(t *testing.T) {
 				ctx := context.Background()
@@ -378,7 +378,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 				ctrl, provider := benchmarkProviderFixture(t)
 				provider.datastorePoolXML = `<DATASTORE_POOL><DATASTORE><ID>111</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><STATE>0</STATE><TEMPLATE><COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE><DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`
-				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
+				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl, validationTopologyDisabled: name == "topology-disabled"}
 				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *badPolicy, *disjoint, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				if name == "auto" {
@@ -386,7 +386,10 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				}
 				var claims corev1.PersistentVolumeClaimList
 				require.NoError(t, client.List(ctx, &claims))
-				if eligible {
+				if name == "topology-disabled" {
+					require.Len(t, claims.Items, 1)
+					require.Equal(t, ptr.To("e-disjoint"), claims.Items[0].Spec.StorageClassName)
+				} else if eligible {
 					require.Len(t, claims.Items, 1)
 					require.Equal(t, ptr.To("z-immediate"), claims.Items[0].Spec.StorageClassName)
 				} else {

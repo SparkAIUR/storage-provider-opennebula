@@ -87,6 +87,9 @@ spec:
             {{- with include "opennebula-csi.preflightCensusEnv" . }}
               {{- . | nindent 12 }}
             {{- end }}
+            {{- with include "opennebula-csi.validationControllerSelectionEnv" . }}
+              {{- . | nindent 12 }}
+            {{- end }}
             {{- $pending := list }}
             {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
             {{- $presenceParameters := list

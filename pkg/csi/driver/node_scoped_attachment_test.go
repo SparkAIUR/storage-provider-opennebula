@@ -368,6 +368,8 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 				if state.alterDatastorePool != nil {
 					body = state.alterDatastorePool(body)
 				}
+			case "one.hostpool.info":
+				body = `<HOST_POOL><HOST><ID>7</ID><NAME>bridge.example.invalid</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 			case "one.vm.attach":
 				require.Len(t, call.Params, 3)
 				fields := decodeAttachDiskTemplate(t, call.Params[2].Value.String)
@@ -5436,7 +5438,13 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"allocation readback", "reselection", "one.image.info", 1},
 		{"allocation readback", "provider moved", "one.image.info", 1},
 		{"allocation readback", "provider expanded", "one.image.info", 1},
-		{"allocation readback", "reselection during final pool read", "one.datastorepool.info", 3},
+		{"allocation readback", "reselection during final pool read", "one.datastorepool.info", 4},
+		{"allocate", "provider moved", "one.hostpool.info", 1},
+		{"clone dispatch", "provider moved", "one.hostpool.info", 1},
+		{"clone source metadata", "provider moved", "one.hostpool.info", 1},
+		{"allocate", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
+		{"clone dispatch", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
+		{"reuse", "unselected claim replaced during lookup", "one.datastorepool.info", 2},
 		{"allocate", "already replaced claim", "", 0},
 		{"allocate", "unselected replacement", "", 0},
 		{"reuse", "label withdrawal", "one.datastorepool.info", 2},
@@ -5475,12 +5483,16 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			if tc.change == "already replaced claim" || strings.HasSuffix(tc.change, "replacement") && tc.read == 0 {
 				claim.UID = "4cf63eb2-1aef-4d30-b3e4-df686630ef51"
 			}
-			if tc.change == "unselected replacement" || tc.change == "wrong explicit UID" {
+			if strings.HasPrefix(tc.change, "unselected ") || tc.change == "wrong explicit UID" {
 				delete(claim.Annotations, annotationSelectedNode)
 			} else if tc.change == "blank replacement" {
 				claim.Annotations[annotationSelectedNode] = ""
 			}
 			driver := newStickyTestDriver(t, node, other, claim)
+			ceph := tc.method == "one.hostpool.info"
+			if ceph {
+				driver.PluginConfig.OverrideVal(config.AllowedDatastoreTypesVar, "ceph")
+			}
 			driver.featureGates.TopologyAccessibility = true
 			nodes := driver.kubeRuntime.client.CoreV1().Nodes()
 			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
@@ -5508,9 +5520,9 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					require.NoError(t, err)
 				case "provider moved", "provider expanded":
 					changedProvider.Store(true)
-				case "claim replacement", "reselection", "reselection during final pool read":
+				case "claim replacement", "unselected claim replaced during lookup", "reselection", "reselection during final pool read":
 					current := claim.DeepCopy()
-					if tc.change == "claim replacement" {
+					if tc.change == "claim replacement" || tc.change == "unselected claim replaced during lookup" {
 						require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
 						current.UID = "replacement-claim"
 						_, err := claims.Create(ctx, current, metav1.CreateOptions{})
@@ -5523,6 +5535,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				}
 			})
 			wire.mu.Lock()
+			wire.ceph = ceph
 			wire.disks = map[int]int{}
 			wire.marker = capacity
 			wire.imageName = name
@@ -5534,8 +5547,14 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 						compatible = "200,201"
 					}
 				}
-				body = strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>"+compatible+"</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
-				return strings.Replace(body, "</DATASTORE_POOL>", `<DATASTORE><ID>201</ID><NAME>another-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 1)
+				transfer := "ssh"
+				if ceph {
+					transfer = "ceph"
+					body = strings.Replace(body, "<COMPATIBLE_SYS_DS>200</COMPATIBLE_SYS_DS>", "<COMPATIBLE_SYS_DS>"+compatible+"</COMPATIBLE_SYS_DS>", 1)
+				} else {
+					body = strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>"+compatible+"</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
+				}
+				return strings.Replace(body, "</DATASTORE_POOL>", `<DATASTORE><ID>201</ID><NAME>another-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>`+transfer+`</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 1)
 			}
 			if tc.path == "allocate" || tc.path == "allocation readback" {
 				wire.missingImage = true

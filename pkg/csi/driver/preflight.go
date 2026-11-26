@@ -595,11 +595,12 @@ func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface,
 }
 
 type preflightStorageClass struct {
-	class             storagev1.StorageClass
-	pending           bool
-	datastores        []opennebula.Datastore
-	unsupportedPolicy bool
-	disjointTopology  bool
+	class                        storagev1.StorageClass
+	pending                      bool
+	datastores                   []opennebula.Datastore
+	unsupportedPolicy            bool
+	disjointTopology             bool
+	validationSettingsUnverified bool
 }
 
 func preflightStorageClassName(name string, pending bool) string {
@@ -643,7 +644,15 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		return nil
 	}
 	driver := &Driver{PluginConfig: censusConfig}
-	var unresolved, mixed, incompatibleSharedFilesystem, unsupportedPolicy, disjointTopology []string
+	validationConfig, validationErr := r.Config.WithControllerValidationSelection()
+	var validationTypes []string
+	var validationPolicy string
+	if validationErr == nil {
+		validationTypes, _ = validationConfig.GetStringSlice(config.AllowedDatastoreTypesVar)
+		validationPolicy, _ = validationConfig.GetString(config.DatastorePolicyVar)
+	}
+	topologyEnabled, topologyVerified := r.Config.ControllerValidationTopology()
+	var unresolved, mixed, incompatibleSharedFilesystem, unsupportedPolicy []string
 	for i := range census {
 		entry := &census[i]
 		name := preflightStorageClassName(entry.class.Name, entry.pending)
@@ -666,11 +675,17 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		} else if storageClassRequestsSharedFilesystem(entry.class.Parameters) && !anyCandidateBackend(entry.datastores, "cephfs") {
 			incompatibleSharedFilesystem = append(incompatibleSharedFilesystem, name)
 		}
-		if len(entry.datastores) > 0 && !slices.ContainsFunc(entry.datastores, func(datastore opennebula.Datastore) bool {
-			return opennebula.DatastoreSatisfiesStorageClassTopology(datastore, entry.class.AllowedTopologies)
-		}) {
-			entry.disjointTopology = true
-			disjointTopology = append(disjointTopology, name)
+		if len(entry.datastores) == 1 {
+			datastore := entry.datastores[0]
+			policy := strings.TrimSpace(entry.class.Parameters[storageClassParamDatastoreSelectionPolicy])
+			if policy == "" {
+				policy = validationPolicy
+			}
+			_, policyErr := opennebula.NewDatastoreSelector(opennebula.DatastoreSelectionPolicy(policy))
+			entry.validationSettingsUnverified = validationErr != nil || policyErr != nil ||
+				!opennebula.DatastoreTypeAllowed(datastore, validationTypes) || (!topologyVerified && len(entry.class.AllowedTopologies) > 0)
+			entry.disjointTopology = topologyVerified && topologyEnabled &&
+				!opennebula.DatastoreSatisfiesStorageClassTopology(datastore, entry.class.AllowedTopologies)
 		}
 	}
 	if r.Options.RequirePendingStorageClasses {
@@ -686,9 +701,6 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 		if len(unsupportedPolicy) > 0 {
 			failures = append(failures, "StorageClasses use an unsupported datastore selection policy: "+strings.Join(unsupportedPolicy, ", "))
-		}
-		if len(disjointTopology) > 0 {
-			failures = append(failures, "StorageClass topology does not match verified system datastores: "+strings.Join(disjointTopology, ", "))
 		}
 		if len(failures) != 0 {
 			appendResult("storageclass_datastore_resolution", "fail", strings.Join(failures, "; "))
@@ -829,7 +841,7 @@ func (entry preflightStorageClass) validationSupport(backend string) string {
 	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
-	if entry.unsupportedPolicy || entry.disjointTopology || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
+	if entry.unsupportedPolicy || entry.disjointTopology || entry.validationSettingsUnverified || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
 		volumeBindingMode(entry.class) != storagev1.VolumeBindingImmediate {
 		return "unverified"
 	}

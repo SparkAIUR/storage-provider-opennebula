@@ -384,7 +384,7 @@ Create chart name and version as used by the chart label.
 {{- end }}
 {{- end }}
 
-{{- define "opennebula-csi.preflightProviderEnv" -}}
+{{- define "opennebula-csi.normalizedEnv" -}}
 {{- $env := deepCopy . -}}
 {{- range $field := list "value" "valueFrom" -}}
   {{- if kindIs "invalid" (get $env $field) -}}
@@ -407,7 +407,7 @@ Create chart name and version as used by the chart label.
 {{- $sharedProviderEnv := dict -}}
 {{- range $env := include "opennebula-csi.driverCommonEnv" . | fromYamlArray -}}
   {{- with $setting := get $providerSettings $env.name -}}
-    {{- $env = include "opennebula-csi.preflightProviderEnv" $env | fromYaml -}}
+    {{- $env = include "opennebula-csi.normalizedEnv" $env | fromYaml -}}
     {{- $value := get $env "value" -}}
     {{- if kindIs "invalid" $value -}}{{- $value = "" -}}{{- end -}}
     {{- $ref := get $env "valueFrom" -}}
@@ -432,7 +432,7 @@ Create chart name and version as used by the chart label.
         {{- fail (printf "mandatory preflight rejects duplicate %s in %s" $env.name $source) -}}
       {{- end -}}
       {{- $_ := set $seenProviderEnv $env.name true -}}
-      {{- if and (eq $source "controller.extraEnv") (not (deepEqual (include "opennebula-csi.preflightProviderEnv" $env | fromYaml) (get $sharedProviderEnv $env.name))) -}}
+      {{- if and (eq $source "controller.extraEnv") (not (deepEqual (include "opennebula-csi.normalizedEnv" $env | fromYaml) (get $sharedProviderEnv $env.name))) -}}
         {{- fail (printf "mandatory preflight requires the same %s in the controller and hook; use %s or driver.env" $env.name (get $providerSettings $env.name)) -}}
       {{- end -}}
     {{- end -}}
@@ -441,20 +441,11 @@ Create chart name and version as used by the chart label.
       {{- fail (printf "mandatory preflight reserves %s in %s" $env.name $source) -}}
     {{- end -}}
     {{- with $setting := get $settings $env.name -}}
+      {{- $env = include "opennebula-csi.normalizedEnv" $env | fromYaml -}}
       {{- $value := get $env "value" -}}
-      {{- if kindIs "invalid" $value -}}
-        {{- $value = "" -}}
-      {{- end -}}
       {{- $ref := get $env "valueFrom" -}}
-      {{- $sources := dict -}}
-      {{- if kindIs "map" $ref -}}
-        {{- range $name, $source := $ref -}}
-          {{- if not (kindIs "invalid" $source) -}}
-            {{- $_ := set $sources $name $source -}}
-          {{- end -}}
-        {{- end -}}
-      {{- end -}}
-      {{- $keyRef := and (eq (len $sources) 1) (or (hasKey $sources "configMapKeyRef") (hasKey $sources "secretKeyRef")) -}}
+      {{- $sources := $ref | default dict -}}
+      {{- $keyRef := and (kindIs "map" $sources) (eq (len $sources) 1) (or (hasKey $sources "configMapKeyRef") (hasKey $sources "secretKeyRef")) -}}
       {{- $invalidSource := and (hasKey $env "valueFrom") (not (kindIs "invalid" $ref)) (or (not $keyRef) $value) -}}
       {{- if or $invalidSource (not (kindIs "string" $value)) (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value)) -}}
         {{- fail (printf "mandatory preflight cannot mirror %s %s: use a literal without variable expansion, a ConfigMap or Secret key reference, or the shared %s setting" $source $env.name $setting) -}}
@@ -476,29 +467,54 @@ Create chart name and version as used by the chart label.
 {{- end -}}
 
 {{- define "opennebula-csi.validationControllerSelectionEnv" -}}
-{{- $keys := list "ONE_CSI_ALLOWED_DATASTORE_TYPES" "ONE_CSI_DATASTORE_SELECTION_POLICY" -}}
-{{- $effective := dict -}}
-{{- $common := include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "controller") | fromYamlArray -}}
-{{- range $env := concat $common (.Values.controller.extraEnv | default list) -}}
-  {{- if has $env.name $keys -}}{{- $_ := set $effective $env.name $env -}}{{- end -}}
-{{- end -}}
-{{- $aliases := list -}}
-{{- range $key := $keys -}}
-  {{- if hasKey $effective $key -}}
-    {{- $env := get $effective $key -}}
-    {{- $alias := dict "name" (replace "ONE_CSI_" "ONE_CSI_VALIDATION_CONTROLLER_" $key) "value" "unverified" -}}
-    {{- $value := get $env "value" -}}
-    {{- $valueFrom := get $env "valueFrom" -}}
-    {{- if and (kindIs "map" $valueFrom) (eq (len $valueFrom) 1) (get $valueFrom "configMapKeyRef") (not $value) -}}
-      {{- $_ := unset $alias "value" -}}
-      {{- $_ := set $alias "valueFrom" $valueFrom -}}
-    {{- else if and (not $valueFrom) (kindIs "string" $value) (not (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value))) -}}
-      {{- $_ := set $alias "value" $value -}}
+{{- $keys := list "ONE_CSI_ALLOWED_DATASTORE_TYPES" "ONE_CSI_DATASTORE_SELECTION_POLICY" "ONE_CSI_FEATURE_GATES" -}}
+{{- $shared := include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "controller") | fromYamlArray -}}
+{{- $inventory := (get .Values "inventoryController") | default dict -}}
+{{- $inventoryRefs := list -}}
+{{- $sharedRefs := list -}}
+{{- range $index, $entries := list $shared ((get $inventory "extraEnv") | default list) -}}
+  {{- range $entry := $entries -}}
+    {{- $env := include "opennebula-csi.normalizedEnv" $entry | fromYaml -}}
+    {{- $ref := get $env "valueFrom" -}}
+    {{- if and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "configMapKeyRef") (not (get $env "value")) -}}
+      {{- $key := pick (get $ref "configMapKeyRef") "name" "key" -}}
+      {{- $inventoryRefs = append $inventoryRefs $key -}}
+      {{- if eq $index 0 -}}{{- $sharedRefs = append $sharedRefs $key -}}{{- end -}}
     {{- end -}}
-    {{- $aliases = append $aliases $alias -}}
   {{- end -}}
 {{- end -}}
-{{- with $aliases -}}{{- toYaml . -}}{{- end -}}
+{{- $controller := concat $shared (.Values.controller.extraEnv | default list) -}}
+{{- $aliases := list -}}
+{{- range $key := $keys -}}
+  {{- $name := replace "ONE_CSI_" "ONE_CSI_VALIDATION_CONTROLLER_" $key -}}
+  {{- $entries := list -}}
+  {{- range $entry := $controller -}}
+    {{- if eq $entry.name $key -}}
+      {{- $env := include "opennebula-csi.normalizedEnv" $entry | fromYaml -}}
+      {{- $value := get $env "value" -}}
+      {{- $ref := get $env "valueFrom" -}}
+      {{- $configMap := and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "configMapKeyRef") -}}
+      {{- $alias := dict "name" $name "value" "unverified" -}}
+      {{- if and $configMap (not $value) (has (pick $configMap "name" "key") $inventoryRefs) (or (ne $key "ONE_CSI_FEATURE_GATES") (has (pick $configMap "name" "key") $sharedRefs)) -}}
+        {{- $alias = dict "name" $name "valueFrom" $ref -}}
+        {{- if (get $configMap "optional") -}}
+          {{- if not $entries -}}{{- $entries = list (dict "name" $name "value" "") -}}{{- end -}}
+        {{- else -}}
+          {{- $entries = list -}}
+        {{- end -}}
+      {{- else -}}
+        {{- if and (not (hasKey $env "valueFrom")) (kindIs "string" $value) (not (regexMatch "\\$\\([^)]*\\)" (replace "$$" "_" $value))) -}}
+          {{- $_ := set $alias "value" $value -}}
+        {{- end -}}
+        {{- $entries = list -}}
+      {{- end -}}
+      {{- $entries = append $entries $alias -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $entries -}}{{- $entries = list (dict "name" $name "value" "") -}}{{- end -}}
+  {{- $aliases = concat $aliases $entries -}}
+{{- end -}}
+{{- toYaml $aliases -}}
 {{- end -}}
 
 {{- define "opennebula-csi.preflightImage" -}}

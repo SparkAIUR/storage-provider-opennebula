@@ -85,22 +85,24 @@ type Options struct {
 }
 
 type Syncer struct {
-	client                  ctrlclient.Client
-	apiReader               ctrlclient.Reader
-	scheme                  *runtime.Scheme
-	kube                    kubernetes.Interface
-	ctrl                    *goca.Controller
-	bridgeIdentities        opennebula.CephBridgeIdentities
-	namespace               string
-	resyncDatastores        time.Duration
-	resyncNodes             time.Duration
-	validationEnabled       bool
-	defaultValidationImage  string
-	validationAllowedTypes  []string
-	validationDefaultPolicy string
-	hotplugDiagnosisConfig  opennebula.HotplugDiagnosisConfig
-	syncDatastoresFn        func(context.Context) error
-	syncNodesFn             func(context.Context) error
+	client                       ctrlclient.Client
+	apiReader                    ctrlclient.Reader
+	scheme                       *runtime.Scheme
+	kube                         kubernetes.Interface
+	ctrl                         *goca.Controller
+	bridgeIdentities             opennebula.CephBridgeIdentities
+	namespace                    string
+	resyncDatastores             time.Duration
+	resyncNodes                  time.Duration
+	validationEnabled            bool
+	defaultValidationImage       string
+	validationAllowedTypes       []string
+	validationDefaultPolicy      string
+	validationTopologyDisabled   bool
+	validationTopologyUnverified bool
+	hotplugDiagnosisConfig       opennebula.HotplugDiagnosisConfig
+	syncDatastoresFn             func(context.Context) error
+	syncNodesFn                  func(context.Context) error
 }
 
 func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error {
@@ -113,6 +115,7 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 		allowedTypes = []string{"local"}
 	}
 	defaultPolicy, _ := selectionConfig.GetString(config.DatastorePolicyVar)
+	topologyEnabled, topologyVerified := cfg.ControllerValidationTopology()
 	rawIdentities, _ := cfg.GetString(config.CephBridgeIdentitiesVar)
 	bridgeIdentities, err := opennebula.ParseCephBridgeIdentities(rawIdentities)
 	if err != nil {
@@ -166,20 +169,22 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 
 	providerClient := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
 	syncer := &Syncer{
-		client:                  mgr.GetClient(),
-		bridgeIdentities:        bridgeIdentities,
-		apiReader:               mgr.GetAPIReader(),
-		scheme:                  scheme,
-		kube:                    kube,
-		ctrl:                    goca.NewController(providerClient.Client),
-		namespace:               options.Namespace,
-		resyncDatastores:        time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
-		resyncNodes:             time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
-		validationEnabled:       options.ValidationEnabled,
-		defaultValidationImage:  options.DefaultImage,
-		validationAllowedTypes:  allowedTypes,
-		validationDefaultPolicy: defaultPolicy,
-		hotplugDiagnosisConfig:  loadInventoryHotplugDiagnosisConfig(cfg),
+		client:                       mgr.GetClient(),
+		bridgeIdentities:             bridgeIdentities,
+		apiReader:                    mgr.GetAPIReader(),
+		scheme:                       scheme,
+		kube:                         kube,
+		ctrl:                         goca.NewController(providerClient.Client),
+		namespace:                    options.Namespace,
+		resyncDatastores:             time.Duration(loadResync(cfg, config.InventoryControllerResyncDatastoresVar, 60)) * time.Second,
+		resyncNodes:                  time.Duration(loadResync(cfg, config.InventoryControllerResyncNodesVar, 30)) * time.Second,
+		validationEnabled:            options.ValidationEnabled,
+		defaultValidationImage:       options.DefaultImage,
+		validationAllowedTypes:       allowedTypes,
+		validationDefaultPolicy:      defaultPolicy,
+		validationTopologyDisabled:   !topologyEnabled,
+		validationTopologyUnverified: !topologyVerified,
+		hotplugDiagnosisConfig:       loadInventoryHotplugDiagnosisConfig(cfg),
 	}
 
 	if err := mgr.Add(syncer); err != nil {
@@ -2691,7 +2696,10 @@ func (s *Syncer) validateValidationClassPlacement(sc *storagev1.StorageClass, da
 	if !opennebula.DatastoreTypeAllowed(datastore, allowed) {
 		return fmt.Errorf("StorageClass %s selects a datastore backend not allowed by the CSI controller", sc.Name)
 	}
-	if !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, sc.AllowedTopologies) {
+	if len(sc.AllowedTopologies) > 0 && s.validationTopologyUnverified {
+		return fmt.Errorf("StorageClass %s controller topology gate is unverified", sc.Name)
+	}
+	if !s.validationTopologyDisabled && !opennebula.DatastoreSatisfiesStorageClassTopology(datastore, sc.AllowedTopologies) {
 		return fmt.Errorf("StorageClass %s topology does not match verified system datastores for datastore %d", sc.Name, datastore.ID)
 	}
 	return nil

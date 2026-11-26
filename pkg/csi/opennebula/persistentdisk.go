@@ -139,8 +139,8 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		if err := ProvisioningFeasible(ctx, p.ctrl, datastore, p.bridgeIdentities); err != nil {
 			return nil, err
 		}
-		if authorize != nil {
-			if err := authorize(ctx, datastore.ID); err != nil {
+		if check := p.diskMutationAuthorizer(datastore, selection, authorize); check != nil {
+			if err := check(ctx, datastore.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -468,7 +468,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
-				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.readyCloneAuthorizer(candidate, selection, authorize)); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(candidate, selection, authorize)); e != nil {
 					return nil, e
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
@@ -508,18 +508,22 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			return nil, err
 		}
 		if selection.Authorize != nil {
+			if _, err := p.readProvisionedDiskDatastore(ctx, datastore, selection); err != nil {
+				return nil, err
+			}
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
 				return nil, err
 			}
 		}
-		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, authorize)
+		check := p.diskMutationAuthorizer(datastore, selection, authorize)
+		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, check)
 		if err != nil {
 			return nil, err
 		}
 		// Source normalization can take provider round trips; recheck
 		// destination authority at the dispatch boundary.
-		if authorize != nil {
-			if err := authorize(ctx, datastore.ID); err != nil {
+		if check != nil {
+			if err := check(ctx, datastore.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -556,7 +560,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.readyCloneAuthorizer(datastore, selection, authorize)); e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection, authorize)); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -3149,7 +3153,7 @@ func (p *PersistentDiskVolumeProvider) readProvisionedDiskDatastore(ctx context.
 	}
 	selection.Identifiers = []string{strconv.Itoa(expected.ID)}
 	datastores, err := p.resolveProvisioningDatastores(ctx, selection)
-	if err != nil || len(datastores) != 1 || datastores[0].ID != expected.ID || datastores[0].Backend != expected.Backend {
+	if err != nil || len(datastores) != 1 || datastores[0].ID != expected.ID || datastores[0].Name != expected.Name || datastores[0].Backend != expected.Backend {
 		return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
 	}
 	return datastores[0], nil
@@ -3163,13 +3167,18 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 	return datastore, selection.CheckSelectedTopology(ctx)
 }
 
-func (p *PersistentDiskVolumeProvider) readyCloneAuthorizer(expected Datastore, selection DatastoreSelectionConfig, authorize func(context.Context, int) error) func(context.Context, int) error {
+func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig, authorize func(context.Context, int) error) func(context.Context, int) error {
 	if !selection.VerifyProvisionedTopology && len(selection.RequiredSystemDatastores) == 0 {
 		return authorize
 	}
 	return func(ctx context.Context, id int) error {
 		if _, err := p.readProvisionedDiskDatastore(ctx, expected, selection); err != nil {
 			return err
+		}
+		if id != expected.ID && selection.Authorize != nil {
+			if err := selection.Authorize(ctx, expected.ID); err != nil {
+				return err
+			}
 		}
 		if authorize != nil {
 			return authorize(ctx, id)

@@ -17,6 +17,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/fsnotify/fsnotify"
@@ -363,6 +364,36 @@ func (c CSIPluginConfig) WithDatastoreEnvAliases(defaultsEnv, allowedTypesEnv, p
 
 func (c CSIPluginConfig) WithControllerValidationSelection() (CSIPluginConfig, error) {
 	return c.WithDatastoreEnvAliases("", "ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY")
+}
+
+func TopologyAccessibility(featureGates string) bool {
+	enabled := true
+	for _, pair := range strings.Split(featureGates, ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if ok && strings.TrimSpace(key) == "topologyAccessibility" {
+			if parsed, err := strconv.ParseBool(strings.TrimSpace(value)); err == nil {
+				enabled = parsed
+			}
+		}
+	}
+	return enabled
+}
+
+func (c CSIPluginConfig) ControllerValidationTopology() (enabled, verified bool) {
+	if raw, present := os.LookupEnv("ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES"); present {
+		if raw != "" || !c.viper.InConfig(FeatureGatesVar) {
+			return TopologyAccessibility(raw), raw != "unverified"
+		}
+		view := viper.New()
+		view.SetConfigFile(c.viper.ConfigFileUsed())
+		view.SetConfigType("yaml")
+		if err := view.ReadInConfig(); err != nil {
+			return true, false
+		}
+		return TopologyAccessibility(view.GetString(FeatureGatesVar)), true
+	}
+	raw, _ := c.GetString(FeatureGatesVar)
+	return TopologyAccessibility(raw), true
 }
 
 // Following methods are for abstracting the viper library
