@@ -19,7 +19,7 @@ from upgrade_evidence import (
     validate_hplzdev_candidate,
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
     CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods, control_workload_images,
-    require_legacy_resolved_chart, require_rollout_helm_release, require_rollout_minor,
+    require_legacy_resolved_chart, require_not_terminating, require_rollout_helm_release, require_rollout_minor,
 )
 
 
@@ -394,6 +394,7 @@ def validate_original_pod(pod, receipt, revision, *, lab):
 
 
 def validate_peer_readiness(ds, pods, context):
+    require_not_terminating(ds, "node DaemonSet")
     count = ROLLOUT_TARGETS[context][0]
     lab = context == "hplzdev"
     require(

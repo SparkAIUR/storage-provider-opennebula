@@ -92,6 +92,10 @@ def ready(obj):
     )
 
 
+def require_not_terminating(obj, name):
+    require(not obj["metadata"].get("deletionTimestamp"), f"{name} is terminating")
+
+
 def kubernetes_minor(version, *, public=False):
     pattern = KUBERNETES_MINOR if public else KUBERNETES_GIT_VERSION
     match = pattern.fullmatch(version) if isinstance(version, str) else None
@@ -109,6 +113,7 @@ def control_pod_workload_uid(pod, replicasets):
     uid = owners[0]
     if uid not in replicasets:
         return uid
+    require_not_terminating(replicasets[uid], "control Pod's owning ReplicaSet")
     owners = [
         o["uid"]
         for o in replicasets[uid]["metadata"].get("ownerReferences", [])
@@ -119,6 +124,8 @@ def control_pod_workload_uid(pod, replicasets):
 
 
 def rollout_node_images(ds, revision, expected_revision, images):
+    require_not_terminating(ds, "node DaemonSet")
+    require_not_terminating(revision, "node ControllerRevision")
     ds_meta = ds["metadata"]
     revision_meta = revision["metadata"]
     require(
@@ -511,6 +518,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     images = candidate["images"]
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
     ds = bundle["daemonset"]
+    require_not_terminating(ds, "node DaemonSet")
     require(
         ds["spec"]["updateStrategy"]["type"] == "OnDelete",
         "unexpected rollout strategy",
@@ -549,6 +557,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     )
     if lab:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
+    else:
+        require_not_terminating(revision, "node ControllerRevision")
     strict_pods = stable or lab
     if strict_pods:
         uids = [
@@ -591,6 +601,11 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         workload_images = {}
         for key in CSI_CONTROL_WORKLOADS:
             workload = bundle[key]
+            require_not_terminating(workload, f"{key} workload")
+            if key == "controller":
+                current_revision = revisions.get(workload["status"].get("updateRevision"))
+                if current_revision is not None:
+                    require_not_terminating(current_revision, "controller ControllerRevision")
             replicas = workload["spec"].get("replicas", 1)
             if strict_pods:
                 require(type(replicas) is int and replicas > 0, "workload must have positive replicas")

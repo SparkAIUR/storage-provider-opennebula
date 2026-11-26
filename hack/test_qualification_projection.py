@@ -401,6 +401,45 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 self.assertIn("Flux objects not Ready at current generation", result.stderr)
                 self.assertFalse(any(path.exists() for path in outputs))
 
+    def test_projection_refuses_terminating_csi_workload_evidence(self):
+        outputs = self.root / "refused-candidate.json", self.root / "refused-projection.json"
+        for path, name in (
+            (("daemonset",), "node DaemonSet"),
+            (("controller",), "controller workload"),
+            (("inventory",), "inventory workload"),
+            (("revisions", "items", 0), "node ControllerRevision"),
+            (None, "controller ControllerRevision"),
+            (("replicaSets", "items", 0), "control Pod's owning ReplicaSet"),
+        ):
+            with self.subTest(name=name):
+                candidate, receipt = copy.deepcopy((self.restricted_candidate, self.restricted_receipt))
+                resource = receipt["clusters"]["hpldb"]["readback"]
+                if name == "control Pod's owning ReplicaSet":
+                    inventory_uid = resource["inventory"]["metadata"]["uid"]
+                    resource["replicaSets"]["items"] = [{"metadata": {
+                        "uid": "fixture-owning-rs",
+                        "ownerReferences": [{"uid": inventory_uid, "controller": True}],
+                    }}]
+                    resource["controlPods"]["items"][1]["metadata"]["ownerReferences"] = [
+                        {"uid": "fixture-owning-rs", "controller": True},
+                    ]
+                if path is None:
+                    revision = {"metadata": {
+                        "name": resource["controller"]["status"]["updateRevision"],
+                        "ownerReferences": [{"uid": resource["controller"]["metadata"]["uid"], "controller": True}],
+                    }}
+                    resource["revisions"]["items"].append(revision)
+                    resource = revision
+                else:
+                    for component in path:
+                        resource = resource[component]
+                resource["metadata"]["deletionTimestamp"] = "2026-10-20T03:18:00Z"
+                self.write_restricted(candidate, receipt)
+                result = self.project_command(*outputs)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(f"{name} is terminating", result.stderr)
+                self.assertFalse(any(path.exists() for path in outputs))
+
     def test_restricted_qualification_requires_recorded_quarantine_lists(self):
         missing = object()
         inventory = ["dummy-secret-volume-hpldb"]
@@ -680,6 +719,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         daemonset = bundle["daemonset"]["metadata"]
         bundle["revisions"]["items"].append({"metadata": {
             "name": daemonset["name"] + "-dummy-secret-old",
+            "deletionTimestamp": "2026-10-20T03:18:00Z",
             "ownerReferences": [{"uid": daemonset["uid"], "controller": True}],
         }})
         inventory = bundle["inventory"]["metadata"]["uid"]
@@ -687,6 +727,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
             {"metadata": {"uid": uid, "ownerReferences": [{"uid": inventory, "controller": True}]}}
             for uid in ("dummy-secret-active", "dummy-secret-historical")
         ]
+        bundle["replicaSets"]["items"][1]["metadata"]["deletionTimestamp"] = "2026-10-20T03:18:00Z"
         pod = bundle["controlPods"]["items"][1]
         pod["metadata"]["ownerReferences"] = [{"uid": "dummy-secret-active", "controller": True}]
         owners = [

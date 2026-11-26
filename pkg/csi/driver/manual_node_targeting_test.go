@@ -105,10 +105,12 @@ func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: node.Name}})
 	driver.nodeID = node.Name
 	driver.featureGates.TopologyAccessibility = true
-	require.Empty(t, driver.nodeAccessibleTopology(ctx))
+	info, err := (&NodeServer{Driver: driver}).NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	require.NoError(t, err)
+	require.Nil(t, info.GetAccessibleTopology())
 	require.ErrorContains(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, &VolumeRuntimeContext{Backend: "local", DatastoreID: 111}, node.Name, "target"), "conflicts with verified OpenNebula topology")
 	controller := &ControllerServer{driver: driver}
-	_, err := controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, "fixture", map[string]string{
+	_, err = controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, "fixture", map[string]string{
 		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
 	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("104")}})
 	require.ErrorIs(t, err, errNodeSystemDatastoreConflict)

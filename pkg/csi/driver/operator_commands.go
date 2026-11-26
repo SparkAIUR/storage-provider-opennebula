@@ -293,6 +293,9 @@ func runInventoryValidation(ctx context.Context, client ctrlclient.Client, opts 
 			return err
 		}
 		phase, message = current.Status.Phase, current.Status.Message
+		if phase == inventoryv1alpha1.ValidationPhaseRunning && message == inventoryv1alpha1.BenchmarkMissingJobHoldMessage {
+			phase = inventoryv1alpha1.BenchmarkHeldDisplay
+		}
 		switch phase {
 		case inventoryv1alpha1.ValidationPhaseSucceeded, inventoryv1alpha1.ValidationPhaseFailed:
 			result := inventoryValidateResult{

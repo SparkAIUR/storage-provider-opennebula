@@ -45,6 +45,9 @@ const (
 	ValidationPhaseRunning   = "Running"
 	ValidationPhaseSucceeded = "Succeeded"
 	ValidationPhaseFailed    = "Failed"
+
+	BenchmarkMissingJobHoldMessage = "benchmark held: previously started Job is missing"
+	BenchmarkHeldDisplay           = "Held"
 )
 
 type ObjectRefSummary struct {

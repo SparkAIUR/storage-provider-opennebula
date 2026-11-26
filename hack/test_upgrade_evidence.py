@@ -298,6 +298,15 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Flux objects not Ready at current generation"):
             evaluate(bundle, candidate)
 
+    def test_hplzdev_readback_rejects_terminating_node_rollout_objects(self):
+        for name in ("node DaemonSet", "node ControllerRevision"):
+            with self.subTest(name=name):
+                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                resource = bundle["daemonset"] if name == "node DaemonSet" else bundle["revisions"]["items"][0]
+                resource["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
+                with self.assertRaisesRegex(ValueError, f"{name} is terminating"):
+                    evaluate(bundle, candidate)
+
     def test_hplzdev_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
         self.assertTrue(evaluate(bundle, candidate)["ready"])
@@ -1171,6 +1180,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "node DaemonSet terminates before delete": "node DaemonSet is terminating",
+                "node ControllerRevision terminates before delete": "node ControllerRevision is terminating",
                 "drain expires during final census": "mount/process evidence expired",
                 "bound legacy Delete PV after chart": "unresolved CephFS reclaim custody",
                 "manual Retain PV after chart": "may resume fio",
@@ -1513,6 +1524,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     readback["status"]["numberReady"] = 2
                                 elif scenario == "final daemonset available count fell":
                                     readback["status"]["numberAvailable"] = 2
+                                elif scenario == "node DaemonSet terminates before delete":
+                                    readback["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if template_drift or (mutate.called and scenario == "template changed"):
                                 readback["spec"]["template"]["metadata"] = {"annotations": {"flux-change": "set"}}
                             if mutate.called:
@@ -1526,6 +1539,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if "controllerrevision" in command:
                             self.assertIn("opennebula-csi-node-ds-new", command)
                             revision = copy.deepcopy(current)
+                            if last_pod_read == "approved" and scenario == "node ControllerRevision terminates before delete":
+                                revision["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if revision_drift or scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "foreign"
                             if mutate.called and scenario == "daemonset replaced":

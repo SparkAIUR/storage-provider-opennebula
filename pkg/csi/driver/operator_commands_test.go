@@ -68,9 +68,14 @@ func TestInventoryBenchmarkDatastoreLookupRejectsConflictingRecords(t *testing.T
 }
 
 func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
-	for _, scenario := range []string{"poll deadline", "GET deadline", "terminal"} {
+	for _, scenario := range []string{"poll deadline", "GET deadline", "missing job hold", "terminal"} {
 		t.Run(scenario, func(t *testing.T) {
-			const message = "StorageClass disks must use Immediate volume binding for new validation claims"
+			message := "StorageClass disks must use Immediate volume binding for new validation claims"
+			displayPhase := "Running"
+			if scenario == "missing job hold" {
+				message = "benchmark held: previously started Job is missing"
+				displayPhase = "Held"
+			}
 			scheme := kruntime.NewScheme()
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			gets := 0
@@ -96,7 +101,7 @@ func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
 					},
 				}).Build()
 			timeout := 10 * time.Second
-			if scenario == "poll deadline" {
+			if scenario == "poll deadline" || scenario == "missing job hold" {
 				timeout = 50 * time.Millisecond
 			}
 			var out bytes.Buffer
@@ -117,7 +122,7 @@ func TestInventoryValidationReportsLastStatusOnTimeout(t *testing.T) {
 			}
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorContains(t, err, "on datastore 101")
-			require.ErrorContains(t, err, `last phase "Running"`)
+			require.ErrorContains(t, err, fmt.Sprintf("last phase %q", displayPhase))
 			require.ErrorContains(t, err, message)
 			require.NotContains(t, err.Error(), "private")
 			require.Empty(t, out.String())

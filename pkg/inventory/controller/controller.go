@@ -1102,14 +1102,15 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 	}
 	if !jobExists && current.Status.ObservedGeneration == resolved.Generation &&
-		ptr.Equal(current.Status.DatastoreID, resolved.Spec.DatastoreID) &&
 		current.Status.JobName == jobName && current.Status.PVCName == pvcName &&
-		current.Status.StartedAt != nil && !current.Status.StartedAt.IsZero() {
-		const message = "benchmark held: previously started Job is missing"
-		if current.Status.Message == message {
+		current.Status.StartedAt != nil && !current.Status.StartedAt.IsZero() &&
+		recordedBenchmarkDatastoreMatches(current) {
+		if current.Status.Message == inventoryv1alpha1.BenchmarkMissingJobHoldMessage &&
+			current.Status.Summary == inventoryv1alpha1.BenchmarkHeldDisplay {
 			return nil
 		}
-		current.Status.Message = message
+		current.Status.Message = inventoryv1alpha1.BenchmarkMissingJobHoldMessage
+		current.Status.Summary = inventoryv1alpha1.BenchmarkHeldDisplay
 		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{}))
 	}
 	held := jobExists && validationJobHeld(job, pvc)
@@ -1826,6 +1827,11 @@ func legacyManualValidationPair(ds *inventoryv1alpha1.OpenNebulaDatastore, job *
 		legacyValidationPair(ds.CreationTimestamp, status.LastRunTime, job, pvc)
 }
 
+func recordedBenchmarkDatastoreMatches(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) bool {
+	return ptr.Equal(run.Status.DatastoreID, run.Spec.DatastoreID) ||
+		(run.Status.DatastoreID == nil && ptr.Deref(run.Spec.DatastoreID, -1) == 0)
+}
+
 func legacyBenchmarkPair(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim) bool {
 	status := run.Status
 	id := ptr.Deref(run.Spec.DatastoreID, -1)
@@ -1834,7 +1840,7 @@ func legacyBenchmarkPair(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun,
 		status.JobName != job.Name || status.PVCName != pvc.Name ||
 		job.Name != inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run) ||
 		pvc.Name != inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run) ||
-		(!ptr.Equal(status.DatastoreID, run.Spec.DatastoreID) && !(status.DatastoreID == nil && id == 0)) ||
+		!recordedBenchmarkDatastoreMatches(run) ||
 		!legacyValidationPair(run.CreationTimestamp, status.StartedAt, job, pvc) {
 		return false
 	}

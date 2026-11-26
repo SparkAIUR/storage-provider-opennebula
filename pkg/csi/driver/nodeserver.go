@@ -1288,9 +1288,11 @@ func (ns *NodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 		NodeId:            nodeId,
 		MaxVolumesPerNode: maxVolumesPerNode,
 	}
-	if accessibleTopology := ns.Driver.nodeAccessibleTopology(ctx); len(accessibleTopology) > 0 {
-		response.AccessibleTopology = accessibleTopology[0]
+	accessibleTopology, err := ns.Driver.nodeAccessibleTopology(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "cannot verify node topology: %v", err)
 	}
+	response.AccessibleTopology = accessibleTopology
 
 	return response, nil
 }

@@ -2121,19 +2121,74 @@ func TestManualRecordsAttributableHistoricalRC4Results(t *testing.T) {
 	}
 }
 
+const rc4ZeroBenchmarkWire = `{
+	"apiVersion":"storageprovider.opennebula.sparkaiur.io/v1alpha1",
+	"kind":"OpenNebulaDatastoreBenchmarkRun",
+	"metadata":{"name":"legacy","uid":"legacy-run","generation":1,"creationTimestamp":"2026-11-01T00:00:00Z","finalizers":["storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"]},
+	"spec":{"datastoreID":0},
+	"status":{"observedGeneration":1,"phase":"Running","jobName":"one-ds-bench-job-legacy-69f2c525","pvcName":"one-ds-bench-pvc-legacy-69f2c525","startedAt":"2026-11-01T00:03:00Z"}
+}`
+
+func TestBenchmarkHoldsRecordedRC4ZeroStartAfterBothChildrenDisappear(t *testing.T) {
+	for _, scenario := range []string{"recorded zero", "old hold display", "nonzero", "new generation", "no recorded start"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+			require.NoError(t, json.Unmarshal([]byte(rc4ZeroBenchmarkWire), run))
+			switch scenario {
+			case "old hold display":
+				run.Status.Message = "benchmark held: previously started Job is missing"
+				run.Status.Summary = "-"
+			case "nonzero":
+				run.Spec.DatastoreID = ptr.To(111)
+				run.Status.JobName = inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
+				run.Status.PVCName = inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
+			case "new generation":
+				run.Generation++
+			case "no recorded start":
+				run.Status.StartedAt = nil
+			}
+			id := *run.Spec.DatastoreID
+			run.Spec.StorageClassName = "local"
+			ds := benchmarkAdmissionDatastore()
+			ds.Spec.Discovery.OpenNebulaDatastoreID, ds.Status.ID = ptr.To(id), ptr.To(id)
+			class := benchmarkFixtureClass("local", id)
+			s, client, provider, writes := statusWriteFixture(t, run, ds, class)
+			s.validationTopologyDisabled = true
+			provider.mu.Lock()
+			provider.datastoreIDs = []int{id}
+			provider.mu.Unlock()
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			recorded := run.Status
+			require.NoError(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			var jobs batchv1.JobList
+			var claims corev1.PersistentVolumeClaimList
+			require.NoError(t, client.List(ctx, &jobs))
+			require.NoError(t, client.List(ctx, &claims))
+			require.Empty(t, jobs.Items)
+			if scenario == "recorded zero" || scenario == "old hold display" {
+				require.Empty(t, claims.Items)
+				recorded.Message, recorded.Summary = "benchmark held: previously started Job is missing", "Held"
+				require.Equal(t, recorded, run.Status)
+				*writes = 0
+				require.NoError(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil))
+				require.Zero(t, *writes)
+			} else {
+				require.Len(t, claims.Items, 1)
+				require.Equal(t, inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run), claims.Items[0].Name)
+				require.NotEqual(t, "Held", run.Status.Summary)
+			}
+		})
+	}
+}
+
 func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "foreign result", "ambiguous result", "replacement claim", "wrong datastore"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
-			const rc4Wire = `{
-				"apiVersion":"storageprovider.opennebula.sparkaiur.io/v1alpha1",
-				"kind":"OpenNebulaDatastoreBenchmarkRun",
-				"metadata":{"name":"legacy","uid":"legacy-run","generation":1,"creationTimestamp":"2026-11-01T00:00:00Z","finalizers":["storage-provider.opennebula.sparkaiur.io/benchmark-cleanup"]},
-				"spec":{"datastoreID":0},
-				"status":{"observedGeneration":1,"phase":"Running","jobName":"one-ds-bench-job-legacy-69f2c525","pvcName":"one-ds-bench-pvc-legacy-69f2c525","startedAt":"2026-11-01T00:03:00Z"}
-			}`
-			require.NoError(t, json.Unmarshal([]byte(rc4Wire), run))
+			require.NoError(t, json.Unmarshal([]byte(rc4ZeroBenchmarkWire), run))
 			require.Nil(t, run.Status.DatastoreID)
 			backing := "0"
 			if mode == "wrong datastore" {

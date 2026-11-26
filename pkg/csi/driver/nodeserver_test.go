@@ -16,8 +16,11 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/exec"
 	testingexec "k8s.io/utils/exec/testing"
@@ -1040,6 +1043,33 @@ func TestNodeGetInfo(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeGetInfoRetriesAuthoritativeTopologyRead(t *testing.T) {
+	node := newReadyNode("worker", true)
+	node.Labels = map[string]string{topologySystemDSLabel: "104"}
+	client := fake.NewSimpleClientset(node)
+	nodeReads := 0
+	client.PrependReactor("get", "nodes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		nodeReads++
+		if nodeReads == 1 {
+			return true, nil, apierrors.NewTimeoutError("Node observation timed out", 1)
+		}
+		return false, nil, nil
+	})
+	ns := getTestNodeServer(nil)
+	ns.Driver.nodeID = node.Name
+	ns.Driver.featureGates.TopologyAccessibility = true
+	ns.Driver.PluginConfig.OverrideVal(config.NodeTopologySystemDSVar, "0")
+	ns.Driver.kubeRuntime = &KubeRuntime{client: client, enabled: true}
+
+	info, err := ns.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Nil(t, info)
+	info, err = ns.NodeGetInfo(context.Background(), &csi.NodeGetInfoRequest{})
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]string{topologySystemDSLabel: "104"}, info.GetAccessibleTopology().GetSegments())
+	assert.Equal(t, 2, nodeReads)
 }
 
 func TestNodeGetInfoIncludesAccessibleTopologyWhenEnabled(t *testing.T) {

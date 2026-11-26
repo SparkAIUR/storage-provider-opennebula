@@ -132,27 +132,23 @@ func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {
 	return values
 }
 
-func (d *Driver) nodeAccessibleTopology(ctx context.Context) []*csi.Topology {
+func (d *Driver) nodeAccessibleTopology(ctx context.Context) (*csi.Topology, error) {
 	if d == nil || !d.featureGates.TopologyAccessibility {
-		return nil
+		return nil, nil
 	}
 
 	var value string
 	if d.kubeRuntime != nil && d.kubeRuntime.enabled {
-		var err error
-		value, err = d.kubeRuntime.NodeSystemDatastore(ctx, d.nodeID)
+		node, err := d.kubeRuntime.GetNode(ctx, d.nodeID)
 		if err != nil {
-			return nil
+			return nil, err
 		}
+		value, _ = liveNodeSystemDatastore(node)
 	} else {
 		value, _ = d.PluginConfig.GetString(config.NodeTopologySystemDSVar)
 	}
 
-	if topology := topologyForSystemDatastore(value); topology != nil {
-		return []*csi.Topology{topology}
-	}
-
-	return nil
+	return topologyForSystemDatastore(value), nil
 }
 
 func accessibleTopologyForDatastore(datastore opennebula.Datastore) []*csi.Topology {
