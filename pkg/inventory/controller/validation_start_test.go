@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
@@ -20,10 +21,11 @@ import (
 func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 	for _, workflow := range []string{"benchmark", "manual"} {
 		for _, scenario := range []string{
-			"unchanged", "cancel during prior PV read", "claim deleted during prior PV read",
+			"unchanged", "cancel during prior PV read", "claim deleted during prior PV read", "claim deleted during authorization PV read",
 			"cancel after create", "claim deleted after create",
 			"PV changed after create", "workload changed after create", "unexpected workload admitted",
-			"resume held Job", "replacement Job after restart",
+			"resume held Job", "resume after PV metadata update", "resume after PV rebinding",
+			"resume after PV starts terminating", "replacement Job after restart",
 			"create acknowledgement lost", "release acknowledgement lost",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
@@ -63,7 +65,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				}
 				interrupted := errors.New("fixture interrupted write")
 				var creates, attempts, starts, pvReads int
-				interruptedStart := scenario == "resume held Job" || scenario == "replacement Job after restart"
+				resuming := strings.HasPrefix(scenario, "resume ")
+				interruptedStart := resuming || scenario == "replacement Job after restart"
 				client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).
 					WithStatusSubresource(run, ds, &batchv1.Job{}).WithObjects(ds, run, claim, pv).
 					WithInterceptorFuncs(interceptor.Funcs{
@@ -71,13 +74,13 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 							if err := c.Get(ctx, key, obj, opts...); err != nil {
 								return err
 							}
-							if _, isPV := obj.(*corev1.PersistentVolume); isPV &&
-								(scenario == "cancel during prior PV read" || scenario == "claim deleted during prior PV read") {
+							if _, isPV := obj.(*corev1.PersistentVolume); isPV {
 								pvReads++
-								if pvReads == 2 {
-									if scenario == "claim deleted during prior PV read" {
-										return c.Delete(ctx, claim.DeepCopy())
-									}
+								if (pvReads == 2 && scenario == "claim deleted during prior PV read") ||
+									(pvReads == 3 && scenario == "claim deleted during authorization PV read") {
+									return c.Delete(ctx, claim.DeepCopy())
+								}
+								if pvReads == 2 && scenario == "cancel during prior PV read" {
 									return cancel(c)
 								}
 							}
@@ -157,9 +160,25 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					require.Error(t, err)
 				}
 				require.Equal(t, 1, creates)
-				if scenario == "resume held Job" || scenario == "replacement Job after restart" ||
+				if resuming || scenario == "replacement Job after restart" ||
 					scenario == "create acknowledgement lost" || scenario == "release acknowledgement lost" {
 					interruptedStart = false
+					var livePV corev1.PersistentVolume
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &livePV))
+					switch scenario {
+					case "resume after PV metadata update":
+						before := livePV.ResourceVersion
+						livePV.Annotations["fixture.test/note"] = "unrelated"
+						require.NoError(t, client.Update(ctx, &livePV))
+						require.NotEqual(t, before, livePV.ResourceVersion)
+					case "resume after PV rebinding":
+						livePV.Spec.ClaimRef.UID = "different-claim"
+						require.NoError(t, client.Update(ctx, &livePV))
+					case "resume after PV starts terminating":
+						livePV.Finalizers = []string{"kubernetes.io/pv-protection"}
+						require.NoError(t, client.Update(ctx, &livePV))
+						require.NoError(t, client.Delete(ctx, &livePV))
+					}
 					if scenario == "replacement Job after restart" {
 						var jobs batchv1.JobList
 						require.NoError(t, client.List(ctx, &jobs))
@@ -171,16 +190,20 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					}
 					restarted := &Syncer{namespace: "default", ctrl: ctrl, kube: s.kube, client: client, apiReader: client}
 					err := reconcile(restarted)
-					if scenario == "replacement Job after restart" || scenario == "create acknowledgement lost" {
+					switch scenario {
+					case "replacement Job after restart", "create acknowledgement lost":
 						require.ErrorContains(t, err, "does not hold the exact fio Job UID")
-					} else {
+					case "resume after PV rebinding", "resume after PV starts terminating":
+						require.Error(t, err)
+					default:
 						require.NoError(t, err)
 					}
 				}
 				var jobs batchv1.JobList
 				require.NoError(t, client.List(ctx, &jobs))
 				require.Len(t, jobs.Items, 1)
-				if scenario == "unchanged" || scenario == "resume held Job" || scenario == "release acknowledgement lost" {
+				if scenario == "unchanged" || scenario == "resume held Job" ||
+					scenario == "resume after PV metadata update" || scenario == "release acknowledgement lost" {
 					require.Equal(t, 1, creates)
 					require.Equal(t, 1, starts)
 					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))

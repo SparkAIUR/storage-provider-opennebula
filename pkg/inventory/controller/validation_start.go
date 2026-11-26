@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,8 +39,9 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		RequestGeneration int64
 		Request           string
 		PVUID             types.UID
-		PVResourceVersion string
-	}{requestGeneration, claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], backing.UID, backing.ResourceVersion})
+		ImageID           string
+	}{requestGeneration, claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], backing.UID,
+		backing.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]})
 	if err != nil {
 		return err
 	}
@@ -96,6 +98,13 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		return err
 	}
 	return s.confirmValidationJobStart(ctx, started, claim)
+}
+
+func (s *Syncer) recheckValidationStartBinding(ctx context.Context, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) error {
+	if err := s.recheckValidationBacking(ctx, claim, backing); err != nil {
+		return err
+	}
+	return s.verifyValidationClaim(ctx, claim)
 }
 
 func (s *Syncer) confirmValidationJobStart(ctx context.Context, job *batchv1.Job, claim *corev1.PersistentVolumeClaim) error {

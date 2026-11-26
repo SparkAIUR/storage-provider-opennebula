@@ -22,7 +22,8 @@ func ParseSystemDatastoreTopologyID(value string) (int, bool) {
 
 func DatastoreSatisfiesStorageClassTopology(datastore Datastore, terms []corev1.TopologySelectorTerm) bool {
 	if len(terms) == 0 {
-		return true
+		return len(datastore.CompatibleSystemDatastores) > 0 ||
+			strings.EqualFold(strings.TrimSpace(datastore.Backend), datastoreTypeCephFS)
 	}
 	var required []int
 	for _, term := range terms {

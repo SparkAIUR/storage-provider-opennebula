@@ -474,6 +474,15 @@ Create chart name and version as used by the chart label.
 {{- $inventory := (get $root.Values "inventoryController") | default dict -}}
 {{- $inventoryRefs := list -}}
 {{- $sharedRefs := list -}}
+{{- $sharedSecretRefs := list -}}
+{{- range $entry := $root.Values.driver.env -}}
+  {{- $env := include "opennebula-csi.normalizedEnv" $entry | fromYaml -}}
+  {{- $ref := get $env "valueFrom" -}}
+  {{- $secret := and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "secretKeyRef") -}}
+  {{- if and $secret (not (get $env "value")) -}}
+    {{- $sharedSecretRefs = append $sharedSecretRefs (dict "name" (get $secret "name") "key" (get $secret "key") "optional" (default false (get $secret "optional"))) -}}
+  {{- end -}}
+{{- end -}}
 {{- range $index, $entries := list $shared ((get $inventory "extraEnv") | default list) -}}
   {{- range $entry := $entries -}}
     {{- $env := include "opennebula-csi.normalizedEnv" $entry | fromYaml -}}
@@ -496,14 +505,17 @@ Create chart name and version as used by the chart label.
       {{- $value := get $env "value" -}}
       {{- $ref := get $env "valueFrom" -}}
       {{- $configMap := and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "configMapKeyRef") -}}
+      {{- $secret := and (kindIs "map" $ref) (eq (len $ref) 1) (get $ref "secretKeyRef") -}}
       {{- $alias := dict "name" $name "value" "unverified" -}}
       {{- $authorizedRefs := $inventoryRefs -}}
       {{- if or $sharedRefsOnly (eq $key "ONE_CSI_FEATURE_GATES") -}}
         {{- $authorizedRefs = $sharedRefs -}}
       {{- end -}}
-      {{- if and $configMap (not $value) (has (pick $configMap "name" "key") $authorizedRefs) -}}
+      {{- $allowedConfigMap := and $configMap (has (pick $configMap "name" "key") $authorizedRefs) -}}
+      {{- $allowedSecret := and $secret (has (dict "name" (get $secret "name") "key" (get $secret "key") "optional" (default false (get $secret "optional"))) $sharedSecretRefs) -}}
+      {{- if and (not $value) (or $allowedConfigMap $allowedSecret) -}}
         {{- $alias = dict "name" $name "valueFrom" $ref -}}
-        {{- if (get $configMap "optional") -}}
+        {{- if (get (or $configMap $secret) "optional") -}}
           {{- if not $entries -}}{{- $entries = list (dict "name" $name "value" "") -}}{{- end -}}
         {{- else -}}
           {{- $entries = list -}}

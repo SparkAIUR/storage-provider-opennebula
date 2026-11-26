@@ -440,7 +440,8 @@ func TestBenchmarkHelpers(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "0-multi"}, Provisioner: "csi.opennebula.io", Parameters: map[string]string{"datastoreIDs": "111,222"}},
 	}
-	if got := (&Syncer{}).defaultBenchmarkStorageClass(scs, opennebula.Datastore{ID: 111, Type: "local"}); got == nil || got.Name != "a" {
+	datastore := opennebula.Datastore{ID: 111, Type: "local", CompatibleSystemDatastores: []int{104}}
+	if got := (&Syncer{}).defaultBenchmarkStorageClass(scs, datastore); got == nil || got.Name != "a" {
 		t.Fatalf("expected sorted default storage class, got %+v", got)
 	}
 	run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{

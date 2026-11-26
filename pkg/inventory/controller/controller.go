@@ -1220,7 +1220,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			if message != "" {
 				return errors.New(message)
 			}
-			if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+			if err := s.recheckValidationStartBinding(ctx, pvc, backing); err != nil {
 				return err
 			}
 			return s.verifyBenchmarkRun(ctx, &resolved)
@@ -1612,7 +1612,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			if err := admit(pvc, nil); err != nil {
 				return err
 			}
-			if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+			if err := s.recheckValidationStartBinding(ctx, pvc, backing); err != nil {
 				return err
 			}
 			current, err := inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, ds)

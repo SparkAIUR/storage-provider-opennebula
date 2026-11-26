@@ -119,8 +119,9 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 		return err
 	}
 
-	if child.UID == "" || len(child.OwnerReferences) != 0 || child.Annotations[benchmarkAutoOrigin] != origin ||
-		!apiequality.Semantic.DeepEqual(child.Spec, spec) {
+	cancelled := !child.DeletionTimestamp.IsZero() && hasString(child.Finalizers, benchmarkAutoHandoff)
+	if child.UID == "" || child.ResourceVersion == "" || len(child.OwnerReferences) != 0 || child.Annotations[benchmarkAutoOrigin] != origin ||
+		(!cancelled && !apiequality.Semantic.DeepEqual(child.Spec, spec)) {
 		return fmt.Errorf("auto benchmark child %s conflicts with request %s; both resources retained", name, origin)
 	}
 	if err := verifyHeldAutoBenchmarkGeneration(child); err != nil {

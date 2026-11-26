@@ -40,6 +40,7 @@ type statusWriteProvider struct {
 	vmInfoPrefix        string
 	validationImages    map[int]string
 	datastoreIDs        []int
+	validationTopology  bool
 	datastorePoolXML    string
 	beforeDatastoreRead func()
 	beforeStatusPatch   func(context.Context, ctrlclient.Client, ctrlclient.Object)
@@ -70,8 +71,13 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 				provider.beforeDatastoreRead()
 			}
 			body = "<DATASTORE_POOL>"
+			var compatible string
+			if provider.validationTopology {
+				compatible = "<COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS>"
+				body += `<DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>`
+			}
 			for _, id := range provider.datastoreIDs {
-				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>fixture-mon</CEPH_HOST><POOL_NAME>fixture-pool</POOL_NAME><CEPH_USER>fixture-user</CEPH_USER><CEPH_SECRET>fixture-secret</CEPH_SECRET></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB)
+				body += fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>%d</FREE_MB><TEMPLATE>%s<DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>fixture-mon</CEPH_HOST><POOL_NAME>fixture-pool</POOL_NAME><CEPH_USER>fixture-user</CEPH_USER><CEPH_SECRET>fixture-secret</CEPH_SECRET></TEMPLATE></DATASTORE>`, id, provider.datastoreState, provider.freeMB, compatible)
 			}
 			body += "</DATASTORE_POOL>"
 			if provider.datastorePoolXML != "" {

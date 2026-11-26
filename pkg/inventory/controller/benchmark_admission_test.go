@@ -409,6 +409,67 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 	}
 }
 
+func TestNewValidationClaimsRequireVerifiedTopology(t *testing.T) {
+	for _, request := range []string{"default benchmark", "explicit benchmark", "manual"} {
+		for _, topology := range []string{"verified", "missing", "disabled"} {
+			t.Run(request+"/"+topology, func(t *testing.T) {
+				ctx := context.Background()
+				ds := benchmarkAdmissionDatastore()
+				if request == "manual" {
+					ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+					ds.Spec.Validation.RunNonce = "fixture"
+					ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+				}
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: "topology", Generation: 1, UID: "topology-run"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111)},
+				}
+				if request == "explicit benchmark" {
+					run.Spec.StorageClassName = "local"
+				}
+				class := benchmarkFixtureClass("local", 111)
+				scheme := rc4FixtureScheme(t)
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+					WithStatusSubresource(run, ds).WithObjects(run, ds, class).
+					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
+				ctrl, provider := benchmarkProviderFixture(t)
+				if topology != "verified" {
+					provider.mu.Lock()
+					provider.datastorePoolXML = `<DATASTORE_POOL><DATASTORE><ID>111</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><STATE>0</STATE><TEMPLATE><COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE></DATASTORE_POOL>`
+					provider.mu.Unlock()
+				}
+				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl, validationTopologyDisabled: topology == "disabled"}
+				if request == "manual" {
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.NoError(t, s.reconcileValidation(ctx, ds))
+				} else {
+					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, []storagev1.StorageClass{*class}))
+				}
+				var claims corev1.PersistentVolumeClaimList
+				require.NoError(t, client.List(ctx, &claims))
+				if topology == "missing" {
+					require.Empty(t, claims.Items)
+					if request == "manual" {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+						require.Contains(t, ds.Status.Validation.Message, "topology does not match verified system datastores")
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+						if request == "default benchmark" {
+							require.Contains(t, run.Status.Message, "no eligible Immediate StorageClass")
+						} else {
+							require.Contains(t, run.Status.Message, "topology does not match verified system datastores")
+						}
+					}
+					return
+				}
+				require.Len(t, claims.Items, 1)
+				require.Equal(t, ptr.To("local"), claims.Items[0].Spec.StorageClassName)
+			})
+		}
+	}
+}
+
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
 		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "initial unsupported policy", "initial inherited unsupported policy", "disjoint topology", "backend excluded", "replacement static path", "replacement unsupported policy", "maintenance during final class read", "replacement after final class read"} {
@@ -1184,7 +1245,7 @@ func TestValidationWritesRecheckDatastoreAfterOwnerRead(t *testing.T) {
 }
 
 func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
-	for _, scenario := range []string{"metadata conflict", "ambiguous create", "conflicting child", "consumed child deleted", "terminating unacknowledged child", "superseded request"} {
+	for _, scenario := range []string{"metadata conflict", "ambiguous create", "conflicting child", "consumed child deleted", "terminating unacknowledged child", "edited terminating unacknowledged child", "superseded request"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			request := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
@@ -1197,7 +1258,8 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 			scheme := rc4FixtureScheme(t)
 			require.NoError(t, storagev1.AddToScheme(scheme))
 			deleteAttempts, childrenCreated := 0, 0
-			lostCreate := scenario == "ambiguous create" || scenario == "conflicting child" || scenario == "terminating unacknowledged child" || scenario == "superseded request"
+			terminating := scenario == "terminating unacknowledged child" || scenario == "edited terminating unacknowledged child"
+			lostCreate := scenario == "ambiguous create" || scenario == "conflicting child" || terminating || scenario == "superseded request"
 			ambiguous := errors.New("benchmark child create response lost")
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).
 				WithStatusSubresource(request, &corev1.PersistentVolumeClaim{}).
@@ -1252,10 +1314,15 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 			require.True(t, strings.HasPrefix(child.Name, "ds-111-"))
 			require.Equal(t, "1Gi", child.Spec.Size)
 			require.Empty(t, child.OwnerReferences)
-			if scenario == "consumed child deleted" || scenario == "terminating unacknowledged child" {
+			if scenario == "edited terminating unacknowledged child" {
+				child.Generation++
+				child.Spec.Size = "2Gi"
+				require.NoError(t, client.Update(ctx, &child))
+			}
+			if scenario == "consumed child deleted" || terminating {
 				require.NoError(t, client.Delete(ctx, &child))
 				err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(&child), &child)
-				if scenario == "terminating unacknowledged child" {
+				if terminating {
 					require.NoError(t, err)
 					require.False(t, child.DeletionTimestamp.IsZero())
 					require.NoError(t, s.reconcileBenchmarkRun(ctx, child, nil, nil, nil))
@@ -1264,6 +1331,9 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 				}
 				restarted := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKey{Name: "auto"}, request))
+				if terminating {
+					require.Empty(t, request.Status.Message)
+				}
 				require.NoError(t, restarted.reconcileBenchmarkRun(ctx, *request, nil, nil, nil))
 				require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
 				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
@@ -1802,6 +1872,7 @@ func benchmarkProviderFixture(t *testing.T) (*goca.Controller, *statusWriteProvi
 	s, _, provider, _ := statusWriteFixture(t)
 	provider.mu.Lock()
 	provider.datastoreIDs = []int{111}
+	provider.validationTopology = true
 	provider.mu.Unlock()
 	return s.ctrl, provider
 }

@@ -187,6 +187,7 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 		delayed                                            bool
 	}{
 		{"verified disk", "100", "", "", "local", "manual", false},
+		{"disk without verified system datastore", "101", "", "", "local", "unverified", false},
 		{"supported disk policy", "100", storageClassParamDatastoreSelectionPolicy, " ORDERED ", "local", "manual", false},
 		{"unsupported disk policy", "100", storageClassParamDatastoreSelectionPolicy, "ordred", "local", "unverified", false},
 		{"unsupported CephFS policy", "300", storageClassParamDatastoreSelectionPolicy, "ordred", "cephfs", "inventory-fio-disabled", false},
@@ -225,8 +226,9 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 				PendingStorageClasses: []storagev1.StorageClass{*pending},
 			})
 			summaries, checks := runPreflightStorageClassAudit(runner, client, []datastoreSchema.Datastore{
-				newPreflightDatastore(100, "default", "fs", "local", "IMAGE", nil),
-				newPreflightDatastore(101, "other", "fs", "local", "IMAGE", nil),
+				newPreflightDatastore(100, "default", "fs", "local", "IMAGE", map[string]string{"COMPATIBLE_SYS_DS": "104"}),
+				newPreflightDatastore(101, "other", "fs", "local", "IMAGE", map[string]string{"COMPATIBLE_SYS_DS": "105"}),
+				newPreflightDatastore(104, "system", "", "ssh", "SYSTEM", nil),
 				newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", cephFS),
 				newPreflightDatastore(301, "cephfs-b", "fs", "shared", "FILE", cephFS),
 			})

@@ -378,7 +378,8 @@ func TestPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
 			response = "7.4.0"
 		case "one.datastorepool.info":
 			response = `<DATASTORE_POOL>
-<DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>
+<DATASTORE><ID>100</ID><NAME>local</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE><COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>
+<DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><STATE>0</STATE><TM_MAD>ssh</TM_MAD></DATASTORE>
 <DATASTORE><ID>200</ID><NAME>rbd</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE>
 <DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST><CEPH_HOST>` + r.Host + `</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>
 </TEMPLATE></DATASTORE>` + extraRows.Load().(string) + "</DATASTORE_POOL>"
@@ -582,6 +583,7 @@ ONE_CSI_DATASTORE_SELECTION_POLICY: autopilot
 		for _, tc := range []struct{ rows, verdict string }{
 			{"", "manual"},
 			{fmt.Sprintf(defaultRow, 100), "unverified"},
+			{`<DATASTORE><ID>104</ID><NAME>system-conflict</NAME><TYPE>SYSTEM</TYPE><STATE>0</STATE><TM_MAD>ssh</TM_MAD></DATASTORE>`, "unverified"},
 		} {
 			extraRows.Store(tc.rows)
 			report := runner.Run(context.Background())
@@ -1155,6 +1157,7 @@ func TestValidationSelectionReferencesRespectExistingAccess(t *testing.T) {
 						}
 						if entry.Name == "ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES" {
 							require.False(t, config.TopologyAccessibility(entry.Value))
+							t.Setenv(entry.Name, entry.Value)
 						}
 					}
 					renderedAliases = append(renderedAliases, aliases)
@@ -1190,6 +1193,81 @@ func TestValidationSelectionReferencesRespectExistingAccess(t *testing.T) {
 				require.Equal(t, "pass", checks["storageclass_datastore_resolution"].Outcome)
 				require.Len(t, summaries, 1)
 				require.Equal(t, want, summaries[0].ValidationSupport)
+			})
+		}
+	}
+}
+
+func TestValidationSelectionMirrorsSharedSecretReferences(t *testing.T) {
+	for _, mandatory := range []bool{false, true} {
+		for _, setting := range []struct{ key, alias, secretKey string }{
+			{config.AllowedDatastoreTypesVar, "ONE_CSI_VALIDATION_CONTROLLER_ALLOWED_DATASTORE_TYPES", "types"},
+			{config.DatastorePolicyVar, "ONE_CSI_VALIDATION_CONTROLLER_DATASTORE_SELECTION_POLICY", "policy"},
+			{config.FeatureGatesVar, "ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES", "gates"},
+		} {
+			t.Run(fmt.Sprintf("%s/mandatory=%t", setting.key, mandatory), func(t *testing.T) {
+				shared := &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "shared-selection"},
+					Key:                  setting.secretKey,
+					Optional:             boolPtrPreflight(true),
+				}
+				for _, scope := range []string{"shared setting", "shared controller override", "different key", "required override"} {
+					t.Run(scope, func(t *testing.T) {
+						sharedEnv := corev1.EnvVar{Name: setting.key, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: shared}}
+						override := sharedEnv.DeepCopy()
+						var controller map[string]any
+						if scope != "shared setting" {
+							sharedEnv.Name = "EXISTING_SHARED_SELECTION"
+							if scope == "different key" {
+								override.ValueFrom.SecretKeyRef.Key = "unshared"
+							}
+							if scope == "required override" {
+								override.ValueFrom.SecretKeyRef.Optional = boolPtrPreflight(false)
+							}
+							controller = preflightControllerEnvValues(t, *override)
+						}
+						rendered, err := renderUpgradeChart(t, map[string]any{
+							"driver": map[string]any{
+								"env":                      preflightControllerEnvValues(t, sharedEnv)["extraEnv"],
+								"allowedDatastoreTypes":    []string{"local"},
+								"datastoreSelectionPolicy": "ordered",
+							},
+							"controller":          controller,
+							"featureGates":        map[string]any{"topologyAccessibility": false},
+							"inventoryController": map[string]any{"enabled": true},
+							"preflight":           map[string]any{"enabled": true, "failReleaseOnError": mandatory},
+						})
+						require.NoError(t, err)
+						var deployment appsv1.Deployment
+						require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/inventory-controller.yaml"]), &deployment))
+						var job batchv1.Job
+						require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &job))
+						for _, env := range [][]corev1.EnvVar{deployment.Spec.Template.Spec.Containers[0].Env, job.Spec.Template.Spec.Containers[0].Env} {
+							var aliases []corev1.EnvVar
+							for _, entry := range env {
+								if entry.Name == setting.alias {
+									aliases = append(aliases, entry)
+								}
+							}
+							if scope == "different key" || scope == "required override" {
+								require.Equal(t, []corev1.EnvVar{{Name: setting.alias, Value: "unverified"}}, aliases)
+								continue
+							}
+							require.Len(t, aliases, 2)
+							require.Nil(t, aliases[0].ValueFrom)
+							switch setting.secretKey {
+							case "types":
+								require.Equal(t, "local", aliases[0].Value)
+							case "policy":
+								require.Equal(t, "ordered", aliases[0].Value)
+							case "gates":
+								require.NotEmpty(t, aliases[0].Value)
+								require.False(t, config.TopologyAccessibility(aliases[0].Value))
+							}
+							require.Equal(t, corev1.EnvVar{Name: setting.alias, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: shared}}, aliases[1])
+						}
+					})
+				}
 			})
 		}
 	}
