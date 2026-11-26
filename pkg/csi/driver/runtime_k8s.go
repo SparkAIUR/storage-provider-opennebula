@@ -110,9 +110,12 @@ func hasValidationClaimContract(claim *corev1.PersistentVolumeClaim) bool {
 	return datastore || request || inventoryValidationOwner(metav1.GetControllerOfNoCopy(claim))
 }
 
+func (r *KubeRuntime) scopedValidationClaimName(namespace, name string) bool {
+	return namespace != "" && namespace == r.inventoryNamespace && inventoryv1alpha1.IsValidationClaimName(name)
+}
+
 func (r *KubeRuntime) readScopedValidationClaim(ctx context.Context, ref *corev1.ObjectReference) (*corev1.PersistentVolumeClaim, error) {
-	if r == nil || !r.enabled || r.client == nil || ref == nil || ref.Namespace == "" || ref.Namespace != r.inventoryNamespace ||
-		ref.UID == "" || !inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+	if r == nil || !r.enabled || r.client == nil || ref == nil || ref.UID == "" || !r.scopedValidationClaimName(ref.Namespace, ref.Name) {
 		return nil, nil
 	}
 	claim, err := r.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
@@ -155,7 +158,7 @@ func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, r
 
 func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
-	if r == nil || namespace == "" || namespace != r.inventoryNamespace || !inventoryv1alpha1.IsValidationClaimName(claimName) {
+	if r == nil || !r.scopedValidationClaimName(namespace, claimName) {
 		return nil, nil
 	}
 	if !r.enabled || r.client == nil {

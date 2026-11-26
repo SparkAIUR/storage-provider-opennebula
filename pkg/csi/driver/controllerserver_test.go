@@ -1832,8 +1832,9 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 }
 
 func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) {
-	for _, scenario := range []string{"ordinary static path", "enrolled claim", "legacy benchmark claim",
-		"missing validation claim", "unreadable validation claim", "incomplete claim reference", "dynamic handle"} {
+	for _, scenario := range []string{"ordinary static path", "available alias", "outside namespace name collision",
+		"enrolled claim", "legacy benchmark claim", "missing validation claim", "unreadable validation claim",
+		"incomplete claim reference", "bound alias without claim", "terminating available alias", "dynamic handle"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			metadata := opennebula.SharedVolumeMetadata{
@@ -1865,6 +1866,14 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 			}
 			switch scenario {
+			case "available alias", "terminating available alias":
+				prior.Spec.ClaimRef, prior.Status.Phase = nil, corev1.VolumeAvailable
+				if scenario == "terminating available alias" {
+					prior.DeletionTimestamp = ptr.To(metav1.Now())
+					prior.Finalizers = []string{"kubernetes.io/pv-protection"}
+				}
+			case "outside namespace name collision":
+				claim.Namespace, claim.Name = "apps", "one-ds-validate-pvc-fixture-fed9e7e2"
 			case "enrolled claim", "missing validation claim", "unreadable validation claim":
 				claim.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
 				claim.Annotations = map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: "300"}
@@ -1878,6 +1887,8 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				current.Name, claim.Spec.VolumeName = "pvc-current-claim", "pvc-current-claim"
 			case "incomplete claim reference":
 				prior.Spec.ClaimRef.UID = ""
+			case "bound alias without claim":
+				prior.Spec.ClaimRef, prior.Status.Phase = nil, corev1.VolumeBound
 			}
 			current.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
 			objects := []runtime.Object{prior, current}
@@ -1891,7 +1902,8 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				})
 			}
 			controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
-			if scenario == "ordinary static path" {
+			ordinary := scenario == "ordinary static path" || scenario == "available alias" || scenario == "outside namespace name collision"
+			if ordinary {
 				shared.On("PublishSharedVolume", mock.Anything, handle, false).
 					Return(map[string]string{"cephfsSubpath": "/shared/data"}, nil).Once()
 				shared.On("DeleteSharedVolume", mock.Anything, handle, mock.Anything).Return(nil).Once()
@@ -1900,7 +1912,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 			request.VolumeId = handle
 			published, publishErr := controller.ControllerPublishVolume(ctx, request)
 			_, deleteErr := controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: handle})
-			if scenario == "ordinary static path" {
+			if ordinary {
 				require.NoError(t, publishErr)
 				require.Equal(t, "/shared/data", published.GetPublishContext()["cephfsSubpath"])
 				require.NoError(t, deleteErr)

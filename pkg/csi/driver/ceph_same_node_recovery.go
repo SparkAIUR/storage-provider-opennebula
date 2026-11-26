@@ -15,7 +15,6 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
-	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -583,10 +582,13 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	}
 	for _, pv := range pvs {
 		ref := pv.Spec.ClaimRef
+		if ref == nil && pv.Status.Phase == corev1.VolumeAvailable && pv.DeletionTimestamp.IsZero() {
+			continue
+		}
 		if ref == nil || len(validation.IsDNS1123Label(ref.Namespace)) != 0 ||
 			len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || strings.TrimSpace(string(ref.UID)) == "" ||
 			(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") ||
-			inventoryv1alpha1.IsValidationClaimName(ref.Name) {
+			runtime.scopedValidationClaimName(ref.Namespace, ref.Name) {
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
 	}

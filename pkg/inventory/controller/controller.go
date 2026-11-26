@@ -1084,6 +1084,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: jobName}}
 	jobExists, jobErr := s.readBenchmarkResource(ctx, &resolved, job)
+	terminal := validationJobTerminalCondition(job)
+	succeeded := terminal != nil && terminal.Type == batchv1.JobComplete
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: s.namespace, Name: pvcName}}
 	pvcExists, pvcErr := s.readBenchmarkResource(ctx, &resolved, pvc)
 	if jobErr == nil && !jobExists && current.Status.ObservedGeneration == resolved.Generation &&
@@ -1106,14 +1108,14 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	var historicalClaim *corev1.PersistentVolumeClaim
 	if err != nil {
 		var ownership *benchmarkOwnershipUnverified
-		if errors.As(jobErr, &ownership) && errors.As(pvcErr, &ownership) && legacyBenchmarkPair(&item, job, pvc) {
+		if terminal != nil && errors.As(jobErr, &ownership) && errors.As(pvcErr, &ownership) && legacyBenchmarkPair(&item, job, pvc) {
 			if err := s.verifyLegacyValidationBinding(ctx, pvc, datastoreID); err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
 			historicalClaim = pvc
 			jobExists, pvcExists = true, true
 		} else {
-			if jobExists && job.Status.Succeeded > 0 && !errors.As(err, &ownership) {
+			if jobExists && succeeded && !errors.As(err, &ownership) {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
 			return err
@@ -1289,7 +1291,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return err
 		}
 	}
-	if historicalClaim == nil && pvcExists && job.Status.Succeeded == 0 {
+	if historicalClaim == nil && pvcExists && !succeeded {
 		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
@@ -1315,7 +1317,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	nextStatus.Message = "benchmark job is running"
 	nextStatus.Summary = "-"
 
-	if job.Status.Succeeded > 0 {
+	if succeeded {
 		if historicalClaim == nil && (!pvcExists || !validationJobOwnsClaimBinding(job, pvc)) {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, fmt.Errorf("successful Job %s does not identify its exact PVC", job.Name))
 		}
@@ -1342,7 +1344,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
 		if historicalClaim != nil {
-			nextStatus.CompletedAt = historicalJobCompletion(job)
+			nextStatus.CompletedAt = historicalJobCompletion(job, terminal)
 		}
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
 		nextStatus.Message = "benchmark completed successfully"
@@ -1383,11 +1385,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
-	if validationJobFailed(job) {
+	if terminal != nil && terminal.Type == batchv1.JobFailed {
 		now := metav1.Now()
 		nextStatus.CompletedAt = &now
 		if historicalClaim != nil {
-			nextStatus.CompletedAt = historicalJobCompletion(job)
+			nextStatus.CompletedAt = historicalJobCompletion(job, terminal)
 		}
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 		nextStatus.Message = "benchmark failed"
@@ -1593,6 +1595,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	if jobErr != nil && !createJob {
 		return jobErr
 	}
+	terminal := validationJobTerminalCondition(job)
+	succeeded := terminal != nil && terminal.Type == batchv1.JobComplete
 	start := &ds.Status.Validation
 	if createJob && start.LastRunNonce == nonce && start.JobName == jobName &&
 		start.LastRunTime != nil && !start.LastRunTime.IsZero() {
@@ -1630,7 +1634,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		pvc = pvcObj
 	} else if err != nil {
-		if jobErr == nil && job.Status.Succeeded > 0 {
+		if jobErr == nil && succeeded {
 			return recordWait(err)
 		}
 		return err
@@ -1693,7 +1697,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return recordStarted()
 	}
 	owned := manualValidationOwnsResource(ds, job) && manualValidationOwnsResource(ds, pvc)
-	legacy := legacyManualValidationPair(ds, job, pvc)
+	legacy := terminal != nil && legacyManualValidationPair(ds, job, pvc)
 	if !(owned && validationJobOwnsClaimBinding(job, pvc)) && !legacy {
 		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run; resources retained for operator verification", job.Name, pvc.Name))
 	}
@@ -1702,12 +1706,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			return err
 		}
 	}
-	if !legacy && job.Status.Succeeded == 0 {
+	if !legacy && !succeeded {
 		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
 			return recordWait(err)
 		}
 	}
-	if job.Status.Succeeded == 0 && !validationJobFailed(job) {
+	if terminal == nil {
 		if authorization := job.Annotations[validationStartAuthorized]; authorization != "" && authorization == string(job.UID) &&
 			(ds.Status.Validation.LastRunNonce != nonce || ds.Status.Validation.LastRunTime == nil) {
 			return recordStarted()
@@ -1726,13 +1730,13 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	status := ds.Status.Validation
 	status.LastCompletedTime = &now
 	if legacy {
-		status.LastCompletedTime = historicalJobCompletion(job)
+		status.LastCompletedTime = historicalJobCompletion(job, terminal)
 	}
 	status.LastRunNonce = nonce
 	status.Result = inventoryv1alpha1.ValidationResult{}
 	status.Phase = inventoryv1alpha1.ValidationPhaseFailed
 	status.Message = "validation failed"
-	if job.Status.Succeeded > 0 {
+	if succeeded {
 		attempt, err := s.validationResultPod(ctx, job, corev1.PodSucceeded, historicalClaim)
 		if err != nil {
 			return recordWait(err)
@@ -1760,7 +1764,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if legacy {
-		if job.Status.Succeeded == 0 {
+		if !succeeded {
 			if _, err := s.validationResultPod(ctx, job, corev1.PodFailed, historicalClaim); err != nil {
 				return recordWait(err)
 			}
@@ -1796,28 +1800,15 @@ func manualValidationOwnsResource(ds *inventoryv1alpha1.OpenNebulaDatastore, obj
 
 const historicalValidationMessage = ". Historical RC4 result without claim-specific backing proof. Job and claim retained for operator review."
 
-func historicalJobCompletion(job *batchv1.Job) *metav1.Time {
-	typeExpected := batchv1.JobFailed
-	if job.Status.Succeeded == 1 {
-		typeExpected = batchv1.JobComplete
+func historicalJobCompletion(job *batchv1.Job, terminal *batchv1.JobCondition) *metav1.Time {
+	completed := &terminal.LastTransitionTime
+	if terminal.Type == batchv1.JobComplete && job.Status.CompletionTime != nil {
+		completed = job.Status.CompletionTime
 	}
-	var transition *metav1.Time
-	for _, cond := range job.Status.Conditions {
-		if cond.Status != corev1.ConditionTrue || (cond.Type != batchv1.JobComplete && cond.Type != batchv1.JobFailed) {
-			continue
-		}
-		if cond.Type != typeExpected || transition != nil {
-			return nil
-		}
-		transition = cond.LastTransitionTime.DeepCopy()
-	}
-	if typeExpected == batchv1.JobComplete && job.Status.CompletionTime != nil {
-		transition = job.Status.CompletionTime.DeepCopy()
-	}
-	if transition == nil || transition.IsZero() || transition.Before(&job.CreationTimestamp) {
+	if completed.IsZero() || completed.Before(&job.CreationTimestamp) {
 		return nil
 	}
-	return transition
+	return completed.DeepCopy()
 }
 
 func historicalValidationDisplay(phase, detail string) string {
@@ -1865,14 +1856,13 @@ func legacyValidationPair(requestCreated metav1.Time, recordedStart *metav1.Time
 	_, hasClaimUID := job.Spec.Template.Annotations[validationClaimUIDAnnotation]
 	_, hasDatastore := pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
 	_, hasRequest := pvc.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
-	return job.Status.Active == 0 && (job.Status.Succeeded == 1 || validationJobFailed(job)) &&
-		recordedStart != nil && !requestCreated.IsZero() && job.UID != "" && pvc.UID != "" &&
+	return recordedStart != nil && !requestCreated.IsZero() && job.UID != "" && pvc.UID != "" &&
 		len(job.OwnerReferences) == 0 && len(pvc.OwnerReferences) == 0 &&
 		!hasClaimUID && !hasDatastore && !hasRequest && validationJobReferencesClaim(job, pvc) &&
 		!pvc.CreationTimestamp.IsZero() && !job.CreationTimestamp.IsZero() &&
 		!pvc.CreationTimestamp.Before(&requestCreated) &&
 		!job.CreationTimestamp.Before(&pvc.CreationTimestamp) && !recordedStart.Before(&job.CreationTimestamp) &&
-		job.DeletionTimestamp.IsZero() && pvc.DeletionTimestamp.IsZero()
+		pvc.DeletionTimestamp.IsZero()
 }
 
 func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alpha1.OpenNebulaDatastore, objects ...ctrlclient.Object) error {
@@ -2121,13 +2111,32 @@ func (s *Syncer) buildBenchmarkJob(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 	}
 }
 
-func validationJobFailed(job *batchv1.Job) bool {
-	for _, condition := range job.Status.Conditions {
-		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
-			return true
+func validationJobTerminalCondition(job *batchv1.Job) *batchv1.JobCondition {
+	if !job.DeletionTimestamp.IsZero() || job.Status.Active != 0 ||
+		ptr.Deref(job.Status.Ready, 0) != 0 || ptr.Deref(job.Status.Terminating, 0) != 0 {
+		return nil
+	}
+	var terminal *batchv1.JobCondition
+	failureTarget := false
+	for i := range job.Status.Conditions {
+		condition := &job.Status.Conditions[i]
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch condition.Type {
+		case batchv1.JobFailureTarget:
+			failureTarget = true
+		case batchv1.JobComplete, batchv1.JobFailed:
+			if terminal != nil {
+				return nil
+			}
+			terminal = condition
 		}
 	}
-	return false
+	if failureTarget && terminal != nil && terminal.Type == batchv1.JobComplete {
+		return nil
+	}
+	return terminal
 }
 
 func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, attempt string, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {

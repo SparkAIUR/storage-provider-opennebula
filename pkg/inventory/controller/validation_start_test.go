@@ -36,6 +36,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"create acknowledgement lost", "release acknowledgement lost",
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
+			"nonterminal success criteria", "nonterminal failure target", "nonterminal terminating Pod",
+			"nonterminal conflicting conditions", "nonterminal Complete with failure target",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
 				ctx := context.Background()
@@ -49,7 +51,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 				}
 				ttlRemoved := strings.HasPrefix(scenario, "finished Job removed by TTL")
-				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs"
+				nonterminal := strings.HasPrefix(scenario, "nonterminal ")
+				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" || nonterminal
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -184,6 +187,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					require.Len(t, jobs.Items, 1)
 					job := &jobs.Items[0]
 					pod := successfulValidationPod(job)
+					markValidationJobComplete(job)
+					var waitingKube *fake.Clientset
 					switch scenario {
 					case "successful Job with mismatched Pod":
 						pod.OwnerReferences[0].UID = "another-job"
@@ -203,8 +208,23 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						t.Cleanup(server.Close)
 						s.kube, err = kubernetes.NewForConfig(&rest.Config{Host: server.URL})
 						require.NoError(t, err)
+					case "nonterminal success criteria":
+						job.Status.Conditions[0].Type = batchv1.JobSuccessCriteriaMet
+					case "nonterminal failure target":
+						job.Status.Succeeded, job.Status.Failed = 0, 1
+						job.Status.Conditions[0].Type = batchv1.JobFailureTarget
+						pod.Status.Phase = corev1.PodFailed
+					case "nonterminal terminating Pod":
+						job.Status.Terminating = ptr.To(int32(1))
+					case "nonterminal conflicting conditions":
+						job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue})
+					case "nonterminal Complete with failure target":
+						job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
 					}
-					job.Status.Succeeded = 1
+					if nonterminal {
+						waitingKube = fake.NewSimpleClientset(pod)
+						s.kube = waitingKube
+					}
 					require.NoError(t, client.Status().Update(ctx, job))
 					require.NoError(t, reconcile(s))
 					var phase, message string
@@ -217,7 +237,12 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					}
 					jobErr := client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
 					claimErr := client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)
-					if scenario == "attributed Pod without logs" {
+					if nonterminal {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+						require.Empty(t, waitingKube.Actions())
+						require.NoError(t, jobErr)
+						require.NoError(t, claimErr)
+					} else if scenario == "attributed Pod without logs" {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, phase)
 						require.True(t, apierrors.IsNotFound(jobErr))
 						require.True(t, apierrors.IsNotFound(claimErr))

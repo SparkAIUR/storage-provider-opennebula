@@ -93,7 +93,7 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, current.Status.Phase)
 			job := &batchv1.Job{}
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: jobName, Namespace: "default"}, job))
-			job.Status.Succeeded = 1
+			markValidationJobComplete(job)
 			require.NoError(t, client.Status().Update(ctx, job))
 			_, err := kube.CoreV1().Pods(job.Namespace).Create(ctx, successfulValidationPod(job), metav1.CreateOptions{})
 			require.NoError(t, err)
@@ -311,7 +311,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 				if tc.mode != "" || foreignDisk {
 					job := s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
 					bindValidationJobClaim(job, claim)
-					job.Status.Succeeded = 1
+					markValidationJobComplete(job)
 					require.NoError(t, client.Create(ctx, job))
 					s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
@@ -716,7 +716,8 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			if tc.mode != "" || foreignDisk {
 				job := s.buildValidationJob(ds, inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, "fixture"), claim.Name)
 				bindValidationJobClaim(job, claim)
-				job.UID, job.Status.Succeeded = "old-job", 1
+				job.UID = "old-job"
+				markValidationJobComplete(job)
 				require.NoError(t, client.Create(ctx, job))
 				s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 				require.NoError(t, s.reconcileValidation(ctx, ds))
@@ -756,7 +757,7 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	claim.UID, job.UID = "claim", "job"
 	claim.CreationTimestamp = metav1.NewTime(base.Add(time.Minute))
 	job.CreationTimestamp = metav1.NewTime(base.Add(2 * time.Minute))
-	job.Status.Succeeded = 1
+	markValidationJobComplete(job)
 	s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 	pv := benchmarkFixtureBind(provider, claim, 111)
 	started := metav1.NewTime(base.Add(3 * time.Minute))
@@ -976,7 +977,8 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					} else {
 						job = s.buildBenchmarkJob(run, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), claim.Name)
 					}
-					job.UID, job.Status.Succeeded = "completed-job", 1
+					job.UID = "completed-job"
+					markValidationJobComplete(job)
 					bindValidationJobClaim(job, claim)
 					s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 					builder.WithObjects(job)
@@ -1643,6 +1645,11 @@ func TestBenchmarkAdmissionRejectsFreshCephFSProfile(t *testing.T) {
 	}
 }
 
+func markValidationJobComplete(job *batchv1.Job) {
+	job.Status.Succeeded = 1
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+}
+
 func successfulValidationPod(job *batchv1.Job) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1947,14 +1954,28 @@ func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, l
 	volume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
 	}}
-	jobStatus := batchv1.JobStatus{Succeeded: 1, CompletionTime: ptr.To(rc4Time(5))}
-	if variant == "failure" {
+	jobStatus := batchv1.JobStatus{Succeeded: 1, CompletionTime: ptr.To(rc4Time(5)), Conditions: []batchv1.JobCondition{
+		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
+	}}
+	switch variant {
+	case "failure":
 		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
 			{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 		}}
-	}
-	if variant == "missing time" {
-		jobStatus = batchv1.JobStatus{Succeeded: 1}
+	case "missing time":
+		jobStatus.CompletionTime = nil
+		jobStatus.Conditions[0].LastTransitionTime = metav1.Time{}
+	case "success criteria met":
+		jobStatus.CompletionTime = nil
+		jobStatus.Conditions[0].Type = batchv1.JobSuccessCriteriaMet
+	case "failure target":
+		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
+			{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue},
+		}}
+	case "terminating Pod":
+		jobStatus.Terminating = ptr.To(int32(1))
+	case "conflicting terminal conditions":
+		jobStatus.Conditions = append(jobStatus.Conditions, batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue})
 	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "default", UID: "legacy-job", CreationTimestamp: rc4Time(2), Labels: labels},
@@ -2012,6 +2033,10 @@ func historicalFIOFixture(t *testing.T, jobName, claimName, mode string, wantLog
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/namespaces/default/pods":
+			switch mode {
+			case "success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions":
+				t.Errorf("unexpected result Pod list for %s", mode)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(corev1.PodList{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: attempts,
@@ -2050,7 +2075,8 @@ func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 }
 
 func TestManualRecordsAttributableHistoricalRC4Results(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "missing time", "replacement claim", "missing recorded start", "foreign result"} {
+	for _, mode := range []string{"matching", "failure", "missing time", "replacement claim", "missing recorded start", "foreign result",
+		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			ds := &inventoryv1alpha1.OpenNebulaDatastore{
@@ -2236,7 +2262,8 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 }
 
 func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "foreign result", "ambiguous result", "replacement claim", "wrong datastore"} {
+	for _, mode := range []string{"matching", "failure", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
+		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
@@ -2252,12 +2279,12 @@ func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(run).
 				WithObjects(run, job, claim, pv).Build()
 			s := &Syncer{namespace: "default", client: client, apiReader: client,
-				kube: historicalFIOFixture(t, rc4ZeroJob, rc4ZeroClaim, mode, mode == "matching" || mode == "failure")}
+				kube: historicalFIOFixture(t, rc4ZeroJob, rc4ZeroClaim, mode, mode == "matching" || mode == "failure" || mode == "missing time")}
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 			switch mode {
-			case "matching", "failure":
+			case "matching", "failure", "missing time":
 				phase := "Succeeded"
 				if mode == "failure" {
 					phase = "Failed"
@@ -2268,7 +2295,11 @@ func TestBenchmarkRecordsOnlyAttributableHistoricalRC4Results(t *testing.T) {
 				require.Equal(t, phase, run.Status.Phase)
 				require.Equal(t, ptr.To(0), run.Status.DatastoreID)
 				require.True(t, run.Status.StartedAt.Equal(ptr.To(rc4Time(3))))
-				require.True(t, run.Status.CompletedAt.Equal(ptr.To(rc4Time(5))))
+				if mode == "missing time" {
+					require.Nil(t, run.Status.CompletedAt)
+				} else {
+					require.True(t, run.Status.CompletedAt.Equal(ptr.To(rc4Time(5))))
+				}
 				require.Contains(t, run.Status.Summary, "Historical "+phase)
 				require.Contains(t, run.Status.Message, "without claim-specific backing proof")
 			default:
@@ -2363,7 +2394,8 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 				old := run.DeepCopy()
 				old.UID = "previous-run"
 				job := s.buildBenchmarkJob(old, inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run), inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
-				job.UID, job.Status.Succeeded = "old-job", 1
+				job.UID = "old-job"
+				markValidationJobComplete(job)
 				switch owner {
 				case "missing":
 					job.OwnerReferences = nil
@@ -2747,7 +2779,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 			case tc.terminalFailure:
 				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 			case !tc.retry:
-				job.Status.Succeeded = 1
+				markValidationJobComplete(job)
 			}
 			owner := metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: job.UID, Controller: ptr.To(true)}
 			pod := func(name string, phase corev1.PodPhase) corev1.Pod {
