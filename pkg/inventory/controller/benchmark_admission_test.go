@@ -630,7 +630,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 			class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 			competingRecordCreated := false
 			client := builder.WithObjects(ds, claim, class).
-				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject, Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 					if _, pv := obj.(*corev1.PersistentVolume); pv && tc.name == "competing authority during PV read" && !competingRecordCreated {
 						competitor := benchmarkAdmissionDatastore()
 						competitor.Name = "competing-record"
@@ -993,12 +993,19 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 				observedReads, updateErr, pvMutations := reads, mutationErr, mutations
 				provider.mu.Unlock()
 				if tc.stage == "provider" || tc.stage == "final authority" {
-					require.Equal(t, 1, observedReads)
+					if tc.want == "" {
+						require.Equal(t, 2, observedReads)
+					} else {
+						require.Equal(t, 1, observedReads)
+					}
 				}
 				require.NoError(t, updateErr)
 				require.Zero(t, claimDeletes)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
-				require.Equal(t, observedClaim, claim)
+				require.Equal(t, observedClaim.UID, claim.UID)
+				if tc.want != "" {
+					require.Equal(t, observedClaim, claim)
+				}
 				var currentPV corev1.PersistentVolume
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &currentPV))
 				require.Equal(t, pv.UID, currentPV.UID)
@@ -1010,6 +1017,8 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					require.Zero(t, pvMutations)
 					require.Len(t, jobs.Items, 1)
 					require.Equal(t, string(claim.UID), jobs.Items[0].Spec.Template.Annotations[validationClaimUIDAnnotation])
+					require.Equal(t, string(jobs.Items[0].UID)+"/started", claim.Annotations[validationStartJobUID])
+					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
 					require.Contains(t, message, "job created")
 					return
 				}
@@ -1321,7 +1330,8 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 	for _, scenario := range []string{
 		"child first", "parent first", "accepted child disappeared", "accepted child replaced",
-		"edited child parent first", "edited child first", "edited child without parent", "edited terminating child without parent",
+		"edited child parent first", "edited child first", "edited child without parent",
+		"edited terminating child without parent", "edited terminating child with receipt", "edited terminating child parent first",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
@@ -1381,9 +1391,11 @@ func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 					}))
 				}
 			}
-			parent.Generation++
-			parent.Spec.Size = "2Gi"
-			require.NoError(t, client.Update(ctx, parent))
+			if !strings.HasPrefix(scenario, "edited terminating") {
+				parent.Generation++
+				parent.Spec.Size = "2Gi"
+				require.NoError(t, client.Update(ctx, parent))
+			}
 
 			restarted := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
 			if strings.HasPrefix(scenario, "edited ") {
@@ -1391,7 +1403,7 @@ func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 				accepted.Spec.Size = "2Gi"
 				require.NoError(t, client.Update(ctx, &accepted))
 				withoutParent := strings.HasSuffix(scenario, "without parent")
-				terminating := scenario == "edited terminating child without parent"
+				terminating := strings.HasPrefix(scenario, "edited terminating")
 				if withoutParent {
 					require.NoError(t, client.Delete(ctx, parent))
 				}
@@ -1400,10 +1412,23 @@ func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 				}
 				require.NoError(t, client.Get(ctx, acceptedKey, &accepted))
 				first := accepted
-				if scenario == "edited child parent first" {
+				if strings.HasSuffix(scenario, "parent first") {
 					first = *parent
 				}
 				err := restarted.reconcileBenchmarkRun(ctx, first, nil, nil, nil)
+				if terminating {
+					require.NoError(t, err)
+					require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
+					require.True(t, apierrors.IsNotFound(client.Get(ctx, acceptedKey, &accepted)))
+					require.True(t, apierrors.IsNotFound(client.Get(ctx, parentKey, parent)))
+					var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+					require.NoError(t, client.List(ctx, &runs))
+					require.Empty(t, runs.Items)
+					var claims corev1.PersistentVolumeClaimList
+					require.NoError(t, client.List(ctx, &claims))
+					require.Empty(t, claims.Items)
+					return
+				}
 				require.ErrorContains(t, err, "changed from its creation generation")
 				require.NoError(t, restarted.reconcileBenchmarkRuns(ctx, nil, nil))
 				require.NoError(t, client.Get(ctx, acceptedKey, &accepted))
@@ -1782,8 +1807,11 @@ func benchmarkProviderFixture(t *testing.T) (*goca.Controller, *statusWriteProvi
 }
 
 func createBenchmarkFixtureObject(ctx context.Context, client ctrlclient.WithWatch, object ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-	if run, ok := object.(*inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun); ok && run.Generation == 0 {
-		run.Generation = 1
+	switch object.(type) {
+	case *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, *batchv1.Job:
+		if object.GetGeneration() == 0 {
+			object.SetGeneration(1)
+		}
 	}
 	if object.GetUID() == "" {
 		object.SetUID(types.UID("fixture-" + object.GetName()))

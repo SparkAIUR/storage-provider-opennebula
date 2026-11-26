@@ -1087,9 +1087,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return err
 		}
 	}
+	held := jobExists && validationJobHeld(job, pvc)
 	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkStorage)
-		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
+		if !held && errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return false, s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		if err != nil {
@@ -1102,6 +1103,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			resolved = s.resolveBenchmarkRun(item, backend)
 			return true, nil
+		}
+		if held {
+			return false, errors.New(message)
 		}
 		now := metav1.Now()
 		current.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
@@ -1183,9 +1187,12 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		pvc = pvcObj
 	}
 
-	if !jobExists {
+	if !jobExists || held {
 		backing, backingName, proofErr := s.boundValidationDatastore(ctx, pvc, datastoreID)
 		if proofErr != nil {
+			if held {
+				return proofErr
+			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, proofErr)
 		}
 		admitted, err := admit(pvc, nil)
@@ -1196,11 +1203,28 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return nil
 		}
 		if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+			if held {
+				return err
+			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		job := s.buildBenchmarkJob(&resolved, jobName, pvcName)
-		bindValidationJobClaim(job, pvc)
-		if err := s.client.Create(ctx, job); err != nil {
+		expectedJob := s.buildBenchmarkJob(&resolved, jobName, pvcName)
+		if err := s.startValidationJob(ctx, job, expectedJob, !jobExists, pvc, backing, resolved.Generation, func() error {
+			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, datastoreID); err != nil {
+				return err
+			}
+			_, message, err := s.admitBenchmarkWrite(ctx, &resolved, pvc, nil)
+			if err != nil {
+				return err
+			}
+			if message != "" {
+				return errors.New(message)
+			}
+			if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+				return err
+			}
+			return s.verifyBenchmarkRun(ctx, &resolved)
+		}); err != nil {
 			return err
 		}
 		now := metav1.Now()
@@ -1223,6 +1247,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		return nil
 	}
 
+	if historicalClaim == nil && pvcExists {
+		if err := s.confirmValidationJobStart(ctx, job, pvc); err != nil {
+			return err
+		}
+	}
 	if historicalClaim == nil && pvcExists && job.Status.Succeeded == 0 {
 		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
@@ -1506,12 +1535,23 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		_, err = inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, ds)
 		return err
 	}
+	recordStarted := func() error {
+		now := metav1.Now()
+		ds.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
+			LastRunTime: &now, LastRunNonce: nonce, Phase: inventoryv1alpha1.ValidationPhaseRunning,
+			JobName: jobName, Message: "validation job created",
+		}
+		return s.client.Status().Update(ctx, ds)
+	}
 	jobErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
 	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
 		return jobErr
 	}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
 		if jobErr == nil {
+			if validationJobHeld(job, pvc) {
+				return fmt.Errorf("held validation Job %s has no current request claim", jobName)
+			}
 			return recordWait(fmt.Errorf("validation Job %s has no observed PVC", jobName))
 		}
 		pvcObj, err := s.buildValidationPVC(ds, pvcName)
@@ -1537,36 +1577,67 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return err
 	}
-	if apierrors.IsNotFound(jobErr) {
+	held := jobErr == nil && validationJobHeld(job, pvc)
+	if apierrors.IsNotFound(jobErr) || held {
 		if !manualValidationOwnsResource(ds, pvc) {
+			if held {
+				return fmt.Errorf("held validation Job %s has no current request claim", jobName)
+			}
 			return recordWait(fmt.Errorf("PVC %s/%s is not controlled by OpenNebulaDatastore %s", pvc.Namespace, pvc.Name, ds.Name))
 		}
 		backing, _, err := s.boundValidationDatastore(ctx, pvc, *id)
 		if err != nil {
+			if held {
+				return err
+			}
 			return recordWait(err)
 		}
 		if err := admit(pvc, nil); err != nil {
+			if held {
+				return err
+			}
 			return recordWait(err)
 		}
 		if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+			if held {
+				return err
+			}
 			return recordWait(err)
 		}
-		job = s.buildValidationJob(ds, jobName, pvcName)
-		bindValidationJobClaim(job, pvc)
-		if err := s.client.Create(ctx, job); err != nil {
+		expectedJob := s.buildValidationJob(ds, jobName, pvcName)
+		if err := s.startValidationJob(ctx, job, expectedJob, !held, pvc, backing, ds.Generation, func() error {
+			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, *id); err != nil {
+				return err
+			}
+			if err := admit(pvc, nil); err != nil {
+				return err
+			}
+			if err := s.recheckValidationBacking(ctx, pvc, backing); err != nil {
+				return err
+			}
+			current, err := inventorycache.ReadValidationDatastore(ctx, s.apiReader, *id, ds)
+			if err != nil {
+				return err
+			}
+			if current.Spec.Validation.Mode != inventoryv1alpha1.DatastoreValidationModeManual ||
+				manualValidationRequest(current) != manualValidationRequest(ds) {
+				return fmt.Errorf("manual validation request changed before fio start")
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		now := metav1.Now()
-		ds.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
-			LastRunTime: &now, LastRunNonce: nonce, Phase: inventoryv1alpha1.ValidationPhaseRunning,
-			JobName: jobName, Message: "validation job created",
-		}
-		return s.client.Status().Update(ctx, ds)
+		return recordStarted()
 	}
 	owned := manualValidationOwnsResource(ds, job) && manualValidationOwnsResource(ds, pvc)
 	legacy := legacyManualValidationPair(ds, job, pvc)
 	if !(owned && validationJobOwnsClaimBinding(job, pvc)) && !legacy {
 		return recordWait(fmt.Errorf("validation Job %s and PVC %s cannot be tied to this run; resources retained for operator verification", job.Name, pvc.Name))
+	}
+	if !legacy {
+		if err := s.confirmValidationJobStart(ctx, job, pvc); err != nil {
+			return err
+		}
 	}
 	if !legacy && job.Status.Succeeded == 0 {
 		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
@@ -1574,6 +1645,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if job.Status.Succeeded == 0 && !validationJobFailed(job) {
+		if authorization := job.Annotations[validationStartAuthorized]; authorization != "" && authorization == string(job.UID) &&
+			(ds.Status.Validation.LastRunNonce != nonce || ds.Status.Validation.LastRunTime == nil) {
+			return recordStarted()
+		}
 		return nil
 	}
 

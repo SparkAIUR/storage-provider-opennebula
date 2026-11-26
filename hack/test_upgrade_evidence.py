@@ -992,6 +992,19 @@ class SupervisionTest(unittest.TestCase):
         from types import SimpleNamespace
         from supervise_rollout import main
 
+        run_fixture = subprocess.run
+        raw_delete = """
+import json, sys
+assert sys.argv[1:] == ["delete", "--raw", "/api/v1/namespaces/kube-system/pods/plugin-0", "-f", "-"]
+options = json.load(sys.stdin)
+assert options == {"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 30,
+                   "preconditions": {"uid": "approved-0", "resourceVersion": "10"}}
+print(json.dumps({"apiVersion": "v1", "kind": "Pod",
+                  "metadata": {"name": "plugin-0", "namespace": "kube-system", "uid": "approved-0",
+                               "deletionTimestamp": "2026-11-25T20:00:00Z"},
+                  "status": {"phase": "Running"}}))
+"""
+
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
         ds = bundle["daemonset"]
         ds["metadata"]["resourceVersion"] = "1"
@@ -1505,10 +1518,20 @@ class SupervisionTest(unittest.TestCase):
                                 census[1]["status"]["conditions"][0]["status"] = "False"
                         return json.dumps({"items": census + control_items})
 
+                    def delete_fixture(command, **kwargs):
+                        if scenario != "execute":
+                            return
+                        child = run_fixture([sys.executable, "-c", raw_delete, *command[5:]],
+                                            input=kwargs["input"], text=True, stdout=subprocess.PIPE,
+                                            check=True, timeout=kwargs["timeout"])
+                        if kwargs.get("stdout") is None:
+                            sys.stdout.write(child.stdout)
+                        return child
+
                     with (
                         patch("sys.argv", argv + ([] if scenario == "dry run" else ["--execute"])),
                         patch("supervise_rollout.subprocess.check_output", side_effect=output),
-                        patch("supervise_rollout.subprocess.run") as mutate,
+                        patch("supervise_rollout.subprocess.run", side_effect=delete_fixture) as mutate,
                         patch("supervise_rollout.dt", SimpleNamespace(datetime=FixtureClock, timezone=dt.timezone)),
                         redirect_stdout(io.StringIO()) as out,
                         redirect_stderr(io.StringIO()) as stderr,

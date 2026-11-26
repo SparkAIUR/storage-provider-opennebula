@@ -785,6 +785,7 @@ def main():
             ],
             input=json.dumps(options),
             text=True,
+            stdout=subprocess.PIPE if lab else None,
             check=True,
             timeout=20,
         )

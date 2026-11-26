@@ -227,8 +227,9 @@ func (p *CephFSVolumeProvider) ExpandSharedVolume(ctx context.Context, volumeID 
 		return 0, &datastoreConfigError{message: fmt.Sprintf("shared volume %q is static and cannot be expanded", volumeID)}
 	}
 
-	if err := p.authorizeCephFSWrite(ctx, nil, datastore); err != nil {
-		return 0, err
+	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
+	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
+		return 0, fmt.Errorf("%w: CephFS backing for datastore %d changed or could not be verified", ErrConflictingAttachmentEvidence, metadata.DatastoreID)
 	}
 	return p.expandDynamicSubvolume(ctx, datastore, metadata, sizeBytes, secrets)
 }

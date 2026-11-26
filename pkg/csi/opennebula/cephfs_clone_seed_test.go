@@ -1018,6 +1018,32 @@ func TestCephFSCreateAndRegistrationRejectRepointedDatastore(t *testing.T) {
 	}
 }
 
+func TestCephFSExpandUsesExistingDisabledBacking(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("backing-changed=%t", changed), func(t *testing.T) {
+			model := newCephModel()
+			model.poolReply = func(read int, rows string) string {
+				rows = strings.ReplaceAll(rows, "<STATE>0</STATE>", "<STATE>1</STATE>")
+				if changed && read == 2 {
+					rows = strings.Replace(rows, "mon1,mon2", "new-mon", 1)
+				}
+				return rows
+			}
+			provider := cephFSCloneFixture(t, model)
+			req := cephFSCloneRequest(t, nil)
+			size, err := provider.ExpandSharedVolume(context.Background(), req.SourceVolumeID, 2<<20, req.Secrets)
+			if changed {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Empty(t, model.mentioning("fs subvolume resize"))
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 2<<20, size)
+			require.Equal(t, 1, model.count("fs subvolume resize cephfs-prod src 2097152 --group_name csi --no_shrink"))
+		})
+	}
+}
+
 func TestCephFSCreateAndRegistrationRecheckHoldAfterProviderRead(t *testing.T) {
 	for _, static := range []bool{false, true} {
 		t.Run(fmt.Sprintf("static=%t", static), func(t *testing.T) {

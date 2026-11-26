@@ -1,0 +1,197 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
+	for _, workflow := range []string{"benchmark", "manual"} {
+		for _, scenario := range []string{
+			"unchanged", "cancel during prior PV read", "claim deleted during prior PV read",
+			"cancel after create", "claim deleted after create",
+			"PV changed after create", "workload changed after create", "unexpected workload admitted",
+			"resume held Job", "replacement Job after restart",
+			"create acknowledgement lost", "release acknowledgement lost",
+		} {
+			t.Run(workflow+"/"+scenario, func(t *testing.T) {
+				ctx := context.Background()
+				ds := benchmarkAdmissionDatastore()
+				ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+				ds.Spec.Validation.RunNonce = "fixture"
+				ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: "fio-start", Generation: 1, UID: "fixture-run",
+						Finalizers: []string{benchmarkFinalizer}},
+					Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+				}
+				ctrl, provider := benchmarkProviderFixture(t)
+				s := &Syncer{namespace: "default", ctrl: ctrl, kube: fake.NewSimpleClientset()}
+				var claim *corev1.PersistentVolumeClaim
+				var err error
+				if workflow == "manual" {
+					claim, err = s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
+				} else {
+					claim, err = s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
+				}
+				require.NoError(t, err)
+				claim.UID = "fio-start-claim"
+				pv := benchmarkFixtureBind(provider, claim, 111)
+				cancel := func(c ctrlclient.Client) error {
+					if workflow == "benchmark" {
+						return c.Delete(ctx, run.DeepCopy())
+					}
+					var live inventoryv1alpha1.OpenNebulaDatastore
+					if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), &live); err != nil {
+						return err
+					}
+					live.Generation++
+					live.Spec.Validation.RunNonce = "new-request"
+					return c.Update(ctx, &live)
+				}
+				interrupted := errors.New("fixture interrupted write")
+				var creates, attempts, starts, pvReads int
+				interruptedStart := scenario == "resume held Job" || scenario == "replacement Job after restart"
+				client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).
+					WithStatusSubresource(run, ds, &batchv1.Job{}).WithObjects(ds, run, claim, pv).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+							if err := c.Get(ctx, key, obj, opts...); err != nil {
+								return err
+							}
+							if _, isPV := obj.(*corev1.PersistentVolume); isPV &&
+								(scenario == "cancel during prior PV read" || scenario == "claim deleted during prior PV read") {
+								pvReads++
+								if pvReads == 2 {
+									if scenario == "claim deleted during prior PV read" {
+										return c.Delete(ctx, claim.DeepCopy())
+									}
+									return cancel(c)
+								}
+							}
+							return nil
+						},
+						Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+							job, isJob := obj.(*batchv1.Job)
+							if !isJob {
+								return createBenchmarkFixtureObject(ctx, c, obj, opts...)
+							}
+							creates++
+							require.True(t, ptr.Deref(job.Spec.Suspend, false))
+							if scenario == "unexpected workload admitted" {
+								job.Spec.Template.Spec.Containers[0].Args = []string{"fixture changed"}
+							}
+							if err := createBenchmarkFixtureObject(ctx, c, job, opts...); err != nil {
+								return err
+							}
+							switch scenario {
+							case "create acknowledgement lost":
+								return interrupted
+							case "cancel after create":
+								return cancel(c)
+							case "claim deleted after create":
+								return c.Delete(ctx, claim.DeepCopy())
+							case "PV changed after create":
+								var live corev1.PersistentVolume
+								if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &live); err != nil {
+									return err
+								}
+								live.Spec.ClaimRef.UID = "wrong-claim"
+								return c.Update(ctx, &live)
+							case "workload changed after create":
+								updated := job.DeepCopy()
+								updated.Generation++
+								updated.Spec.Template.Spec.Containers[0].Args = []string{"fixture changed"}
+								return c.Update(ctx, updated)
+							}
+							return nil
+						},
+						Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
+							job, isJob := obj.(*batchv1.Job)
+							if !isJob {
+								return c.Patch(ctx, obj, patch, opts...)
+							}
+							attempts++
+							if interruptedStart {
+								return interrupted
+							}
+							if err := c.Patch(ctx, job, patch, opts...); err != nil {
+								return err
+							}
+							require.False(t, ptr.Deref(job.Spec.Suspend, true))
+							starts++
+							if scenario == "release acknowledgement lost" {
+								return interrupted
+							}
+							return nil
+						},
+					}).Build()
+				s.client, s.apiReader = client, client
+				reconcile := func(syncer *Syncer) error {
+					if workflow == "manual" {
+						var live inventoryv1alpha1.OpenNebulaDatastore
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), &live))
+						return syncer.reconcileValidation(ctx, &live)
+					}
+					var live inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), &live))
+					return syncer.reconcileBenchmarkRun(ctx, live, nil, nil, nil)
+				}
+
+				err = reconcile(s)
+				if scenario == "unchanged" {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				require.Equal(t, 1, creates)
+				if scenario == "resume held Job" || scenario == "replacement Job after restart" ||
+					scenario == "create acknowledgement lost" || scenario == "release acknowledgement lost" {
+					interruptedStart = false
+					if scenario == "replacement Job after restart" {
+						var jobs batchv1.JobList
+						require.NoError(t, client.List(ctx, &jobs))
+						require.Len(t, jobs.Items, 1)
+						replacement := jobs.Items[0].DeepCopy()
+						require.NoError(t, client.Delete(ctx, replacement))
+						replacement.UID, replacement.ResourceVersion = "replacement-job", ""
+						require.NoError(t, client.Create(ctx, replacement))
+					}
+					restarted := &Syncer{namespace: "default", ctrl: ctrl, kube: s.kube, client: client, apiReader: client}
+					err := reconcile(restarted)
+					if scenario == "replacement Job after restart" || scenario == "create acknowledgement lost" {
+						require.ErrorContains(t, err, "does not hold the exact fio Job UID")
+					} else {
+						require.NoError(t, err)
+					}
+				}
+				var jobs batchv1.JobList
+				require.NoError(t, client.List(ctx, &jobs))
+				require.Len(t, jobs.Items, 1)
+				if scenario == "unchanged" || scenario == "resume held Job" || scenario == "release acknowledgement lost" {
+					require.Equal(t, 1, creates)
+					require.Equal(t, 1, starts)
+					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
+				} else {
+					require.Zero(t, starts)
+					require.True(t, ptr.Deref(jobs.Items[0].Spec.Suspend, false))
+				}
+				if scenario == "release acknowledgement lost" {
+					require.Equal(t, 1, attempts)
+				}
+			})
+		}
+	}
+}

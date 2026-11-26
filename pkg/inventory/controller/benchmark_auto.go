@@ -206,7 +206,7 @@ func (s *Syncer) releaseAutoBenchmarkHandoff(ctx context.Context, child *invento
 }
 
 func verifyHeldAutoBenchmarkGeneration(child *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) error {
-	if child.Generation != 1 && hasString(child.Finalizers, benchmarkAutoHandoff) {
+	if child.DeletionTimestamp.IsZero() && child.Generation != 1 && hasString(child.Finalizers, benchmarkAutoHandoff) {
 		return fmt.Errorf("auto benchmark child %s changed from its creation generation; resources retained", child.Name)
 	}
 	return nil

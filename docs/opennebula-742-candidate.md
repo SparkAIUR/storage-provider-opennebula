@@ -167,6 +167,8 @@ Recurring writes remain in these paths.
 
 An unchanged running manual validation, rejected auto benchmark, or benchmark waiting for datastore verification skips the status write. A request with a missing datastore can record a terminal failure or wait for backing verification.
 
+New manual and benchmark fio Jobs start suspended. The inventory controller records the acknowledged Job UID on the exact claim, then rechecks the held Job, request, claim, PV, and native disk before authorizing the Job with a resource-version-guarded update. A restart can resume a held Job with its exact claim receipt. If Job creation succeeded but its UID was never recorded on the claim, the controller leaves that Job suspended for operator review. Kubernetes provides a write precondition on the Job alone. A request, PVC, PV, or provider change after its final observation and before the Job update can escape detection. Closing that interval would require a separately approved change to the admission or cancellation contract.
+
 Reducing the node diagnosis or observation writes changes what operators see in those fields and needs its own reviewed change with write-count tests.
 
 ## Validation
