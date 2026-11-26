@@ -510,8 +510,10 @@ def main():
     def rc4_deployment():
         release = get(*CSI_HELM_RELEASE)
         deployment = require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
+        uid = release["metadata"].get("uid")
+        require(nonempty_text(uid), "RC4 HelmRelease UID is unverified")
         require_legacy_resolved_chart(release, deployment[0], get)
-        return deployment
+        return uid, release["metadata"]["generation"], release["spec"], deployment
 
     def inventory_fio_quiescent(*, before_activation=False):
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))

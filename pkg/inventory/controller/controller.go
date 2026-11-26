@@ -319,6 +319,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			status := item.DeepCopy()
 			status.Status.OpenNebula.CompatibleSystemDatastores = inventory.Topology[id]
 			status.Status.Usage.BoundClaims = nil
+			status.Status.ValidationEligible = false
 			if !apiequality.Semantic.DeepEqual(item.Status, status.Status) {
 				if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 					return err
@@ -391,8 +392,13 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 		}
 		normalized := normalizeDatastore(ds, inventory.Topology[ds.ID])
 		nextStatus := s.buildDatastoreStatus(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
+		candidate, strictlyProvisionable := inventory.Provisioning[ds.ID]
 		if normalized.Enabled && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed {
-			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, normalized, s.bridgeIdentities); err != nil {
+			prerequisite := normalized
+			if strictlyProvisionable {
+				prerequisite = candidate
+			}
+			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, prerequisite, s.bridgeIdentities); err != nil {
 				nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
 				nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
 				for i := range nextStatus.Conditions {
@@ -402,6 +408,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 						nextStatus.Conditions[i].Message = err.Error()
 					}
 				}
+			} else if strictlyProvisionable {
+				nextStatus.ValidationEligible = s.validationEligible(item, candidate)
 			}
 		}
 		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
@@ -684,9 +692,6 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 		status.Health = inventoryv1alpha1.DatastoreHealthInvalid
 	}
 	status.Phase = datastorePhaseForDisplay(status.Health, item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode, referencedByStorageClass)
-	placement := normalized
-	placement.Type = opennebula.NormalizeDatastore(ds).Type
-	status.ValidationEligible = s.validationEligible(item, placement)
 	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
 	status.LastValidationAge = validationAgeDisplay(status.Validation)
 	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
@@ -1089,6 +1094,17 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return err
 		}
 	}
+	if !jobExists && current.Status.ObservedGeneration == resolved.Generation &&
+		ptr.Equal(current.Status.DatastoreID, resolved.Spec.DatastoreID) &&
+		current.Status.JobName == jobName && current.Status.PVCName == pvcName &&
+		current.Status.StartedAt != nil && !current.Status.StartedAt.IsZero() {
+		const message = "benchmark held: previously started Job is missing"
+		if current.Status.Message == message {
+			return nil
+		}
+		current.Status.Message = message
+		return s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{}))
+	}
 	held := jobExists && validationJobHeld(job, pvc)
 	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkStorage)
@@ -1289,7 +1305,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if historicalClaim == nil && (!pvcExists || !validationJobOwnsClaimBinding(job, pvc)) {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, fmt.Errorf("successful Job %s does not identify its exact PVC", job.Name))
 		}
-		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil, historicalClaim)
+		attempt, err := s.validationResultPod(ctx, job, corev1.PodSucceeded, historicalClaim)
+		if err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
+		body, logErr := s.validationJobLogs(ctx, job, attempt, nil, historicalClaim)
 		if historicalClaim != nil {
 			if logErr != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
@@ -1358,7 +1378,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 		nextStatus.Message = "benchmark failed"
 		nextStatus.Result = inventoryv1alpha1.ValidationResult{}
-		body, err := s.validationJobLogs(ctx, job, corev1.PodFailed, int64Ptr(80), historicalClaim)
+		var body []byte
+		attempt, err := s.validationResultPod(ctx, job, corev1.PodFailed, historicalClaim)
+		if err == nil {
+			body, err = s.validationJobLogs(ctx, job, attempt, int64Ptr(80), historicalClaim)
+		}
 		if historicalClaim != nil {
 			if err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
@@ -1555,6 +1579,16 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	if jobErr != nil && !createJob {
 		return jobErr
 	}
+	start := &ds.Status.Validation
+	if createJob && start.LastRunNonce == nonce && start.JobName == jobName &&
+		start.LastRunTime != nil && !start.LastRunTime.IsZero() {
+		const message = "validation held: previously started Job is missing"
+		if start.Message == message {
+			return nil
+		}
+		start.Message = message
+		return s.client.Status().Update(ctx, ds)
+	}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
 		if jobErr == nil {
 			if validationJobHeld(job, pvc) {
@@ -1683,7 +1717,11 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	status.Phase = inventoryv1alpha1.ValidationPhaseFailed
 	status.Message = "validation failed"
 	if job.Status.Succeeded > 0 {
-		body, logErr := s.validationJobLogs(ctx, job, corev1.PodSucceeded, nil, historicalClaim)
+		attempt, err := s.validationResultPod(ctx, job, corev1.PodSucceeded, historicalClaim)
+		if err != nil {
+			return recordWait(err)
+		}
+		body, logErr := s.validationJobLogs(ctx, job, attempt, nil, historicalClaim)
 		if legacy {
 			if logErr != nil {
 				return recordWait(logErr)
@@ -2071,11 +2109,7 @@ func validationJobFailed(job *batchv1.Job) bool {
 	return false
 }
 
-func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {
-	attempt, err := s.validationResultPod(ctx, job, phase, historicalClaim)
-	if err != nil {
-		return nil, err
-	}
+func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, attempt string, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {
 	req := s.kube.CoreV1().Pods(job.Namespace).GetLogs(attempt, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
 	stream, err := req.Stream(ctx)
 	if err != nil {
@@ -2602,9 +2636,7 @@ func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchma
 }
 
 func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, datastore opennebula.Datastore) bool {
-	return datastore.Enabled && datastore.Backend != "cephfs" && datastore.Type != "cephfs" &&
-		ds.ProvisioningEnabled() && ds.Spec.Discovery.Allowed &&
-		ds.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual &&
+	return datastore.Backend != "cephfs" && ds.Spec.Validation.Mode == inventoryv1alpha1.DatastoreValidationModeManual &&
 		s.validateValidationDatastorePlacement(datastore, nil) == nil
 }
 

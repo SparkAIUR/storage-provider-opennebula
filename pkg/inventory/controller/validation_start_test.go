@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -11,8 +14,11 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -28,7 +34,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"resume held Job", "resume after PV metadata update", "resume after PV rebinding",
 			"resume after PV starts terminating", "replacement Job after restart",
 			"create acknowledgement lost", "release acknowledgement lost",
-			"finished Job removed by TTL",
+			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
+			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
 				ctx := context.Background()
@@ -41,7 +48,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						Finalizers: []string{benchmarkFinalizer}},
 					Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
 				}
-				ttlRemoved := scenario == "finished Job removed by TTL"
+				ttlRemoved := strings.HasPrefix(scenario, "finished Job removed by TTL")
+				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs"
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -164,12 +172,63 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				}
 
 				err = reconcile(s)
-				if scenario == "unchanged" || ttlRemoved {
+				if scenario == "unchanged" || ttlRemoved || completing {
 					require.NoError(t, err)
 				} else {
 					require.Error(t, err)
 				}
 				require.Equal(t, 1, creates)
+				if completing {
+					var jobs batchv1.JobList
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Len(t, jobs.Items, 1)
+					job := &jobs.Items[0]
+					pod := successfulValidationPod(job)
+					switch scenario {
+					case "successful Job with mismatched Pod":
+						pod.OwnerReferences[0].UID = "another-job"
+						s.kube = fake.NewSimpleClientset(pod)
+					case "attributed Pod without logs":
+						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							if r.URL.Path == "/api/v1/namespaces/default/pods" {
+								w.Header().Set("Content-Type", "application/json")
+								require.NoError(t, json.NewEncoder(w).Encode(corev1.PodList{
+									TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: []corev1.Pod{*pod},
+								}))
+								return
+							}
+							require.Equal(t, "/api/v1/namespaces/default/pods/"+pod.Name+"/log", r.URL.Path)
+							http.NotFound(w, r)
+						}))
+						t.Cleanup(server.Close)
+						s.kube, err = kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+						require.NoError(t, err)
+					}
+					job.Status.Succeeded = 1
+					require.NoError(t, client.Status().Update(ctx, job))
+					require.NoError(t, reconcile(s))
+					var phase, message string
+					if workflow == "manual" {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+						phase, message = ds.Status.Validation.Phase, ds.Status.Validation.Message
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+						phase, message = run.Status.Phase, run.Status.Message
+					}
+					jobErr := client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)
+					claimErr := client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)
+					if scenario == "attributed Pod without logs" {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, phase)
+						require.True(t, apierrors.IsNotFound(jobErr))
+						require.True(t, apierrors.IsNotFound(claimErr))
+					} else {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+						require.Contains(t, message, "no Succeeded pod owned by validation Job")
+						require.NoError(t, jobErr)
+						require.NoError(t, claimErr)
+					}
+					return
+				}
 				if ttlRemoved {
 					var jobs batchv1.JobList
 					require.NoError(t, client.List(ctx, &jobs))
@@ -186,12 +245,48 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					finished.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 					require.NoError(t, client.Status().Update(ctx, finished))
 					require.NoError(t, client.Delete(ctx, finished))
-					require.ErrorContains(t, reconcile(s), "already holds an exact fio Job identity")
+					removeClaim := scenario == "finished Job removed by TTL and claim removed"
+					if removeClaim {
+						require.NoError(t, client.Delete(ctx, &claimed))
+					}
+					if workflow == "manual" {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					}
+					checkHeld := func() {
+						t.Helper()
+						if workflow == "manual" {
+							before := ds.Status.Validation
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+							require.NotNil(t, ds.Status.Validation.LastRunTime)
+							require.Contains(t, ds.Status.Validation.Message, "held: previously started Job is missing")
+							if before.LastRunTime != nil {
+								require.Equal(t, before.LastRunTime, ds.Status.Validation.LastRunTime)
+							}
+						} else {
+							before := run.Status
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+							require.NotNil(t, run.Status.StartedAt)
+							require.Contains(t, run.Status.Message, "held: previously started Job is missing")
+							if before.StartedAt != nil {
+								require.Equal(t, before.StartedAt, run.Status.StartedAt)
+							}
+						}
+					}
+					require.NoError(t, reconcile(s))
+					checkHeld()
 					require.NoError(t, client.List(ctx, &jobs))
 					require.Empty(t, jobs.Items)
-					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &claimed))
-					require.Equal(t, claim.UID, claimed.UID)
-					require.Equal(t, receipt, claimed.Annotations[validationStartJobUID])
+					if removeClaim {
+						var claims corev1.PersistentVolumeClaimList
+						require.NoError(t, client.List(ctx, &claims))
+						require.Empty(t, claims.Items)
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &claimed))
+						require.Equal(t, claim.UID, claimed.UID)
+						require.Equal(t, receipt, claimed.Annotations[validationStartJobUID])
+					}
 					require.Equal(t, 1, creates)
 					require.Equal(t, 1, starts)
 
@@ -208,6 +303,13 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					}
 					require.NotEqual(t, claim.Name, name)
 					require.NoError(t, reconcile(s))
+					if workflow == "manual" {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+						require.Nil(t, ds.Status.Validation.LastRunTime)
+					} else {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+						require.Nil(t, run.Status.StartedAt)
+					}
 					bindBenchmarkFixtureClaim(t, provider, client, name, 111)
 					require.NoError(t, reconcile(s))
 					require.NoError(t, client.List(ctx, &jobs))

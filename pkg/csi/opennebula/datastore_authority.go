@@ -202,9 +202,12 @@ func validateImageDatastoreDrivers(datastore datastoreSchema.Datastore) error {
 type DatastoreInventory struct {
 	Datastores       []datastoreSchema.Datastore
 	Topology         map[int][]int
+	Provisioning     map[int]Datastore
 	Unverified       map[int]bool
 	UnscopedIdentity bool
 }
+
+var verificationDatastoreTypes = []string{datastoreTypeLocal, datastoreTypeCeph, datastoreTypeCephFS}
 
 func VerifyProvisioningDatastore(ctx context.Context, ctrl *goca.Controller, id int) (Datastore, error) {
 	if ctrl == nil {
@@ -212,7 +215,7 @@ func VerifyProvisioningDatastore(ctx context.Context, ctrl *goca.Controller, id 
 	}
 	datastores, err := resolveProvisioningDatastores(ctx, ctrl, DatastoreSelectionConfig{
 		Identifiers:  []string{strconv.Itoa(id)},
-		AllowedTypes: []string{datastoreTypeLocal, datastoreTypeCeph, datastoreTypeCephFS},
+		AllowedTypes: verificationDatastoreTypes,
 	})
 	if err != nil {
 		return Datastore{}, err
@@ -229,11 +232,13 @@ func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (Datasto
 		return DatastoreInventory{}, err
 	}
 	inventory := DatastoreInventory{
-		Datastores: make([]datastoreSchema.Datastore, 0, len(rows)),
-		Topology:   make(map[int][]int),
-		Unverified: make(map[int]bool),
+		Datastores:   make([]datastoreSchema.Datastore, 0, len(rows)),
+		Topology:     make(map[int][]int),
+		Provisioning: make(map[int]Datastore),
+		Unverified:   make(map[int]bool),
 	}
 	seen := make(map[int]bool, len(rows))
+	allowedTypes := normalizeAllowedDatastoreTypes(verificationDatastoreTypes)
 	for _, row := range rows {
 		for _, value := range row.IDs {
 			id, _ := strconv.Atoi(strings.TrimSpace(value.Value))
@@ -253,6 +258,10 @@ func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (Datasto
 			}
 			inventory.Datastores = append(inventory.Datastores, datastore)
 			inventory.Topology[id], _ = verifiedSystemDatastores(datastore, rows, declared, nil)
+			if candidate, err := provisioningDatastore(datastore, strconv.Itoa(id), allowedTypes, true); err == nil {
+				candidate.CompatibleSystemDatastores = inventory.Topology[id]
+				inventory.Provisioning[id] = candidate
+			}
 		}
 	}
 	return inventory, nil

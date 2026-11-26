@@ -284,6 +284,12 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
             evaluate(bundle, candidate)
 
+    def test_hplzdev_rejects_a_terminating_release_with_ready_history(self):
+        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        bundle["helmRelease"]["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
+        with self.assertRaisesRegex(ValueError, "HelmRelease is terminating"):
+            evaluate(bundle, candidate)
+
     def test_hplzdev_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
         candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
         self.assertTrue(evaluate(bundle, candidate)["ready"])
@@ -800,6 +806,10 @@ class SupervisionTest(unittest.TestCase):
                     ("controller restarted after Jobs read", "hold changed during census"),
                     ("inventory Pod appears during reclaim census", "controller Pod can still start"),
                     ("Helm deployment changed during census", "RC4 Helm deployment changed during census"),
+                    ("HelmRelease starts terminating", "HelmRelease is terminating"),
+                    ("HelmRelease is replaced", "RC4 Helm deployment changed during census"),
+                    ("HelmRelease generation changes", "RC4 Helm deployment changed during census"),
+                    ("HelmRelease spec changes", "RC4 Helm deployment changed during census"),
                     ("receipt expired during census", "quiescence evidence expired"),
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
@@ -938,9 +948,21 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(release)
-                                if scenario == "Helm deployment changed during census" and inventory_reads == 2:
-                                    observed["status"]["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
-                                    observed["status"]["history"][0].update(version=5, configDigest="sha256:" + "b" * 64)
+                                if inventory_reads == 2:
+                                    if scenario == "Helm deployment changed during census":
+                                        observed["status"]["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
+                                        observed["status"]["history"][0].update(version=5, configDigest="sha256:" + "b" * 64)
+                                    elif scenario == "HelmRelease starts terminating":
+                                        observed["metadata"]["deletionTimestamp"] = verified_at.isoformat()
+                                    elif scenario == "HelmRelease is replaced":
+                                        observed["metadata"]["uid"] = "replacement-release"
+                                    elif scenario == "HelmRelease generation changes":
+                                        observed["metadata"]["generation"] += 1
+                                        generation = observed["metadata"]["generation"]
+                                        observed["status"]["observedGeneration"] = generation
+                                        observed["status"]["conditions"][0]["observedGeneration"] = generation
+                                    elif scenario == "HelmRelease spec changes":
+                                        observed["spec"]["interval"] = "10m"
                                 return json.dumps(observed)
                             if query == ["get", "jobs", "-A", "-o", "json"]:
                                 self.assertEqual(inventory_reads, 1)

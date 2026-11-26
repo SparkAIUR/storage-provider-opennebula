@@ -24,9 +24,22 @@ import (
 )
 
 func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T) {
-	for _, scenario := range []string{"provider-disabled", "spec-disabled", "observation-failed", "ready", "bound-IP", "unbound-IP", "bound-disabled-IP", "trailing-non-IFS", "leading-non-IFS", "trailing-CR"} {
+	for _, scenario := range []string{
+		"provider-disabled", "spec-disabled", "observation-failed", "ready", "bound-IP", "unbound-IP",
+		"bound-disabled-IP", "trailing-non-IFS", "leading-non-IFS", "trailing-CR",
+		"local file", "local allowed", "local disallowed", "local topology unverified",
+		"local verified topology", "local missing topology",
+	} {
 		t.Run(scenario, func(t *testing.T) {
-			var hostReads atomic.Int32
+			var hostReads, datastoreReads atomic.Int32
+			category, dsMad, tmMad, backend := "IMAGE", "ceph", "ceph", "ceph-rbd"
+			local := strings.HasPrefix(scenario, "local ")
+			if local {
+				dsMad, tmMad, backend = "fs", "ssh", "local"
+			}
+			if scenario == "local file" {
+				category = "FILE"
+			}
 			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var call struct {
 					Method string `xml:"methodName"`
@@ -35,14 +48,15 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 				ok, body, code := 1, "", 0
 				switch call.Method {
 				case "one.datastorepool.info":
+					datastoreReads.Add(1)
 					state := 0
 					if scenario == "provider-disabled" {
 						state = 1
 					}
-					bridge, attributes := "bridge", ""
+					bridge := "bridge"
+					attributes := `<DISK_TYPE>RBD</DISK_TYPE><CEPH_HOST>monitor.example.invalid:6789</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>`
 					if strings.Contains(scenario, "IP") {
 						bridge = "192.0.2.10"
-						attributes = `<DISK_TYPE>RBD</DISK_TYPE><CEPH_HOST>monitor.example.invalid:6789</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER>`
 					}
 					switch scenario {
 					case "trailing-non-IFS":
@@ -54,7 +68,15 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 					}
 					var bridgeXML strings.Builder
 					require.NoError(t, xml.EscapeText(&bridgeXML, []byte(bridge)))
-					body = fmt.Sprintf(`<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>ceph</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>10000</FREE_MB><TEMPLATE><BRIDGE_LIST>%s</BRIDGE_LIST>%s</TEMPLATE></DATASTORE></DATASTORE_POOL>`, state, bridgeXML.String(), attributes)
+					if local {
+						attributes = ""
+					}
+					system := ""
+					if scenario == "local verified topology" {
+						attributes = "<COMPATIBLE_SYS_DS>104</COMPATIBLE_SYS_DS>"
+						system = "<DATASTORE><ID>104</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>"
+					}
+					body = fmt.Sprintf(`<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>fixture</NAME><TYPE>%s</TYPE><DS_MAD>%s</DS_MAD><TM_MAD>%s</TM_MAD><STATE>%d</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>10000</FREE_MB><TEMPLATE><BRIDGE_LIST>%s</BRIDGE_LIST>%s</TEMPLATE></DATASTORE>%s</DATASTORE_POOL>`, category, dsMad, tmMad, state, bridgeXML.String(), attributes, system)
 				case "one.hostpool.info":
 					hostReads.Add(1)
 					if scenario == "observation-failed" {
@@ -83,7 +105,11 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 			require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 			item := &inventoryv1alpha1.OpenNebulaDatastore{
 				ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
-				Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: scenario != "spec-disabled", Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: "ceph-rbd", Allowed: true}},
+				Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+					Enabled:    scenario != "spec-disabled",
+					Discovery:  inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: backend, Allowed: true},
+					Validation: inventoryv1alpha1.OpenNebulaDatastoreValidationSpec{Mode: inventoryv1alpha1.DatastoreValidationModeManual},
+				},
 			}
 			client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(item).WithObjects(item).Build()
 			identities, parseErr := opennebula.ParseCephBridgeIdentities("")
@@ -95,9 +121,19 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 				require.NoError(t, parseErr)
 			}
 			syncer := &Syncer{bridgeIdentities: identities, client: client, apiReader: client, kube: fake.NewSimpleClientset(), ctrl: goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client)}
+			syncer.validationTopologyDisabled = scenario != "local verified topology" && scenario != "local missing topology"
+			syncer.validationTopologyUnverified = scenario == "local topology unverified"
+			if scenario == "local disallowed" {
+				syncer.validationAllowedTypes = []string{"ceph"}
+			}
 			require.NoError(t, syncer.syncDatastores(context.Background()))
 			current := &inventoryv1alpha1.OpenNebulaDatastore{}
 			require.NoError(t, client.Get(context.Background(), types.NamespacedName{Name: item.Name}, current))
+			require.EqualValues(t, 1, datastoreReads.Load())
+			require.Equal(t, category, current.Status.Type)
+			require.Equal(t, category, current.Status.OpenNebula.Type)
+			wantEligible := scenario == "ready" || scenario == "bound-IP" || scenario == "local allowed" || scenario == "local verified topology"
+			require.Equal(t, wantEligible, current.Status.ValidationEligible)
 			conditions := map[string]metav1.Condition{}
 			for _, condition := range current.Status.Conditions {
 				conditions[condition.Type] = condition

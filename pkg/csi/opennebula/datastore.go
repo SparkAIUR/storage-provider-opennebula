@@ -228,29 +228,10 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			return nil, err
 		}
 
-		normalized := datastoreFromSchema(candidate)
-		if !normalized.Enabled {
-			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %q is not enabled", identifier)}
-		}
-
-		if err := validateProvisioningDatastoreCategory(candidate, strict); err != nil {
-			return nil, err
-		}
-
-		if _, ok := allowedTypes[normalized.Type]; !ok {
-			return nil, &datastoreConfigError{
-				message: fmt.Sprintf("datastore %d resolved as type %q, which is not allowed", normalized.ID, normalized.Type),
-			}
-		}
-
-		profile, err := GetDatastoreBackendProfile(normalized.Type)
+		normalized, err := provisioningDatastore(candidate, identifier, allowedTypes, strict)
 		if err != nil {
 			return nil, err
 		}
-		if err := profile.ValidateDatastore(candidate); err != nil {
-			return nil, err
-		}
-		normalized.Backend = profile.Type
 		if strict {
 			declared, err := compatibleSystemDatastores(candidate)
 			if err != nil {
@@ -258,7 +239,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 			}
 			var conflict error
 			normalized.CompatibleSystemDatastores, conflict = verifiedSystemDatastores(candidate, authority, declared, selection.RequiredSystemDatastores)
-			if conflict != nil && profile.Type != datastoreTypeCephFS {
+			if conflict != nil && normalized.Backend != datastoreTypeCephFS {
 				topologyConflict = conflict
 			}
 		} else {
@@ -287,6 +268,33 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	}
 
 	return resolved, nil
+}
+
+func provisioningDatastore(candidate datastoreSchema.Datastore, identifier string, allowedTypes map[string]struct{}, strict bool) (Datastore, error) {
+	normalized := datastoreFromSchema(candidate)
+	if !normalized.Enabled {
+		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %q is not enabled", identifier)}
+	}
+
+	if err := validateProvisioningDatastoreCategory(candidate, strict); err != nil {
+		return Datastore{}, err
+	}
+
+	if _, ok := allowedTypes[normalized.Type]; !ok {
+		return Datastore{}, &datastoreConfigError{
+			message: fmt.Sprintf("datastore %d resolved as type %q, which is not allowed", normalized.ID, normalized.Type),
+		}
+	}
+
+	profile, err := GetDatastoreBackendProfile(normalized.Type)
+	if err != nil {
+		return Datastore{}, err
+	}
+	if err := profile.ValidateDatastore(candidate); err != nil {
+		return Datastore{}, err
+	}
+	normalized.Backend = profile.Type
+	return normalized, nil
 }
 
 func DatastoreSatisfiesRequiredSystemDatastores(datastore Datastore, required []int) bool {

@@ -335,6 +335,7 @@ def require_rollout_helm_release(release, candidate, *, lab):
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
         f"unexpected {target} identity",
     )
+    require(not metadata.get("deletionTimestamp"), f"{target} is terminating")
     release_status = release.get("status", {})
     history = release_status.get("history")
     require(

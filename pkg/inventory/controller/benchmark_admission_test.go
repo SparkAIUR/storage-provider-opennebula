@@ -95,6 +95,8 @@ func TestBenchmarkAdmissionSurvivesItsOwnAttachmentAndRestart(t *testing.T) {
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: jobName, Namespace: "default"}, job))
 			job.Status.Succeeded = 1
 			require.NoError(t, client.Status().Update(ctx, job))
+			_, err := kube.CoreV1().Pods(job.Namespace).Create(ctx, successfulValidationPod(job), metav1.CreateOptions{})
+			require.NoError(t, err)
 			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: run.Name}, current))
 			require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, current.Status.Phase)
@@ -311,6 +313,7 @@ func TestBenchmarkJobRequiresRequestedBinding(t *testing.T) {
 					bindValidationJobClaim(job, claim)
 					job.Status.Succeeded = 1
 					require.NoError(t, client.Create(ctx, job))
+					s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
 					require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, run.Status.Phase)
@@ -715,6 +718,7 @@ func TestManualValidationRequiresRequestedBinding(t *testing.T) {
 				bindValidationJobClaim(job, claim)
 				job.UID, job.Status.Succeeded = "old-job", 1
 				require.NoError(t, client.Create(ctx, job))
+				s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 				require.NoError(t, s.reconcileValidation(ctx, ds))
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 				require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, ds.Status.Validation.Phase)
@@ -753,6 +757,7 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	claim.CreationTimestamp = metav1.NewTime(base.Add(time.Minute))
 	job.CreationTimestamp = metav1.NewTime(base.Add(2 * time.Minute))
 	job.Status.Succeeded = 1
+	s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 	pv := benchmarkFixtureBind(provider, claim, 111)
 	started := metav1.NewTime(base.Add(3 * time.Minute))
 	ds.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
@@ -973,6 +978,7 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					}
 					job.UID, job.Status.Succeeded = "completed-job", 1
 					bindValidationJobClaim(job, claim)
+					s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 					builder.WithObjects(job)
 					if tc.stage == "cleanup" {
 						ds.Status.Validation.LastRunNonce = ds.Spec.Validation.RunNonce
@@ -1634,6 +1640,20 @@ func TestBenchmarkAdmissionRejectsFreshCephFSProfile(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func successfulValidationPod(job *batchv1.Job) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: job.Name + "-attempt", Namespace: job.Namespace, UID: "successful-attempt",
+			Labels: map[string]string{"job-name": job.Name},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: ptr.To(true),
+			}},
+		},
+		Spec:   *job.Spec.Template.Spec.DeepCopy(),
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
 	}
 }
 
