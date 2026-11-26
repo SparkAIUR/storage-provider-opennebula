@@ -11,19 +11,21 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 var errNodeSystemDatastoreConflict = errors.New("node system datastore label conflicts with verified OpenNebula topology")
 var errUnsatisfiableCSIRequisite = errors.New("no CSI requisite topology term can be satisfied by OpenNebula")
+var errSelectedClaimIncarnation = errors.New("volume request does not match the selected claim incarnation")
 
 type selectedNodeTopology struct {
 	claimUID, nodeName, nodeUID string
 	systemDatastore             int
 }
 
-func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, selection opennebula.DatastoreSelectionConfig, params map[string]string, requirements *csi.TopologyRequirement) (opennebula.DatastoreSelectionConfig, error) {
+func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, selection opennebula.DatastoreSelectionConfig, volumeName string, params map[string]string, requirements *csi.TopologyRequirement) (opennebula.DatastoreSelectionConfig, error) {
 	if s == nil || s.driver == nil || !s.driver.featureGates.TopologyAccessibility {
 		return selection, nil
 	}
@@ -33,7 +35,7 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 		return selection, errUnsatisfiableCSIRequisite
 	}
 	selection.RequiredSystemDatastores = required
-	selected, err := s.selectedNodeSystemDatastore(ctx, params)
+	selected, err := s.selectedNodeSystemDatastore(ctx, volumeName, params)
 	if err != nil {
 		return selection, err
 	}
@@ -44,7 +46,7 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 		}
 		selection.RequiredSystemDatastores = []int{systemDS}
 		selection.RecheckSelectedTopology = func(ctx context.Context) error {
-			current, err := s.selectedNodeSystemDatastore(ctx, params)
+			current, err := s.selectedNodeSystemDatastore(ctx, volumeName, params)
 			if err != nil || current != selected {
 				return status.Error(codes.Unavailable, "selected claim or node topology changed or could not be verified; retry provisioning")
 			}
@@ -56,7 +58,7 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 	return selection, nil
 }
 
-func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, params map[string]string) (selectedNodeTopology, error) {
+func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volumeName string, params map[string]string) (selectedNodeTopology, error) {
 	namespace, claim := strings.TrimSpace(params[paramPVCNamespace]), strings.TrimSpace(params[paramPVCName])
 	if namespace == "" && claim == "" {
 		return selectedNodeTopology{}, nil
@@ -70,6 +72,11 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, para
 	}
 	if selectedNode == "" {
 		return selectedNodeTopology{}, nil
+	}
+	if suffix, ok := strings.CutPrefix(volumeName, "pvc-"); ok {
+		if uid, err := uuid.Parse(suffix); err == nil && uid.String() == suffix && suffix != claimUID {
+			return selectedNodeTopology{}, errSelectedClaimIncarnation
+		}
 	}
 	node, err := s.driver.kubeRuntime.GetNode(ctx, selectedNode)
 	if err != nil {

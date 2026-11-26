@@ -170,6 +170,9 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			}
 			validationImageID = &imageID
 		}
+		if err := selection.CheckSelectedTopology(ctx); err != nil {
+			return nil, err
+		}
 		return &VolumeCreateResult{
 			ValidationImageID:     validationImageID,
 			Datastore:             datastore,

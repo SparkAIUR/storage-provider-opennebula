@@ -187,6 +187,9 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 		delayed                                            bool
 	}{
 		{"verified disk", "100", "", "", "local", "manual", false},
+		{"supported disk policy", "100", storageClassParamDatastoreSelectionPolicy, " ORDERED ", "local", "manual", false},
+		{"unsupported disk policy", "100", storageClassParamDatastoreSelectionPolicy, "ordred", "local", "unverified", false},
+		{"unsupported CephFS policy", "300", storageClassParamDatastoreSelectionPolicy, "ordred", "cephfs", "inventory-fio-disabled", false},
 		{"delayed disk", "100", "", "", "local", "unverified", true},
 		{"implicit disk", "", "", "", "local", "unverified", false},
 		{"disk alias", "default", "", "", "local", "unverified", false},
@@ -228,6 +231,13 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 				newPreflightDatastore(301, "cephfs-b", "fs", "shared", "FILE", cephFS),
 			})
 			require.Equal(t, "pass", checks["storageclass_audit"].Outcome)
+			if tc.value == "ordred" {
+				check := checks["storageclass_datastore_resolution"]
+				require.Equal(t, "fail", check.Outcome)
+				require.Contains(t, check.Message, "unsupported datastore selection policy")
+				require.Contains(t, check.Message, "validation-class")
+				require.Contains(t, check.Message, "pending-validation-class")
+			}
 			report := PreflightReport{Passed: true, StorageClasses: summaries}
 			var out bytes.Buffer
 			require.NoError(t, writePreflightReport(report, "json", &out))
@@ -239,6 +249,9 @@ func TestPreflightReportsStorageClassValidationSupport(t *testing.T) {
 			for _, summary := range decoded.StorageClasses {
 				require.Equal(t, tc.verdict, summary.ValidationSupport)
 				require.Equal(t, tc.backend, summary.Backend)
+				if tc.value == "ordred" {
+					require.Contains(t, summary.Warnings, "unsupported datastore selection policy")
+				}
 			}
 			out.Reset()
 			require.NoError(t, writePreflightReport(report, "text", &out))

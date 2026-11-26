@@ -357,8 +357,11 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				dynamic := benchmarkFixtureClass("c-dynamic", 111)
 				dynamic.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
 				dynamic.Parameters["driver"] = "cephfs"
+				badPolicy := benchmarkFixtureClass("d-invalid-policy", 111)
+				badPolicy.Parameters["datastoreSelectionPolicy"] = "ordred"
 				immediate := benchmarkFixtureClass("z-immediate", 111)
 				immediate.VolumeBindingMode = ptr.To(storagev1.VolumeBindingImmediate)
+				immediate.Parameters["datastoreSelectionPolicy"] = " ORDERED "
 				if !eligible {
 					immediate.Parameters["datastoreIDs"] = "222"
 				}
@@ -368,11 +371,11 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 				require.NoError(t, storagev1.AddToScheme(scheme))
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run).
-					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, dynamic, immediate).
+					WithObjects(run, benchmarkAdmissionDatastore(), delayed, static, dynamic, badPolicy, immediate).
 					WithInterceptorFuncs(interceptor.Funcs{Create: createBenchmarkFixtureObject}).Build()
 				ctrl, _ := benchmarkProviderFixture(t)
 				s := &Syncer{client: client, apiReader: client, namespace: "default", ctrl: ctrl}
-				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *immediate}
+				classes := []storagev1.StorageClass{*delayed, *static, *dynamic, *badPolicy, *immediate}
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
 				if name == "auto" {
 					require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, classes))
@@ -401,7 +404,7 @@ func TestBenchmarkChoosesImmediateClassForNewClaims(t *testing.T) {
 
 func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing.T) {
 	for _, kind := range []string{"benchmark", "manual"} {
-		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "replacement static path", "maintenance during final class read", "replacement after final class read"} {
+		for _, change := range []string{"same selector and mode", "different datastore", "different binding mode", "initial delayed class", "initial static path", "initial unsupported policy", "replacement static path", "replacement unsupported policy", "maintenance during final class read", "replacement after final class read"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
@@ -419,6 +422,8 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					class.Parameters["sharedFilesystemPath"] = "/application"
 				case "initial delayed class":
 					class.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
+				case "initial unsupported policy":
+					class.Parameters["datastoreSelectionPolicy"] = "ordred"
 				}
 				scheme := runtime.NewScheme()
 				require.NoError(t, corev1.AddToScheme(scheme))
@@ -479,6 +484,9 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					if change == "different binding mode" {
 						replacement.VolumeBindingMode = ptr.To(storagev1.VolumeBindingWaitForFirstConsumer)
 					}
+					if change == "replacement unsupported policy" {
+						replacement.Parameters["datastoreSelectionPolicy"] = "ordred"
+					}
 					replaceErr = client.Create(ctx, replacement)
 				}
 				provider.mu.Unlock()
@@ -497,7 +505,7 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					message = run.Status.Message
 				}
 				provider.mu.Lock()
-				require.Equal(t, change != "initial static path" && change != "initial delayed class", changed)
+				require.Equal(t, !strings.HasPrefix(change, "initial "), changed)
 				require.NoError(t, replaceErr)
 				provider.mu.Unlock()
 				if change == "replacement after final class read" {
@@ -528,6 +536,8 @@ func TestValidationClaimRejectsStorageClassReplacementDuringAdmission(t *testing
 					require.Contains(t, message, "must select only OpenNebula datastore 111")
 				} else if change == "different binding mode" || change == "initial delayed class" {
 					require.Contains(t, message, "must use Immediate volume binding")
+				} else if change == "initial unsupported policy" || change == "replacement unsupported policy" {
+					require.Contains(t, message, "unsupported datastore selection policy")
 				} else {
 					require.Contains(t, message, "identity changed before claim creation")
 				}

@@ -587,9 +587,10 @@ func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface,
 }
 
 type preflightStorageClass struct {
-	class      storagev1.StorageClass
-	pending    bool
-	datastores []opennebula.Datastore
+	class             storagev1.StorageClass
+	pending           bool
+	datastores        []opennebula.Datastore
+	unsupportedPolicy bool
 }
 
 func preflightStorageClassName(name string, pending bool) string {
@@ -633,17 +634,22 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 	}
 	driver := &Driver{PluginConfig: censusConfig}
-	var unresolved, mixed, incompatibleSharedFilesystem []string
+	var unresolved, mixed, incompatibleSharedFilesystem, unsupportedPolicy []string
 	for i := range census {
 		entry := &census[i]
+		name := preflightStorageClassName(entry.class.Name, entry.pending)
 		selection, err := driver.GetDatastoreSelectionConfig(entry.class.Parameters)
 		if err == nil {
+			if _, err := opennebula.NewDatastoreSelector(selection.Policy); err != nil {
+				entry.unsupportedPolicy = true
+				unsupportedPolicy = append(unsupportedPolicy, name)
+				selection.Policy = opennebula.DatastoreSelectionPolicyLeastUsed
+			}
 			datastores, err := resolve(selection)
 			if err == nil {
 				entry.datastores = datastores
 			}
 		}
-		name := preflightStorageClassName(entry.class.Name, entry.pending)
 		if len(entry.datastores) == 0 {
 			unresolved = append(unresolved, name)
 		} else if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
@@ -662,6 +668,9 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 		if len(incompatibleSharedFilesystem) > 0 {
 			failures = append(failures, "StorageClasses request CephFS but do not resolve to CephFS datastores: "+strings.Join(incompatibleSharedFilesystem, ", "))
+		}
+		if len(unsupportedPolicy) > 0 {
+			failures = append(failures, "StorageClasses use an unsupported datastore selection policy: "+strings.Join(unsupportedPolicy, ", "))
 		}
 		if len(failures) != 0 {
 			appendResult("storageclass_datastore_resolution", "fail", strings.Join(failures, "; "))
@@ -735,6 +744,9 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 			AllowVolumeExpansion: allowExpansion,
 			ValidationSupport:    entry.validationSupport(backend),
 		}
+		if entry.unsupportedPolicy {
+			summary.Warnings = append(summary.Warnings, "unsupported datastore selection policy")
+		}
 		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 		}
@@ -796,7 +808,7 @@ func (entry preflightStorageClass) validationSupport(backend string) string {
 	if backend == "cephfs" || storageClassRequestsSharedFilesystem(entry.class.Parameters) {
 		return "inventory-fio-disabled"
 	}
-	if len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
+	if entry.unsupportedPolicy || len(entry.datastores) != 1 || !entry.class.DeletionTimestamp.IsZero() ||
 		volumeBindingMode(entry.class) != storagev1.VolumeBindingImmediate {
 		return "unverified"
 	}

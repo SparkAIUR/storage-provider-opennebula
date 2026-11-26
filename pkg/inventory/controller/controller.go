@@ -2555,7 +2555,7 @@ func benchmarkCompletedAfter(left, right *metav1.Time) bool {
 func defaultBenchmarkStorageClassName(scs []storagev1.StorageClass, datastoreID int) string {
 	names := make([]string, 0)
 	for _, sc := range scs {
-		if validationStorageClassSelects(&sc, datastoreID) && volumeBindingMode(&sc) == storagev1.VolumeBindingImmediate {
+		if validateNewValidationStorageClass(&sc, datastoreID) == nil {
 			names = append(names, sc.Name)
 		}
 	}
@@ -2643,10 +2643,21 @@ func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool 
 	return false
 }
 
-func validationStorageClassSelects(sc *storagev1.StorageClass, datastoreID int) bool {
-	return sc.DeletionTimestamp.IsZero() && sc.Provisioner == validationCSIProvisioner &&
-		!storageClassSignalsCephFS(*sc) &&
-		strings.TrimSpace(sc.Parameters["datastoreIDs"]) == strconv.Itoa(datastoreID)
+func validateNewValidationStorageClass(sc *storagev1.StorageClass, datastoreID int) error {
+	if storageClassSignalsCephFS(*sc) {
+		return fmt.Errorf("StorageClass %s: %w", sc.Name, opennebula.ErrCephFSInventoryValidationDisabled)
+	}
+	if !sc.DeletionTimestamp.IsZero() || sc.Provisioner != validationCSIProvisioner ||
+		strings.TrimSpace(sc.Parameters["datastoreIDs"]) != strconv.Itoa(datastoreID) {
+		return fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", sc.Name, datastoreID)
+	}
+	if volumeBindingMode(sc) != storagev1.VolumeBindingImmediate {
+		return fmt.Errorf("StorageClass %s must use Immediate volume binding for new validation claims; choose an Immediate StorageClass for datastore %d", sc.Name, datastoreID)
+	}
+	if _, err := opennebula.NewDatastoreSelector(opennebula.DatastoreSelectionPolicy(sc.Parameters["datastoreSelectionPolicy"])); err != nil {
+		return fmt.Errorf("StorageClass %s has an unsupported datastore selection policy", sc.Name)
+	}
+	return nil
 }
 
 func noImmediateBenchmarkClass(datastoreID int) error {
@@ -2668,14 +2679,8 @@ func (s *Syncer) readValidationStorageClass(ctx context.Context, name string, da
 	if sc.UID == "" {
 		return nil, fmt.Errorf("StorageClass %s has no Kubernetes UID", name)
 	}
-	if storageClassSignalsCephFS(sc) {
-		return nil, fmt.Errorf("StorageClass %s: %w", name, opennebula.ErrCephFSInventoryValidationDisabled)
-	}
-	if !validationStorageClassSelects(&sc, datastoreID) {
-		return nil, fmt.Errorf("StorageClass %s must select only OpenNebula datastore %d", name, datastoreID)
-	}
-	if volumeBindingMode(&sc) != storagev1.VolumeBindingImmediate {
-		return nil, fmt.Errorf("StorageClass %s must use Immediate volume binding for new validation claims; choose an Immediate StorageClass for datastore %d", sc.Name, datastoreID)
+	if err := validateNewValidationStorageClass(&sc, datastoreID); err != nil {
+		return nil, err
 	}
 	return &sc, nil
 }

@@ -168,10 +168,14 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		klog.V(0).ErrorS(err, "Invalid datastore configuration", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	selection, topologyErr := s.applyCreateVolumeTopology(ctx, selection, rawParams, req.GetAccessibilityRequirements())
+	selection, topologyErr := s.applyCreateVolumeTopology(ctx, selection, name, rawParams, req.GetAccessibilityRequirements())
 	if errors.Is(topologyErr, errUnsatisfiableCSIRequisite) {
 		s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
 		return nil, status.Error(codes.ResourceExhausted, topologyErr.Error())
+	}
+	if errors.Is(topologyErr, errSelectedClaimIncarnation) {
+		s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+		return nil, status.Error(codes.Unavailable, topologyErr.Error())
 	}
 
 	if err := validateAccessMode(volumeCapabilities, selection.AllowedTypes); err != nil {

@@ -46,12 +46,12 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 
 	controller := &ControllerServer{driver: driver}
 	selection := opennebula.DatastoreSelectionConfig{}
-	selected, err := controller.applyCreateVolumeTopology(ctx, selection, map[string]string{
+	selected, err := controller.applyCreateVolumeTopology(ctx, selection, "fixture", map[string]string{
 		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
 	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("7")}})
 	require.NoError(t, err)
 	require.Equal(t, []int{0}, selected.RequiredSystemDatastores)
-	selected, err = controller.applyCreateVolumeTopology(ctx, selection, nil, &csi.TopologyRequirement{
+	selected, err = controller.applyCreateVolumeTopology(ctx, selection, "fixture", nil, &csi.TopologyRequirement{
 		Requisite: []*csi.Topology{topologyForSystemDatastore("0")},
 	})
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 	require.Empty(t, driver.nodeAccessibleTopology(ctx))
 	require.ErrorContains(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, &VolumeRuntimeContext{Backend: "local", DatastoreID: 111}, node.Name, "target"), "conflicts with verified OpenNebula topology")
 	controller := &ControllerServer{driver: driver}
-	_, err := controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, map[string]string{
+	_, err := controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, "fixture", map[string]string{
 		paramPVCNamespace: pvc.Namespace, paramPVCName: pvc.Name,
 	}, &csi.TopologyRequirement{Preferred: []*csi.Topology{topologyForSystemDatastore("104")}})
 	require.ErrorIs(t, err, errNodeSystemDatastoreConflict)

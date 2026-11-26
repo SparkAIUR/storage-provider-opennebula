@@ -256,10 +256,16 @@ func (r *KubeRuntime) selectedNodeForPVC(ctx context.Context, namespace, name, e
 	if err != nil {
 		return "", "", err
 	}
-	if pvc.Name != name || pvc.Namespace != namespace || !pvc.DeletionTimestamp.IsZero() || (expectedUID != "" && expectedUID != string(pvc.UID)) {
+	if pvc.Name != name || pvc.Namespace != namespace || !pvc.DeletionTimestamp.IsZero() {
 		return "", "", fmt.Errorf("claim incarnation is unverified")
 	}
 	value, selected := pvc.Annotations[annotationSelectedNode]
+	if expectedUID != "" && expectedUID != string(pvc.UID) {
+		if selected {
+			return "", "", errSelectedClaimIncarnation
+		}
+		return "", "", fmt.Errorf("claim incarnation is unverified")
+	}
 	if selected && (value == "" || value != strings.TrimSpace(value)) {
 		return "", "", fmt.Errorf("claim has an invalid selected node annotation")
 	}
