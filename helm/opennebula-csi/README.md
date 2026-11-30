@@ -513,6 +513,8 @@ With the Kubernetes runtime enabled, the driver reads system datastore topology 
 | `featureGates.localRWOAutoProtection` | Enable protect-only inferred maintenance for local RWO volumes. When the last-good node is `NotReady`, `unschedulable`, or actively draining, cross-node publish is blocked and the webhook forces required affinity. This does not publish maintenance-ready keys or create/release maintenance holds. | `false` | No |
 | `featureGates.topologyAccessibility` | Enable topology capability advertisement and `accessible_topology` handling. | `true` | No |
 
+The default node ServiceAccount has no permission to list PersistentVolumes. An explicit PV list denial still permits a healthy static CephFS session with a single PV identity when kubelet paths and local mount ownership prove the operation. A second PV alias and recovery that would remount or rebind a target require live PV and PVC binding verification. The separately authorized hplzdev recovery overlay supplies those reads.
+
 ### Controller
 
 | Parameter | Description | Default | Required |

@@ -80,28 +80,36 @@ func (s *sharedFilesystemSessionStore) isUnpublished(volumeID, target string) (b
 	return err == nil, err
 }
 
-func (ns *NodeServer) pruneSharedFilesystemUnpublishedTargets(ctx context.Context, session *sharedFilesystemSession) error {
+func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, session *sharedFilesystemSession) (bool, error) {
 	var active []sharedFilesystemPublishedTarget
 	for _, target := range session.PublishedTargets {
 		removed, err := ns.sharedFilesystemRecovery.store.isUnpublished(session.VolumeID, target.TargetPath)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !removed {
 			active = append(active, target)
 			continue
 		}
 		if err := ns.verifySharedFilesystemTarget(session.VolumeID, target.TargetPath); err != nil {
-			return err
+			return false, err
 		}
 		if err := ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if len(active) == len(session.PublishedTargets) {
-		return nil
+		return false, nil
 	}
 	session.PublishedTargets = active
+	return true, nil
+}
+
+func (ns *NodeServer) pruneSharedFilesystemUnpublishedTargets(ctx context.Context, session *sharedFilesystemSession) error {
+	changed, err := ns.replaySharedFilesystemUnpublish(ctx, session)
+	if err != nil || !changed {
+		return err
+	}
 	return ns.recordSharedFilesystemSession(*session)
 }
 

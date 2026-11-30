@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 )
@@ -503,7 +504,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		m.ns.Driver.metrics.RecordCephFSSubvolume("recovery_ownership", "rejected")
 		return err
 	}
-	if err := m.ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV); err != nil {
+	if err := m.ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV, false); err != nil {
 		return err
 	}
 	health, err := m.ns.evaluateSharedFilesystemSession(ctx, session)
@@ -574,10 +575,10 @@ func (ns *NodeServer) verifyStaticSharedRecoveryTargets(ctx context.Context, ses
 	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
 		return err
 	}
-	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV)
+	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV, true)
 }
 
-func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishPV string) error {
+func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishPV string, allowHealthyLocal bool) error {
 	targetPVs := make(map[string]struct{})
 	for _, target := range session.PublishedTargets {
 		targetPVs[filepath.Base(filepath.Dir(target.TargetPath))] = struct{}{}
@@ -586,7 +587,17 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 		targetPVs[publishPV] = struct{}{}
 	}
 	if runtime := ns.Driver.kubeRuntime; runtime != nil {
-		return runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs)
+		pvs, err := runtime.ownedPVsForHandle(ctx, firstNonEmpty(runtime.driverName, DefaultDriverName), session.VolumeID, -1)
+		if err != nil {
+			if allowHealthyLocal && len(targetPVs) == 1 && apierrors.IsForbidden(err) {
+				_, mounted, mountErr := ns.mountPointForPath(session.StagingTargetPath)
+				if mountErr == nil && mounted && ns.sharedFS.probe(ctx, session.StagingTargetPath) == nil {
+					return nil
+				}
+			}
+			return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
+		}
+		return runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs, pvs)
 	}
 	if metadata.Mode == opennebula.SharedVolumeModeStatic && len(targetPVs) > 1 {
 		return fmt.Errorf("static CephFS aliases require live PV and PVC binding verification")
@@ -594,11 +605,7 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 	return nil
 }
 
-func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}) error {
-	pvs, err := r.ownedPVsForHandle(ctx, firstNonEmpty(r.driverName, DefaultDriverName), volumeID, -1)
-	if err != nil {
-		return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
-	}
+func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}, pvs []*corev1.PersistentVolume) error {
 	switch len(pvs) {
 	case 0:
 		return fmt.Errorf("cannot confirm recovery PV ownership: no owned PV for handle %s", volumeID)
@@ -695,6 +702,10 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 				return
 			}
 			session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(append(session.PublishedTargets, targets...))
+			if _, err := m.ns.replaySharedFilesystemUnpublish(ctx, &session); err != nil {
+				klog.ErrorS(err, "Cannot replay CephFS unpublish intent", "volumeID", volumeID)
+				return
+			}
 			if len(session.PublishedTargets) > 0 {
 				if err := m.ns.verifyStaticSharedRecoveryTargets(ctx, session, ""); err != nil {
 					klog.ErrorS(err, "Cannot prove CephFS target bindings", "volumeID", volumeID)
@@ -876,7 +887,7 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 		if session.StagingTargetPath != req.GetStagingTargetPath() {
 			return fmt.Errorf("staging path differs from persisted session")
 		}
-		return nil
+		return ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session)
 	}
 
 	session, ok, err := ns.sharedFilesystemSessionFromPublishRequest(req)
@@ -888,6 +899,9 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 	}
 	session.PublishedTargets, err = ns.discoverSharedFilesystemTargets(volumeID, session.StagingTargetPath)
 	if err != nil {
+		return err
+	}
+	if _, err := ns.replaySharedFilesystemUnpublish(ctx, &session); err != nil {
 		return err
 	}
 	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {

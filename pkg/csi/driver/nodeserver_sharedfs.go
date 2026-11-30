@@ -136,6 +136,9 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 	}
+	if _, err := ns.replaySharedFilesystemUnpublish(ctx, &session); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
@@ -146,12 +149,6 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	}
 	if mounted {
 		if err := ns.sharedFS.probe(ctx, stagingTargetPath); err == nil {
-			// Restaging must not discard bind targets recorded by prior publishes.
-			if old, ok, loadErr := ns.sharedFilesystemRecovery.store.Load(session.VolumeID); loadErr != nil {
-				return nil, loadErr
-			} else if ok {
-				session.PublishedTargets = old.PublishedTargets
-			}
 			if err := ns.recordSharedFilesystemSession(session); err != nil {
 				return nil, err
 			}

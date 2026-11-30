@@ -13,12 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,6 +30,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	mount "k8s.io/mount-utils"
+	"sigs.k8s.io/yaml"
 )
 
 func TestSharedFilesystemStalePublishDoesNotReenterVolumeLock(t *testing.T) {
@@ -562,8 +566,115 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 	}
 }
 
+func sharedFilesystemAliasTarget(t *testing.T, ns *NodeServer, id, existing, podUID, pvName string) string {
+	t.Helper()
+	podDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(existing))))
+	target := filepath.Join(filepath.Dir(podDir), podUID, "volumes/kubernetes.io~csi", pvName, "mount")
+	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0750))
+	data, err := json.Marshal(sharedFilesystemVolumeData{
+		DriverName: DefaultDriverName, VolumeHandle: id, SpecVolID: pvName, NodeName: ns.Driver.nodeID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(target), "vol_data.json"), data, 0600))
+	return target
+}
+
+func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
+	rendered := renderChartForRBAC(t, "fixture", 2, map[string]interface{}{})
+	var node appsv1.DaemonSet
+	for key, doc := range rendered.docs {
+		if strings.HasPrefix(key, "DaemonSet/") {
+			require.NoError(t, yaml.Unmarshal([]byte(doc), &node))
+		}
+	}
+	require.NotEmpty(t, node.Name)
+	account := rbacv1.Subject{Kind: "ServiceAccount", Name: node.Spec.Template.Spec.ServiceAccountName, Namespace: node.Namespace}
+	require.True(t, rendered.allows(account, "get", "", "persistentvolumeclaims", "default", "application"))
+	require.False(t, rendered.allows(account, "list", "", "persistentvolumes", "", ""))
+
+	cfg := config.LoadConfiguration()
+	for _, container := range node.Spec.Template.Spec.Containers {
+		for _, env := range container.Env {
+			if env.Name == config.FeatureGatesVar {
+				cfg.OverrideVal(env.Name, env.Value)
+			}
+		}
+	}
+	withSharedFilesystemTestPaths(t)
+	ctx := context.Background()
+	ns := getTestNodeServer(nil)
+	ns.Driver.featureGates = loadFeatureGates(cfg)
+	require.True(t, ns.Driver.featureGates.CephFSPersistentRecovery)
+
+	id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "application", opennebula.SharedVolumeModeStatic)
+	kube := fake.NewSimpleClientset()
+	kube.PrependReactor("*", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
+		resource := action.GetResource()
+		name := ""
+		if get, ok := action.(ktesting.GetAction); ok {
+			name = get.GetName()
+		}
+		if rendered.allows(account, action.GetVerb(), resource.Group, resource.Resource, action.GetNamespace(), name) {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(resource.GroupResource(), name, fmt.Errorf("denied by rendered node role"))
+	})
+	ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
+
+	stageRequest := newSharedFilesystemStageRequest(id, stage, "fuse")
+	publish := newSharedFilesystemPublishRequest(id, stage, target)
+	publish.PublishContext = stageRequest.PublishContext
+	_, err := ns.NodeStageVolume(ctx, stageRequest)
+	require.NoError(t, err)
+	for range 2 {
+		_, err = ns.NodePublishVolume(ctx, publish)
+		require.NoError(t, err)
+		_, err = ns.NodeStageVolume(ctx, stageRequest)
+		require.NoError(t, err)
+		require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+	}
+	require.NoError(t, ns.sharedFilesystemRecovery.store.Delete(id))
+	_, err = ns.NodePublishVolume(ctx, publish)
+	require.NoError(t, err)
+	ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
+
+	alias := sharedFilesystemAliasTarget(t, ns, id, target, "pod-other", "pvc-other")
+	_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, alias))
+	require.ErrorContains(t, err, "denied by rendered node role")
+	_, mounted, err := ns.mountPointForPath(alias)
+	require.NoError(t, err)
+	require.False(t, mounted)
+	session, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Len(t, session.PublishedTargets, 1)
+	require.Equal(t, target, session.PublishedTargets[0].TargetPath)
+
+	ns.Driver.kubeRuntime.client = fake.NewSimpleClientset()
+	_, err = ns.NodePublishVolume(ctx, publish)
+	require.ErrorContains(t, err, "no owned PV")
+	ns.Driver.kubeRuntime.client = kube
+
+	probe := ns.sharedFS.probe
+	ns.sharedFS.probe = func(ctx context.Context, path string) error {
+		if path == stage {
+			return syscall.ENOTCONN
+		}
+		return probe(ctx, path)
+	}
+	before, err := ns.mounter.List()
+	require.NoError(t, err)
+	require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "denied by rendered node role")
+	_, err = ns.NodeStageVolume(ctx, stageRequest)
+	require.ErrorContains(t, err, "denied by rendered node role")
+	after, err := ns.mounter.List()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
 func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
-	for _, scenario := range []string{"background recovery", "stage retry", "replaced claim", "inventory alias"} {
+	for _, scenario := range []string{"background recovery", "stage retry", "replaced claim", "inventory alias",
+		"replay before stage", "replay before publish", "replay before seed", "replay before reconstructed publish"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -572,13 +683,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 			id, stage, first := sharedFilesystemFixturePathsForMode(t, ns, "first", opennebula.SharedVolumeModeStatic)
 			_, err := ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
 			require.NoError(t, err)
-			second := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(first)))), "pod-second", "volumes/kubernetes.io~csi", "pvc-second", "mount")
-			require.NoError(t, os.MkdirAll(filepath.Dir(second), 0750))
-			data, err := json.Marshal(sharedFilesystemVolumeData{
-				DriverName: DefaultDriverName, VolumeHandle: id, SpecVolID: "pvc-second", NodeName: ns.Driver.nodeID,
-			})
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(second), "vol_data.json"), data, 0600))
+			second := sharedFilesystemAliasTarget(t, ns, id, first, "pod-second", "pvc-second")
 
 			binding := func(name string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, *corev1.Pod) {
 				pv, claim := newLocalPVAndPVC(id, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
@@ -594,12 +699,22 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 			firstPV, firstClaim, firstPod := binding("first")
 			secondPV, secondClaim, secondPod := binding("second")
 			kube := fake.NewSimpleClientset(firstPV, firstClaim, firstPod, secondPV, secondClaim, secondPod)
+			for _, verb := range []string{"get", "list"} {
+				kube.PrependReactor(verb, "*", func(action ktesting.Action) (bool, runtime.Object, error) {
+					resource := action.GetResource()
+					if resource.Resource == "persistentvolumes" ||
+						(resource.Resource == "persistentvolumeclaims" && action.GetVerb() == "get") {
+						return false, nil, nil
+					}
+					return true, nil, apierrors.NewForbidden(resource.GroupResource(), "", fmt.Errorf("outside fixture recovery read grants"))
+				})
+			}
 			ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
 
 			_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, first))
 			require.NoError(t, err)
 			secondRequest := newSharedFilesystemPublishRequest(id, stage, second)
-			secondRequest.Readonly = true
+			secondRequest.Readonly = !strings.HasPrefix(scenario, "replay before ")
 			if scenario == "inventory alias" {
 				secondPV.Spec.ClaimRef = &corev1.ObjectReference{
 					Namespace: "inventory", Name: "one-ds-validate-pvc-fixture-fed9e7e2", UID: "unverified-claim",
@@ -628,6 +743,69 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 			require.Len(t, persisted.PublishedTargets, 2)
 			for _, target := range persisted.PublishedTargets {
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, target.TargetPath))
+			}
+			if strings.HasPrefix(scenario, "replay before ") {
+				if scenario == "replay before reconstructed publish" {
+					require.NoError(t, ns.sharedFilesystemRecovery.store.setUnpublishIntent(id, first, true))
+					require.NoError(t, os.Remove(ns.sharedFilesystemRecovery.store.pathForVolume(id)))
+				} else {
+					unmount := ns.sharedFS.unmount
+					savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id) + ".tmp"
+					ns.sharedFS.unmount = func(ctx context.Context, path string) error {
+						if err := unmount(ctx, path); err != nil {
+							return err
+						}
+						return os.Mkdir(savePath, 0700)
+					}
+					_, err = ns.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: first})
+					require.Error(t, err)
+					require.NoError(t, os.Remove(savePath))
+					ns.sharedFS.unmount = unmount
+					stale, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
+					require.NoError(t, err)
+					require.True(t, exists)
+					require.Len(t, stale.PublishedTargets, 2)
+				}
+				require.NoError(t, kube.CoreV1().PersistentVolumeClaims(firstClaim.Namespace).Delete(ctx, firstClaim.Name, metav1.DeleteOptions{}))
+				ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+				switch scenario {
+				case "replay before stage":
+					_, err = ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
+					require.NoError(t, err)
+				case "replay before seed":
+					ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
+				default:
+					secondRequest.PublishContext = newSharedFilesystemStageRequest(id, stage, "fuse").PublishContext
+					_, err = ns.NodePublishVolume(ctx, secondRequest)
+					require.NoError(t, err)
+				}
+				active, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
+				require.NoError(t, err)
+				require.True(t, exists)
+				require.Len(t, active.PublishedTargets, 1)
+				require.Equal(t, second, active.PublishedTargets[0].TargetPath)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+				_, mounted, err := ns.mountPointForPath(first)
+				require.NoError(t, err)
+				require.False(t, mounted)
+
+				firstRequest := newSharedFilesystemPublishRequest(id, stage, first)
+				_, err = ns.NodePublishVolume(ctx, firstRequest)
+				require.ErrorContains(t, err, "claim use is unverified")
+				unpublished, err := ns.sharedFilesystemRecovery.store.isUnpublished(id, first)
+				require.NoError(t, err)
+				require.True(t, unpublished)
+
+				_, err = kube.CoreV1().PersistentVolumeClaims(firstClaim.Namespace).Create(ctx, firstClaim, metav1.CreateOptions{})
+				require.NoError(t, err)
+				_, err = ns.NodePublishVolume(ctx, firstRequest)
+				require.NoError(t, err)
+				unpublished, err = ns.sharedFilesystemRecovery.store.isUnpublished(id, first)
+				require.NoError(t, err)
+				require.False(t, unpublished)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, first))
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+				return
 			}
 			if scenario == "replaced claim" {
 				require.NoError(t, kube.CoreV1().PersistentVolumeClaims(secondClaim.Namespace).Delete(ctx, secondClaim.Name, metav1.DeleteOptions{}))
