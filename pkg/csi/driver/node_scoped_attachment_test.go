@@ -459,6 +459,26 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 				}
 				body = strconv.Itoa(imageID)
 			case "one.image.update":
+				if id := number(1); id == 8 && state.allowImageClone {
+					require.Equal(t, 1, number(3))
+					fields := map[string]string{}
+					for _, line := range strings.Split(strings.TrimSpace(call.Params[2].Value.String), "\n") {
+						key, raw, found := strings.Cut(line, "=")
+						require.True(t, found)
+						value, err := strconv.Unquote(strings.TrimSpace(raw))
+						require.NoError(t, err)
+						fields[strings.TrimSpace(key)] = value
+					}
+					require.Equal(t, map[string]string{
+						"CSI_IMAGE_ID": "8", "CSI_CLONE_SOURCE_IMAGE_ID": "7", "CSI_REQUESTED_SIZE_BYTES": "134217728",
+					}, fields)
+					state.extraImages = strings.Replace(state.extraImages, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>",
+						"<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID><CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>", 1)
+					state.imageInfoByID[id] = state.extraImages
+					state.mutations = append(state.mutations, "normalize-clone:8")
+					body = "8"
+					break
+				}
 				require.Equal(t, imageID, number(1))
 				require.Equal(t, 1, number(3))
 				key, raw, found := strings.Cut(strings.TrimSpace(call.Params[2].Value.String), "=")
@@ -5467,6 +5487,11 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"clone readback", "provider moved", "one.image.info", 4},
 		{"clone readback", "reselection", "one.image.info", 5},
 		{"clone readback", "unchanged", "one.image.info", 5},
+		{"allocation readback", "provider moved during selection event", "", 0},
+		{"allocation readback", "provider expanded during selection event", "", 0},
+		{"clone fresh target", "provider moved during selection event", "", 0},
+		{"clone readback", "provider moved during selection event", "", 0},
+		{"clone readback", "provider expanded during selection event", "", 0},
 	} {
 		t.Run(tc.path+"/"+tc.change, func(t *testing.T) {
 			ctx := context.Background()
@@ -5502,6 +5527,16 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
 			var reads atomic.Int32
 			var changedProvider atomic.Bool
+			duringEvent := strings.HasSuffix(tc.change, "during selection event")
+			if duringEvent {
+				driver.kubeRuntime.client.(*fake.Clientset).PrependReactor("create", "events", func(action ktesting.Action) (bool, kruntime.Object, error) {
+					event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+					if event.Reason == eventReasonDatastoreSelected {
+						changedProvider.Store(true)
+					}
+					return false, nil, nil
+				})
+			}
 			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
 				if method != tc.method || reads.Add(1) != int32(tc.read) {
 					return
@@ -5549,7 +5584,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					switch {
 					case strings.HasPrefix(tc.change, "bridge changed"):
 						body = strings.Replace(body, "<BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST>", "<BRIDGE_LIST>unmapped.example.invalid</BRIDGE_LIST>", 1)
-					case tc.change == "provider expanded":
+					case strings.HasPrefix(tc.change, "provider expanded"):
 						compatible = "200,201"
 					default:
 						compatible = "201"
@@ -5607,21 +5642,28 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
 			reply, err := client.CreateVolume(ctx, req)
 			require.GreaterOrEqual(t, int(reads.Load()), tc.read)
-			if tc.change == "unchanged" || tc.change == "custom volume name" || tc.change == "provider expanded" {
+			if duringEvent {
+				require.True(t, changedProvider.Load())
+				liveNode, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, "200", liveNode.Labels[topologySystemDSLabel])
+			}
+			expanded := strings.HasPrefix(tc.change, "provider expanded")
+			if tc.change == "unchanged" || tc.change == "custom volume name" || expanded {
 				require.NoError(t, err)
 				require.Equal(t, name, reply.GetVolume().GetVolumeId())
 				require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
 				wantTopology := []*csi.Topology{topologyForSystemDatastore("200")}
-				if tc.change == "provider expanded" {
+				if expanded {
 					wantTopology = append(wantTopology, topologyForSystemDatastore("201"))
 				}
 				require.Equal(t, wantTopology, reply.GetVolume().GetAccessibleTopology())
 			} else {
 				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
-				if tc.read == 0 {
-					require.ErrorContains(t, err, "volume request does not match the selected claim incarnation")
-				} else if tc.change == "provider moved" || strings.HasPrefix(tc.change, "bridge changed") {
+				if strings.HasPrefix(tc.change, "provider moved") || strings.HasPrefix(tc.change, "bridge changed") {
 					require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
+				} else if tc.read == 0 {
+					require.ErrorContains(t, err, "volume request does not match the selected claim incarnation")
 				} else {
 					require.ErrorContains(t, err, "selected claim or node topology changed")
 				}
@@ -5654,7 +5696,11 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			if tc.path == "allocation readback" {
 				require.Equal(t, []string{"allocate:100"}, wire.mutations)
 			} else if tc.path == "clone fresh target" {
-				require.Equal(t, []string{"clone:7:100"}, wire.mutations)
+				expected := []string{"clone:7:100"}
+				if duringEvent {
+					expected = append(expected, "normalize-clone:8")
+				}
+				require.Equal(t, expected, wire.mutations)
 			} else {
 				require.Empty(t, wire.mutations)
 			}

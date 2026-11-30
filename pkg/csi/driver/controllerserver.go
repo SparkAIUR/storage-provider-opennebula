@@ -252,7 +252,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 	}
 
-	checkDiskResponse := func(datastore opennebula.Datastore, imageID *int) (opennebula.Datastore, error) {
+	checkDiskResponse := func(datastore opennebula.Datastore, imageID *int, provisioned bool) (opennebula.Datastore, error) {
 		if claimAuthority != nil {
 			if imageID == nil || *imageID < 0 {
 				return datastore, status.Error(codes.Unavailable, "allocated disk has no verified validation image identity")
@@ -264,6 +264,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if err := verifier.VerifyValidationDisk(ctx, *imageID, claimAuthority.datastoreID, claimAuthority.claimUID); err != nil {
 				return datastore, validationClaimStatus(err)
 			}
+		}
+		if provisioned || claimAuthority != nil {
 			current, err := opennebula.ReadProvisionedDiskDatastore(ctx, datastore, selection, s.volumeProvider.ResolveProvisioningDatastores)
 			if err != nil {
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
@@ -529,9 +531,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if result.CapacityBytes > 0 {
 				response.Volume.CapacityBytes = result.CapacityBytes
 			}
-			if s.driver.featureGates.TopologyAccessibility {
-				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(result.Datastore)
-			}
 			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
 			if result.FallbackUsed {
 				s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
@@ -545,13 +544,17 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				FallbackUsed:                result.FallbackUsed,
 				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 			})
-			if _, err := checkDiskResponse(result.Datastore, nil); err != nil {
+			datastore, err := checkDiskResponse(result.Datastore, nil, true)
+			if err != nil {
 				return nil, err
 			}
-			s.driver.metrics.RecordOperation("create_volume", result.Datastore.Backend, "success", time.Since(started))
-			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
-			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
-			setVolumeContextPlacement(response.Volume, result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
+			if s.driver.featureGates.TopologyAccessibility {
+				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
+			}
+			s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
+			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
+			s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
+			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			return response, nil
 		case *csi.VolumeContentSource_Snapshot:
@@ -602,7 +605,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 					return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
 				}
 			}
-			datastore, err = checkDiskResponse(datastore, imageID)
+			datastore, err = checkDiskResponse(datastore, imageID, false)
 			if err != nil {
 				return nil, err
 			}
@@ -614,7 +617,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if claimAuthority != nil {
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
 			}
-			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
+			s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
 			klog.V(3).InfoS("Volume already exists with the same size",
 				"method", "CreateVolume", "volumeID", volumeID, "requiredSize", requiredBytes)
 			return response, nil
@@ -678,7 +681,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 	})
 
-	datastore, err := checkDiskResponse(result.Datastore, result.ValidationImageID)
+	datastore, err := checkDiskResponse(result.Datastore, result.ValidationImageID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -690,14 +693,14 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if claimAuthority != nil {
 		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ValidationImageID)
 	}
-	s.driver.metrics.RecordOperation("create_volume", result.Datastore.Backend, "success", time.Since(started))
-	s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
-	s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
+	s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
+	s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
+	s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
 	klog.V(1).InfoS("Volume created successfully",
 		"method", "CreateVolume", "volumeName", name, "requiredBytes",
 		requiredBytes, "defaultDriverName", DefaultDriverName, "immutableVolume", immutableVolume,
 		"policy", selection.Policy, "datastores", selection.Identifiers,
-		"selectedDatastoreID", result.Datastore.ID, "selectedDatastoreName", result.Datastore.Name,
+		"selectedDatastoreID", datastore.ID, "selectedDatastoreName", datastore.Name,
 		"params", params)
 
 	return response, nil
