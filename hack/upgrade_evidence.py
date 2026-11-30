@@ -193,6 +193,11 @@ def hplzdev_node_account(spec):
     require(not driver.get("envFrom") and not any(
         entry.get("name") in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT") for entry in env
     ), "hplzdev node driver overrides in-cluster Kubernetes settings")
+    require(not any(
+        entry.get("name") in ("HTTPS_PROXY", "https_proxy")
+        and (entry.get("value", "") != "" or entry.get("valueFrom") is not None)
+        for entry in env
+    ), "hplzdev node driver Kubernetes HTTPS proxy routing is unverified")
     for name, value in HPLZDEV_NODE_ENV.items():
         entries = [entry for entry in env if entry.get("name") == name]
         require(entries == [{"name": name, "value": value}], f"hplzdev node driver requires literal {name}={value}")

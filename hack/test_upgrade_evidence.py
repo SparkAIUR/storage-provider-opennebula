@@ -424,6 +424,20 @@ class EvidenceTest(unittest.TestCase):
                 else:
                     self.assertTrue(evaluate(bundle, candidate)["ready"])
 
+    def test_hplzdev_readback_rejects_unverified_https_proxy_routing(self):
+        for name in ("HTTPS_PROXY", "https_proxy"):
+            for source in ({"value": ""}, {"value": "http://proxy.invalid:3128"},
+                           {"valueFrom": {"configMapKeyRef": {"name": "routing", "key": "proxy"}}}):
+                with self.subTest(name=name, source=source):
+                    candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                    env = bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]
+                    env.extend([{"name": name, **source}, {"name": "NO_PROXY", "value": "kubernetes.default.svc"}])
+                    if source == {"value": ""}:
+                        self.assertTrue(evaluate(bundle, candidate)["ready"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Kubernetes HTTPS proxy routing is unverified"):
+                            evaluate(bundle, candidate)
+
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -481,6 +495,12 @@ class EvidenceTest(unittest.TestCase):
                 denied = True
                 with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
                     collect("hplzdev", candidate)
+                denied = False
+                env = bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]
+                env.append({"name": "https_proxy", "value": "http://proxy.invalid:3128"})
+                with self.assertRaisesRegex(ValueError, "Kubernetes HTTPS proxy routing is unverified"):
+                    collect("hplzdev", candidate)
+                env.pop()
                 self.assertEqual(observed["clusterUID"], "fixture-lab-uid")
                 self.assertEqual(observed["candidateSHA256"], bundle["candidateSHA256"])
                 self.assertFalse(observed["readWriteVerified"])
@@ -1250,6 +1270,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement proxy from ConfigMap": "Kubernetes HTTPS proxy routing is unverified",
                 "replacement credential mount missing": "credential mount is unverified",
                 "replacement strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "replacement binding read denied": "denied get persistentvolumeclaims",
@@ -1312,6 +1333,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             }
             before_delete_errors = {
                 "node account automount disabled": "token automount is disabled",
+                "template HTTPS proxy configured": "Kubernetes HTTPS proxy routing is unverified",
                 "template in-cluster settings overridden": "overrides in-cluster Kubernetes settings",
                 "template strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "predelete binding read denied": "denied get persistentvolumeclaims",
@@ -1683,6 +1705,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 del readback["spec"]["template"]["spec"]["containers"][0]["env"]
                             if scenario == "template in-cluster settings overridden":
                                 readback["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"})
+                            if scenario == "template HTTPS proxy configured":
+                                readback["spec"]["template"]["spec"]["containers"][0]["env"].append({
+                                    "name": "HTTPS_PROXY", "value": "http://proxy.invalid:3128",
+                                })
                             if not mutate.called and last_pod_read == "approved":
                                 if scenario == "final daemonset ready count fell":
                                     readback["status"]["numberReady"] = 2
@@ -1709,6 +1735,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 del revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"]
                             if scenario == "template in-cluster settings overridden":
                                 revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"})
+                            if scenario == "template HTTPS proxy configured":
+                                revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"].append({
+                                    "name": "HTTPS_PROXY", "value": "http://proxy.invalid:3128",
+                                })
                             if last_pod_read == "approved" and scenario == "node ControllerRevision terminates before delete":
                                 revision["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if revision_drift or scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
@@ -1742,6 +1772,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 del observed["spec"]["containers"][0]["env"]
                             if mutate.called and scenario == "replacement credential mount missing":
                                 del observed["spec"]["containers"][0]["volumeMounts"]
+                            if mutate.called and scenario == "replacement proxy from ConfigMap":
+                                observed["spec"]["containers"][0]["env"].append({
+                                    "name": "https_proxy",
+                                    "valueFrom": {"configMapKeyRef": {"name": "routing", "key": "proxy"}},
+                                })
                             phase = "replacement" if mutate.called else "approved"
                             last_pod_read = phase
                             if pod_drift:
