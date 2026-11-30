@@ -136,14 +136,18 @@ func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName stri
 	run := labels["storage-provider.opennebula.sparkaiur.io/benchmark-run"]
 	component := labels["app.kubernetes.io/component"]
 	return component == "datastore-benchmark" && run != "" &&
-		len(claim.OwnerReferences) == 0 && claim.Status.Phase == corev1.ClaimBound &&
-		pvName == "pvc-"+string(claim.UID) && claim.Spec.VolumeName == pvName &&
+		len(claim.OwnerReferences) == 0 && pvName == "pvc-"+string(claim.UID) &&
 		inventoryv1alpha1.IsValidationClaimName(claim.Name) &&
 		claim.Name[:len(claim.Name)-8] ==
 			inventoryv1alpha1.ValidationResourcePrefix(inventoryv1alpha1.BenchmarkClaimNamePrefix, run)
 }
 
-func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName string) error {
+func possibleCephFSValidationClaim(claim *corev1.PersistentVolumeClaim, pvName string, provenOrdinaryStatic bool) bool {
+	return claim != nil && (hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName) ||
+		(!provenOrdinaryStatic && strings.HasPrefix(claim.Name, inventoryv1alpha1.ValidationClaimNamePrefix)))
+}
+
+func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName, volumeID string) error {
 	if r == nil || ref == nil || !r.scopedValidationClaimName(ref.Namespace, ref.Name) {
 		return nil
 	}
@@ -158,7 +162,24 @@ func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, r
 	if claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name {
 		return attachmentEvidenceUnavailable("validation claim identity is unverified", nil)
 	}
-	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName) {
+	if possibleCephFSValidationClaim(claim, pvName, true) {
+		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
+	}
+	if possibleCephFSValidationClaim(claim, pvName, false) {
+		metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
+		if err == nil && metadata.Mode == opennebula.SharedVolumeModeStatic && pvName != "" {
+			pv, err := r.client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+			if err != nil {
+				return attachmentEvidenceUnavailable("shared validation PV is unreadable", err)
+			}
+			binding := pv.Spec.ClaimRef
+			if pv.Name == pvName && pv.UID != "" && pv.Spec.CSI != nil && pv.Spec.CSI.VolumeHandle == volumeID &&
+				pv.Spec.CSI.Driver == firstNonEmpty(r.driverName, DefaultDriverName) &&
+				binding != nil && binding.UID == ref.UID && binding.Namespace == ref.Namespace && binding.Name == ref.Name {
+				_, err := r.verifyOrdinaryStaticClaim(ctx, pv, true)
+				return err
+			}
+		}
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	if !claim.DeletionTimestamp.IsZero() || claim.Status.Phase != corev1.ClaimBound ||
@@ -168,7 +189,7 @@ func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, r
 	return nil
 }
 
-func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string) (*validationClaimAuthority, error) {
+func (r *KubeRuntime) readProvisioningValidationClaim(ctx context.Context, params map[string]string) (*corev1.PersistentVolumeClaim, error) {
 	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
 	if r == nil || !r.scopedValidationClaimName(namespace, claimName) {
 		return nil, nil
@@ -180,12 +201,17 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	if err != nil {
 		return nil, validationInventoryReadStatus(fmt.Errorf("read provisioner claim: %w", err))
 	}
+	return claim, nil
+}
+
+func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName string, params map[string]string, claim *corev1.PersistentVolumeClaim) (*validationClaimAuthority, error) {
+	if claim == nil || !hasValidationClaimContract(claim) {
+		return nil, nil
+	}
+	claimName, namespace := params[paramPVCName], params[paramPVCNamespace]
 	rawID := claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]
 	marker := claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation]
 	request, markedRequest := inventoryv1alpha1.ParseValidationRequestIdentity(marker)
-	if !hasValidationClaimContract(claim) {
-		return nil, nil
-	}
 	uid := string(claim.UID)
 	if uid == "" || claim.Name != claimName || claim.Namespace != namespace ||
 		volumeName != "pvc-"+uid || params[paramPVName] != volumeName ||
@@ -235,6 +261,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		requestVersion = validation.RunNonce
 		if strings.TrimSpace(expectedClass) == "" {
 			return nil, fmt.Errorf("manual validation request has no StorageClass")
+		}
+		if err := inventoryv1alpha1.CheckManualValidationClaimTemplate(record, claim); err != nil {
+			return nil, err
 		}
 	}
 	if claimName != expectedName || request.Version != requestVersion ||

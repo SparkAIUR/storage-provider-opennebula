@@ -52,7 +52,7 @@ func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID s
 		Namespace: volumeContext[paramPVCNamespace],
 		Name:      volumeContext[paramPVCName],
 		UID:       types.UID(uid),
-	}, volumeContext[paramPVName])
+	}, volumeContext[paramPVName], volumeID)
 }
 
 func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {

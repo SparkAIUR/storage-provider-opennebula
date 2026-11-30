@@ -1432,7 +1432,7 @@ func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreB
 		resolved.Spec.Size = "1Gi"
 	}
 	if len(resolved.Spec.AccessModes) == 0 {
-		resolved.Spec.AccessModes = defaultPVCAccessModes(backend)
+		resolved.Spec.AccessModes = inventoryv1alpha1.DefaultValidationPVCAccessModes(backend)
 	}
 	if strings.TrimSpace(resolved.Spec.Image) == "" {
 		resolved.Spec.Image = s.defaultValidationImage
@@ -1650,6 +1650,12 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			}
 			return recordWait(fmt.Errorf("PVC %s/%s is not controlled by OpenNebulaDatastore %s", pvc.Namespace, pvc.Name, ds.Name))
 		}
+		if err := inventoryv1alpha1.CheckManualValidationClaimTemplate(ds, pvc); err != nil {
+			if held {
+				return err
+			}
+			return recordWait(err)
+		}
 		backing, _, err := s.boundValidationDatastore(ctx, pvc, *id)
 		if err != nil {
 			if held {
@@ -1687,7 +1693,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 				manualValidationRequest(current) != manualValidationRequest(ds) {
 				return fmt.Errorf("manual validation request changed before fio start")
 			}
-			return nil
+			return inventoryv1alpha1.CheckManualValidationClaimTemplate(current, pvc)
 		}); err != nil {
 			return err
 		}
@@ -1863,11 +1869,7 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 	if id == nil || *id < 0 {
 		return nil, fmt.Errorf("validation claim requires a verified OpenNebula datastore ID")
 	}
-	size := ds.Spec.Validation.JobTemplate.Size
-	if strings.TrimSpace(size) == "" {
-		size = "4Gi"
-	}
-	accessModes, err := normalizePVCAccessModes(ds.Spec.Validation.JobTemplate.AccessModes, validationBackend(ds))
+	size, accessModes, err := inventoryv1alpha1.ManualValidationClaimRequirements(ds)
 	if err != nil {
 		return nil, err
 	}
@@ -1886,7 +1888,7 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 			StorageClassName: stringPtr(ds.Spec.Validation.JobTemplate.StorageClassName),
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: resourceMustParse(size),
+					corev1.ResourceStorage: size,
 				},
 			},
 		},
@@ -1902,7 +1904,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 	if strings.TrimSpace(size) == "" {
 		size = "1Gi"
 	}
-	accessModes, err := normalizePVCAccessModes(run.Spec.AccessModes, backend)
+	accessModes, err := inventoryv1alpha1.NormalizeValidationPVCAccessModes(run.Spec.AccessModes, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -2356,49 +2358,6 @@ func removeString(values []string, target string) []string {
 		filtered = append(filtered, value)
 	}
 	return filtered
-}
-
-func validationBackend(ds *inventoryv1alpha1.OpenNebulaDatastore) string {
-	if ds == nil {
-		return ""
-	}
-	if trimmed := strings.TrimSpace(ds.Status.Backend); trimmed != "" {
-		return trimmed
-	}
-	return strings.TrimSpace(ds.Spec.Discovery.ExpectedBackend)
-}
-
-func defaultPVCAccessModes(backend string) []corev1.PersistentVolumeAccessMode {
-	if strings.EqualFold(strings.TrimSpace(backend), "cephfs") {
-		return []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
-	}
-	return []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-}
-
-func normalizePVCAccessModes(modes []corev1.PersistentVolumeAccessMode, backend string) ([]corev1.PersistentVolumeAccessMode, error) {
-	if len(modes) == 0 {
-		return append([]corev1.PersistentVolumeAccessMode(nil), defaultPVCAccessModes(backend)...), nil
-	}
-
-	allowed := map[corev1.PersistentVolumeAccessMode]struct{}{
-		corev1.ReadWriteOnce: {},
-		corev1.ReadOnlyMany:  {},
-		corev1.ReadWriteMany: {},
-	}
-	normalized := make([]corev1.PersistentVolumeAccessMode, 0, len(modes))
-	seen := make(map[corev1.PersistentVolumeAccessMode]struct{}, len(modes))
-	for _, mode := range modes {
-		trimmed := corev1.PersistentVolumeAccessMode(strings.TrimSpace(string(mode)))
-		if _, ok := allowed[trimmed]; !ok {
-			return nil, fmt.Errorf("unsupported PVC access mode %q; allowed values are ReadWriteOnce, ReadOnlyMany, ReadWriteMany", mode)
-		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		normalized = append(normalized, trimmed)
-	}
-	return normalized, nil
 }
 
 func validationActiveDeadlineSeconds(value *int64) *int64 {

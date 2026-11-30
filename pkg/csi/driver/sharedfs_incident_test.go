@@ -16,6 +16,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -472,7 +473,7 @@ func TestSharedFilesystemLegacySessionRecoversMissingStage(t *testing.T) {
 func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 	for _, scenario := range []string{"released alias", "prebound alias", "first stage retry", "first publish", "competing first binding",
 		"first publish wrong PV", "first publish unverified target", "first publish rebound claim",
-		"publish adds second alias after disconnect", "validation first binding", "single inventory name collision", "validation alias", "claim rebound",
+		"publish adds second alias after disconnect", "validation first binding", "single inventory name collision", "verified single inventory binding", "validation alias", "claim rebound",
 		"different bound PV", "dynamic alias", "PV list denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
@@ -507,9 +508,13 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			case "prebound alias":
 				prior.Status.Phase = corev1.VolumeAvailable
 				prior.Spec.ClaimRef.UID = ""
-			case "single inventory name collision":
+			case "single inventory name collision", "verified single inventory binding":
 				claim.Namespace, claim.Name = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2"
 				active.Spec.ClaimRef.Namespace, active.Spec.ClaimRef.Name = claim.Namespace, claim.Name
+				if scenario == "verified single inventory binding" {
+					active.Labels = map[string]string{"fixture.example/static-path": "data"}
+					claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: active.Labels}
+				}
 			case "validation alias", "validation first binding":
 				prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "inventory", Name: "one-ds-validate-pvc-fixture-fed9e7e2", UID: "validation"}
 			case "claim rebound":
@@ -525,7 +530,7 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: "active", UID: "pod-active"}}
 			kube := fake.NewSimpleClientset(active, claim, pod)
-			if scenario != "single inventory name collision" {
+			if scenario != "single inventory name collision" && scenario != "verified single inventory binding" {
 				_, err := kube.CoreV1().PersistentVolumes().Create(ctx, prior, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
@@ -580,7 +585,7 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 				err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
 			}
 			switch scenario {
-			case "released alias", "prebound alias", "single inventory name collision", "first stage retry", "first publish", "publish adds second alias after disconnect":
+			case "released alias", "prebound alias", "verified single inventory binding", "first stage retry", "first publish", "publish adds second alias after disconnect":
 				require.NoError(t, err)
 				require.Equal(t, 1, remounts)
 				if scenario == "first stage retry" {
@@ -602,7 +607,7 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 					require.ErrorContains(t, err, "exact static recovery PV binding is unverified")
 				case "first publish unverified target":
 					require.Equal(t, codes.FailedPrecondition, status.Code(err))
-				case "first publish rebound claim":
+				case "first publish rebound claim", "single inventory name collision":
 					require.ErrorContains(t, err, "shared validation claim use is unverified")
 				}
 			}
@@ -1491,4 +1496,76 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ns.NodePublishVolume(ctx, reqPublish)
 	require.NoError(t, err)
+}
+
+func TestOwnerlessManualCephFSRequiresOrdinaryStaticBinding(t *testing.T) {
+	for _, scenario := range []string{"bound dynamic", "pending dynamic", "bound static without selector", "bound static with selector"} {
+		t.Run(scenario, func(t *testing.T) {
+			withSharedFilesystemTestPaths(t)
+			ctx := context.Background()
+			ns := getTestNodeServer(nil)
+			mode := opennebula.SharedVolumeModeDynamic
+			if strings.HasPrefix(scenario, "bound static") {
+				mode = opennebula.SharedVolumeModeStatic
+			}
+			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "ownerless", mode)
+			stageRequest := newSharedFilesystemStageRequest(id, stage, "fuse")
+			_, err := ns.NodeStageVolume(ctx, stageRequest)
+			require.NoError(t, err)
+			claim := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "inventory", Name: "one-ds-validate-pvc-legacy-94cdfaff", UID: "ownerless"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-ownerless"},
+				Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			if scenario == "pending dynamic" {
+				claim.Spec.VolumeName, claim.Status.Phase = "", corev1.ClaimPending
+			}
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc-ownerless", UID: "ownerless-pv"},
+				Spec: corev1.PersistentVolumeSpec{
+					ClaimRef: &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{Driver: DefaultDriverName, VolumeHandle: id},
+					},
+				},
+				Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
+			}
+			ordinary := scenario == "bound static with selector"
+			if ordinary {
+				pv.Labels = map[string]string{"fixture.example/static-path": "data"}
+				claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: pv.Labels}
+			}
+			kube := &KubeRuntime{client: fake.NewSimpleClientset(claim, pv), enabled: true, inventoryNamespace: claim.Namespace}
+			ns.Driver.kubeRuntime = kube
+			shared := &MockSharedFilesystemProviderTestify{}
+			controller := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, shared, "cephfs")
+			controller.driver.kubeRuntime = kube
+			if ordinary {
+				shared.On("PublishSharedVolume", mock.Anything, id, false).Return(map[string]string{"shareBackend": "cephfs"}, nil).Once()
+				shared.On("DeleteSharedVolume", mock.Anything, id, mock.Anything).Return(nil).Once()
+			}
+			publish := newSharedFilesystemControllerPublishReq()
+			publish.VolumeId = id
+			_, controllerErr := controller.ControllerPublishVolume(ctx, publish)
+			_, reclaimErr := controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
+			claimContext := map[string]string{paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name, paramPVName: pv.Name}
+			stageRequest.VolumeContext = claimContext
+			publishRequest := newSharedFilesystemPublishRequest(id, stage, target)
+			publishRequest.VolumeContext = claimContext
+			_, stageErr := ns.NodeStageVolume(ctx, stageRequest)
+			_, publishErr := ns.NodePublishVolume(ctx, publishRequest)
+			recoveryErr := ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
+			for _, err := range []error{controllerErr, reclaimErr, stageErr, publishErr, recoveryErr} {
+				if ordinary {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+			}
+			_, mounted, err := ns.mountPointForPath(target)
+			require.NoError(t, err)
+			require.Equal(t, ordinary, mounted)
+			shared.AssertExpectations(t)
+		})
+	}
 }

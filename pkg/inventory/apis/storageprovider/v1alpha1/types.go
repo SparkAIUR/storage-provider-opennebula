@@ -4,9 +4,11 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -432,4 +434,75 @@ func IsValidationClaimName(name string) bool {
 		return err == nil && suffix == strings.ToLower(suffix)
 	}
 	return false
+}
+
+func DefaultValidationPVCAccessModes(backend string) []corev1.PersistentVolumeAccessMode {
+	if strings.EqualFold(strings.TrimSpace(backend), "cephfs") {
+		return []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+	}
+	return []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+}
+
+func NormalizeValidationPVCAccessModes(modes []corev1.PersistentVolumeAccessMode, backend string) ([]corev1.PersistentVolumeAccessMode, error) {
+	if len(modes) == 0 {
+		return append([]corev1.PersistentVolumeAccessMode(nil), DefaultValidationPVCAccessModes(backend)...), nil
+	}
+
+	allowed := map[corev1.PersistentVolumeAccessMode]struct{}{
+		corev1.ReadWriteOnce: {},
+		corev1.ReadOnlyMany:  {},
+		corev1.ReadWriteMany: {},
+	}
+	normalized := make([]corev1.PersistentVolumeAccessMode, 0, len(modes))
+	seen := make(map[corev1.PersistentVolumeAccessMode]struct{}, len(modes))
+	for _, mode := range modes {
+		trimmed := corev1.PersistentVolumeAccessMode(strings.TrimSpace(string(mode)))
+		if _, ok := allowed[trimmed]; !ok {
+			return nil, fmt.Errorf("unsupported PVC access mode %q; allowed values are ReadWriteOnce, ReadOnlyMany, ReadWriteMany", mode)
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		normalized = append(normalized, trimmed)
+	}
+	return normalized, nil
+}
+
+func ManualValidationClaimRequirements(ds *OpenNebulaDatastore) (resource.Quantity, []corev1.PersistentVolumeAccessMode, error) {
+	template := ds.Spec.Validation.JobTemplate
+	size := strings.TrimSpace(template.Size)
+	if size == "" {
+		size = "4Gi"
+	}
+	quantity, err := resource.ParseQuantity(size)
+	if err != nil || quantity.Sign() <= 0 {
+		return resource.Quantity{}, nil, fmt.Errorf("invalid manual validation PVC size %q", size)
+	}
+	backend := strings.TrimSpace(ds.Status.Backend)
+	if backend == "" {
+		backend = ds.Spec.Discovery.ExpectedBackend
+	}
+	modes, err := NormalizeValidationPVCAccessModes(template.AccessModes, backend)
+	return quantity, modes, err
+}
+
+func CheckManualValidationClaimTemplate(ds *OpenNebulaDatastore, claim *corev1.PersistentVolumeClaim) error {
+	size, modes, err := ManualValidationClaimRequirements(ds)
+	if err != nil {
+		return err
+	}
+	if claim.Spec.Resources.Requests.Storage().Cmp(size) != 0 {
+		return fmt.Errorf("PVC %s/%s storage request differs from the current manual validation template", claim.Namespace, claim.Name)
+	}
+	actual, err := NormalizeValidationPVCAccessModes(claim.Spec.AccessModes, "")
+	if err != nil {
+		return err
+	}
+	slices.Sort(actual)
+	slices.Sort(modes)
+	if len(claim.Spec.AccessModes) == 0 || !slices.Equal(actual, modes) {
+		return fmt.Errorf("PVC %s/%s access modes differ from the current manual validation template", claim.Namespace, claim.Name)
+	}
+	return nil
 }

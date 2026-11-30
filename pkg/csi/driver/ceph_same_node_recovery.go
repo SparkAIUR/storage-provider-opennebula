@@ -576,7 +576,7 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 		return nil
 	case 1:
 		pv := pvs[0]
-		return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name)
+		return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, volumeID)
 	}
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
@@ -636,12 +636,9 @@ func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.
 	if !r.scopedValidationClaimName(claim.Namespace, claim.Name) {
 		return false, nil
 	}
-	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name) {
-		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
-	}
 	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
 	provenOrdinary := claim.Spec.Selector != nil && err == nil && !selector.Empty() && selector.Matches(labels.Set(pv.Labels))
-	if requireSelector && !provenOrdinary {
+	if possibleCephFSValidationClaim(claim, pv.Name, provenOrdinary) || (requireSelector && !provenOrdinary) {
 		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
 	}
 	return provenOrdinary, nil

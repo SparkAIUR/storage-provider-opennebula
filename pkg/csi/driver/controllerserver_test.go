@@ -41,6 +41,7 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -509,6 +510,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"benchmark class replaced", false, 111, 222, codes.FailedPrecondition},
 		{"manual class replaced", true, 111, 222, codes.FailedPrecondition},
 		{"manual exact zero", true, 0, 0, codes.OK},
+		{"manual changed claim size", true, 111, 111, codes.FailedPrecondition},
+		{"manual changed claim access modes", true, 111, 111, codes.FailedPrecondition},
+		{"manual equivalent claim template", true, 111, 111, codes.OK},
+		{"legacy manual pending CephFS", true, 111, 111, codes.FailedPrecondition},
+		{"legacy benchmark pending CephFS", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark exact datastore", false, 111, 111, codes.OK},
 		{"ordinary other namespace", false, 111, 222, codes.OK},
 		{"ordinary malformed lookalike", false, 111, 222, codes.OK},
@@ -521,6 +527,12 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"copied request generation", false, 111, 111, codes.FailedPrecondition},
 		{"copied manual nonce", true, 111, 111, codes.FailedPrecondition},
 		{"stale owner UID", false, 111, 111, codes.FailedPrecondition},
+		{"fresh run edit after allocation", false, 111, 111, codes.FailedPrecondition},
+		{"fresh manual nonce after allocation", true, 111, 111, codes.FailedPrecondition},
+		{"fresh maintenance after allocation", true, 111, 111, codes.Unavailable},
+		{"fresh topology after allocation", false, 111, 111, codes.Unavailable},
+		{"reuse manual nonce after pin", true, 111, 111, codes.FailedPrecondition},
+		{"reuse run generation after pin", false, 111, 111, codes.FailedPrecondition},
 		{"late run edit", false, 111, 111, codes.FailedPrecondition},
 		{"late run deletion", false, 111, 111, codes.FailedPrecondition},
 		{"inventory benchmark get disabled", false, 111, 111, codes.Unavailable},
@@ -573,9 +585,32 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						inventoryv1alpha1.ValidationClaimRequestAnnotation:   request,
 					},
 				},
-				Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &className},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: &className,
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("4Gi")},
+					},
+				},
 			}
 			switch tc.name {
+			case "legacy manual pending CephFS", "legacy benchmark pending CephFS":
+				claim.Annotations = nil
+				claim.Status.Phase = corev1.ClaimPending
+				if !tc.manual {
+					claim.Labels = map[string]string{
+						"app.kubernetes.io/component":                            "datastore-benchmark",
+						"storage-provider.opennebula.sparkaiur.io/benchmark-run": "fixture",
+					}
+				}
+			case "manual changed claim size":
+				ds.Spec.Validation.JobTemplate.Size = "8Gi"
+			case "manual changed claim access modes":
+				ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+			case "manual equivalent claim template":
+				ds.Spec.Validation.JobTemplate.Size = "4096Mi"
+				ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany, corev1.ReadWriteOnce}
+				claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce, corev1.ReadOnlyMany}
 			case "ordinary other namespace":
 				claim.Namespace, claim.Annotations, claim.OwnerReferences = "application", nil, nil
 			case "ordinary malformed lookalike":
@@ -638,6 +673,26 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						return nil
 					},
 				}).Build()
+			kube := fake.NewSimpleClientset(claim)
+			changeAfterProviderProof := func() {
+				switch tc.name {
+				case "fresh run edit after allocation", "reuse run generation after pin":
+					run.Generation++
+					require.NoError(t, inventory.Update(ctx, run))
+				case "fresh manual nonce after allocation", "reuse manual nonce after pin":
+					ds.Spec.Validation.RunNonce = "nonce-2"
+					require.NoError(t, inventory.Update(ctx, ds))
+				case "fresh maintenance after allocation":
+					ds.Spec.MaintenanceMode = true
+					require.NoError(t, inventory.Update(ctx, ds))
+				case "fresh topology after allocation":
+					live, err := kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Get(ctx, claim.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					live.Annotations["volume.kubernetes.io/selected-node"] = "new-node"
+					_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
+			}
 			volumeName := "pvc-claim-uid"
 			provider := &MockOpenNebulaVolumeProviderTestify{}
 			shared := &MockSharedFilesystemProviderTestify{}
@@ -649,6 +704,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			}
 			initial := provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil)
 			var allocations atomic.Int32
+			freshLateChange := strings.HasPrefix(tc.name, "fresh ")
 			disableDuringPin := tc.name == "reuse provider disabled after image pin"
 			if !reuse || disableDuringPin {
 				initial.Maybe()
@@ -664,7 +720,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				proof := provider.On("VerifyValidationDisk", mock.Anything, 7, datastore.ID, "claim-uid").Return(proofErr).Once()
 				if proofErr == nil {
 					var verified bool
-					proof.Run(func(mock.Arguments) { verified = true })
+					proof.Run(func(mock.Arguments) {
+						verified = true
+						changeAfterProviderProof()
+					})
 					current := datastore
 					current.CompatibleSystemDatastores = []int{200}
 					var resolveErr error
@@ -687,7 +746,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 							}
 						})
 				}
-			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") {
+			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") || freshLateChange {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
 				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
 					Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
@@ -725,9 +784,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						create.Return(&opennebula.VolumeCreateResult{Datastore: datastore, ValidationImageID: &imageID}, nil)
 					}
 					allocations.Add(1)
+					changeAfterProviderProof()
 				})
 			}
-			kube := fake.NewSimpleClientset(claim)
 			skipLookup := tc.name == "ordinary other namespace" || tc.name == "ordinary malformed lookalike"
 			var lookups atomic.Int32
 			if skipLookup || tc.name == "scoped lookup unavailable" {
@@ -790,7 +849,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
 			var topology *csi.TopologyRequirement
-			if tc.name == "reuse topology changed after image pin" || tc.name == "reuse authorized" {
+			if tc.name == "reuse topology changed after image pin" || tc.name == "reuse authorized" || tc.name == "fresh topology after allocation" {
 				controller.driver.featureGates.TopologyAccessibility = true
 				topology = &csi.TopologyRequirement{Requisite: []*csi.Topology{topologyForSystemDatastore("200")}}
 			}
@@ -799,7 +858,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
 				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
 			}
-			if tc.name == "manual dynamic CephFS" {
+			if tc.name == "manual dynamic CephFS" || strings.HasSuffix(tc.name, "pending CephFS") {
 				params["driver"] = "cephfs"
 			}
 			if strings.HasSuffix(tc.name, "static CephFS path") {
@@ -843,12 +902,17 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					require.EqualValues(t, 1, allocations.Load())
 				}
 			} else {
-				require.Zero(t, allocations.Load())
+				require.Nil(t, response)
+				if freshLateChange {
+					require.EqualValues(t, 1, allocations.Load())
+				} else {
+					require.Zero(t, allocations.Load())
+				}
 			}
 			if skipLookup || tc.name == "scoped lookup unavailable" {
 				require.EqualValues(t, 1, lookups.Load())
 			}
-			if sharedValidation || strings.HasSuffix(tc.name, "static CephFS path") {
+			if sharedValidation || strings.HasSuffix(tc.name, "static CephFS path") || strings.HasSuffix(tc.name, "pending CephFS") {
 				require.ErrorContains(t, err, "CephFS inventory fio is disabled in RC1")
 				shared.AssertNotCalled(t, "CreateSharedVolume", mock.Anything, mock.Anything)
 			}
@@ -1862,7 +1926,7 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 
 func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) {
 	for _, scenario := range []string{"ordinary static path", "available alias", "outside namespace name collision",
-		"ordinary prebinding", "validation prebinding", "terminating prebinding", "scoped ordinary binding",
+		"ordinary prebinding", "validation prebinding", "terminating prebinding", "scoped ordinary binding", "single scoped ordinary binding",
 		"scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim",
 		"enrolled claim", "legacy benchmark claim", "legacy benchmark conflicting datastore", "missing validation claim", "unreadable validation claim",
 		"incomplete claim reference", "bound alias without claim", "terminating available alias", "dynamic handle"} {
@@ -1916,7 +1980,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 					prior.DeletionTimestamp = ptr.To(metav1.Now())
 					prior.Finalizers = []string{"kubernetes.io/pv-protection"}
 				}
-			case "scoped ordinary binding", "scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim":
+			case "scoped ordinary binding", "single scoped ordinary binding", "scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim":
 				claim.Name = "one-ds-validate-pvc-fixture-fed9e7e2"
 				if scenario != "scoped ownerless collision" {
 					current.Labels = map[string]string{"fixture.example/static-path": "data"}
@@ -1956,6 +2020,9 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				current.Spec.ClaimRef.UID = "previous-claim"
 			}
 			objects := []runtime.Object{prior, current}
+			if scenario == "single scoped ordinary binding" {
+				objects = []runtime.Object{current}
+			}
 			if scenario != "missing validation claim" {
 				objects = append(objects, claim)
 			}
@@ -1967,7 +2034,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 			}
 			controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
 			ordinary := scenario == "ordinary static path" || scenario == "available alias" ||
-				scenario == "outside namespace name collision" || scenario == "ordinary prebinding" || scenario == "scoped ordinary binding"
+				scenario == "outside namespace name collision" || scenario == "ordinary prebinding" || scenario == "scoped ordinary binding" || scenario == "single scoped ordinary binding"
 			if ordinary {
 				shared.On("PublishSharedVolume", mock.Anything, handle, false).
 					Return(map[string]string{"cephfsSubpath": "/shared/data"}, nil).Once()

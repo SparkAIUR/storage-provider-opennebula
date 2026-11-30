@@ -151,14 +151,19 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
-	claimAuthority, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
+	claim, err := s.driver.kubeRuntime.readProvisioningValidationClaim(ctx, rawParams)
+	if err != nil {
+		return nil, validationClaimStatus(err)
+	}
+	claimAuthority, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams, claim)
 	if err != nil {
 		return nil, validationClaimStatus(err)
 	}
 	if claimAuthority != nil && req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
 	}
-	if claimAuthority != nil && storageClassRequestsSharedFilesystem(rawParams) {
+	cephFSValidationHeld := possibleCephFSValidationClaim(claim, name, false)
+	if cephFSValidationHeld && storageClassRequestsSharedFilesystem(rawParams) {
 		return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	selection, err := s.driver.datastoreSelectionConfig(rawParams, claimAuthority != nil)
@@ -232,7 +237,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 					return validationInventoryReadStatus(fmt.Errorf("inventory denied validation datastore %d: %w", id, err))
 				}
 			}
-			current, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams)
+			claim, err := s.driver.kubeRuntime.readProvisioningValidationClaim(ctx, rawParams)
+			if err != nil {
+				return validationClaimStatus(err)
+			}
+			current, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams, claim)
 			if err != nil {
 				return validationClaimStatus(err)
 			}
@@ -241,6 +250,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			}
 			return nil
 		}
+	}
+
+	reauthorizeValidationResponse := func(datastoreID int) error {
+		if err := selection.Authorize(ctx, datastoreID); err != nil {
+			return err
+		}
+		return selection.CheckSelectedTopology(ctx)
 	}
 
 	accessMode := volumeCapabilities[0].GetAccessMode()
@@ -278,7 +294,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	if volumeAccessModel == opennebula.VolumeAccessModelSharedFS {
-		if claimAuthority != nil {
+		if cephFSValidationHeld {
 			return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 		}
 		if s.sharedFilesystemProvider == nil {
@@ -558,7 +574,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, err
 				}
-				if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				if err := reauthorizeValidationResponse(datastore.ID); err != nil {
 					return nil, err
 				}
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
@@ -575,9 +591,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if s.driver.featureGates.TopologyAccessibility {
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
 			}
-			if err := selection.CheckSelectedTopology(ctx); err != nil {
-				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-				return nil, err
+			if claimAuthority == nil {
+				if err := selection.CheckSelectedTopology(ctx); err != nil {
+					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+					return nil, err
+				}
 			}
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, "")
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
@@ -628,6 +646,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if claimAuthority != nil {
 		if result.ValidationImageID == nil || *result.ValidationImageID < 0 {
 			return nil, status.Error(codes.Unavailable, "allocated disk has no verified validation image identity")
+		}
+		if err := reauthorizeValidationResponse(result.Datastore.ID); err != nil {
+			return nil, err
 		}
 		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ValidationImageID)
 	}

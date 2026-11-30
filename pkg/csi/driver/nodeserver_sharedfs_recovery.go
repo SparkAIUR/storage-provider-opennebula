@@ -682,7 +682,7 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 			}
 			return err
 		}
-		return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name)
+		return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, volumeID)
 	}
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", volumeID)
