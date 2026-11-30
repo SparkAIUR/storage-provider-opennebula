@@ -560,35 +560,56 @@ def main():
             hplzdev_node_account(ds["spec"]["template"]["spec"])
         return ds, pins
 
-    def peer_node_uids(pods):
+    def read_node_census(names):
+        require(args.node in names and len(names) == ROLLOUT_TARGETS[args.context][0]
+                and all(nonempty_text(name) for name in names), "eligible pod coverage differs")
+        try:
+            census = strict_json_loads(kc("get", "--raw", "/api/v1/nodes"))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise EvidenceError("cannot read Node census") from None
+        metadata = census.get("metadata", {})
+        require(census.get("kind") == "NodeList" and isinstance(census.get("items"), list)
+                and nonempty_text(metadata.get("resourceVersion")) and not metadata.get("continue"),
+                "incomplete Node census")
+        nodes = {}
+        for node in census["items"]:
+            name = node.get("metadata", {}).get("name")
+            if name in names:
+                require(name not in nodes, f"duplicate Node {name} in census")
+                nodes[name] = node
+        require(args.node in nodes, "cannot verify approved node in Node census")
         identities = {}
         seen = {receipt["nodeUID"]}
-        for pod in pods:
-            name = pod["spec"]["nodeName"]
+        for name in sorted(names):
             if name == args.node:
                 continue
-            require(nonempty_text(name), "peer Node name is unverified")
-            try:
-                node = get("get", "node", name)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                raise EvidenceError(f"cannot verify peer Node {name}") from None
-            metadata = node.get("metadata", {})
-            uid = metadata.get("uid")
-            require(metadata.get("name") == name and nonempty_text(uid) and uid not in seen,
-                    f"peer Node {name} identity is unverified")
+            require(name in nodes, f"cannot verify peer Node {name} in Node census")
+            node = nodes[name]
+            uid = node["metadata"].get("uid")
+            require(nonempty_text(uid) and uid not in seen, f"peer Node {name} identity is unverified")
             require_not_terminating(node, f"peer Node {name}")
             require(node_ready(node), f"peer Node {name} is not Ready")
             seen.add(uid)
             identities[name] = uid
-        return identities
+        approved = nodes[args.node]
+        identities[args.node] = approved["metadata"].get("uid")
+        return approved, identities
+
+    def recheck_node_census():
+        node, identities = read_node_census(admitted_nodes.keys())
+        validate_approved_node(node, receipt, lab=True)
+        require(identities == admitted_nodes, "peer Node identities changed during supervision")
 
     def live_pod(ds):
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-        node = get("get", "node", args.node)
+        if lab:
+            node, identities = read_node_census({pod["spec"]["nodeName"] for pod in pods})
+        else:
+            node, identities = get("get", "node", args.node), None
         pod = validate_live(ds, pods, node, receipt, candidate, args.context)
-        return pod, peer_node_uids(pods) if lab else None
+        return pod, identities
 
-    def lab_node_authority(expected_ds, phase):
+    def lab_daemonset_authority(expected_ds, phase):
         observed, pins = daemonset_evidence()
         require(
             observed["metadata"]["uid"] == expected_ds["metadata"]["uid"]
@@ -596,11 +617,6 @@ def main():
             and observed["status"].get("observedGeneration") == observed["metadata"]["generation"],
             f"daemonset changed during {phase}",
         )
-        try:
-            node = get("get", "node", args.node)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            raise EvidenceError(f"cannot verify approved node during {phase}") from None
-        validate_approved_node(node, receipt, lab=True)
         return observed, pins
 
     def read_lab_authority(expected_ds, phase):
@@ -609,7 +625,7 @@ def main():
             control_workload_images(workload, key, candidate["images"])
         release = get(*CSI_HELM_RELEASE)
         deployment = require_rollout_helm_release(release, candidate, lab=True)
-        observed_ds, pins = lab_node_authority(expected_ds, phase)
+        observed_ds, pins = lab_daemonset_authority(expected_ds, phase)
         inputs = [*workloads.values(), release, observed_ds]
         authority = []
         for resource in inputs:
@@ -701,15 +717,16 @@ def main():
         identities = {peer["spec"]["nodeName"]: peer["metadata"].get("uid") for peer in census}
         require(all(nonempty_text(uid) for uid in identities.values()) and len(set(identities.values())) == len(identities),
                 "peer pod identity is unverified")
-        require(peer_node_uids(census) == admitted_peer_nodes, "peer Node identities changed during supervision")
+        require(identities.keys() == admitted_nodes.keys(), "peer Node cohort changed during supervision")
         return identities
 
     def decision_pod(previous, expected_ds, phase, *, predelete_peers=None):
         before_delete = predelete_peers is None
         before = read_same_pod(previous)
         if before_delete:
-            observed_ds, _ = lab_node_authority(expected_ds, phase)
+            observed_ds, _ = lab_daemonset_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before, get("-n", "kube-system", "get", "pods", "-l", selector)["items"])
+            recheck_node_census()
             validate_consumers_absent()
         inventory_fio_quiescent()
         if holds:
@@ -728,6 +745,7 @@ def main():
             nonempty_text(version) and pod == before,
             f"node pod changed during {phase}",
         )
+        recheck_node_census()
         census = get("-n", "kube-system", "get", "pods", "-l", decision_selector)
         require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
                 "incomplete final CSI pod census")
@@ -758,7 +776,7 @@ def main():
     if lab:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         frozen_authority, ds, _, _ = read_lab_authority(ds, "initial read")
-    pod, admitted_peer_nodes = live_pod(ds)
+    pod, admitted_nodes = live_pod(ds)
     validate_drain(
         receipt,
         candidate,
@@ -771,7 +789,7 @@ def main():
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
     current_ds, _ = daemonset_evidence()
-    current_pod, current_peer_nodes = live_pod(current_ds)
+    current_pod, current_nodes = live_pod(current_ds)
     require(
         current_ds["metadata"]["uid"] == ds["metadata"]["uid"]
         and current_ds["metadata"]["resourceVersion"]
@@ -779,7 +797,7 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
-        require(current_peer_nodes == admitted_peer_nodes, "peer Node identities changed during supervision")
+        require(current_nodes == admitted_nodes, "peer Node identities changed during supervision")
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         pod, _, _, predelete_peers = decision_pod(current_pod, ds, "drain validation")
         validate_original_pod(pod, receipt, revision_hash, lab=True)
@@ -858,7 +876,8 @@ def main():
                 if lab:
                     require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "RC4 inventory fio quiescence evidence expired")
                     verify_consumer_holds()
-                    _, node_pins = lab_node_authority(ds, "replacement")
+                    _, node_pins = lab_daemonset_authority(ds, "replacement")
+                    recheck_node_census()
                 try:
                     replacement = replacement_ready(
                         pods,
