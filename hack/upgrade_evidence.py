@@ -250,7 +250,21 @@ def require_hplzdev_node_template(ds, account_automount):
     require(not credential_mounts(driver), "hplzdev node template masks the Kubernetes credential mount")
 
 
-def hplzdev_binding_authority(kc, get, ds, revision, account):
+def hplzdev_node_names(bundle):
+    names = [pod["spec"].get("nodeName") for pod in bundle["nodePods"]["items"]]
+    require(len(names) == ROLLOUT_TARGETS["hplzdev"][0]
+            and all(nonempty_text(name) for name in names) and len(set(names)) == len(names),
+            "eligible node coverage differs")
+    return names
+
+
+def hplzdev_authority_reads(node_names):
+    yield from HPLZDEV_BINDING_READS
+    for name in sorted(node_names):
+        yield "get", f"nodes/{name}", False
+
+
+def hplzdev_binding_authority(kc, get, ds, revision, account, node_names):
     def read_account():
         obj = get("-n", "kube-system", "get", "serviceaccount", account)
         meta = obj["metadata"]
@@ -268,7 +282,7 @@ def hplzdev_binding_authority(kc, get, ds, revision, account):
         "--as-group=system:authenticated",
     )
     reads = {}
-    for verb, resource, all_namespaces in HPLZDEV_BINDING_READS:
+    for verb, resource, all_namespaces in hplzdev_authority_reads(node_names):
         key = f"{verb} {resource}"
         try:
             answer = kc("auth", "can-i", verb, resource, *subject,
@@ -285,7 +299,7 @@ def hplzdev_binding_authority(kc, get, ds, revision, account):
     }
 
 
-def require_hplzdev_binding_readback(bundle, ds, revision, account):
+def require_hplzdev_binding_readback(bundle, ds, revision, account, node_names):
     proof = bundle.get("cephfsNodeBindingAuthority")
     require(isinstance(proof, dict)
             and proof.get("daemonSetUID") == ds["metadata"]["uid"]
@@ -295,8 +309,9 @@ def require_hplzdev_binding_readback(bundle, ds, revision, account):
             and nonempty_text(proof.get("serviceAccountUID")),
             "hplzdev CephFS binding authority does not match the node revision")
     reads = proof.get("reads")
-    require(isinstance(reads, dict) and all(reads.get(f"{verb} {resource}") is True
-                                           for verb, resource, _ in HPLZDEV_BINDING_READS),
+    expected = {f"{verb} {resource}" for verb, resource, _ in hplzdev_authority_reads(node_names)}
+    require(isinstance(reads, dict) and reads.keys() == expected
+            and all(value is True for value in reads.values()),
             "hplzdev node ServiceAccount binding reads are unverified")
     require("serviceAccountAutomount" in proof, "hplzdev node ServiceAccount automount evidence is missing")
     automount = proof["serviceAccountAutomount"]
@@ -633,9 +648,18 @@ def require_legacy_resolved_chart(release, deployed_version, get):
     )
 
 
+def require_rc1_rollout_scope(candidate, cluster):
+    require(
+        cluster == "hplzdev" or candidate.get("chartVersion") != HPLZDEV_CHART_VERSION,
+        "OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
+    )
+
+
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
+    if not (stable or public or restricted):
+        require_rc1_rollout_scope(candidate, cluster)
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
     require(
         stamp.tzinfo and stamp <= dt.datetime.now(dt.timezone.utc),
@@ -709,7 +733,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     if lab:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
         node_account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        node_automount = require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account)
+        node_automount = require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account, hplzdev_node_names(bundle))
     else:
         require_not_terminating(revision, "node ControllerRevision")
     strict_pods = stable or lab
@@ -1115,6 +1139,8 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
 
 def collect(context, candidate=None):
     require(context in ROLLOUT_TARGETS, "unknown target")
+    if candidate is not None:
+        require_rc1_rollout_scope(candidate, context)
 
     def kc(*args):
         return subprocess.check_output(
@@ -1171,7 +1197,7 @@ def collect(context, candidate=None):
         require(len(matches) == 1, "hplzdev node ControllerRevision is unverified")
         rollout_node_images(ds, matches[0], revision, candidate["images"])
         account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        proof = hplzdev_binding_authority(kc, get, ds, revision, account)
+        proof = hplzdev_binding_authority(kc, get, ds, revision, account, hplzdev_node_names(bundle))
         for pod in bundle["nodePods"]["items"]:
             require_hplzdev_node_pod(pod, account, proof["serviceAccountAutomount"])
         bundle["cephfsNodeBindingAuthority"] = proof

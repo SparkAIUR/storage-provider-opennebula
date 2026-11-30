@@ -18,8 +18,8 @@ from upgrade_evidence import (
     pod_containers, resolved_aliases, rollout_node_images,
     validate_hplzdev_candidate, hplzdev_binding_authority, hplzdev_node_account, require_hplzdev_node_pod,
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
-    CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods, control_workload_images,
-    require_legacy_resolved_chart, require_not_terminating, require_rollout_helm_release, require_rollout_minor,
+    CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
+    require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
 
 
@@ -478,10 +478,7 @@ def main():
         require(nonempty_text(args.node), "--node is required for node supervision")
     candidate = strict_json_loads(args.candidate.read_bytes())
     lab = args.context == "hplzdev"
-    require(
-        lab or candidate.get("chartVersion") != HPLZDEV_CHART_VERSION,
-        "OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
-    )
+    require_rc1_rollout_scope(candidate, args.context)
     if lab:
         validate_hplzdev_candidate(candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
@@ -736,7 +733,7 @@ def main():
         revisions, replica_sets = get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS)
         observed_ds, pins, workloads = lab_authority(expected_ds, phase)
         account = hplzdev_node_account(observed_ds["spec"]["template"]["spec"])
-        proof = hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account)
+        proof = hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account, (args.node,))
         if not before_delete:
             require_hplzdev_node_pod(before, account, proof["serviceAccountAutomount"])
         pod = read_same_pod(before)

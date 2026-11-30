@@ -427,7 +427,12 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("source volume %q was not found", sourceVolume)
 	}
 
-	sourceImage, err := p.readScopedImageInfo(ctx, sourceVolumeID, "ID", "NAME", "DATASTORE_ID")
+	existing, lookupErr := p.lookupImageID(ctx, name)
+	sourceFields := []string{"ID", "NAME", "DATASTORE_ID"}
+	if errors.Is(lookupErr, ErrVolumeNotFound) {
+		sourceFields = append(sourceFields, "SIZE")
+	}
+	sourceImage, err := p.readScopedImageInfo(ctx, sourceVolumeID, sourceFields...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect source volume %q: %w", sourceVolume, err)
 	}
@@ -444,7 +449,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	if name == sourceVolume {
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
-	if existing, lookupErr := p.lookupImageID(ctx, name); lookupErr == nil {
+	if lookupErr == nil {
 		target, e := p.readScopedImageInfo(ctx, existing, "ID", "NAME", "DATASTORE_ID")
 		if e != nil {
 			return nil, e
@@ -487,9 +492,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	} else if !errors.Is(lookupErr, ErrVolumeNotFound) {
 		return nil, lookupErr
 	}
-	sourceSizeBytes, err := effectiveImageSize(sourceImage)
+	sourceSizeBytes, err := nativeCloneCapacity(sourceImage)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: source image %d has no valid native capacity", err, sourceVolumeID)
 	}
 	if selection.RequiredBytes > sourceSizeBytes || (selection.LimitBytes > 0 && sourceSizeBytes > selection.LimitBytes) {
 		return nil, fmt.Errorf("%w: source capacity %d is outside requested clone range", ErrCloneCapacity, sourceSizeBytes)

@@ -66,6 +66,13 @@ NODE_AUTH_QUERIES = {
 }
 
 
+def node_get_query(name):
+    return ("auth", "can-i", "get", f"nodes/{name}",
+            "--as=system:serviceaccount:kube-system:opennebula-csi-node-sa",
+            "--as-group=system:serviceaccounts", "--as-group=system:serviceaccounts:kube-system",
+            "--as-group=system:authenticated")
+
+
 def hplzdev_evidence(candidate, bundle):
     candidate = copy.deepcopy(candidate)
     bundle = copy.deepcopy(bundle)
@@ -122,7 +129,10 @@ def hplzdev_evidence(candidate, bundle):
         "generation": bundle["daemonset"]["metadata"]["generation"],
         "revision": "ds-new", "serviceAccount": NODE_ACCOUNT, "serviceAccountUID": "fixture-node-account",
         "serviceAccountAutomount": None,
-        "reads": {"get persistentvolumes": True, "list persistentvolumes": True, "get persistentvolumeclaims": True},
+        "reads": {
+            "get persistentvolumes": True, "list persistentvolumes": True, "get persistentvolumeclaims": True,
+            "get nodes/0": True, "get nodes/1": True, "get nodes/2": True,
+        },
     }
     for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
         workload = bundle[key]
@@ -312,6 +322,33 @@ class EvidenceTest(unittest.TestCase):
     def test_exact_candidate_accepted(self):
         self.assertTrue(evaluate(self.bundle, self.candidate)["ready"])
 
+    def test_rc1_operational_cli_is_limited_to_hplzdev(self):
+        from upgrade_evidence import main
+
+        candidate, _ = hplzdev_evidence(self.candidate, self.bundle)
+        bundle = copy.deepcopy(self.bundle)
+        bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+        bundle["candidateSHA256"] = hashlib.sha256(
+            json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            candidate_path = Path(directory) / "candidate.json"
+            evidence_path = Path(directory) / "readback.json"
+            candidate_path.write_text(json.dumps(candidate))
+            evidence_path.write_text(json.dumps(bundle))
+            for args in (
+                ["check", "--evidence", str(evidence_path)],
+                *(["collect", "--context", context] for context in ("hpldb", "hplsvc", "bravo")),
+            ):
+                with (
+                    self.subTest(args=args),
+                    patch("sys.argv", ["upgrade_evidence.py", *args, "--candidate", str(candidate_path)]),
+                    patch("upgrade_evidence.subprocess.check_output") as live_read,
+                ):
+                    with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hplzdev"):
+                        main()
+                    live_read.assert_not_called()
+
     def test_non_lab_readback_refuses_terminating_flux_objects(self):
         for kind in ("helmRelease", "kustomization"):
             with self.subTest(kind=kind):
@@ -362,7 +399,8 @@ class EvidenceTest(unittest.TestCase):
             evaluate(bundle, candidate)
 
     def test_hplzdev_readback_requires_exact_binding_policy(self):
-        for scenario in ("missing proof", "wrong revision", "denied read", "missing pod env", "wrong pod account", "duplicate env"):
+        for scenario in ("missing proof", "wrong revision", "denied read", "denied node", "wrong node scope",
+                         "missing pod env", "wrong pod account", "duplicate env"):
             with self.subTest(scenario=scenario):
                 candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
                 proof = bundle["cephfsNodeBindingAuthority"]
@@ -373,6 +411,11 @@ class EvidenceTest(unittest.TestCase):
                     proof["revision"] = "old"
                 elif scenario == "denied read":
                     proof["reads"]["get persistentvolumeclaims"] = False
+                elif scenario == "denied node":
+                    proof["reads"]["get nodes/2"] = False
+                elif scenario == "wrong node scope":
+                    del proof["reads"]["get nodes/2"]
+                    proof["reads"]["get nodes/other"] = True
                 elif scenario == "wrong pod account":
                     pod["spec"]["serviceAccountName"] = "other"
                 elif scenario == "duplicate env":
@@ -466,17 +509,30 @@ class EvidenceTest(unittest.TestCase):
         }
         seen = set()
         denied = False
+        denied_node = False
+        changed_account = False
+        account_replaced = False
+        queries = NODE_AUTH_QUERIES | {node_get_query(name) for name in ("0", "1", "2")}
 
         def output(command, **kwargs):
+            nonlocal account_replaced
             self.assertEqual(command[:5], ["rtk", "proxy", "kc", "hplzdev", "--request-timeout=15s"])
             if command[5:7] == ["auth", "can-i"]:
                 query = tuple(command[5:])
-                self.assertIn(query, NODE_AUTH_QUERIES)
+                self.assertIn(query, queries)
                 seen.add(query)
+                if query == node_get_query("2"):
+                    account_replaced = changed_account
+                    if denied_node:
+                        return "no\n"
                 return "no\n" if denied and "--all-namespaces" in query else "yes\n"
             self.assertEqual(command[-2:], ["-o", "json"])
             query = tuple(command[5:-2])
             seen.add(query)
+            if query == NODE_ACCOUNT_QUERY and account_replaced:
+                changed = copy.deepcopy(NODE_ACCOUNT_RESPONSE)
+                changed["metadata"]["uid"] = "new-node-account"
+                return json.dumps(changed)
             return json.dumps(responses[query])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -490,12 +546,20 @@ class EvidenceTest(unittest.TestCase):
             ):
                 main()
                 observed = json.loads(stdout.getvalue())
-                self.assertEqual(seen, set(responses) | NODE_AUTH_QUERIES)
+                self.assertEqual(seen, set(responses) | queries)
                 self.assertEqual(observed["cephfsNodeBindingAuthority"], bundle["cephfsNodeBindingAuthority"])
                 denied = True
                 with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
                     collect("hplzdev", candidate)
                 denied = False
+                denied_node = True
+                with self.assertRaisesRegex(ValueError, "denied get nodes/2"):
+                    collect("hplzdev", candidate)
+                denied_node = False
+                changed_account = True
+                with self.assertRaisesRegex(ValueError, "ServiceAccount changed during binding authority check"):
+                    collect("hplzdev", candidate)
+                changed_account = account_replaced = False
                 env = bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]
                 env.append({"name": "https_proxy", "value": "http://proxy.invalid:3128"})
                 with self.assertRaisesRegex(ValueError, "Kubernetes HTTPS proxy routing is unverified"):
@@ -1274,6 +1338,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement credential mount missing": "credential mount is unverified",
                 "replacement strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "replacement binding read denied": "denied get persistentvolumeclaims",
+                "replacement node access denied": "denied get nodes/0",
                 "replacement proof expires during final census": "mount/process evidence expired",
                 "slow replacement": "RC4 inventory fio quiescence evidence expired",
                 "manual Retain PV appears after delete": "may resume fio",
@@ -1340,6 +1405,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "template in-cluster settings overridden": "overrides in-cluster Kubernetes settings",
                 "template strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "predelete binding read denied": "denied get persistentvolumeclaims",
+                "predelete node access denied": "denied get nodes/0",
                 "node DaemonSet terminates before delete": "node DaemonSet is terminating",
                 "node ControllerRevision terminates before delete": "node ControllerRevision is terminating",
                 "drain expires during final census": "mount/process evidence expired",
@@ -1543,8 +1609,12 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 account["automountServiceAccountToken"] = False
                             return json.dumps(account)
                         if command[5:7] == ["auth", "can-i"]:
-                            self.assertIn(tuple(command[5:]), NODE_AUTH_QUERIES)
+                            query = tuple(command[5:])
+                            self.assertIn(query, NODE_AUTH_QUERIES | {node_get_query("0")})
                             pending_final_node_census = True
+                            denied_node_at = "replacement node access denied" if mutate.called else "predelete node access denied"
+                            if scenario == denied_node_at and query == node_get_query("0"):
+                                return "no\n"
                             denied_at = "replacement binding read denied" if mutate.called else "predelete binding read denied"
                             return "no\n" if scenario == denied_at and "--all-namespaces" in command else "yes\n"
                         combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command

@@ -76,7 +76,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 				case "one.image.info":
 					return true, imageXMLValid(args[1].number()), 0
 				case "one.datastorepool.info":
-					return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE></DATASTORE_POOL>`, 0
+					return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>128</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE></DATASTORE_POOL>`, 0
 				case "one.image.clone":
 					require.Equal(t, 100, args[3].number())
 					src := args[1].number()
@@ -130,6 +130,13 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 				}
 			}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
 			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}}
+			tooLarge := selection
+			tooLarge.RequiredBytes = 256 * 1024 * 1024
+			_, err := p.CloneVolume(context.Background(), "child", "source", tooLarge)
+			require.ErrorIs(t, err, ErrCloneCapacity)
+			require.Zero(t, mutations)
+			require.Empty(t, updates)
+			selection.LimitBytes = 128 * 1024 * 1024
 			result, err := p.CloneVolume(context.Background(), "child", "source", selection)
 			if tc.lost {
 				require.ErrorContains(t, err, "acknowledgement lost")
@@ -143,7 +150,6 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.Equal(t, 1, mutations)
 			sizes[7] = tc.grownSourceSize
 			restarted := *p
-			selection.LimitBytes = 134217728
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
 			require.NoError(t, err)
 			require.EqualValues(t, 128*sizeConversion, result.CapacityBytes)
@@ -188,6 +194,47 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.Equal(t, 2, mutations)
 			require.Equal(t, 8, parent[9])
 			require.Equal(t, 9, self[9])
+		})
+	}
+}
+
+func TestFreshCloneRejectsUnverifiedNativeSourceSize(t *testing.T) {
+	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES></TEMPLATE></IMAGE>`
+	for _, tc := range []struct {
+		name, size string
+		err        error
+	}{
+		{"missing", "", ErrConflictingAttachmentEvidence},
+		{"malformed", "<SIZE>unknown</SIZE>", ErrConflictingAttachmentEvidence},
+		{"nested", "<SIZE>128<other/></SIZE>", ErrConflictingAttachmentEvidence},
+		{"zero", "<SIZE>0</SIZE>", ErrCloneCapacity},
+		{"overflow", "<SIZE>8796093022208</SIZE>", ErrCloneCapacity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, writes := 0, 0
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.imagepool.info":
+					return true, "<IMAGE_POOL>" + source + "</IMAGE_POOL>", 0
+				case "one.image.info":
+					reads++
+					if reads == 1 {
+						return true, source, 0
+					}
+					return true, strings.Replace(source, "<SIZE>128</SIZE>", tc.size, 1), 0
+				case "one.datastorepool.info":
+					return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default") + "</DATASTORE_POOL>", 0
+				case "one.image.update", "one.image.clone":
+					writes++
+				}
+				return false, "unexpected operation", 0x800
+			})
+			result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+				Identifiers: []string{"100"}, AllowedTypes: []string{"local"},
+			})
+			require.ErrorIs(t, err, tc.err)
+			require.Nil(t, result)
+			require.Zero(t, writes)
 		})
 	}
 }
