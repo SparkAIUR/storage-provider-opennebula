@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
@@ -21,6 +22,7 @@ const (
 	validationStartJobUID     = "storage-provider.opennebula.sparkaiur.io/validation-start-job-uid"
 	validationStartAuthorized = "storage-provider.opennebula.sparkaiur.io/validation-start-authorized"
 	validationStartedSuffix   = "/started"
+	validationPendingStart    = "pending"
 )
 
 func validationJobHeld(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) bool {
@@ -32,62 +34,92 @@ func validationJobHeld(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) bo
 }
 
 func requireUnpinnedValidationClaim(claim *corev1.PersistentVolumeClaim) error {
-	if _, pinned := claim.Annotations[validationStartJobUID]; pinned {
+	_, pinned := claim.Annotations[validationStartJobUID]
+	receipt, receipted := claim.Annotations[validationStartBinding]
+	if pinned || (receipted && receipt != validationPendingStart) {
 		return fmt.Errorf("PVC %s/%s already holds an exact fio Job identity; resources retained", claim.Namespace, claim.Name)
 	}
 	return nil
 }
 
-func validationJobStartBinding(claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64) (string, error) {
-	binding, err := json.Marshal(struct {
-		RequestGeneration int64
-		Request           string
-		PVUID             types.UID
-		ImageID           string
-	}{requestGeneration, claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], backing.UID,
-		backing.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]})
-	return string(binding), err
+type validationStartIdentity struct {
+	RequestGeneration int64
+	Request           string
+	PVUID             types.UID
+	ImageID           string
 }
 
-func validationStartEnrolled(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) bool {
-	_, gated := job.Spec.Template.Annotations[validationStartBinding]
-	_, authorized := job.Annotations[validationStartAuthorized]
-	if gated || authorized {
-		return true
-	}
-	if claim == nil {
-		return false
-	}
-	_, pinned := claim.Annotations[validationStartJobUID]
-	return pinned
+func validationStartBacking(claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, generation int64) validationStartIdentity {
+	return validationStartIdentity{generation, claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], backing.UID,
+		backing.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]}
 }
 
-func verifyValidationStartReceipt(job *batchv1.Job, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, generation int64) error {
-	if generation < 1 || job.UID == "" || ptr.Deref(job.Spec.Suspend, false) ||
-		job.Annotations[validationStartAuthorized] != string(job.UID) ||
-		claim == nil || !validationJobOwnsClaimBinding(job, claim) ||
-		claim.Annotations[validationStartJobUID] != string(job.UID)+validationStartedSuffix {
-		return fmt.Errorf("validation Job %s lacks an exact fio start receipt", job.Name)
+type validationClaimStartReceipt struct {
+	validationStartIdentity
+	ClaimUID  types.UID
+	JobUID    types.UID
+	Datastore string
+}
+
+func readValidationClaimStartReceipt(claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) (validationClaimStartReceipt, error) {
+	var receipt validationClaimStartReceipt
+	raw := claim.Annotations[validationStartBinding]
+	request, ok := inventoryv1alpha1.ParseValidationRequestIdentity(claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation])
+	pinned := strings.TrimSuffix(claim.Annotations[validationStartJobUID], validationStartedSuffix)
+	if json.Unmarshal([]byte(raw), &receipt) != nil || !ok || receipt.RequestGeneration < 1 ||
+		receipt.ClaimUID == "" || receipt.ClaimUID != claim.UID || receipt.JobUID == "" || string(receipt.JobUID) != pinned ||
+		receipt.Datastore != claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation] {
+		return receipt, fmt.Errorf("PVC %s/%s lacks an exact fio start receipt; resources retained", claim.Namespace, claim.Name)
 	}
-	binding, err := validationJobStartBinding(claim, backing, generation)
+	canonical, err := json.Marshal(receipt)
+	if err != nil {
+		return receipt, err
+	}
+	if raw != string(canonical) ||
+		(request.Kind == inventoryv1alpha1.ValidationBenchmarkKind && request.Version != strconv.FormatInt(receipt.RequestGeneration, 10)) ||
+		receipt.validationStartIdentity != validationStartBacking(claim, backing, receipt.RequestGeneration) {
+		return receipt, fmt.Errorf("PVC %s/%s does not match its verified fio start binding; resources retained", claim.Namespace, claim.Name)
+	}
+	return receipt, nil
+}
+
+func (receipt validationClaimStartReceipt) verifyJob(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) error {
+	if job.UID != receipt.JobUID || !validationJobOwnsClaimBinding(job, claim) {
+		return fmt.Errorf("validation Job %s differs from the PVC fio start receipt; resources retained", job.Name)
+	}
+	binding, err := json.Marshal(receipt.validationStartIdentity)
 	if err != nil {
 		return err
 	}
-	if job.Spec.Template.Annotations[validationStartBinding] != binding {
+	if job.Spec.Template.Annotations[validationStartBinding] != string(binding) {
 		return fmt.Errorf("validation Job %s does not match its verified fio start binding", job.Name)
 	}
 	return nil
+}
+
+func verifyValidationStartReceipt(job *batchv1.Job, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) error {
+	if ptr.Deref(job.Spec.Suspend, false) || job.UID == "" ||
+		job.Annotations[validationStartAuthorized] != string(job.UID) ||
+		claim.Annotations[validationStartJobUID] != string(job.UID)+validationStartedSuffix {
+		return fmt.Errorf("validation Job %s lacks an exact fio start receipt", job.Name)
+	}
+	receipt, err := readValidationClaimStartReceipt(claim, backing)
+	if err != nil {
+		return err
+	}
+	return receipt.verifyJob(job, claim)
 }
 
 func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
 	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
 	authorize func() error) error {
 	bindValidationJobClaim(expected, claim)
-	binding, err := validationJobStartBinding(claim, backing, requestGeneration)
+	identity := validationStartBacking(claim, backing, requestGeneration)
+	binding, err := json.Marshal(identity)
 	if err != nil {
 		return err
 	}
-	expected.Spec.Template.Annotations[validationStartBinding] = binding
+	expected.Spec.Template.Annotations[validationStartBinding] = string(binding)
 	expected.Spec.Suspend = ptr.To(true)
 	if requestGeneration < 1 || backing.UID == "" || backing.ResourceVersion == "" || claim.ResourceVersion == "" {
 		return fmt.Errorf("fio start identity is incomplete for PVC %s/%s", claim.Namespace, claim.Name)
@@ -102,12 +134,24 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		return fmt.Errorf("fio Job %s/%s differs from the held workload; resources retained", job.Namespace, job.Name)
 	}
 	if create {
-		if err := s.recordValidationJobUID(ctx, claim, string(job.UID)); err != nil {
+		receipt := validationClaimStartReceipt{identity, claim.UID, job.UID, claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation]}
+		proof, err := json.Marshal(receipt)
+		if err != nil {
+			return err
+		}
+		if err := s.recordValidationJobUID(ctx, claim, string(job.UID), string(proof)); err != nil {
 			return err
 		}
 	}
 	if claim.Annotations[validationStartJobUID] != string(job.UID) {
 		return fmt.Errorf("PVC %s/%s does not hold the exact fio Job UID; resources retained", claim.Namespace, claim.Name)
+	}
+	receipt, err := readValidationClaimStartReceipt(claim, backing)
+	if err != nil {
+		return err
+	}
+	if err := receipt.verifyJob(job, claim); err != nil {
+		return err
 	}
 	if err := authorize(); err != nil {
 		return err
@@ -141,12 +185,15 @@ func (s *Syncer) confirmValidationJobStart(ctx context.Context, job *batchv1.Job
 		validationJobHeld(job, claim) || claim.Annotations[validationStartJobUID] != string(job.UID) {
 		return nil
 	}
-	return s.recordValidationJobUID(ctx, claim, string(job.UID)+validationStartedSuffix)
+	return s.recordValidationJobUID(ctx, claim, string(job.UID)+validationStartedSuffix, "")
 }
 
-func (s *Syncer) recordValidationJobUID(ctx context.Context, claim *corev1.PersistentVolumeClaim, value string) error {
+func (s *Syncer) recordValidationJobUID(ctx context.Context, claim *corev1.PersistentVolumeClaim, value, proof string) error {
 	pinned := claim.DeepCopy()
 	pinned.Annotations[validationStartJobUID] = value
+	if proof != "" {
+		pinned.Annotations[validationStartBinding] = proof
+	}
 	if err := s.client.Patch(ctx, pinned, ctrlclient.MergeFromWithOptions(claim, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}

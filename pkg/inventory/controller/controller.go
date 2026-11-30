@@ -1073,7 +1073,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 	pvcName := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, resolved)
 
 	if current.Status.ObservedGeneration != resolved.Generation {
-		if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName, false); err != nil {
+		if err := s.cleanupBenchmarkResources(ctx, &previous, current.Status.JobName, current.Status.PVCName); err != nil {
 			return err
 		}
 	}
@@ -1081,7 +1081,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if strings.Contains(current.Status.Message, historicalValidationMessage) {
 			return nil
 		}
-		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName, true)
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 	if err := s.cleanupUnrecordedBenchmarkResources(ctx, &resolved, children, jobName, pvcName); err != nil {
 		return err
@@ -1159,7 +1159,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return false, err
 		}
-		return false, s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName, false)
+		return false, s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 
 	if !pvcExists && !jobExists {
@@ -1330,7 +1330,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		name, err := s.verifyValidationResultBacking(ctx, job, pvc, datastoreID, resolved.Generation, false)
+		name, err := s.verifyValidationResultBacking(ctx, job, pvc, datastoreID)
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
@@ -1368,7 +1368,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName, true)
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 	if terminal != nil && terminal.Type == batchv1.JobFailed {
 		if !pvcExists || !validationJobOwnsClaimBinding(job, pvc) {
@@ -1394,14 +1394,14 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				nextStatus.FailureLog = logErr.Error()
 			}
 		}
-		if _, err := s.verifyValidationResultBacking(ctx, job, pvc, datastoreID, resolved.Generation, attempt == nil); err != nil {
+		if _, err := s.verifyValidationResultBacking(ctx, job, pvc, datastoreID); err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName, true)
+		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 
 	current.Status = nextStatus
@@ -1737,20 +1737,18 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			}
 		}
 	}
-	failureWithoutPod := false
 	if !succeeded {
 		attempt, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc)
 		if err != nil {
 			return recordWait(err)
 		}
-		failureWithoutPod = attempt == nil
-		if !failureWithoutPod {
+		if attempt != nil {
 			if err := s.recheckValidationResultPod(ctx, attempt, pvc.Name); err != nil {
 				return recordWait(err)
 			}
 		}
 	}
-	if _, err := s.verifyValidationResultBacking(ctx, job, pvc, *id, ds.Generation, failureWithoutPod); err != nil {
+	if _, err := s.verifyValidationResultBacking(ctx, job, pvc, *id); err != nil {
 		return recordWait(err)
 	}
 	ds.Status.Validation = status
@@ -1810,7 +1808,7 @@ func (s *Syncer) cleanupManualValidation(ctx context.Context, ds *inventoryv1alp
 		}
 		owned = append(owned, target)
 	}
-	if err := s.verifyValidationCleanupReceipt(ctx, owned, ds.Generation); err != nil {
+	if err := s.verifyValidationCleanupReceipts(ctx, owned); err != nil {
 		return err
 	}
 	for _, target := range owned {
@@ -1880,6 +1878,7 @@ func (s *Syncer) buildValidationPVC(ds *inventoryv1alpha1.OpenNebulaDatastore, p
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(*id),
 				inventoryv1alpha1.ValidationClaimRequestAnnotation:   manualValidationRequest(ds).String(),
+				validationStartBinding:                               validationPendingStart,
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -1915,6 +1914,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 			Annotations: map[string]string{
 				inventoryv1alpha1.ValidationClaimDatastoreAnnotation: strconv.Itoa(id),
 				inventoryv1alpha1.ValidationClaimRequestAnnotation:   benchmarkValidationRequest(run).String(),
+				validationStartBinding:                               validationPendingStart,
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -2861,18 +2861,16 @@ func (s *Syncer) recheckValidationClaimBacking(ctx context.Context, pvc *corev1.
 	return s.verifyValidationClaim(ctx, pvc)
 }
 
-func (s *Syncer) verifyValidationResultBacking(ctx context.Context, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim, requested int, generation int64, withoutPod bool) (string, error) {
+func (s *Syncer) verifyValidationResultBacking(ctx context.Context, job *batchv1.Job, pvc *corev1.PersistentVolumeClaim, requested int) (string, error) {
 	backing, name, err := s.boundValidationDatastore(ctx, pvc, requested)
 	if err != nil {
 		return "", err
 	}
-	if withoutPod || validationStartEnrolled(job, pvc) {
-		if err := verifyValidationStartReceipt(job, pvc, backing, generation); err != nil {
-			return "", err
-		}
-		if err := s.recheckValidationResultJob(ctx, job); err != nil {
-			return "", err
-		}
+	if err := verifyValidationStartReceipt(job, pvc, backing); err != nil {
+		return "", err
+	}
+	if err := s.recheckValidationResultJob(ctx, job); err != nil {
+		return "", err
 	}
 	return name, s.recheckValidationClaimBacking(ctx, pvc, backing)
 }
@@ -2965,8 +2963,10 @@ func (s *Syncer) checkExistingValidationBacking(ctx context.Context, pvc *corev1
 }
 
 type validationCleanupTarget struct {
-	object ctrlclient.Object
-	pv     *corev1.PersistentVolume
+	object  ctrlclient.Object
+	pv      *corev1.PersistentVolume
+	job     ctrlclient.ObjectKey
+	receipt validationClaimStartReceipt
 }
 
 func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) (validationCleanupTarget, error) {
@@ -2976,6 +2976,9 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 		return target, nil
 	}
 	if pvc.Spec.VolumeName == "" && pvc.Status.Phase != corev1.ClaimBound && pvc.Status.Phase != corev1.ClaimLost {
+		if err := requireUnpinnedValidationClaim(pvc); err != nil {
+			return target, err
+		}
 		return target, s.checkExistingValidationBacking(ctx, pvc)
 	}
 	id, err := strconv.Atoi(pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
@@ -2983,43 +2986,80 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 		return target, fmt.Errorf("PVC %s/%s has no verified datastore for cleanup; resources retained", pvc.Namespace, pvc.Name)
 	}
 	pv, _, err := s.boundValidationDatastore(ctx, pvc, id)
-	target.pv = &pv
-	return target, err
-}
-
-func (s *Syncer) verifyValidationCleanupReceipt(ctx context.Context, targets []validationCleanupTarget, resultGeneration int64) error {
-	if resultGeneration == 0 {
-		return nil
+	if err != nil {
+		return target, err
 	}
-	var job *batchv1.Job
-	var claim *corev1.PersistentVolumeClaim
-	var backing *corev1.PersistentVolume
-	for _, target := range targets {
-		switch object := target.object.(type) {
-		case *batchv1.Job:
-			job = object
-		case *corev1.PersistentVolumeClaim:
-			claim, backing = object, target.pv
+	request, ok := inventoryv1alpha1.ParseValidationRequestIdentity(pvc.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation])
+	if !ok {
+		return target, fmt.Errorf("PVC %s/%s has no exact fio request for cleanup", pvc.Namespace, pvc.Name)
+	}
+	if _, pinned := pvc.Annotations[validationStartJobUID]; pinned || pvc.Annotations[validationStartBinding] != validationPendingStart {
+		target.receipt, err = readValidationClaimStartReceipt(pvc, pv)
+		if err != nil {
+			return target, err
 		}
 	}
-	if job == nil || validationJobTerminalCondition(job) == nil || !validationStartEnrolled(job, claim) {
-		return nil
+	prefix, version := validationJobPrefix, request.Version
+	if request.Kind == inventoryv1alpha1.ValidationBenchmarkKind {
+		prefix = benchmarkJobPrefix
+		version = fmt.Sprintf("%d-gen-%s", id, request.Version)
 	}
-	if backing == nil {
-		return fmt.Errorf("validation Job %s has no verified fio start backing for cleanup", job.Name)
+	target.job = ctrlclient.ObjectKey{Namespace: pvc.Namespace, Name: inventoryv1alpha1.ValidationResourceName(prefix, request.Name, version)}
+	target.pv = &pv
+	return target, nil
+}
+
+func (s *Syncer) verifyValidationCleanupReceipts(ctx context.Context, targets []validationCleanupTarget) error {
+	jobs := make(map[ctrlclient.ObjectKey]*batchv1.Job)
+	for _, target := range targets {
+		if job, ok := target.object.(*batchv1.Job); ok {
+			jobs[ctrlclient.ObjectKeyFromObject(job)] = job
+		}
 	}
-	if err := verifyValidationStartReceipt(job, claim, *backing, resultGeneration); err != nil {
-		return err
+	for _, target := range targets {
+		if target.pv == nil {
+			continue
+		}
+		claim := target.object.(*corev1.PersistentVolumeClaim)
+		var job batchv1.Job
+		err := s.apiReader.Get(ctx, target.job, &job)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil {
+			planned := jobs[target.job]
+			if planned == nil || planned.UID != job.UID || planned.ResourceVersion != job.ResourceVersion {
+				return fmt.Errorf("validation Job %s is outside the verified cleanup plan; claim retained", target.job)
+			}
+			if target.receipt.JobUID != "" {
+				if err := target.receipt.verifyJob(&job, claim); err != nil {
+					return err
+				}
+			} else if !ptr.Deref(job.Spec.Suspend, false) || job.Annotations[validationStartAuthorized] != "" ||
+				!validationJobOwnsClaimBinding(&job, claim) || job.Spec.Template.Annotations[validationStartBinding] == "" {
+				return fmt.Errorf("validation Job %s lacks an exact fio start receipt; resources retained", job.Name)
+			}
+			if !ptr.Deref(job.Spec.Suspend, false) && job.Annotations[validationStartAuthorized] != string(job.UID) {
+				return fmt.Errorf("validation Job %s lacks an exact fio start receipt; resources retained", job.Name)
+			}
+		}
+		if err := s.recheckValidationClaimBacking(ctx, claim, *target.pv); err != nil {
+			return err
+		}
 	}
-	if err := s.recheckValidationResultJob(ctx, job); err != nil {
-		return err
-	}
-	return s.recheckValidationClaimBacking(ctx, claim, *backing)
+	return nil
 }
 
 func (s *Syncer) recheckValidationCleanupBacking(ctx context.Context, target validationCleanupTarget) error {
 	if target.pv == nil {
 		return nil
+	}
+	var job batchv1.Job
+	if err := s.apiReader.Get(ctx, target.job, &job); !apierrors.IsNotFound(err) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("validation Job %s still exists; claim retained", target.job)
 	}
 	return s.recheckValidationClaimBacking(ctx, target.object.(*corev1.PersistentVolumeClaim), *target.pv)
 }
@@ -3146,7 +3186,7 @@ func (e *benchmarkOwnershipUnverified) Error() string {
 		e.kind, e.key, e.resourceUID, e.runName, e.runUID)
 }
 
-func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, jobName, pvcName string, completed bool) error {
+func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, jobName, pvcName string) error {
 	var owned []ctrlclient.Object
 	var readErr error
 	for _, object := range []ctrlclient.Object{
@@ -3167,14 +3207,10 @@ func (s *Syncer) cleanupBenchmarkResources(ctx context.Context, run *inventoryv1
 	if readErr != nil {
 		return readErr
 	}
-	var resultGeneration int64
-	if completed {
-		resultGeneration = run.Generation
-	}
-	return s.deleteBenchmarkResources(ctx, owned, resultGeneration)
+	return s.deleteBenchmarkResources(ctx, owned)
 }
 
-func (s *Syncer) deleteBenchmarkResources(ctx context.Context, owned []ctrlclient.Object, resultGeneration int64) error {
+func (s *Syncer) deleteBenchmarkResources(ctx context.Context, owned []ctrlclient.Object) error {
 	targets := make([]validationCleanupTarget, 0, len(owned))
 	for _, object := range owned {
 		if object.GetUID() == "" || object.GetResourceVersion() == "" {
@@ -3186,7 +3222,7 @@ func (s *Syncer) deleteBenchmarkResources(ctx context.Context, owned []ctrlclien
 		}
 		targets = append(targets, target)
 	}
-	if err := s.verifyValidationCleanupReceipt(ctx, targets, resultGeneration); err != nil {
+	if err := s.verifyValidationCleanupReceipts(ctx, targets); err != nil {
 		return err
 	}
 	for _, target := range targets {
@@ -3317,16 +3353,16 @@ func (s *Syncer) cleanupUnrecordedBenchmarkResources(ctx context.Context, run *i
 		latest.DeletionTimestamp.IsZero() != run.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("benchmark run %s changed during child discovery", run.Name)
 	}
-	return s.deleteBenchmarkResources(ctx, owned, 0)
+	return s.deleteBenchmarkResources(ctx, owned)
 }
 
 func (s *Syncer) cleanupBenchmarkRunChildren(ctx context.Context, run, previous *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, children []ctrlclient.Object) error {
 	currentJob := inventoryv1alpha1.BenchmarkResourceName(benchmarkJobPrefix, *run)
 	currentPVC := inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run)
-	if err := s.cleanupBenchmarkResources(ctx, run, currentJob, currentPVC, false); err != nil {
+	if err := s.cleanupBenchmarkResources(ctx, run, currentJob, currentPVC); err != nil {
 		return err
 	}
-	if err := s.cleanupBenchmarkResources(ctx, previous, run.Status.JobName, run.Status.PVCName, false); err != nil {
+	if err := s.cleanupBenchmarkResources(ctx, previous, run.Status.JobName, run.Status.PVCName); err != nil {
 		return err
 	}
 	return s.cleanupUnrecordedBenchmarkResources(ctx, run, children, currentJob, currentPVC)

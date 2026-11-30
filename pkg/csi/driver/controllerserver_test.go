@@ -1864,7 +1864,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 	for _, scenario := range []string{"ordinary static path", "available alias", "outside namespace name collision",
 		"ordinary prebinding", "validation prebinding", "terminating prebinding", "scoped ordinary binding",
 		"scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim",
-		"enrolled claim", "legacy benchmark claim", "missing validation claim", "unreadable validation claim",
+		"enrolled claim", "legacy benchmark claim", "legacy benchmark conflicting datastore", "missing validation claim", "unreadable validation claim",
 		"incomplete claim reference", "bound alias without claim", "terminating available alias", "dynamic handle"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
@@ -1933,7 +1933,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				claim.Annotations = map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: "300"}
 				current.Labels = map[string]string{"fixture.example/static-path": "data"}
 				claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"fixture.example/static-path": "data"}}
-			case "legacy benchmark claim":
+			case "legacy benchmark claim", "legacy benchmark conflicting datastore":
 				claim.Name = "one-ds-bench-pvc-legacy-7978faad"
 				claim.Labels = map[string]string{
 					"app.kubernetes.io/component":                            "datastore-benchmark",
@@ -1941,6 +1941,11 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 					"storage-provider.opennebula.sparkaiur.io/datastore-id":  "300",
 				}
 				current.Name, claim.Spec.VolumeName = "pvc-current-claim", "pvc-current-claim"
+				if scenario == "legacy benchmark conflicting datastore" {
+					claim.Labels["storage-provider.opennebula.sparkaiur.io/datastore-id"] = "299"
+					current.Labels = map[string]string{"fixture.example/static-path": "data"}
+					claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: current.Labels}
+				}
 			case "incomplete claim reference":
 				prior.Spec.ClaimRef.UID = ""
 			case "bound alias without claim":

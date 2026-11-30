@@ -131,13 +131,11 @@ func (r *KubeRuntime) readScopedValidationClaim(ctx context.Context, ref *corev1
 	return claim, nil
 }
 
-func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName string, datastoreID int) bool {
+func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName string) bool {
 	labels := claim.Labels
 	run := labels["storage-provider.opennebula.sparkaiur.io/benchmark-run"]
 	component := labels["app.kubernetes.io/component"]
-	datastore, hasDatastore := labels["storage-provider.opennebula.sparkaiur.io/datastore-id"]
-	hasExpectedDatastore := (datastoreID == 0 && !hasDatastore) || (datastoreID > 0 && datastore == strconv.Itoa(datastoreID))
-	return component == "datastore-benchmark" && run != "" && hasExpectedDatastore &&
+	return component == "datastore-benchmark" && run != "" &&
 		len(claim.OwnerReferences) == 0 && claim.Status.Phase == corev1.ClaimBound &&
 		pvName == "pvc-"+string(claim.UID) && claim.Spec.VolumeName == pvName &&
 		inventoryv1alpha1.IsValidationClaimName(claim.Name) &&
@@ -145,7 +143,7 @@ func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName stri
 			inventoryv1alpha1.ValidationResourcePrefix(inventoryv1alpha1.BenchmarkClaimNamePrefix, run)
 }
 
-func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName string, datastoreID int) error {
+func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName string) error {
 	if r == nil || ref == nil || !r.scopedValidationClaimName(ref.Namespace, ref.Name) {
 		return nil
 	}
@@ -160,7 +158,7 @@ func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, r
 	if claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name {
 		return attachmentEvidenceUnavailable("validation claim identity is unverified", nil)
 	}
-	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName, datastoreID) {
+	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName) {
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
 	if !claim.DeletionTimestamp.IsZero() || claim.Status.Phase != corev1.ClaimBound ||
@@ -707,7 +705,7 @@ func pendingReplacementClaim(original *corev1.PersistentVolume, reused *corev1.P
 }
 
 func (r *KubeRuntime) verifyIndependentClaimBinding(ctx context.Context, original *corev1.PersistentVolume, reused *corev1.PersistentVolumeClaim) error {
-	if reused.UID == "" || reused.Status.Phase != corev1.ClaimBound ||
+	if reused.UID == "" || !reused.DeletionTimestamp.IsZero() || reused.Status.Phase != corev1.ClaimBound ||
 		reused.Spec.VolumeName == "" || reused.Spec.VolumeName == original.Name {
 		return attachmentEvidenceUnavailable("reused claim name has no verified independent binding", nil)
 	}

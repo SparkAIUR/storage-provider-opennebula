@@ -45,6 +45,10 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 			"Pod disappears during log read", "Pod is replaced during log read", "failed Job Pod identity is lost",
 			"attributed successful Job", "successful Job with recreated PV", "stored result with recreated PV",
+			"manual generation changed after start", "manual generation changed before cleanup",
+			"cleanup after TTL with recreated PV", "cleanup after Job deletion with recreated PV",
+			"cleanup after Job deletion without receipt", "cleanup with terminating Job and recreated PV",
+			"generation rollover after TTL with recreated PV", "parent deletion after TTL with recreated PV",
 			"attributed failed Job", "failed Job claim disappears", "failed Job backing changes", "failed Job with recreated PV",
 			"failed Job without Pod", "failed Job Pod census denied", "failed Job Pod identity ambiguous", "failed Job without Pod loses backing",
 			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
@@ -54,6 +58,10 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"nonterminal conflicting conditions", "nonterminal Complete with failure target",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
+				if (strings.HasPrefix(scenario, "manual generation") && workflow != "manual") ||
+					((strings.HasPrefix(scenario, "generation rollover") || strings.HasPrefix(scenario, "parent deletion")) && workflow != "benchmark") {
+					t.Skip("scenario applies to the other workflow")
+				}
 				ctx := context.Background()
 				ds := benchmarkAdmissionDatastore()
 				ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
@@ -74,13 +82,17 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				failedJob := scenario == "attributed failed Job" || scenario == "failed Job claim disappears" ||
 					scenario == "failed Job backing changes" || scenario == "failed Job with recreated PV"
 				recreatedPV := scenario == "successful Job with recreated PV" || scenario == "failed Job with recreated PV"
-				storedResult := scenario == "stored result with recreated PV"
+				cleanupReplay := strings.HasPrefix(scenario, "cleanup after Job deletion") || scenario == "manual generation changed before cleanup"
+				cleanupTTL := strings.Contains(scenario, "after TTL with recreated PV")
+				cleanupTerminating := scenario == "cleanup with terminating Job and recreated PV"
+				storedResult := scenario == "stored result with recreated PV" || cleanupReplay || cleanupTTL || cleanupTerminating
+				manualGenerationChange := scenario == "manual generation changed after start"
 				podlessFailure := strings.HasPrefix(scenario, "failed Job without Pod") ||
 					scenario == "failed Job Pod census denied" || scenario == "failed Job Pod identity ambiguous"
 				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" ||
 					nonterminal || wrongPodStorage || lostPodIdentity || failedJob || podlessFailure ||
-					scenario == "attributed successful Job" || storedResult
-				if ttlRemoved {
+					scenario == "attributed successful Job" || storedResult || manualGenerationChange
+				if ttlRemoved || cleanupTTL {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
 				}
@@ -109,7 +121,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					return c.Update(ctx, &live)
 				}
 				interrupted := errors.New("fixture interrupted write")
-				var creates, attempts, starts, pvReads int
+				var creates, attempts, starts, pvReads, interruptedPVCDeletes int
 				resuming := strings.HasPrefix(scenario, "resume ")
 				interruptedStart := resuming || scenario == "replacement Job after restart"
 				scheme := rc4FixtureScheme(t)
@@ -169,12 +181,35 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 							}
 							return nil
 						},
+						Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+							if _, isClaim := obj.(*corev1.PersistentVolumeClaim); isClaim && cleanupReplay && interruptedPVCDeletes == 0 {
+								interruptedPVCDeletes++
+								return interrupted
+							}
+							return c.Delete(ctx, obj, opts...)
+						},
 						Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
 							job, isJob := obj.(*batchv1.Job)
 							if !isJob {
 								return c.Patch(ctx, obj, patch, opts...)
 							}
 							attempts++
+							var pinned corev1.PersistentVolumeClaim
+							claimKey := ctrlclient.ObjectKey{Namespace: job.Namespace, Name: job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName}
+							require.NoError(t, c.Get(ctx, claimKey, &pinned))
+							var bound corev1.PersistentVolume
+							require.NoError(t, c.Get(ctx, ctrlclient.ObjectKey{Name: pinned.Spec.VolumeName}, &bound))
+							var receipt struct {
+								ClaimUID string
+								JobUID   string
+								PVUID    string
+								ImageID  string
+							}
+							require.NoError(t, json.Unmarshal([]byte(pinned.Annotations[validationStartBinding]), &receipt))
+							require.Equal(t, string(pinned.UID), receipt.ClaimUID)
+							require.Equal(t, string(job.UID), receipt.JobUID)
+							require.Equal(t, string(bound.UID), receipt.PVUID)
+							require.Equal(t, bound.Spec.CSI.VolumeAttributes["storage-provider.opennebula.sparkaiur.io/validation-image-id"], receipt.ImageID)
 							if interruptedStart {
 								return interrupted
 							}
@@ -240,9 +275,53 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 							run.Status.Result = result
 							require.NoError(t, client.Status().Update(ctx, run))
 						}
-						require.NoError(t, recreatePV())
-						require.ErrorContains(t, reconcile(s), "does not match its verified fio start binding")
-						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+						if cleanupReplay {
+							require.ErrorIs(t, reconcile(s), interrupted)
+							require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job)))
+						}
+						if cleanupTTL {
+							require.Equal(t, ptr.To(int32(0)), job.Spec.TTLSecondsAfterFinished)
+							require.NoError(t, client.Delete(ctx, job))
+						}
+						if cleanupTerminating {
+							job.Finalizers = []string{"fixture.test/hold"}
+							require.NoError(t, client.Update(ctx, job))
+							require.NoError(t, client.Delete(ctx, job))
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+							require.False(t, job.DeletionTimestamp.IsZero())
+						}
+						if scenario == "manual generation changed before cleanup" {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+							ds.Generation++
+							ds.Spec.MaintenanceMode = true
+							require.NoError(t, client.Update(ctx, ds))
+							require.NoError(t, reconcile(s))
+							require.True(t, apierrors.IsNotFound(client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim)))
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+							require.Equal(t, result, ds.Status.Validation.Result)
+							return
+						}
+						want := "does not match its verified fio start binding"
+						if scenario == "cleanup after Job deletion without receipt" {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+							delete(claim.Annotations, validationStartBinding)
+							require.NoError(t, client.Update(ctx, claim))
+							want = "lacks an exact fio start receipt"
+						} else {
+							require.NoError(t, recreatePV())
+						}
+						if scenario == "generation rollover after TTL with recreated PV" {
+							run.Generation++
+							run.Spec.Size = "2Gi"
+							require.NoError(t, client.Update(ctx, run))
+						}
+						if scenario == "parent deletion after TTL with recreated PV" {
+							require.NoError(t, cancel(client))
+						}
+						require.ErrorContains(t, reconcile(s), want)
+						if !cleanupTTL && !cleanupReplay {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+						}
 						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
 						if workflow == "manual" {
 							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
@@ -306,7 +385,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						pod.Spec.Containers[0].VolumeMounts = nil
 					case "attributed Pod without logs", "Pod disappears during log read", "Pod is replaced during log read",
 						"failed Job Pod identity is lost", "attributed failed Job", "failed Job claim disappears", "failed Job backing changes",
-						"attributed successful Job", "successful Job with recreated PV", "failed Job with recreated PV":
+						"attributed successful Job", "successful Job with recreated PV", "failed Job with recreated PV", "manual generation changed after start":
 						if failedJob || scenario == "failed Job Pod identity is lost" {
 							job.Status.Succeeded, job.Status.Failed = 0, 1
 							job.Status.Conditions[0].Type = batchv1.JobFailed
@@ -411,6 +490,12 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						waitingKube = fake.NewSimpleClientset(pod)
 						s.kube = waitingKube
 					}
+					if manualGenerationChange {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+						ds.Generation++
+						ds.Spec.MaintenanceMode = true
+						require.NoError(t, client.Update(ctx, ds))
+					}
 					require.NoError(t, client.Status().Update(ctx, job))
 					require.NoError(t, reconcile(s))
 					var phase, message string
@@ -475,7 +560,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Empty(t, run.Status.Result)
 						require.NoError(t, jobErr)
 						require.NoError(t, claimErr)
-					} else if scenario == "attributed successful Job" {
+					} else if scenario == "attributed successful Job" || manualGenerationChange {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, phase)
 						if workflow == "manual" {
 							require.Equal(t, ptr.To(int64(999)), ds.Status.Validation.Result.ReadIops)

@@ -722,7 +722,8 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 		"replay before scoped retirement", "replay before scoped retirement with multiple targets",
 		"replay before scoped retirement with active target", "replay before scoped retirement with missing proof",
 		"replay before scoped retirement with different PV UID", "replay before scoped retirement with forged intent",
-		"replay before scoped retirement with interrupted cleanup", "replay before scoped retirement with recreated PV"} {
+		"replay before scoped retirement with interrupted cleanup", "replay before scoped retirement with recreated PV",
+		"replay before scoped retirement with reused claim name"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -933,6 +934,46 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				require.NoError(t, err)
 				_, err = ns.NodePublishVolume(ctx, firstRequest)
 				require.ErrorContains(t, err, "claim use is unverified")
+
+				if scenario == "replay before scoped retirement with reused claim name" {
+					_, err = ns.NodePublishVolume(ctx, secondRequest)
+					require.ErrorContains(t, err, "claim use is unverified")
+					replacementPV := firstPV.DeepCopy()
+					replacementPV.Name, replacementPV.UID, replacementPV.ResourceVersion = "independent-pv", "independent-pv-uid", ""
+					replacementPV.Status.Phase = corev1.VolumeBound
+					replacementPV.Spec.ClaimRef.UID = newClaim.UID
+					newClaim.Spec.VolumeName = replacementPV.Name
+					_, err = kube.CoreV1().PersistentVolumes().Create(ctx, replacementPV, metav1.CreateOptions{})
+					require.NoError(t, err)
+					_, err = kube.CoreV1().PersistentVolumeClaims(newClaim.Namespace).Update(ctx, newClaim, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					_, err = ns.NodePublishVolume(ctx, secondRequest)
+					require.ErrorContains(t, err, "claim use is unverified")
+					require.NoError(t, kube.CoreV1().PersistentVolumes().Delete(ctx, replacementPV.Name, metav1.DeleteOptions{}))
+					replacementPV.UID, replacementPV.ResourceVersion = "other-independent-pv-uid", ""
+					replacementPV.Spec.CSI.VolumeHandle = "independent-storage"
+					_, err = kube.CoreV1().PersistentVolumes().Create(ctx, replacementPV, metav1.CreateOptions{})
+					require.NoError(t, err)
+					probe, fuse := ns.sharedFS.probe, ns.sharedFS.fuse
+					remounts := 0
+					ns.sharedFS.probe = func(ctx context.Context, path string) error {
+						if remounts == 0 && path == stage {
+							return syscall.ENOTCONN
+						}
+						return probe(ctx, path)
+					}
+					ns.sharedFS.fuse = func(ctx context.Context, session sharedFilesystemSession, args []string) error {
+						remounts++
+						return fuse(ctx, session, args)
+					}
+					require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+					require.Equal(t, 1, remounts)
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+					_, mounted, err = ns.mountPointForPath(first)
+					require.NoError(t, err)
+					require.False(t, mounted)
+					return
+				}
 
 				firstPV.Spec.ClaimRef.UID = newClaim.UID
 				firstPV.Status.Phase = corev1.VolumeBound
@@ -1383,7 +1424,7 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 			Labels: map[string]string{
 				"app.kubernetes.io/component":                            "datastore-benchmark",
 				"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
-				"storage-provider.opennebula.sparkaiur.io/datastore-id":  "125",
+				"storage-provider.opennebula.sparkaiur.io/datastore-id":  "124",
 			},
 		},
 		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-existing-application"},

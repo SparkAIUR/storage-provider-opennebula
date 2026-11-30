@@ -764,7 +764,7 @@ func TestManualValidationRetriesOwnedCleanup(t *testing.T) {
 	ds.Status.Validation = inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
 		LastRunNonce: "manual", JobName: jobName, LastRunTime: &started, Phase: inventoryv1alpha1.ValidationPhaseRunning,
 	}
-	bindValidationJobClaim(job, claim)
+	enrollValidationResultFixture(t, job, claim, pv, ds.Generation)
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
@@ -979,7 +979,11 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 					}
 					job.UID = "completed-job"
 					markValidationJobComplete(job)
-					bindValidationJobClaim(job, claim)
+					generation := run.Generation
+					if workflow == "manual" {
+						generation = ds.Generation
+					}
+					enrollValidationResultFixture(t, job, claim, pv, generation)
 					s.kube = fake.NewSimpleClientset(successfulValidationPod(job))
 					builder.WithObjects(job)
 					if tc.stage == "cleanup" {
@@ -1104,7 +1108,11 @@ func TestValidationBackingRecheckedAtPointOfUse(t *testing.T) {
 				require.Equal(t, 1, observedMutations)
 				if tc.stage == "cleanup" {
 					require.ErrorContains(t, err, tc.want)
-					require.Empty(t, jobs.Items)
+					if tc.change == "claim terminating" {
+						require.Len(t, jobs.Items, 1)
+					} else {
+						require.Empty(t, jobs.Items)
+					}
 				} else {
 					require.NoError(t, err)
 					if tc.stage == "current result" {
@@ -1657,6 +1665,27 @@ func testManualValidationJob(t *testing.T, s *Syncer, ds *inventoryv1alpha1.Open
 	job, err := s.buildValidationJob(ds, jobName, claimName)
 	require.NoError(t, err)
 	return job
+}
+
+func enrollValidationResultFixture(t *testing.T, job *batchv1.Job, claim *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume, generation int64) {
+	t.Helper()
+	bindValidationJobClaim(job, claim)
+	binding := validationStartIdentity{
+		RequestGeneration: generation, Request: claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation],
+		PVUID: pv.UID, ImageID: pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute],
+	}
+	template, err := json.Marshal(binding)
+	require.NoError(t, err)
+	proof, err := json.Marshal(validationClaimStartReceipt{
+		validationStartIdentity: binding, ClaimUID: claim.UID, JobUID: job.UID,
+		Datastore: claim.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation],
+	})
+	require.NoError(t, err)
+	job.Spec.Template.Annotations[validationStartBinding] = string(template)
+	job.Annotations = map[string]string{validationStartAuthorized: string(job.UID)}
+	job.Spec.Suspend = ptr.To(false)
+	claim.Annotations[validationStartBinding] = string(proof)
+	claim.Annotations[validationStartJobUID] = string(job.UID) + validationStartedSuffix
 }
 
 func markValidationJobComplete(job *batchv1.Job) {
@@ -2703,6 +2732,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 		{name: "null active write latency", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"total_ios":12,"clat_ns":{"percentile":{"99.000000":null}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
 		{name: "terminal failure", terminalFailure: true, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "benchmark failed"},
 		{name: "could not verify backing at completion", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseRunning, message: "cannot verify PV", loseBacking: true},
+		{name: "missing start receipt", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseRunning, message: "lacks an exact fio start receipt"},
 		{name: "retry still running", retry: true, phase: inventoryv1alpha1.ValidationPhaseRunning},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2737,6 +2767,9 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 			job := testBenchmarkJob(t, s, run, jobName, claim.Name)
 			bindValidationJobClaim(job, claim)
 			job.UID, job.Status.Failed = "metrics-job", 1
+			if tc.name != "missing start receipt" && !tc.retry {
+				enrollValidationResultFixture(t, job, claim, pv, run.Generation)
+			}
 			switch {
 			case tc.terminalFailure:
 				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
@@ -2806,7 +2839,7 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 				require.Nil(t, run.Status.Result.LatencyP99Micros)
 			case tc.phase == inventoryv1alpha1.ValidationPhaseSucceeded:
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
-			case tc.loseBacking:
+			case tc.loseBacking || tc.name == "missing start receipt":
 				require.Empty(t, run.Status.Result)
 				require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 			case tc.retry:

@@ -23,7 +23,6 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
@@ -677,13 +676,13 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 			}
 		}
 		if metadata.Mode == opennebula.SharedVolumeModeStatic {
-			ordinary, err := r.verifyOrdinaryStaticClaim(ctx, pv, metadata.DatastoreID, false)
+			ordinary, err := r.verifyOrdinaryStaticClaim(ctx, pv, false)
 			if ordinary {
 				proven[pv.Name] = sharedFilesystemBinding(pv)
 			}
 			return err
 		}
-		return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
+		return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name)
 	}
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", volumeID)
@@ -702,7 +701,7 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 			return fmt.Errorf("cannot confirm recovery PV ownership: no bound PV for handle %s", volumeID)
 		}
 	}
-	if err := r.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, targetPVs, retired); err != nil {
+	if err := r.verifyOrdinaryStaticAliases(ctx, pvs, targetPVs, retired); err != nil {
 		return err
 	}
 	for _, pv := range pvs {
@@ -744,9 +743,13 @@ func (ns *NodeServer) proveRetiredStaticAlias(ctx context.Context, session share
 	if !proven || !store.hasCompleteUnpublishHistory(session) {
 		return false
 	}
-	_, err := ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(expected.ClaimNamespace).
-		Get(ctx, expected.ClaimName, metav1.GetOptions{})
-	if !apierrors.IsNotFound(err) {
+	runtime := ns.Driver.kubeRuntime
+	claim, replaced, err := runtime.attachmentClaim(ctx, pv)
+	if err != nil {
+		return false
+	}
+	if claim != nil && (!replaced || claim.Namespace != expected.ClaimNamespace || claim.Name != expected.ClaimName ||
+		runtime.verifyIndependentClaimBinding(ctx, pv, claim) != nil) {
 		return false
 	}
 	targets, err := ns.discoverSharedFilesystemTargets(session.VolumeID, session.StagingTargetPath)

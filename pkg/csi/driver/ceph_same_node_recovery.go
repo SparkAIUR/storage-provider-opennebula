@@ -576,15 +576,15 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 		return nil
 	case 1:
 		pv := pvs[0]
-		return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
+		return runtime.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name)
 	}
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 	}
-	return runtime.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, nil, nil)
+	return runtime.verifyOrdinaryStaticAliases(ctx, pvs, nil, nil)
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*corev1.PersistentVolume, datastoreID int, targetPVs map[string]struct{}, retired func(*corev1.PersistentVolume) bool) error {
+func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*corev1.PersistentVolume, targetPVs map[string]struct{}, retired func(*corev1.PersistentVolume) bool) error {
 	verifiedTargets := 0
 	for _, pv := range pvs {
 		ref := pv.Spec.ClaimRef
@@ -609,7 +609,7 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 			continue
 		}
 		if scoped || target {
-			if _, err := r.verifyOrdinaryStaticClaim(ctx, pv, datastoreID, true); err != nil {
+			if _, err := r.verifyOrdinaryStaticClaim(ctx, pv, true); err != nil {
 				return err
 			}
 			if target {
@@ -623,7 +623,7 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 	return nil
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int, requireSelector bool) (bool, error) {
+func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.PersistentVolume, requireSelector bool) (bool, error) {
 	if pv.Spec.ClaimRef == nil || pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
 		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
@@ -636,7 +636,7 @@ func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.
 	if !r.scopedValidationClaimName(claim.Namespace, claim.Name) {
 		return false, nil
 	}
-	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) {
+	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name) {
 		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
 	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
