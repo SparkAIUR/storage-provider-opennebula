@@ -393,20 +393,19 @@ def validate_original_pod(pod, receipt, revision, *, lab):
     require(old_revision != revision, "node already upgraded")
 
 
-def validate_peer_readiness(ds, pods, context):
+def daemonset_peer_counts_ready(ds, context):
+    count = ROLLOUT_TARGETS[context][0]
+    return (
+        all(ds["status"].get(k) == count for k in ("desiredNumberScheduled", "numberReady", "numberAvailable"))
+        and (context != "hplzdev" or ds["status"].get("numberMisscheduled", 0) == ds["status"].get("numberUnavailable", 0) == 0)
+    )
+
+
+def validate_peer_readiness(ds, pods, context, *, check_counts=True):
     require_not_terminating(ds, "node DaemonSet")
     count = ROLLOUT_TARGETS[context][0]
-    lab = context == "hplzdev"
-    require(
-        all(
-            ds["status"].get(k) == count
-            for k in ("desiredNumberScheduled", "numberReady", "numberAvailable")
-        )
-        and (
-            not lab or ds["status"].get("numberMisscheduled", 0) == ds["status"].get("numberUnavailable", 0) == 0
-        ),
-        "another node unavailable",
-    )
+    if check_counts:
+        require(daemonset_peer_counts_ready(ds, context), "another node unavailable")
     require(
         len(pods) == count and len({p["spec"]["nodeName"] for p in pods}) == count,
         "eligible pod coverage differs",
@@ -664,8 +663,8 @@ def main():
     def verify_consumer_holds():
         require(consumer_holds() == holds, "FUSE consumer controller hold changed")
 
-    def peer_census(ds, approved_pod, census):
-        validate_peer_readiness(ds, census, args.context)
+    def peer_census(ds, approved_pod, census, *, check_counts=True):
+        validate_peer_readiness(ds, census, args.context, check_counts=check_counts)
         require(
             any(
                 peer["metadata"]["uid"] == approved_pod["metadata"]["uid"]
@@ -679,9 +678,10 @@ def main():
                 "peer pod identity is unverified")
         return identities
 
-    def decision_pod(previous, expected_ds, phase, *, check_peers=False):
+    def decision_pod(previous, expected_ds, phase, *, predelete_peers=None):
+        before_delete = predelete_peers is None
         before = read_same_pod(previous)
-        if check_peers:
+        if before_delete:
             observed_ds, _ = lab_node_authority(expected_ds, phase)
             peers = peer_census(observed_ds, before, get("-n", "kube-system", "get", "pods", "-l", selector)["items"])
             validate_consumers_absent()
@@ -712,15 +712,17 @@ def main():
         current = [item for item in nodes if item["spec"].get("nodeName") == args.node]
         require(len(current) == 1 and all(current[0][key] == pod[key] for key in ("metadata", "spec", "status")),
                 f"node pod changed during {phase}")
-        if check_peers:
+        if before_delete:
             require(pod_ready(current[0]), "approved pod is no longer Ready")
-        final_peers = peer_census(observed_ds, pod, nodes)
-        if check_peers:
+        final_peers = peer_census(observed_ds, pod, nodes, check_counts=before_delete)
+        if before_delete:
             require(final_peers == peers, "peer pods changed during drain validation")
         else:
             require(all(item["metadata"]["uid"] != receipt["nodePodUID"] for item in nodes),
                     "old node pod remains")
-        return current[0], observed_ds, pins
+            require(final_peers == {**predelete_peers, args.node: pod["metadata"]["uid"]},
+                    "peer pods changed during replacement")
+        return current[0], observed_ds, pins, final_peers
 
     ds, node_pins = daemonset_evidence()
     if lab:
@@ -748,7 +750,7 @@ def main():
     )
     if lab:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
-        pod, _, _ = decision_pod(current_pod, ds, "drain validation", check_peers=True)
+        pod, _, _, predelete_peers = decision_pod(current_pod, ds, "drain validation")
         validate_original_pod(pod, receipt, revision_hash, lab=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]
@@ -837,14 +839,11 @@ def main():
                         node_pins,
                     )
                 except ValueError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "replacement not verified within 30m; stop and retain evidence"
-                        )
-                    time.sleep(5)
-                    continue
-                if lab:
-                    observed, approved_ds, node_pins = decision_pod(replacement, ds, "replacement")
+                    replacement = None
+                if lab and replacement is not None:
+                    observed, approved_ds, node_pins, _ = decision_pod(
+                        replacement, ds, "replacement", predelete_peers=predelete_peers
+                    )
                     pods = [observed]
                     replacement = replacement_ready(
                         pods,
@@ -852,8 +851,16 @@ def main():
                         revision_hash, candidate, node_pins,
                     )
                     require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "mount/process evidence expired")
-                action["replacementUID"] = replacement["metadata"]["uid"]
-                break
+                    if not daemonset_peer_counts_ready(approved_ds, args.context):
+                        replacement = None
+                if replacement is not None:
+                    action["replacementUID"] = replacement["metadata"]["uid"]
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "replacement not verified within 30m; stop and retain evidence"
+                    )
+                time.sleep(5)
         except ExpiredDrainEvidence:
             observed_pods = []
             for item in pods:

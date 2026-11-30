@@ -674,7 +674,11 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 
 func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 	for _, scenario := range []string{"background recovery", "stage retry", "replaced claim", "inventory alias",
-		"replay before stage", "replay before publish", "replay before seed", "replay before reconstructed publish", "replay before scoped retirement"} {
+		"replay before stage", "replay before publish", "replay before seed", "replay before reconstructed publish",
+		"replay before scoped retirement", "replay before scoped retirement with multiple targets",
+		"replay before scoped retirement with active target", "replay before scoped retirement with missing proof",
+		"replay before scoped retirement with different PV UID", "replay before scoped retirement with forged intent",
+		"replay before scoped retirement with interrupted cleanup"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -698,7 +702,8 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 			}
 			firstPV, firstClaim, firstPod := binding("first")
 			secondPV, secondClaim, secondPod := binding("second")
-			if scenario == "replay before scoped retirement" {
+			scoped := strings.Contains(scenario, "scoped retirement")
+			if scoped {
 				firstClaim.Namespace, firstClaim.Name = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2"
 				firstPV.Spec.ClaimRef.Namespace, firstPV.Spec.ClaimRef.Name = firstClaim.Namespace, firstClaim.Name
 				firstPV.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
@@ -745,10 +750,30 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 
 			_, err = ns.NodePublishVolume(ctx, secondRequest)
 			require.NoError(t, err)
+			third := ""
+			if strings.HasSuffix(scenario, "with multiple targets") || strings.HasSuffix(scenario, "with active target") {
+				third = sharedFilesystemAliasTarget(t, ns, id, first, "pod-first-other", firstPV.Name)
+				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, third))
+				require.NoError(t, err)
+				if strings.HasSuffix(scenario, "with multiple targets") {
+					_, err = ns.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: third})
+					require.NoError(t, err)
+				}
+			}
 			persisted, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
 			require.NoError(t, err)
 			require.True(t, exists)
-			require.Len(t, persisted.PublishedTargets, 2)
+			expectedActive := 2
+			if strings.HasSuffix(scenario, "with active target") {
+				expectedActive++
+			}
+			require.Len(t, persisted.PublishedTargets, expectedActive)
+			if strings.HasSuffix(scenario, "with missing proof") {
+				for i := range persisted.PublishedTargets {
+					persisted.PublishedTargets[i].OrdinaryBinding = nil
+				}
+				require.NoError(t, ns.sharedFilesystemRecovery.store.Save(persisted))
+			}
 			for _, target := range persisted.PublishedTargets {
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, target.TargetPath))
 			}
@@ -760,6 +785,9 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					unmount := ns.sharedFS.unmount
 					savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id) + ".tmp"
 					ns.sharedFS.unmount = func(ctx context.Context, path string) error {
+						if strings.HasSuffix(scenario, "with interrupted cleanup") {
+							return fmt.Errorf("fixture unmount interrupted")
+						}
 						if err := unmount(ctx, path); err != nil {
 							return err
 						}
@@ -767,15 +795,32 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					}
 					_, err = ns.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: first})
 					require.Error(t, err)
-					require.NoError(t, os.Remove(savePath))
+					if strings.HasSuffix(scenario, "with interrupted cleanup") {
+						ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+						require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "fixture unmount interrupted")
+						require.NoError(t, ns.verifySharedFilesystemBind(stage, first))
+						require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+					} else {
+						require.NoError(t, os.Remove(savePath))
+					}
 					ns.sharedFS.unmount = unmount
 					stale, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
 					require.NoError(t, err)
 					require.True(t, exists)
-					require.Len(t, stale.PublishedTargets, 2)
+					require.Len(t, stale.PublishedTargets, expectedActive)
 				}
 				require.NoError(t, kube.CoreV1().PersistentVolumeClaims(firstClaim.Namespace).Delete(ctx, firstClaim.Name, metav1.DeleteOptions{}))
 				firstPV.Status.Phase = corev1.VolumeReleased
+				if strings.HasSuffix(scenario, "with different PV UID") {
+					require.NoError(t, kube.CoreV1().PersistentVolumes().Delete(ctx, firstPV.Name, metav1.DeleteOptions{}))
+					firstPV.UID = "different-pv-uid"
+					_, err = kube.CoreV1().PersistentVolumes().Create(ctx, firstPV, metav1.CreateOptions{})
+					require.NoError(t, err)
+				}
+				if strings.HasSuffix(scenario, "with forged intent") {
+					intent := ns.sharedFilesystemRecovery.store.unpublishIntentPath(id, first)
+					require.NoError(t, os.WriteFile(intent, []byte("invalid!!\n"), 0600))
+				}
 				_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
 				require.NoError(t, err)
 				ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
@@ -785,11 +830,13 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					require.NoError(t, err)
 				case "replay before seed":
 					ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
-				case "replay before scoped retirement":
+				case "replay before scoped retirement with active target", "replay before scoped retirement with missing proof",
+					"replay before scoped retirement with different PV UID", "replay before scoped retirement with forged intent":
 					_, err = ns.NodePublishVolume(ctx, secondRequest)
 					require.ErrorContains(t, err, "claim use is unverified")
 					require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "claim use is unverified")
 					require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+					return
 				default:
 					secondRequest.PublishContext = newSharedFilesystemStageRequest(id, stage, "fuse").PublishContext
 					_, err = ns.NodePublishVolume(ctx, secondRequest)
@@ -812,8 +859,29 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, unpublished)
 
-				if scenario == "replay before scoped retirement" {
-					return
+				if scoped {
+					_, err = ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
+					require.NoError(t, err)
+					ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
+					ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+					probe, fuse := ns.sharedFS.probe, ns.sharedFS.fuse
+					remounts := 0
+					ns.sharedFS.probe = func(ctx context.Context, path string) error {
+						if remounts == 0 && path == stage {
+							return syscall.ENOTCONN
+						}
+						return probe(ctx, path)
+					}
+					ns.sharedFS.fuse = func(ctx context.Context, session sharedFilesystemSession, args []string) error {
+						remounts++
+						return fuse(ctx, session, args)
+					}
+					require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+					require.Equal(t, 1, remounts)
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+					_, mounted, err = ns.mountPointForPath(first)
+					require.NoError(t, err)
+					require.False(t, mounted)
 				}
 				newClaim := firstClaim.DeepCopy()
 				newClaim.UID, newClaim.ResourceVersion = "claim-first-next", ""
@@ -840,6 +908,10 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				require.False(t, mounted)
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, newTarget))
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+				if scoped {
+					_, err = ns.NodePublishVolume(ctx, firstRequest)
+					require.ErrorContains(t, err, "persisted ordinary CephFS target binding changed")
+				}
 				return
 			}
 			if scenario == "replaced claim" {

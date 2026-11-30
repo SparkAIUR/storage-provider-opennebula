@@ -1144,7 +1144,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "strategy changed": "wrong live update strategy",
                 "revision owner changed": "candidate revision not owned",
                 "daemonset replaced": "daemonset changed during replacement",
-                "replacement readiness counters lag": "another node unavailable",
+                "replacement counters lag until evidence expires": "RC4 inventory fio quiescence evidence expired",
                 "replacement became unready": "another node unavailable",
                 "replacement started terminating": "another node unavailable",
                 "replacement UID changed": "node pod changed during final read",
@@ -1166,6 +1166,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement final peer missing": "eligible pod coverage differs",
                 "replacement final peer unowned": "unowned node pod",
                 "replacement final peer UID ambiguous": "peer pod identity is unverified",
+                "replacement final peer replaced": "peer pods changed during replacement",
             }
             post_delete_interruptions = {
                 "replacement list fails": subprocess.CalledProcessError,
@@ -1246,7 +1247,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "execute with snapshotter",
+                "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
                 "no named consumers", "peer metadata changes between censuses", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors,
                 *post_delete_interruptions, *bad_candidates,
@@ -1332,7 +1333,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if combined and scenario in ("drain expires during final census", "replacement proof expires during final census"):
                             if mutate.called == scenario.startswith("replacement"):
                                 now = started + dt.timedelta(seconds=301)
-                        if mutate.called and scenario == "slow replacement":
+                        if mutate.called and (scenario == "slow replacement" or (
+                            scenario == "replacement counters lag until evidence expires" and sleeper.called
+                        )):
                             now = started + dt.timedelta(seconds=360)
                         control_items = []
                         manual = scenario == "manual Retain PV after chart" or (
@@ -1553,7 +1556,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     readback["spec"]["updateStrategy"]["type"] = "RollingUpdate"
                                 elif scenario == "daemonset replaced":
                                     readback["metadata"]["uid"] = "new-ds"
-                                elif scenario == "replacement readiness counters lag":
+                                elif scenario in (
+                                    "replacement readiness counters lag", "replacement counters lag until evidence expires",
+                                ) and not sleeper.called:
                                     readback["status"].update(numberReady=2, numberAvailable=2, numberUnavailable=1)
                             return json.dumps(readback)
                         if "controllerrevision" in command:
@@ -1635,6 +1640,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     census[1]["metadata"]["ownerReferences"][0]["uid"] = "other"
                                 elif scenario == "replacement final peer UID ambiguous":
                                     census[1]["metadata"]["uid"] = census[0]["metadata"]["uid"]
+                                elif scenario == "replacement final peer replaced":
+                                    census[1]["metadata"].update(uid="replacement-peer", resourceVersion="35")
+                                    census[1]["metadata"]["labels"]["controller-revision-hash"] = "ds-new"
                             if not mutate.called and scenario == "peer metadata changes between censuses":
                                 census[1]["metadata"].update(resourceVersion="35", annotations={"fixture.example/observed": "true"})
                             if not mutate.called and scenario == "peer replaced between censuses":
@@ -1665,6 +1673,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         patch("supervise_rollout.subprocess.check_output", side_effect=output),
                         patch("supervise_rollout.subprocess.run", side_effect=delete_fixture) as mutate,
                         patch("supervise_rollout.dt", SimpleNamespace(datetime=FixtureClock, timezone=dt.timezone)),
+                        patch("supervise_rollout.time.sleep") as sleeper,
                         redirect_stdout(io.StringIO()) as out,
                         redirect_stderr(io.StringIO()) as stderr,
                     ):
@@ -1727,7 +1736,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 main()
                             acknowledged_delete()
                             self.assertEqual(out.getvalue(), "")
-                            if scenario in ("slow replacement", "replacement proof expires during final census"):
+                            if scenario in (
+                                "slow replacement", "replacement proof expires during final census",
+                                "replacement counters lag until evidence expires",
+                            ):
                                 stopped = json.loads(stderr.getvalue().splitlines()[1])
                                 self.assertTrue(stopped["executed"])
                                 self.assertFalse(stopped["replacementVerified"])
@@ -1760,6 +1772,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             self.assertEqual(delete.args[0][5:], ["delete", "--raw", "/api/v1/namespaces/kube-system/pods/plugin-0", "-f", "-"])
                             self.assertEqual(json.loads(delete.kwargs["input"]), action["deleteOptions"])
                             self.assertEqual(action["replacementUID"], "replacement-0")
+                            if scenario == "replacement readiness counters lag":
+                                sleeper.assert_called_once_with(5)
 
 
     def test_opennebula_742_rc1_is_refused_outside_hplzdev(self):

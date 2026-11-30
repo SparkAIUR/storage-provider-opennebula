@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 )
@@ -52,23 +55,43 @@ const (
 )
 
 type sharedFilesystemPublishedTarget struct {
-	TargetPath   string   `json:"targetPath"`
-	MountOptions []string `json:"mountOptions,omitempty"`
+	TargetPath      string                     `json:"targetPath"`
+	MountOptions    []string                   `json:"mountOptions,omitempty"`
+	OrdinaryBinding *sharedFilesystemPVBinding `json:"ordinaryBinding,omitempty"`
+}
+
+type sharedFilesystemPVBinding struct {
+	Driver         string    `json:"driver"`
+	VolumeID       string    `json:"volumeID"`
+	PVName         string    `json:"pvName"`
+	PVUID          types.UID `json:"pvUID"`
+	ClaimNamespace string    `json:"claimNamespace"`
+	ClaimName      string    `json:"claimName"`
+	ClaimUID       types.UID `json:"claimUID"`
+}
+
+func sharedFilesystemBinding(pv *corev1.PersistentVolume) sharedFilesystemPVBinding {
+	ref := pv.Spec.ClaimRef
+	return sharedFilesystemPVBinding{
+		Driver: pv.Spec.CSI.Driver, VolumeID: pv.Spec.CSI.VolumeHandle, PVName: pv.Name, PVUID: pv.UID,
+		ClaimNamespace: ref.Namespace, ClaimName: ref.Name, ClaimUID: ref.UID,
+	}
 }
 
 type sharedFilesystemSession struct {
-	Unstaging         bool                              `json:"unstaging,omitempty"`
-	VolumeID          string                            `json:"volumeID"`
-	Mounter           sharedFilesystemMounter           `json:"mounter"`
-	UserID            string                            `json:"userID"`
-	StagingTargetPath string                            `json:"stagingTargetPath"`
-	Monitors          []string                          `json:"monitors"`
-	FSName            string                            `json:"fsName"`
-	Subpath           string                            `json:"subpath"`
-	StageMountOptions []string                          `json:"stageMountOptions,omitempty"`
-	KeyringPath       string                            `json:"keyringPath,omitempty"`
-	SecretFilePath    string                            `json:"secretFilePath,omitempty"`
-	PublishedTargets  []sharedFilesystemPublishedTarget `json:"publishedTargets,omitempty"`
+	Unstaging          bool                              `json:"unstaging,omitempty"`
+	VolumeID           string                            `json:"volumeID"`
+	Mounter            sharedFilesystemMounter           `json:"mounter"`
+	UserID             string                            `json:"userID"`
+	StagingTargetPath  string                            `json:"stagingTargetPath"`
+	Monitors           []string                          `json:"monitors"`
+	FSName             string                            `json:"fsName"`
+	Subpath            string                            `json:"subpath"`
+	StageMountOptions  []string                          `json:"stageMountOptions,omitempty"`
+	KeyringPath        string                            `json:"keyringPath,omitempty"`
+	SecretFilePath     string                            `json:"secretFilePath,omitempty"`
+	PublishedTargets   []sharedFilesystemPublishedTarget `json:"publishedTargets,omitempty"`
+	UnpublishedTargets []sharedFilesystemPublishedTarget `json:"unpublishedTargets,omitempty"`
 }
 
 type sharedFilesystemSessionHealth struct {
@@ -475,7 +498,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolume(ctx context.Context, vol
 }
 
 // The caller owns sharedfs:<volumeID>. Never acquire that lock again here.
-func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Context, volumeID, publishPV string) error {
+func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Context, volumeID, publishTarget string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -504,8 +527,16 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		m.ns.Driver.metrics.RecordCephFSSubvolume("recovery_ownership", "rejected")
 		return err
 	}
-	if err := m.ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV, false); err != nil {
+	previousTargets := slices.Clone(session.PublishedTargets)
+	if err := m.ns.verifySharedRecoveryBindings(ctx, &session, metadata, publishTarget, false); err != nil {
 		return err
+	}
+	if !slices.EqualFunc(previousTargets, session.PublishedTargets, func(before, after sharedFilesystemPublishedTarget) bool {
+		return before.OrdinaryBinding == after.OrdinaryBinding
+	}) {
+		if err := m.store.Save(session); err != nil {
+			return err
+		}
 	}
 	health, err := m.ns.evaluateSharedFilesystemSession(ctx, session)
 	if err != nil {
@@ -560,7 +591,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	return nil
 }
 
-func (ns *NodeServer) verifyStaticSharedRecoveryTargets(ctx context.Context, session sharedFilesystemSession, publishPV string) error {
+func (ns *NodeServer) verifyStaticSharedRecoveryTargets(ctx context.Context, session *sharedFilesystemSession, publishTarget string) error {
 	gates := ns.Driver.featureGates
 	if !gates.CephFSSelfHealing && !gates.CephFSPersistentRecovery {
 		return nil
@@ -572,19 +603,19 @@ func (ns *NodeServer) verifyStaticSharedRecoveryTargets(ctx context.Context, ses
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return nil
 	}
-	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
+	if err := ns.verifySharedFilesystemSession(ctx, *session); err != nil {
 		return err
 	}
-	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishPV, true)
+	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishTarget, true)
 }
 
-func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishPV string, allowHealthyLocal bool) error {
+func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session *sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishTarget string, allowHealthyLocal bool) error {
 	targetPVs := make(map[string]struct{})
 	for _, target := range session.PublishedTargets {
 		targetPVs[filepath.Base(filepath.Dir(target.TargetPath))] = struct{}{}
 	}
-	if metadata.Mode == opennebula.SharedVolumeModeStatic && publishPV != "" {
-		targetPVs[publishPV] = struct{}{}
+	if metadata.Mode == opennebula.SharedVolumeModeStatic && publishTarget != "" {
+		targetPVs[filepath.Base(filepath.Dir(publishTarget))] = struct{}{}
 	}
 	if runtime := ns.Driver.kubeRuntime; runtime != nil {
 		pvs, err := runtime.ownedPVsForHandle(ctx, firstNonEmpty(runtime.driverName, DefaultDriverName), session.VolumeID, -1)
@@ -597,7 +628,33 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 			}
 			return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
 		}
-		return runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs, pvs)
+		proven := make(map[string]sharedFilesystemPVBinding)
+		retired := func(pv *corev1.PersistentVolume) bool {
+			return ns.proveRetiredStaticAlias(ctx, *session, pv)
+		}
+		if err := runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs, pvs, retired, proven); err != nil {
+			return err
+		}
+		if metadata.Mode == opennebula.SharedVolumeModeStatic {
+			for _, target := range session.UnpublishedTargets {
+				if target.TargetPath == publishTarget && target.OrdinaryBinding != nil &&
+					proven[filepath.Base(filepath.Dir(publishTarget))] != *target.OrdinaryBinding {
+					return attachmentEvidenceUnavailable("persisted ordinary CephFS target binding changed", nil)
+				}
+			}
+			for i := range session.PublishedTargets {
+				target := &session.PublishedTargets[i]
+				binding, ok := proven[filepath.Base(filepath.Dir(target.TargetPath))]
+				if target.OrdinaryBinding != nil {
+					if !ok || *target.OrdinaryBinding != binding {
+						return attachmentEvidenceUnavailable("persisted ordinary CephFS target binding changed", nil)
+					}
+				} else if ok {
+					target.OrdinaryBinding = &binding
+				}
+			}
+		}
+		return nil
 	}
 	if metadata.Mode == opennebula.SharedVolumeModeStatic && len(targetPVs) > 1 {
 		return fmt.Errorf("static CephFS aliases require live PV and PVC binding verification")
@@ -605,7 +662,7 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 	return nil
 }
 
-func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}, pvs []*corev1.PersistentVolume) error {
+func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}, pvs []*corev1.PersistentVolume, retired func(*corev1.PersistentVolume) bool, proven map[string]sharedFilesystemPVBinding) error {
 	switch len(pvs) {
 	case 0:
 		return fmt.Errorf("cannot confirm recovery PV ownership: no owned PV for handle %s", volumeID)
@@ -617,7 +674,11 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 			}
 		}
 		if metadata.Mode == opennebula.SharedVolumeModeStatic {
-			return r.verifyOrdinaryStaticClaim(ctx, pv, metadata.DatastoreID, false)
+			ordinary, err := r.verifyOrdinaryStaticClaim(ctx, pv, metadata.DatastoreID, false)
+			if ordinary {
+				proven[pv.Name] = sharedFilesystemBinding(pv)
+			}
+			return err
 		}
 		return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
 	}
@@ -638,7 +699,57 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 			return fmt.Errorf("cannot confirm recovery PV ownership: no bound PV for handle %s", volumeID)
 		}
 	}
-	return r.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, targetPVs)
+	if err := r.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, targetPVs, retired); err != nil {
+		return err
+	}
+	for _, pv := range pvs {
+		if _, target := targetPVs[pv.Name]; target && r.scopedValidationClaimName(pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name) {
+			proven[pv.Name] = sharedFilesystemBinding(pv)
+		}
+	}
+	return nil
+}
+
+func (ns *NodeServer) proveRetiredStaticAlias(ctx context.Context, session sharedFilesystemSession, pv *corev1.PersistentVolume) bool {
+	if pv.Status.Phase != corev1.VolumeReleased || pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+		!pv.DeletionTimestamp.IsZero() || strings.TrimSpace(string(pv.UID)) == "" {
+		return false
+	}
+	expected := sharedFilesystemBinding(pv)
+	store := ns.sharedFilesystemRecovery.store
+	proven := false
+	for _, target := range session.UnpublishedTargets {
+		if filepath.Base(filepath.Dir(target.TargetPath)) != pv.Name {
+			continue
+		}
+		if target.OrdinaryBinding == nil || *target.OrdinaryBinding != expected ||
+			!filepath.IsAbs(target.TargetPath) || filepath.Clean(target.TargetPath) != target.TargetPath ||
+			filepath.Base(target.TargetPath) != "mount" || filepath.Base(filepath.Dir(filepath.Dir(target.TargetPath))) != "kubernetes.io~csi" ||
+			podUIDFromKubeletPath(target.TargetPath) == "" ||
+			!store.hasExactUnpublishIntent(session.VolumeID, target.TargetPath) ||
+			ns.verifySharedFilesystemTarget(session.VolumeID, target.TargetPath) != nil {
+			return false
+		}
+		proven = true
+	}
+	if !proven || !store.hasCompleteUnpublishHistory(session) {
+		return false
+	}
+	_, err := ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(expected.ClaimNamespace).
+		Get(ctx, expected.ClaimName, metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		return false
+	}
+	targets, err := ns.discoverSharedFilesystemTargets(session.VolumeID, session.StagingTargetPath)
+	if err != nil {
+		return false
+	}
+	for _, target := range targets {
+		if filepath.Base(filepath.Dir(target.TargetPath)) == pv.Name {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Context) {
@@ -707,7 +818,7 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 				return
 			}
 			if len(session.PublishedTargets) > 0 {
-				if err := m.ns.verifyStaticSharedRecoveryTargets(ctx, session, ""); err != nil {
+				if err := m.ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
 					klog.ErrorS(err, "Cannot prove CephFS target bindings", "volumeID", volumeID)
 					return
 				}
@@ -911,7 +1022,7 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 	if err := ns.verifySharedFilesystemTargetMode(volumeID, targetPath, false); err != nil {
 		return err
 	}
-	if err := ns.verifyStaticSharedRecoveryTargets(ctx, session, filepath.Base(filepath.Dir(targetPath))); err != nil {
+	if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, targetPath); err != nil {
 		return err
 	}
 	return ns.sharedFilesystemRecovery.store.Save(session)
@@ -987,12 +1098,24 @@ func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context,
 	for _, existing := range session.PublishedTargets {
 		if existing.TargetPath != target.TargetPath {
 			targets = append(targets, existing)
+		} else {
+			target.OrdinaryBinding = existing.OrdinaryBinding
+		}
+	}
+	for _, retired := range session.UnpublishedTargets {
+		if retired.TargetPath == target.TargetPath {
+			target.OrdinaryBinding = retired.OrdinaryBinding
+			break
 		}
 	}
 	session.PublishedTargets = append(targets, target)
-	if err := ns.verifyStaticSharedRecoveryTargets(ctx, session, ""); err != nil {
+	if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "cannot verify CephFS publish target bindings: %v", err)
 	}
+	if err := ns.sharedFilesystemRecovery.store.setUnpublishIntent(volumeID, target.TargetPath, false); err != nil {
+		return err
+	}
+	session.UnpublishedTargets = removeSharedFilesystemTarget(session.UnpublishedTargets, target.TargetPath)
 	return ns.recordSharedFilesystemSession(session)
 }
 
@@ -1001,14 +1124,34 @@ func (ns *NodeServer) removeSharedFilesystemPublishedTarget(volumeID, targetPath
 	if err != nil || !exists {
 		return err
 	}
-	filtered := make([]sharedFilesystemPublishedTarget, 0, len(session.PublishedTargets))
 	for _, target := range session.PublishedTargets {
-		if target.TargetPath != targetPath {
-			filtered = append(filtered, target)
+		if target.TargetPath == targetPath {
+			session.rememberUnpublishedTarget(target)
+			session.PublishedTargets = removeSharedFilesystemTarget(session.PublishedTargets, targetPath)
+			return ns.recordSharedFilesystemSession(session)
 		}
 	}
-	session.PublishedTargets = filtered
+	for _, retired := range session.UnpublishedTargets {
+		if retired.TargetPath == targetPath {
+			return nil
+		}
+	}
+	session.rememberUnpublishedTarget(sharedFilesystemPublishedTarget{TargetPath: targetPath})
 	return ns.recordSharedFilesystemSession(session)
+}
+
+func (session *sharedFilesystemSession) rememberUnpublishedTarget(target sharedFilesystemPublishedTarget) {
+	session.UnpublishedTargets = append(removeSharedFilesystemTarget(session.UnpublishedTargets, target.TargetPath), target)
+}
+
+func removeSharedFilesystemTarget(targets []sharedFilesystemPublishedTarget, targetPath string) []sharedFilesystemPublishedTarget {
+	remaining := targets[:0]
+	for _, target := range targets {
+		if target.TargetPath != targetPath {
+			remaining = append(remaining, target)
+		}
+	}
+	return remaining
 }
 
 func normalizeSharedFilesystemPublishedTargets(targets []sharedFilesystemPublishedTarget) []sharedFilesystemPublishedTarget {

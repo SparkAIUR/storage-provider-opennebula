@@ -80,6 +80,40 @@ func (s *sharedFilesystemSessionStore) isUnpublished(volumeID, target string) (b
 	return err == nil, err
 }
 
+func (s *sharedFilesystemSessionStore) hasExactUnpublishIntent(volumeID, target string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := s.unpublishIntentPath(volumeID, target)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len("unpublish\n")) {
+		return false
+	}
+	payload, err := os.ReadFile(path)
+	return err == nil && string(payload) == "unpublish\n"
+}
+
+func (s *sharedFilesystemSessionStore) hasCompleteUnpublishHistory(session sharedFilesystemSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	known := make(map[string]struct{}, len(session.UnpublishedTargets))
+	for _, target := range session.UnpublishedTargets {
+		known[filepath.Base(s.unpublishIntentPath(session.VolumeID, target.TargetPath))] = struct{}{}
+	}
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return false
+	}
+	prefix := strings.TrimSuffix(filepath.Base(s.pathForVolume(session.VolumeID)), ".json") + "-"
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), ".unpublish") {
+			if _, ok := known[entry.Name()]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, session *sharedFilesystemSession) (bool, error) {
 	var active []sharedFilesystemPublishedTarget
 	for _, target := range session.PublishedTargets {
@@ -97,6 +131,7 @@ func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, sessi
 		if err := ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
 			return false, err
 		}
+		session.rememberUnpublishedTarget(target)
 	}
 	if len(active) == len(session.PublishedTargets) {
 		return false, nil
