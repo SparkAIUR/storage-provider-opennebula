@@ -221,16 +221,18 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		return nil, fmt.Errorf("validation claim identity or volume binding differs")
 	}
 	id, err := strconv.Atoi(rawID)
-	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest || len(claim.OwnerReferences) != 0 ||
-		claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
+	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest || len(claim.OwnerReferences) != 0 {
 		return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
 	}
 	if r.inventoryClient == nil {
 		return nil, status.Error(codes.Unavailable, "inventory runtime is not enabled")
 	}
 
-	var expectedName, expectedClass, requestVersion string
+	var expectedName, requestVersion, benchmarkClass string
 	if request.Kind == inventoryv1alpha1.ValidationBenchmarkKind {
+		if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
+			return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
+		}
 		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: request.Name}, run); err != nil {
 			if errors.IsNotFound(err) {
@@ -243,7 +245,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, fmt.Errorf("benchmark request identity or datastore changed")
 		}
 		expectedName = inventoryv1alpha1.BenchmarkResourceName(inventoryv1alpha1.BenchmarkClaimNamePrefix, *run)
-		expectedClass = run.Spec.StorageClassName
+		benchmarkClass = run.Spec.StorageClassName
 		requestVersion = strconv.FormatInt(run.Generation, 10)
 	}
 	record, err := inventorycache.ReadValidationDatastore(ctx, r.inventoryClient, id, nil)
@@ -257,17 +259,13 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, fmt.Errorf("manual validation request identity or mode changed")
 		}
 		expectedName = inventoryv1alpha1.ValidationResourceName(inventoryv1alpha1.ValidationClaimNamePrefix, record.Name, validation.RunNonce)
-		expectedClass = validation.JobTemplate.StorageClassName
 		requestVersion = validation.RunNonce
-		if strings.TrimSpace(expectedClass) == "" {
-			return nil, fmt.Errorf("manual validation request has no StorageClass")
-		}
 		if err := inventoryv1alpha1.CheckManualValidationClaimTemplate(record, claim); err != nil {
 			return nil, err
 		}
 	}
 	if claimName != expectedName || request.Version != requestVersion ||
-		(strings.TrimSpace(expectedClass) != "" && *claim.Spec.StorageClassName != expectedClass) {
+		(strings.TrimSpace(benchmarkClass) != "" && *claim.Spec.StorageClassName != benchmarkClass) {
 		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
 	}
 	return &validationClaimAuthority{

@@ -42,7 +42,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"resume after PV starts terminating", "replacement Job after restart",
 			"resume manual after display edit", "resume manual after maintenance enabled", "resume manual after workload edit",
 			"resume manual after claim size edit", "resume manual after claim access edit", "resume manual after equivalent claim edit",
-			"manual existing claim size differs", "manual existing claim access modes differ",
+			"resume manual after claim class edit", "manual claim class edit after create",
+			"manual existing claim size differs", "manual existing claim access modes differ", "manual existing claim class differs",
+			"manual existing claim has no requested class",
 			"create acknowledgement lost", "release acknowledgement lost",
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
@@ -63,7 +65,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
 				manualResume := strings.HasPrefix(scenario, "resume manual ")
 				existingManualClaimEdit := strings.HasPrefix(scenario, "manual existing claim")
-				if ((strings.HasPrefix(scenario, "manual generation") || manualResume || existingManualClaimEdit) && workflow != "manual") ||
+				classEditAfterCreate := scenario == "manual claim class edit after create"
+				if ((strings.HasPrefix(scenario, "manual generation") || manualResume || existingManualClaimEdit || classEditAfterCreate) && workflow != "manual") ||
 					((strings.HasPrefix(scenario, "generation rollover") || strings.HasPrefix(scenario, "parent deletion")) && workflow != "benchmark") {
 					t.Skip("scenario applies to the other workflow")
 				}
@@ -116,12 +119,16 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				require.NoError(t, err)
 				claim.UID = "fio-start-claim"
 				pv := benchmarkFixtureBind(provider, claim, 111)
-				if existingManualClaimEdit {
-					if scenario == "manual existing claim size differs" {
-						ds.Spec.Validation.JobTemplate.Size = "8Gi"
-					} else {
-						ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
-					}
+				switch scenario {
+				case "manual existing claim size differs":
+					ds.Spec.Validation.JobTemplate.Size = "8Gi"
+				case "manual existing claim access modes differ":
+					ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+				case "manual existing claim class differs":
+					ds.Spec.Validation.JobTemplate.StorageClassName = "other-local"
+				case "manual existing claim has no requested class":
+					ds.Spec.Validation.JobTemplate.StorageClassName = ""
+					claim.Spec.StorageClassName = nil
 				}
 				cancel := func(c ctrlclient.Client) error {
 					if workflow == "benchmark" {
@@ -179,6 +186,14 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 								return interrupted
 							case "cancel after create":
 								return cancel(c)
+							case "manual claim class edit after create":
+								var live inventoryv1alpha1.OpenNebulaDatastore
+								if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), &live); err != nil {
+									return err
+								}
+								live.Generation++
+								live.Spec.Validation.JobTemplate.StorageClassName = "other-local"
+								return c.Update(ctx, &live)
 							case "claim deleted after create":
 								return c.Delete(ctx, claim.DeepCopy())
 							case "PV changed after create":
@@ -255,12 +270,22 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				if existingManualClaimEdit {
 					require.NoError(t, err)
 					require.Zero(t, creates)
-					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+					require.Zero(t, attempts)
+					var retained corev1.PersistentVolumeClaim
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &retained))
+					require.Equal(t, claim.UID, retained.UID)
+					require.Equal(t, claim.Spec, retained.Spec)
+					require.Equal(t, claim.Annotations[validationStartBinding], retained.Annotations[validationStartBinding])
 					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
-					if scenario == "manual existing claim size differs" {
+					switch scenario {
+					case "manual existing claim size differs":
 						require.Contains(t, ds.Status.Validation.Message, "storage request differs")
-					} else {
+					case "manual existing claim access modes differ":
 						require.Contains(t, ds.Status.Validation.Message, "access modes differ")
+					case "manual existing claim class differs":
+						require.Contains(t, ds.Status.Validation.Message, "StorageClass differs")
+					case "manual existing claim has no requested class":
+						require.Contains(t, ds.Status.Validation.Message, "no StorageClass")
 					}
 					return
 				}
@@ -270,6 +295,16 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					require.Error(t, err)
 				}
 				require.Equal(t, 1, creates)
+				if classEditAfterCreate {
+					require.ErrorContains(t, err, "inventory authority changed")
+					require.Zero(t, attempts)
+					var retained corev1.PersistentVolumeClaim
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &retained))
+					require.Equal(t, claim.UID, retained.UID)
+					require.Equal(t, claim.Spec, retained.Spec)
+					require.NotEqual(t, validationPendingStart, retained.Annotations[validationStartBinding])
+					require.NotEmpty(t, retained.Annotations[validationStartBinding])
+				}
 				recreatePV := func() error {
 					replacement := new(corev1.PersistentVolume)
 					if err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), replacement); err != nil {
@@ -755,8 +790,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Equal(t, string(heldJob.UID), heldClaim.Annotations[validationStartJobUID])
 						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
 						ds.Generation++
-						ds.Spec.DisplayName = "Updated display name"
 						switch scenario {
+						case "resume manual after display edit":
+							ds.Spec.DisplayName = "Updated display name"
 						case "resume manual after maintenance enabled":
 							ds.Spec.MaintenanceMode = true
 						case "resume manual after workload edit":
@@ -765,6 +801,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 							ds.Spec.Validation.JobTemplate.Size = "8Gi"
 						case "resume manual after claim access edit":
 							ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+						case "resume manual after claim class edit":
+							ds.Spec.Validation.JobTemplate.StorageClassName = "other-local"
 						case "resume manual after equivalent claim edit":
 							ds.Spec.Validation.JobTemplate.Size = "4096Mi"
 							ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany, corev1.ReadWriteOnce}
@@ -782,6 +820,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.ErrorContains(t, err, "storage request differs")
 					case "resume manual after claim access edit":
 						require.ErrorContains(t, err, "access modes differ")
+					case "resume manual after claim class edit":
+						require.ErrorContains(t, err, "StorageClass differs")
 					case "replacement Job after restart", "create acknowledgement lost":
 						require.ErrorContains(t, err, "does not hold the exact fio Job UID")
 					case "resume after PV rebinding", "resume after PV starts terminating":
@@ -797,6 +837,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Equal(t, heldJob.UID, job.UID)
 						require.Equal(t, heldJob.Spec.Template, job.Spec.Template)
 						require.Equal(t, heldClaim.UID, currentClaim.UID)
+						require.Equal(t, heldClaim.Spec, currentClaim.Spec)
 						require.Equal(t, heldClaim.Annotations[validationStartBinding], currentClaim.Annotations[validationStartBinding])
 						if scenario == "resume manual after display edit" || scenario == "resume manual after equivalent claim edit" {
 							require.Equal(t, 2, attempts)

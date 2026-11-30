@@ -512,6 +512,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"manual exact zero", true, 0, 0, codes.OK},
 		{"manual changed claim size", true, 111, 111, codes.FailedPrecondition},
 		{"manual changed claim access modes", true, 111, 111, codes.FailedPrecondition},
+		{"manual changed claim class", true, 111, 111, codes.FailedPrecondition},
 		{"manual equivalent claim template", true, 111, 111, codes.OK},
 		{"legacy manual pending CephFS", true, 111, 111, codes.FailedPrecondition},
 		{"legacy benchmark pending CephFS", false, 111, 111, codes.FailedPrecondition},
@@ -613,6 +614,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				ds.Spec.Validation.JobTemplate.Size = "8Gi"
 			case "manual changed claim access modes":
 				ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+			case "manual changed claim class":
+				ds.Spec.Validation.JobTemplate.StorageClassName = "other-validation"
 			case "manual equivalent claim template":
 				ds.Spec.Validation.JobTemplate.Size = "4096Mi"
 				ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany, corev1.ReadWriteOnce}

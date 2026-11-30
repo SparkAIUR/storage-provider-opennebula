@@ -488,6 +488,13 @@ func ManualValidationClaimRequirements(ds *OpenNebulaDatastore) (resource.Quanti
 }
 
 func CheckManualValidationClaimTemplate(ds *OpenNebulaDatastore, claim *corev1.PersistentVolumeClaim) error {
+	class := ds.Spec.Validation.JobTemplate.StorageClassName
+	if strings.TrimSpace(class) == "" {
+		return fmt.Errorf("manual validation request has no StorageClass")
+	}
+	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != class {
+		return fmt.Errorf("PVC %s/%s StorageClass differs from the current manual validation template", claim.Namespace, claim.Name)
+	}
 	size, modes, err := ManualValidationClaimRequirements(ds)
 	if err != nil {
 		return err

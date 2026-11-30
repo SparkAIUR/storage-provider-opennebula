@@ -1644,7 +1644,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if createJob || held {
-		if !manualValidationOwnsResource(ds, pvc) {
+		if !validationClaimMatches(pvc, manualValidationRequest(ds), *id, pvcName) {
 			if held {
 				return fmt.Errorf("held validation Job %s has no current request claim", jobName)
 			}
