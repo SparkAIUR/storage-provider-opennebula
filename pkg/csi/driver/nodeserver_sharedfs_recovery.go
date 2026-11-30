@@ -151,6 +151,9 @@ func (s *sharedFilesystemSessionStore) Save(session sharedFilesystemSession) err
 	}
 	session.StageMountOptions = uniqueStrings(session.StageMountOptions)
 	session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(session.PublishedTargets)
+	if len(session.UnpublishedTargets) != 0 && !session.tracksRetiredTargets() {
+		session.UnpublishedTargets = nil
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -722,7 +725,12 @@ func (ns *NodeServer) proveRetiredStaticAlias(ctx context.Context, session share
 		if filepath.Base(filepath.Dir(target.TargetPath)) != pv.Name {
 			continue
 		}
-		if target.OrdinaryBinding == nil || *target.OrdinaryBinding != expected ||
+		binding := target.OrdinaryBinding
+		if binding == nil || binding.Driver != expected.Driver || binding.VolumeID != expected.VolumeID ||
+			binding.PVName != expected.PVName || binding.PVUID != expected.PVUID ||
+			strings.TrimSpace(string(binding.ClaimUID)) == "" ||
+			!ns.Driver.kubeRuntime.scopedValidationClaimName(binding.ClaimNamespace, binding.ClaimName) ||
+			(binding.ClaimUID == expected.ClaimUID && *binding != expected) ||
 			!filepath.IsAbs(target.TargetPath) || filepath.Clean(target.TargetPath) != target.TargetPath ||
 			filepath.Base(target.TargetPath) != "mount" || filepath.Base(filepath.Dir(filepath.Dir(target.TargetPath))) != "kubernetes.io~csi" ||
 			podUIDFromKubeletPath(target.TargetPath) == "" ||
@@ -730,7 +738,7 @@ func (ns *NodeServer) proveRetiredStaticAlias(ctx context.Context, session share
 			ns.verifySharedFilesystemTarget(session.VolumeID, target.TargetPath) != nil {
 			return false
 		}
-		proven = true
+		proven = proven || *binding == expected
 	}
 	if !proven || !store.hasCompleteUnpublishHistory(session) {
 		return false
@@ -1087,7 +1095,8 @@ func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVol
 }
 
 func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context, volumeID string, target sharedFilesystemPublishedTarget) error {
-	session, exists, err := ns.sharedFilesystemRecovery.store.Load(volumeID)
+	store := ns.sharedFilesystemRecovery.store
+	session, exists, err := store.Load(volumeID)
 	if err != nil {
 		return err
 	}
@@ -1095,28 +1104,55 @@ func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context,
 		return fmt.Errorf("shared filesystem session is missing")
 	}
 	targets := make([]sharedFilesystemPublishedTarget, 0, len(session.PublishedTargets)+1)
+	replacingActive := false
 	for _, existing := range session.PublishedTargets {
 		if existing.TargetPath != target.TargetPath {
 			targets = append(targets, existing)
 		} else {
+			replacingActive = true
 			target.OrdinaryBinding = existing.OrdinaryBinding
 		}
 	}
-	for _, retired := range session.UnpublishedTargets {
-		if retired.TargetPath == target.TargetPath {
-			target.OrdinaryBinding = retired.OrdinaryBinding
-			break
+	var priorRetirement *sharedFilesystemPublishedTarget
+	if session.tracksRetiredTargets() {
+		for i := range session.UnpublishedTargets {
+			retired := &session.UnpublishedTargets[i]
+			if retired.TargetPath == target.TargetPath {
+				if replacingActive || priorRetirement != nil {
+					return fmt.Errorf("conflicting retirement records for CephFS target %s", target.TargetPath)
+				}
+				priorRetirement = retired
+				target.OrdinaryBinding = retired.OrdinaryBinding
+			}
 		}
 	}
 	session.PublishedTargets = append(targets, target)
 	if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "cannot verify CephFS publish target bindings: %v", err)
 	}
-	if err := ns.sharedFilesystemRecovery.store.setUnpublishIntent(volumeID, target.TargetPath, false); err != nil {
-		return err
+	published := &session.PublishedTargets[len(targets)]
+	binding := published.OrdinaryBinding
+	if binding != nil && (priorRetirement == nil || priorRetirement.OrdinaryBinding == nil) {
+		pending, err := store.isUnpublished(volumeID, target.TargetPath)
+		if err != nil {
+			return err
+		}
+		if pending {
+			published.OrdinaryBinding = nil
+		}
 	}
 	session.UnpublishedTargets = removeSharedFilesystemTarget(session.UnpublishedTargets, target.TargetPath)
-	return ns.recordSharedFilesystemSession(session)
+	if err := ns.recordSharedFilesystemSession(session); err != nil {
+		return err
+	}
+	if err := store.setUnpublishIntent(volumeID, target.TargetPath, false); err != nil {
+		return err
+	}
+	if published.OrdinaryBinding != binding {
+		published.OrdinaryBinding = binding
+		return ns.recordSharedFilesystemSession(session)
+	}
+	return nil
 }
 
 func (ns *NodeServer) removeSharedFilesystemPublishedTarget(volumeID, targetPath string) error {
@@ -1126,22 +1162,43 @@ func (ns *NodeServer) removeSharedFilesystemPublishedTarget(volumeID, targetPath
 	}
 	for _, target := range session.PublishedTargets {
 		if target.TargetPath == targetPath {
-			session.rememberUnpublishedTarget(target)
+			if err := session.rememberUnpublishedTarget(target); err != nil {
+				return err
+			}
 			session.PublishedTargets = removeSharedFilesystemTarget(session.PublishedTargets, targetPath)
 			return ns.recordSharedFilesystemSession(session)
 		}
+	}
+	if !session.tracksRetiredTargets() {
+		return nil
 	}
 	for _, retired := range session.UnpublishedTargets {
 		if retired.TargetPath == targetPath {
 			return nil
 		}
 	}
-	session.rememberUnpublishedTarget(sharedFilesystemPublishedTarget{TargetPath: targetPath})
+	if err := session.rememberUnpublishedTarget(sharedFilesystemPublishedTarget{TargetPath: targetPath}); err != nil {
+		return err
+	}
 	return ns.recordSharedFilesystemSession(session)
 }
 
-func (session *sharedFilesystemSession) rememberUnpublishedTarget(target sharedFilesystemPublishedTarget) {
-	session.UnpublishedTargets = append(removeSharedFilesystemTarget(session.UnpublishedTargets, target.TargetPath), target)
+func (session sharedFilesystemSession) tracksRetiredTargets() bool {
+	metadata, err := opennebula.DecodeSharedVolumeID(session.VolumeID)
+	return err == nil && metadata.Mode == opennebula.SharedVolumeModeStatic
+}
+
+func (session *sharedFilesystemSession) rememberUnpublishedTarget(target sharedFilesystemPublishedTarget) error {
+	if !session.tracksRetiredTargets() {
+		return nil
+	}
+	for _, retired := range session.UnpublishedTargets {
+		if retired.TargetPath == target.TargetPath {
+			return fmt.Errorf("conflicting retirement records for CephFS target %s", target.TargetPath)
+		}
+	}
+	session.UnpublishedTargets = append(session.UnpublishedTargets, target)
+	return nil
 }
 
 func removeSharedFilesystemTarget(targets []sharedFilesystemPublishedTarget, targetPath string) []sharedFilesystemPublishedTarget {

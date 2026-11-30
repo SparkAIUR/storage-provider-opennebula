@@ -97,7 +97,11 @@ func (s *sharedFilesystemSessionStore) hasCompleteUnpublishHistory(session share
 	defer s.mu.Unlock()
 	known := make(map[string]struct{}, len(session.UnpublishedTargets))
 	for _, target := range session.UnpublishedTargets {
-		known[filepath.Base(s.unpublishIntentPath(session.VolumeID, target.TargetPath))] = struct{}{}
+		name := filepath.Base(s.unpublishIntentPath(session.VolumeID, target.TargetPath))
+		if _, ok := known[name]; ok {
+			return false
+		}
+		known[name] = struct{}{}
 	}
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
@@ -131,7 +135,9 @@ func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, sessi
 		if err := ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
 			return false, err
 		}
-		session.rememberUnpublishedTarget(target)
+		if err := session.rememberUnpublishedTarget(target); err != nil {
+			return false, err
+		}
 	}
 	if len(active) == len(session.PublishedTargets) {
 		return false, nil

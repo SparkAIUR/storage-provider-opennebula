@@ -266,34 +266,78 @@ func TestSharedFilesystemUnreapedChildFencesOnlyItsVolume(t *testing.T) {
 }
 
 func TestSharedFilesystemUnpublishIntentSurvivesFailedSessionSave(t *testing.T) {
-	withSharedFilesystemTestPaths(t)
-	ns := getTestNodeServer(nil)
-	id, stage, target := stageSharedFilesystemFixture(t, ns, "unpublish-restart")
-	_, err := ns.NodePublishVolume(context.Background(), newSharedFilesystemPublishRequest(id, stage, target))
-	require.NoError(t, err)
-	unmount := ns.sharedFS.unmount
-	ns.sharedFS.unmount = func(ctx context.Context, path string) error {
-		if err := unmount(ctx, path); err != nil {
-			return err
-		}
-		return os.Mkdir(ns.sharedFilesystemRecovery.store.pathForVolume(id)+".tmp", 0700)
+	for _, mode := range []opennebula.SharedVolumeMode{opennebula.SharedVolumeModeStatic, opennebula.SharedVolumeModeDynamic} {
+		t.Run(string(mode), func(t *testing.T) {
+			withSharedFilesystemTestPaths(t)
+			ctx := context.Background()
+			ns := getTestNodeServer(nil)
+			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "unpublish-restart", mode)
+			stageRequest := newSharedFilesystemStageRequest(id, stage, "fuse")
+			_, err := ns.NodeStageVolume(ctx, stageRequest)
+			require.NoError(t, err)
+			publish := newSharedFilesystemPublishRequest(id, stage, target)
+			unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target}
+			_, err = ns.NodePublishVolume(ctx, publish)
+			require.NoError(t, err)
+			unmount := ns.sharedFS.unmount
+			savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id) + ".tmp"
+			ns.sharedFS.unmount = func(ctx context.Context, path string) error {
+				if err := unmount(ctx, path); err != nil {
+					return err
+				}
+				return os.Mkdir(savePath, 0700)
+			}
+			_, err = ns.NodeUnpublishVolume(ctx, unpublish)
+			require.Error(t, err)
+			require.NoError(t, os.Remove(savePath))
+			ns.sharedFS.unmount = unmount
+
+			assertUnpublished := func() {
+				t.Helper()
+				store := ns.sharedFilesystemRecovery.store
+				_, mounted, err := ns.mountPointForPath(target)
+				require.NoError(t, err)
+				require.False(t, mounted)
+				pending, err := store.isUnpublished(id, target)
+				require.NoError(t, err)
+				require.True(t, pending)
+				session, _, err := store.Load(id)
+				require.NoError(t, err)
+				if mode == opennebula.SharedVolumeModeStatic {
+					require.Len(t, session.UnpublishedTargets, 1)
+					require.Equal(t, target, session.UnpublishedTargets[0].TargetPath)
+				} else {
+					require.Empty(t, session.UnpublishedTargets)
+				}
+				for _, published := range session.PublishedTargets {
+					require.NotEqual(t, target, published.TargetPath)
+				}
+			}
+
+			ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+			require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+			assertUnpublished()
+			_, err = ns.NodePublishVolume(ctx, publish)
+			require.NoError(t, err)
+			require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+			_, err = ns.NodeUnpublishVolume(ctx, unpublish)
+			require.NoError(t, err)
+			assertUnpublished()
+
+			_, err = ns.NodePublishVolume(ctx, publish)
+			require.NoError(t, err)
+			store := ns.sharedFilesystemRecovery.store
+			require.NoError(t, store.setUnpublishIntent(id, target, true))
+			require.NoError(t, os.Remove(store.pathForVolume(id)))
+			second := sharedFilesystemAliasTarget(t, ns, id, target, "pod-second", "pvc-unpublish-restart")
+			reconstruct := newSharedFilesystemPublishRequest(id, stage, second)
+			reconstruct.PublishContext = stageRequest.PublishContext
+			_, err = ns.NodePublishVolume(ctx, reconstruct)
+			require.NoError(t, err)
+			assertUnpublished()
+			require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+		})
 	}
-	_, err = ns.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
-	require.Error(t, err)
-	require.NoError(t, os.Remove(ns.sharedFilesystemRecovery.store.pathForVolume(id)+".tmp"))
-	ns.sharedFS.unmount = unmount
-	// A newly constructed manager sees stale session JSON but durable intent.
-	ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
-	require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(context.Background(), id))
-	_, mounted, err := ns.mountPointForPath(target)
-	require.NoError(t, err)
-	require.False(t, mounted)
-	session, _, err := ns.sharedFilesystemRecovery.store.Load(id)
-	require.NoError(t, err)
-	require.Empty(t, session.PublishedTargets)
-	// A later explicit kubelet publish is the only action which reverses intent.
-	_, err = ns.NodePublishVolume(context.Background(), newSharedFilesystemPublishRequest(id, stage, target))
-	require.NoError(t, err)
 }
 
 func TestSharedFilesystemUnpublishIntentFailureLeavesMountUntouched(t *testing.T) {
@@ -911,6 +955,113 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				if scoped {
 					_, err = ns.NodePublishVolume(ctx, firstRequest)
 					require.ErrorContains(t, err, "persisted ordinary CephFS target binding changed")
+				}
+				if scenario == "replay before scoped retirement" {
+					unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: newTarget}
+					_, err = ns.NodeUnpublishVolume(ctx, unpublish)
+					require.NoError(t, err)
+
+					store := ns.sharedFilesystemRecovery.store
+					intent := store.unpublishIntentPath(id, newTarget)
+					savePath := store.pathForVolume(id) + ".tmp"
+					beforeRepublish, _, err := store.Load(id)
+					require.NoError(t, err)
+
+					publish := newSharedFilesystemPublishRequest(id, stage, newTarget)
+					require.NoError(t, os.Mkdir(savePath, 0700))
+					_, err = ns.NodePublishVolume(ctx, publish)
+					require.Error(t, err)
+					require.NoError(t, os.Remove(savePath))
+					require.FileExists(t, intent)
+					failedWrite, _, err := store.Load(id)
+					require.NoError(t, err)
+					require.Equal(t, beforeRepublish.UnpublishedTargets, failedWrite.UnpublishedTargets)
+					require.Equal(t, beforeRepublish.PublishedTargets, failedWrite.PublishedTargets)
+
+					require.NoError(t, os.Rename(intent, intent+".fixture"))
+					require.NoError(t, os.Mkdir(intent, 0700))
+					require.NoError(t, os.WriteFile(filepath.Join(intent, "occupied"), nil, 0600))
+					_, err = ns.NodePublishVolume(ctx, publish)
+					require.Error(t, err)
+					stopped, _, err := store.Load(id)
+					require.NoError(t, err)
+					require.Len(t, stopped.PublishedTargets, 2)
+					require.Len(t, stopped.UnpublishedTargets, 1)
+					_, mounted, err = ns.mountPointForPath(newTarget)
+					require.NoError(t, err)
+					require.False(t, mounted)
+					require.NoError(t, os.Remove(filepath.Join(intent, "occupied")))
+					require.NoError(t, os.Remove(intent))
+					require.NoError(t, os.Rename(intent+".fixture", intent))
+
+					ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+					require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+					replayed, _, err := store.Load(id)
+					require.NoError(t, err)
+					require.Equal(t, beforeRepublish.UnpublishedTargets, replayed.UnpublishedTargets)
+					require.Equal(t, beforeRepublish.PublishedTargets, replayed.PublishedTargets)
+					_, mounted, err = ns.mountPointForPath(newTarget)
+					require.NoError(t, err)
+					require.False(t, mounted)
+
+					_, err = ns.NodePublishVolume(ctx, publish)
+					require.NoError(t, err)
+					require.NoFileExists(t, intent)
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, newTarget))
+					_, err = ns.NodeUnpublishVolume(ctx, unpublish)
+					require.NoError(t, err)
+					require.NoError(t, kube.CoreV1().PersistentVolumeClaims(newClaim.Namespace).Delete(ctx, newClaim.Name, metav1.DeleteOptions{}))
+					firstPV.Status.Phase = corev1.VolumeReleased
+					_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
+					require.NoError(t, err)
+
+					for _, target := range []string{first, newTarget} {
+						marker := store.unpublishIntentPath(id, target)
+						require.NoError(t, os.Rename(marker, marker+".fixture"))
+						_, err = ns.NodePublishVolume(ctx, secondRequest)
+						require.ErrorContains(t, err, "claim use is unverified")
+						require.NoError(t, os.Rename(marker+".fixture", marker))
+					}
+
+					retired, _, err := store.Load(id)
+					require.NoError(t, err)
+					require.Len(t, retired.UnpublishedTargets, 2)
+					for _, target := range retired.UnpublishedTargets {
+						if target.TargetPath != newTarget {
+							continue
+						}
+						conflict := target
+						conflict.OrdinaryBinding = nil
+						broken := retired
+						broken.UnpublishedTargets = append(broken.UnpublishedTargets, conflict)
+						require.NoError(t, store.Save(broken))
+						_, err = ns.NodePublishVolume(ctx, secondRequest)
+						require.ErrorContains(t, err, "claim use is unverified")
+						break
+					}
+					require.NoError(t, store.Save(retired))
+
+					probe, fuse := ns.sharedFS.probe, ns.sharedFS.fuse
+					remounts := 0
+					ns.sharedFS.probe = func(ctx context.Context, path string) error {
+						if remounts == 0 && path == stage {
+							return syscall.ENOTCONN
+						}
+						return probe(ctx, path)
+					}
+					ns.sharedFS.fuse = func(ctx context.Context, session sharedFilesystemSession, args []string) error {
+						remounts++
+						return fuse(ctx, session, args)
+					}
+					ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
+					require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+					require.Equal(t, 1, remounts)
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
+					for _, target := range []string{first, newTarget} {
+						_, mounted, err = ns.mountPointForPath(target)
+						require.NoError(t, err)
+						require.False(t, mounted)
+					}
 				}
 				return
 			}
