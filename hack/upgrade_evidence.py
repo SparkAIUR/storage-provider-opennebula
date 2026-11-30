@@ -128,8 +128,11 @@ def rollout_node_images(ds, revision, expected_revision, images):
     require_not_terminating(revision, "node ControllerRevision")
     ds_meta = ds["metadata"]
     revision_meta = revision["metadata"]
+    require(ds_meta.get("namespace") == "kube-system" and ds_meta.get("name") == "opennebula-csi-node"
+            and nonempty_text(ds_meta.get("uid")), "hplzdev node DaemonSet identity is unverified")
     require(
-        revision_meta["name"] == ds_meta["name"] + "-" + expected_revision
+        revision_meta.get("namespace") == ds_meta["namespace"]
+        and revision_meta["name"] == ds_meta["name"] + "-" + expected_revision
         and any(
             o.get("uid") == ds_meta["uid"] and o.get("controller") is True
             for o in revision_meta.get("ownerReferences", [])
@@ -151,6 +154,84 @@ def rollout_node_images(ds, revision, expected_revision, images):
     pins = {name: container["image"] for name, container in containers.items()}
     require(all(images.get(name) == pin for name, pin in pins.items()), "template candidate differs")
     return pins
+
+
+HPLZDEV_NODE_ENV = {
+    "ONE_CSI_CEPHFS_STRICT_NODE_BINDING": "true",
+    "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE": "kube-system",
+}
+HPLZDEV_BINDING_READS = (
+    ("get", "persistentvolumes", False),
+    ("list", "persistentvolumes", False),
+    ("get", "persistentvolumeclaims", True),
+)
+
+
+def hplzdev_node_account(spec):
+    driver = containers_by_name(spec["containers"]).get("opennebula-csi")
+    require(driver is not None, "hplzdev node driver container is missing")
+    env = driver.get("env", [])
+    for name, value in HPLZDEV_NODE_ENV.items():
+        entries = [entry for entry in env if entry.get("name") == name]
+        require(entries == [{"name": name, "value": value}], f"hplzdev node driver requires literal {name}={value}")
+    account = spec.get("serviceAccountName")
+    require(nonempty_text(account) and spec.get("serviceAccount", account) == account,
+            "hplzdev node ServiceAccount is unverified")
+    return account
+
+
+def require_hplzdev_node_pod(pod, account):
+    require(pod["metadata"].get("namespace") == "kube-system"
+            and hplzdev_node_account(pod["spec"]) == account,
+            "replacement node ServiceAccount or namespace differs")
+
+
+def hplzdev_binding_authority(kc, get, ds, revision, account):
+    def read_account():
+        obj = get("-n", "kube-system", "get", "serviceaccount", account)
+        meta = obj["metadata"]
+        require(obj.get("kind") == "ServiceAccount" and meta.get("name") == account
+                and meta.get("namespace") == "kube-system" and nonempty_text(meta.get("uid"))
+                and not meta.get("deletionTimestamp"), "hplzdev node ServiceAccount identity is unverified")
+        return meta["uid"]
+
+    uid = read_account()
+    subject = (
+        f"--as=system:serviceaccount:kube-system:{account}",
+        "--as-group=system:serviceaccounts",
+        "--as-group=system:serviceaccounts:kube-system",
+        "--as-group=system:authenticated",
+    )
+    reads = {}
+    for verb, resource, all_namespaces in HPLZDEV_BINDING_READS:
+        key = f"{verb} {resource}"
+        try:
+            answer = kc("auth", "can-i", verb, resource, *subject,
+                        *(("--all-namespaces",) if all_namespaces else ())).strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise EvidenceError(f"hplzdev node ServiceAccount cannot verify {key}") from None
+        require(answer == "yes", f"hplzdev node ServiceAccount denied {key}")
+        reads[key] = True
+    require(read_account() == uid, "hplzdev node ServiceAccount changed during binding authority check")
+    return {
+        "daemonSetUID": ds["metadata"]["uid"], "generation": ds["metadata"]["generation"],
+        "revision": revision, "serviceAccount": account, "serviceAccountUID": uid, "reads": reads,
+    }
+
+
+def require_hplzdev_binding_readback(bundle, ds, revision, account):
+    proof = bundle.get("cephfsNodeBindingAuthority")
+    require(isinstance(proof, dict)
+            and proof.get("daemonSetUID") == ds["metadata"]["uid"]
+            and type(proof.get("generation")) is int
+            and proof["generation"] == ds["metadata"]["generation"]
+            and proof.get("revision") == revision and proof.get("serviceAccount") == account
+            and nonempty_text(proof.get("serviceAccountUID")),
+            "hplzdev CephFS binding authority does not match the node revision")
+    reads = proof.get("reads")
+    require(isinstance(reads, dict) and all(reads.get(f"{verb} {resource}") is True
+                                           for verb, resource, _ in HPLZDEV_BINDING_READS),
+            "hplzdev node ServiceAccount binding reads are unverified")
 
 
 def require_shared_driver_image(images):
@@ -557,6 +638,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     )
     if lab:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
+        node_account = hplzdev_node_account(ds["spec"]["template"]["spec"])
+        require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account)
     else:
         require_not_terminating(revision, "node ControllerRevision")
     strict_pods = stable or lab
@@ -591,6 +674,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             require(REQUIRED_NODE_CONTAINERS <= actual_images.keys(), "required node containers missing from pod")
         if lab:
             require(actual_images == node_pins, "node pod template differs")
+            require_hplzdev_node_pod(pod, node_account)
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     if lab:
@@ -962,22 +1046,14 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
 def collect(context, candidate=None):
     require(context in ROLLOUT_TARGETS, "unknown target")
 
-    def get(*args):
-        output = subprocess.check_output(
-            [
-                "rtk",
-                "proxy",
-                "kc",
-                context,
-                "--request-timeout=15s",
-                *args,
-                "-o",
-                "json",
-            ],
-            text=True,
-            timeout=20,
+    def kc(*args):
+        return subprocess.check_output(
+            ["rtk", "proxy", "kc", context, "--request-timeout=15s", *args],
+            text=True, timeout=20,
         )
-        return strict_json_loads(output)
+
+    def get(*args):
+        return strict_json_loads(kc(*args, "-o", "json"))
 
     ns = get("get", "namespace", "kube-system")
     if context == "hplzdev":
@@ -986,7 +1062,7 @@ def collect(context, candidate=None):
             candidate and nonempty_text(uid) and uid == candidate["clusterUIDs"].get(context),
             "wrong live cluster",
         )
-    return {
+    bundle = {
         "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
@@ -1017,6 +1093,16 @@ def collect(context, candidate=None):
         "readWriteVerified": False,
         "quarantineExceptions": None,
     }
+    if context == "hplzdev":
+        ds = bundle["daemonset"]
+        revision = candidate["nodeRevisions"][context]
+        matches = [r for r in bundle["revisions"]["items"]
+                   if r["metadata"]["name"] == ds["metadata"]["name"] + "-" + revision]
+        require(len(matches) == 1, "hplzdev node ControllerRevision is unverified")
+        rollout_node_images(ds, matches[0], revision, candidate["images"])
+        account = hplzdev_node_account(ds["spec"]["template"]["spec"])
+        bundle["cephfsNodeBindingAuthority"] = hplzdev_binding_authority(kc, get, ds, revision, account)
+    return bundle
 
 
 def write_projection_pair(outputs):

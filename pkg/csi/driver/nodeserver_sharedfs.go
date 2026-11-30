@@ -38,28 +38,12 @@ func isSharedFilesystemRequest(volumeID string, publishContext map[string]string
 	return opennebula.IsSharedFilesystemVolumeID(volumeID) || strings.TrimSpace(publishContext[sharedPublishContextShareBackend]) != ""
 }
 
-func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID, stagePath, targetPath string, volumeContext map[string]string) error {
-	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
-	if err != nil {
+func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID string, volumeContext map[string]string) error {
+	if _, err := opennebula.DecodeSharedVolumeID(volumeID); err != nil {
 		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
 	}
 	if ns.Driver.featureGates.CephFSStrictNodeBinding {
-		if targetPath != "" {
-			if err := ns.verifySharedFilesystemTargetMode(volumeID, targetPath, false); err != nil {
-				return status.Error(codes.FailedPrecondition, err.Error())
-			}
-		}
-		session := sharedFilesystemSession{VolumeID: volumeID, StagingTargetPath: stagePath}
-		if ns.sharedFilesystemRecovery != nil {
-			stored, exists, err := ns.sharedFilesystemRecovery.store.Load(volumeID)
-			if err != nil {
-				return attachmentEvidenceUnavailable("CephFS binding history is unreadable", err)
-			}
-			if exists {
-				session = stored
-			}
-		}
-		return ns.verifySharedRecoveryBindings(ctx, &session, metadata, targetPath, false, volumeContext)
+		return nil
 	}
 	uid := volumeContext[paramPVCUID]
 	if uid == "" {
@@ -83,7 +67,7 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	}
 	defer release()
 
-	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetStagingTargetPath(), "", req.GetVolumeContext()); err != nil {
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
 		return nil, err
 	}
 
@@ -121,12 +105,8 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	if err := ns.verifySharedFilesystemStage(session.VolumeID, stagingTargetPath); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	keyringPath, secretFilePath, err := ensureSharedFilesystemCredentials(stagingTargetPath, userID, userKey)
-	if err != nil {
-		return nil, err
-	}
-	session.KeyringPath = keyringPath
-	session.SecretFilePath = secretFilePath
+	session.KeyringPath = sharedCephFSKeyringPath(stagingTargetPath)
+	session.SecretFilePath = sharedCephFSSecretPath(stagingTargetPath)
 
 	old, exists, err := ns.sharedFilesystemRecovery.store.Load(session.VolumeID)
 	if err != nil {
@@ -160,10 +140,16 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if len(session.PublishedTargets) > 0 {
-		if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
+	if ns.Driver.featureGates.CephFSStrictNodeBinding || len(session.PublishedTargets) > 0 {
+		if err := ns.verifySharedSessionBindings(ctx, &session, "", req.GetVolumeContext()); err != nil {
+			if ns.Driver.featureGates.CephFSStrictNodeBinding {
+				return nil, err
+			}
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
+	}
+	if _, _, err := ensureSharedFilesystemCredentials(stagingTargetPath, userID, userKey); err != nil {
+		return nil, err
 	}
 	if mounted {
 		if err := ns.sharedFS.probe(ctx, stagingTargetPath); err == nil {
@@ -272,7 +258,7 @@ func (ns *NodeServer) handleSharedFilesystemPublish(ctx context.Context, req *cs
 	}
 	defer release()
 
-	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetStagingTargetPath(), req.GetTargetPath(), req.GetVolumeContext()); err != nil {
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
 		return nil, err
 	}
 
@@ -301,7 +287,7 @@ func (ns *NodeServer) handleSharedFilesystemPublish(ctx context.Context, req *cs
 	if err := ns.verifySharedFilesystemTargetMode(req.GetVolumeId(), targetPath, false); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if err := ns.updateSharedFilesystemPublishedTarget(ctx, req.GetVolumeId(), target); err != nil {
+	if err := ns.updateSharedFilesystemPublishedTarget(ctx, req.GetVolumeId(), target, req.GetVolumeContext()); err != nil {
 		return nil, err
 	}
 	if err := ns.publishSharedFilesystemTarget(ctx, stagingTargetPath, target); err != nil {
@@ -330,6 +316,9 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if err := ns.ensureSharedFilesystemSessionForPublish(ctx, req); err != nil {
+		if _, ok := status.FromError(err); ok && ns.Driver.featureGates.CephFSStrictNodeBinding {
+			return err
+		}
 		return status.Errorf(codes.FailedPrecondition, "cannot validate shared filesystem session before publish: %v", err)
 	}
 

@@ -593,22 +593,22 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	return nil
 }
 
-func (ns *NodeServer) verifyStaticSharedRecoveryTargets(ctx context.Context, session *sharedFilesystemSession, publishTarget string) error {
+func (ns *NodeServer) verifySharedSessionBindings(ctx context.Context, session *sharedFilesystemSession, publishTarget string, volumeContext map[string]string) error {
 	gates := ns.Driver.featureGates
-	if !gates.CephFSSelfHealing && !gates.CephFSPersistentRecovery {
+	if !gates.CephFSStrictNodeBinding && !gates.CephFSSelfHealing && !gates.CephFSPersistentRecovery {
 		return nil
 	}
 	metadata, err := opennebula.DecodeSharedVolumeID(session.VolumeID)
 	if err != nil {
 		return err
 	}
-	if metadata.Mode != opennebula.SharedVolumeModeStatic {
+	if !gates.CephFSStrictNodeBinding && metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return nil
 	}
 	if err := ns.verifySharedFilesystemSession(ctx, *session); err != nil {
 		return err
 	}
-	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishTarget, true, nil)
+	return ns.verifySharedRecoveryBindings(ctx, session, metadata, publishTarget, true, volumeContext)
 }
 
 func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session *sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishTarget string, allowHealthyLocal bool, volumeContext map[string]string) error {
@@ -640,17 +640,8 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 			}
 			return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
 		}
-		if strict {
-			if !sharedBindingMatchesVolumeContext(pvs, requestedPV, volumeContext) {
-				return attachmentEvidenceUnavailable("CephFS volume context conflicts with the live binding", nil)
-			}
-			if metadata.Mode == opennebula.SharedVolumeModeStatic {
-				for _, pv := range pvs {
-					if pv.Status.Phase == corev1.VolumeBound {
-						targetPVs[pv.Name] = struct{}{}
-					}
-				}
-			}
+		if strict && !sharedBindingMatchesVolumeContext(pvs, requestedPV, volumeContext) {
+			return attachmentEvidenceUnavailable("CephFS volume context conflicts with the live binding", nil)
 		}
 		proven := make(map[string]sharedFilesystemPVBinding)
 		var retired func(*corev1.PersistentVolume) bool
@@ -659,7 +650,11 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 				return ns.proveRetiredStaticAlias(ctx, *session, pv)
 			}
 		}
-		if err := runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs, pvs, retired, proven, strict); err != nil {
+		var stageContext map[string]string
+		if requestedPV == "" {
+			stageContext = volumeContext
+		}
+		if err := runtime.verifySharedRecoveryPV(ctx, session.VolumeID, metadata, targetPVs, pvs, retired, proven, strict, stageContext); err != nil {
 			if strict && status.Code(err) == codes.Unknown {
 				return attachmentEvidenceUnavailable("live CephFS binding is unverified", err)
 			}
@@ -692,25 +687,33 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 	return nil
 }
 
-func sharedBindingMatchesVolumeContext(pvs []*corev1.PersistentVolume, requestedPV string, volumeContext map[string]string) bool {
+func sharedBindingHints(volumeContext map[string]string) bool {
+	return volumeContext[paramPVName] != "" || volumeContext[paramPVCUID] != "" ||
+		volumeContext[paramPVCNamespace] != "" || volumeContext[paramPVCName] != ""
+}
+
+func matchesSharedBindingHints(pv *corev1.PersistentVolume, volumeContext map[string]string) bool {
+	ref := pv.Spec.ClaimRef
 	pvName, claimUID := volumeContext[paramPVName], volumeContext[paramPVCUID]
 	namespace, claimName := volumeContext[paramPVCNamespace], volumeContext[paramPVCName]
-	if pvName == "" && claimUID == "" && namespace == "" && claimName == "" {
+	return pv.Status.Phase == corev1.VolumeBound && ref != nil &&
+		(pvName == "" || pv.Name == pvName) && (claimUID == "" || string(ref.UID) == claimUID) &&
+		(namespace == "" || ref.Namespace == namespace) && (claimName == "" || ref.Name == claimName)
+}
+
+func sharedBindingMatchesVolumeContext(pvs []*corev1.PersistentVolume, requestedPV string, volumeContext map[string]string) bool {
+	if !sharedBindingHints(volumeContext) {
 		return true
 	}
 	for _, pv := range pvs {
-		ref := pv.Spec.ClaimRef
-		if pv.Status.Phase == corev1.VolumeBound && ref != nil &&
-			(requestedPV == "" || pv.Name == requestedPV) && (pvName == "" || pv.Name == pvName) &&
-			(claimUID == "" || string(ref.UID) == claimUID) &&
-			(namespace == "" || ref.Namespace == namespace) && (claimName == "" || ref.Name == claimName) {
+		if (requestedPV == "" || pv.Name == requestedPV) && matchesSharedBindingHints(pv, volumeContext) {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}, pvs []*corev1.PersistentVolume, retired func(*corev1.PersistentVolume) bool, proven map[string]sharedFilesystemPVBinding, strict bool) error {
+func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID string, metadata opennebula.SharedVolumeMetadata, targetPVs map[string]struct{}, pvs []*corev1.PersistentVolume, retired func(*corev1.PersistentVolume) bool, proven map[string]sharedFilesystemPVBinding, strict bool, volumeContext map[string]string) error {
 	switch len(pvs) {
 	case 0:
 		return fmt.Errorf("cannot confirm recovery PV ownership: no owned PV for handle %s", volumeID)
@@ -743,7 +746,22 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, volumeID strin
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", volumeID)
 	}
-	if len(targetPVs) == 0 {
+	if strict && (len(targetPVs) == 0 || sharedBindingHints(volumeContext)) {
+		live := false
+		for _, pv := range pvs {
+			if !pv.DeletionTimestamp.IsZero() || !matchesSharedBindingHints(pv, volumeContext) {
+				continue
+			}
+			if _, err := r.readBoundSharedClaim(ctx, pv); err == nil {
+				live = true
+				break
+			}
+		}
+		if !live {
+			return attachmentEvidenceUnavailable("no live CephFS stage binding is verified", nil)
+		}
+	}
+	if !strict && len(targetPVs) == 0 {
 		for _, pv := range pvs {
 			if pv.Status.Phase != corev1.VolumeBound {
 				continue
@@ -886,7 +904,7 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 				return
 			}
 			if len(session.PublishedTargets) > 0 {
-				if err := m.ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
+				if err := m.ns.verifySharedSessionBindings(ctx, &session, "", nil); err != nil {
 					klog.ErrorS(err, "Cannot prove CephFS target bindings", "volumeID", volumeID)
 					return
 				}
@@ -1066,7 +1084,16 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 		if session.StagingTargetPath != req.GetStagingTargetPath() {
 			return fmt.Errorf("staging path differs from persisted session")
 		}
-		return ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session)
+		if err := ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
+			return err
+		}
+		if ns.Driver.featureGates.CephFSStrictNodeBinding {
+			if err := ns.verifySharedFilesystemTargetMode(volumeID, req.GetTargetPath(), false); err != nil {
+				return err
+			}
+			return ns.verifySharedSessionBindings(ctx, &session, req.GetTargetPath(), req.GetVolumeContext())
+		}
+		return nil
 	}
 
 	session, ok, err := ns.sharedFilesystemSessionFromPublishRequest(req)
@@ -1090,7 +1117,7 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 	if err := ns.verifySharedFilesystemTargetMode(volumeID, targetPath, false); err != nil {
 		return err
 	}
-	if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, targetPath); err != nil {
+	if err := ns.verifySharedSessionBindings(ctx, &session, targetPath, req.GetVolumeContext()); err != nil {
 		return err
 	}
 	return ns.sharedFilesystemRecovery.store.Save(session)
@@ -1154,7 +1181,7 @@ func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVol
 	return uniqueStrings(options)
 }
 
-func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context, volumeID string, target sharedFilesystemPublishedTarget) error {
+func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context, volumeID string, target sharedFilesystemPublishedTarget, volumeContext map[string]string) error {
 	store := ns.sharedFilesystemRecovery.store
 	session, exists, err := store.Load(volumeID)
 	if err != nil {
@@ -1187,7 +1214,10 @@ func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context,
 		}
 	}
 	session.PublishedTargets = append(targets, target)
-	if err := ns.verifyStaticSharedRecoveryTargets(ctx, &session, ""); err != nil {
+	if err := ns.verifySharedSessionBindings(ctx, &session, target.TargetPath, volumeContext); err != nil {
+		if ns.Driver.featureGates.CephFSStrictNodeBinding {
+			return err
+		}
 		return status.Errorf(codes.FailedPrecondition, "cannot verify CephFS publish target bindings: %v", err)
 	}
 	published := &session.PublishedTargets[len(targets)]

@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	mount "k8s.io/mount-utils"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
 
@@ -728,7 +729,8 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 		"replay before scoped retirement with active target", "replay before scoped retirement with missing proof",
 		"replay before scoped retirement with different PV UID", "replay before scoped retirement with forged intent",
 		"replay before scoped retirement with interrupted cleanup", "replay before scoped retirement with recreated PV",
-		"replay before scoped retirement with reused claim name"} {
+		"replay before scoped retirement with reused claim name", "replay before scoped retirement strict stage",
+		"replay before scoped retirement strict publish"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -773,6 +775,12 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				})
 			}
 			ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
+			strict := strings.Contains(scenario, "strict")
+			if strict {
+				ns.Driver.featureGates.CephFSStrictNodeBinding = true
+				ns.Driver.featureGates.CephFSSelfHealing = false
+				ns.Driver.featureGates.CephFSPersistentRecovery = false
+			}
 
 			_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, first))
 			require.NoError(t, err)
@@ -818,6 +826,15 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				expectedActive++
 			}
 			require.Len(t, persisted.PublishedTargets, expectedActive)
+			if strict {
+				for _, target := range persisted.PublishedTargets {
+					if target.TargetPath == first {
+						require.NotNil(t, target.OrdinaryBinding)
+						require.Equal(t, firstPV.UID, target.OrdinaryBinding.PVUID)
+						require.Equal(t, firstClaim.UID, target.OrdinaryBinding.ClaimUID)
+					}
+				}
+			}
 			if strings.HasSuffix(scenario, "with missing proof") {
 				for i := range persisted.PublishedTargets {
 					persisted.PublishedTargets[i].OrdinaryBinding = nil
@@ -875,7 +892,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				require.NoError(t, err)
 				ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
 				switch scenario {
-				case "replay before stage":
+				case "replay before stage", "replay before scoped retirement strict stage":
 					_, err = ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
 					require.NoError(t, err)
 				case "replay before seed":
@@ -1572,7 +1589,7 @@ func TestOwnerlessManualCephFSRequiresOrdinaryStaticBinding(t *testing.T) {
 
 func TestStrictCephFSNodeBinding(t *testing.T) {
 	t.Setenv(config.CephFSStrictNodeBindingVar, "true")
-	for _, scenario := range []string{"ordinary first mount", "ordinary static aliases", "legacy manual healthy stage",
+	for _, scenario := range []string{"ordinary first mount", "ordinary static aliases", "ordinary with terminating remote alias", "legacy manual healthy stage",
 		"legacy benchmark static PV", "conflicting metadata", "forbidden PV list", "forbidden PVC get", "missing PV", "wrong target"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
@@ -1614,13 +1631,18 @@ func TestStrictCephFSNodeBinding(t *testing.T) {
 			if scenario == "missing PV" {
 				objects = []runtime.Object{claim}
 			}
-			if scenario == "ordinary static aliases" {
+			if scenario == "ordinary static aliases" || scenario == "ordinary with terminating remote alias" {
 				aliasPV, aliasClaim := pv.DeepCopy(), claim.DeepCopy()
 				aliasPV.Name, aliasPV.UID = "second-pv", "second-pv-uid"
 				aliasClaim.Name, aliasClaim.UID, aliasClaim.Spec.VolumeName = "ordinary-data", "second-claim-uid", aliasPV.Name
 				aliasPV.Spec.ClaimRef.Name, aliasPV.Spec.ClaimRef.UID = aliasClaim.Name, aliasClaim.UID
+				if scenario == "ordinary with terminating remote alias" {
+					aliasPV.DeletionTimestamp = ptr.To(metav1.Now())
+					aliasPV.Finalizers = []string{"kubernetes.io/pv-protection"}
+				} else {
+					publishRequest.TargetPath = sharedFilesystemAliasTarget(t, ns, id, target, "pod-second", aliasPV.Name)
+				}
 				objects = append(objects, aliasPV, aliasClaim)
-				publishRequest.TargetPath = sharedFilesystemAliasTarget(t, ns, id, target, "pod-second", aliasPV.Name)
 			}
 			kube := fake.NewSimpleClientset(objects...)
 			if strings.HasPrefix(scenario, "forbidden ") {

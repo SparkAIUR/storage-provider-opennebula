@@ -16,7 +16,7 @@ from evidence_input import EvidenceError, canonical_json, require, strict_json_l
 from upgrade_evidence import (
     IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
-    validate_hplzdev_candidate,
+    validate_hplzdev_candidate, hplzdev_binding_authority, hplzdev_node_account, require_hplzdev_node_pod,
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
     CSI_HELM_RELEASE, HPLZDEV_CHART_VERSION, check_rollout_control_pods, control_workload_images,
     require_legacy_resolved_chart, require_not_terminating, require_rollout_helm_release, require_rollout_minor,
@@ -556,6 +556,7 @@ def main():
                 ds["metadata"]["name"] + "-" + revision_hash,
             )
             pins = rollout_node_images(ds, revision, revision_hash, candidate["images"])
+            hplzdev_node_account(ds["spec"]["template"]["spec"])
         return ds, pins
 
     def live_pod(ds):
@@ -692,6 +693,10 @@ def main():
             verify_consumer_holds()
         revisions, replica_sets = get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS)
         observed_ds, pins, workloads = lab_authority(expected_ds, phase)
+        account = hplzdev_node_account(observed_ds["spec"]["template"]["spec"])
+        if not before_delete:
+            require_hplzdev_node_pod(before, account)
+        hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account)
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(

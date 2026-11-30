@@ -31,6 +31,28 @@ def set_control_pod_images(bundle, images):
         bundle[workload]["spec"]["template"]["spec"]["containers"] = copy.deepcopy(containers)
 
 
+NODE_ACCOUNT = "opennebula-csi-node-sa"
+NODE_STRICT_ENV = [
+    {"name": "ONE_CSI_CEPHFS_STRICT_NODE_BINDING", "value": "true"},
+    {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
+]
+NODE_ACCOUNT_QUERY = ("-n", "kube-system", "get", "serviceaccount", NODE_ACCOUNT)
+NODE_ACCOUNT_RESPONSE = {
+    "kind": "ServiceAccount",
+    "metadata": {"name": NODE_ACCOUNT, "namespace": "kube-system", "uid": "fixture-node-account"},
+}
+NODE_AUTH_QUERIES = {
+    ("auth", "can-i", verb, resource,
+     "--as=system:serviceaccount:kube-system:opennebula-csi-node-sa",
+     "--as-group=system:serviceaccounts", "--as-group=system:serviceaccounts:kube-system",
+     "--as-group=system:authenticated", *scope)
+    for verb, resource, scope in (
+        ("get", "persistentvolumes", ()), ("list", "persistentvolumes", ()),
+        ("get", "persistentvolumeclaims", ("--all-namespaces",)),
+    )
+}
+
+
 def hplzdev_evidence(candidate, bundle):
     candidate = copy.deepcopy(candidate)
     bundle = copy.deepcopy(bundle)
@@ -65,19 +87,27 @@ def hplzdev_evidence(candidate, bundle):
     }]
     bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
-    template = {"spec": {"containers": containers}}
-    bundle["daemonset"]["metadata"]["name"] = "opennebula-csi-node"
+    containers[0]["env"] = copy.deepcopy(NODE_STRICT_ENV)
+    template = {"spec": {"containers": containers, "serviceAccountName": NODE_ACCOUNT}}
+    bundle["daemonset"]["metadata"].update(name="opennebula-csi-node", namespace="kube-system")
     bundle["daemonset"]["spec"]["template"] = template
     revision = bundle["revisions"]["items"][0]
-    revision["metadata"]["name"] = "opennebula-csi-node-ds-new"
+    revision["metadata"].update(name="opennebula-csi-node-ds-new", namespace="kube-system")
     revision["data"] = {"spec": {"template": {"$patch": "replace", **copy.deepcopy(template)}}}
     for pod in bundle["nodePods"]["items"]:
-        pod["metadata"]["name"] = "plugin-" + pod["spec"]["nodeName"]
+        pod["metadata"].update(name="plugin-" + pod["spec"]["nodeName"], namespace="kube-system")
+        pod["spec"]["serviceAccountName"] = NODE_ACCOUNT
         pod["metadata"]["labels"]["app.kubernetes.io/component"] = "node"
         pod["spec"]["containers"] = copy.deepcopy(containers)
         pod["status"]["containerStatuses"] = [
             {"name": name, "ready": True, "imageID": pin} for name, pin in node_pins.items()
         ]
+    bundle["cephfsNodeBindingAuthority"] = {
+        "daemonSetUID": bundle["daemonset"]["metadata"]["uid"],
+        "generation": bundle["daemonset"]["metadata"]["generation"],
+        "revision": "ds-new", "serviceAccount": NODE_ACCOUNT, "serviceAccountUID": "fixture-node-account",
+        "reads": {"get persistentvolumes": True, "list persistentvolumes": True, "get persistentvolumeclaims": True},
+    }
     for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
         workload = bundle[key]
         workload.update(apiVersion="apps/v1", kind=kind)
@@ -315,6 +345,27 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest Helm history entry is not the deployed revision"):
             evaluate(bundle, candidate)
 
+    def test_hplzdev_readback_requires_exact_binding_policy(self):
+        for scenario in ("missing proof", "wrong revision", "denied read", "missing pod env", "wrong pod account", "duplicate env"):
+            with self.subTest(scenario=scenario):
+                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                proof = bundle["cephfsNodeBindingAuthority"]
+                pod = bundle["nodePods"]["items"][0]
+                if scenario == "missing proof":
+                    del bundle["cephfsNodeBindingAuthority"]
+                elif scenario == "wrong revision":
+                    proof["revision"] = "old"
+                elif scenario == "denied read":
+                    proof["reads"]["get persistentvolumeclaims"] = False
+                elif scenario == "wrong pod account":
+                    pod["spec"]["serviceAccountName"] = "other"
+                elif scenario == "duplicate env":
+                    pod["spec"]["containers"][0]["env"].append(NODE_STRICT_ENV[0])
+                else:
+                    del pod["spec"]["containers"][0]["env"]
+                with self.assertRaisesRegex(ValueError, "binding authority|binding reads|ServiceAccount|literal ONE_CSI"):
+                    evaluate(bundle, candidate)
+
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -325,6 +376,7 @@ class EvidenceTest(unittest.TestCase):
             return {"apiVersion": api_version, "kind": kind, **bundle[key]}
 
         responses = {
+            NODE_ACCOUNT_QUERY: NODE_ACCOUNT_RESPONSE,
             ("get", "namespace", "kube-system"): {
                 "apiVersion": "v1", "kind": "Namespace",
                 "metadata": {"name": "kube-system", "uid": "fixture-lab-uid"},
@@ -341,9 +393,15 @@ class EvidenceTest(unittest.TestCase):
             ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
         }
         seen = set()
+        denied = False
 
         def output(command, **kwargs):
             self.assertEqual(command[:5], ["rtk", "proxy", "kc", "hplzdev", "--request-timeout=15s"])
+            if command[5:7] == ["auth", "can-i"]:
+                query = tuple(command[5:])
+                self.assertIn(query, NODE_AUTH_QUERIES)
+                seen.add(query)
+                return "no\n" if denied and "--all-namespaces" in query else "yes\n"
             self.assertEqual(command[-2:], ["-o", "json"])
             query = tuple(command[5:-2])
             seen.add(query)
@@ -360,7 +418,11 @@ class EvidenceTest(unittest.TestCase):
             ):
                 main()
                 observed = json.loads(stdout.getvalue())
-                self.assertEqual(seen, set(responses))
+                self.assertEqual(seen, set(responses) | NODE_AUTH_QUERIES)
+                self.assertEqual(observed["cephfsNodeBindingAuthority"], bundle["cephfsNodeBindingAuthority"])
+                denied = True
+                with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
+                    collect("hplzdev", candidate)
                 self.assertEqual(observed["clusterUID"], "fixture-lab-uid")
                 self.assertEqual(observed["candidateSHA256"], bundle["candidateSHA256"])
                 self.assertFalse(observed["readWriteVerified"])
@@ -1092,6 +1154,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
         old = copy.deepcopy(replacement)
         old[0]["metadata"].update(uid="approved-0", resourceVersion="10")
         old[0]["metadata"]["labels"]["controller-revision-hash"] = "old"
+        del old[0]["spec"]["containers"][0]["env"]
         node = {
             "metadata": {"uid": "node-0", "name": "0"},
             "spec": {"unschedulable": True},
@@ -1129,6 +1192,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
+                "replacement binding read denied": "denied get persistentvolumeclaims",
                 "replacement proof expires during final census": "mount/process evidence expired",
                 "slow replacement": "RC4 inventory fio quiescence evidence expired",
                 "manual Retain PV appears after delete": "may resume fio",
@@ -1187,6 +1252,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "template strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
+                "predelete binding read denied": "denied get persistentvolumeclaims",
                 "node DaemonSet terminates before delete": "node DaemonSet is terminating",
                 "node ControllerRevision terminates before delete": "node ControllerRevision is terminating",
                 "drain expires during final census": "mount/process evidence expired",
@@ -1329,6 +1396,12 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 if scenario == "replacement list fails":
                                     raise subprocess.CalledProcessError(1, command)
                                 raise KeyboardInterrupt()
+                        if tuple(command[5:-2]) == NODE_ACCOUNT_QUERY:
+                            return json.dumps(NODE_ACCOUNT_RESPONSE)
+                        if command[5:7] == ["auth", "can-i"]:
+                            self.assertIn(tuple(command[5:]), NODE_AUTH_QUERIES)
+                            denied_at = "replacement binding read denied" if mutate.called else "predelete binding read denied"
+                            return "no\n" if scenario == denied_at and "--all-namespaces" in command else "yes\n"
                         combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command
                         if combined and scenario in ("drain expires during final census", "replacement proof expires during final census"):
                             if mutate.called == scenario.startswith("replacement"):
@@ -1542,6 +1615,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             return json.dumps(observed)
                         if "ds" in command:
                             readback = copy.deepcopy(ds)
+                            if scenario == "template strict env missing":
+                                del readback["spec"]["template"]["spec"]["containers"][0]["env"]
                             if not mutate.called and last_pod_read == "approved":
                                 if scenario == "final daemonset ready count fell":
                                     readback["status"]["numberReady"] = 2
@@ -1564,6 +1639,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if "controllerrevision" in command:
                             self.assertIn("opennebula-csi-node-ds-new", command)
                             revision = copy.deepcopy(current)
+                            if scenario == "template strict env missing":
+                                del revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"]
                             if last_pod_read == "approved" and scenario == "node ControllerRevision terminates before delete":
                                 revision["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if revision_drift or scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
@@ -1593,6 +1670,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             self.assertIn("plugin-0", command)
                             self.assertGreaterEqual(node_reads, 3 if mutate.called else 2)
                             observed = copy.deepcopy(replacement[0] if mutate.called else old[0])
+                            if mutate.called and scenario == "replacement strict env missing":
+                                del observed["spec"]["containers"][0]["env"]
                             phase = "replacement" if mutate.called else "approved"
                             last_pod_read = phase
                             if pod_drift:

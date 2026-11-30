@@ -533,6 +533,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"fresh topology after allocation", false, 111, 111, codes.Unavailable},
 		{"fresh manual nonce during selection event", true, 111, 111, codes.FailedPrecondition},
 		{"fresh run edit during selection event", false, 111, 111, codes.FailedPrecondition},
+		{"fresh placement disabled during selection event", false, 111, 111, codes.Unavailable},
+		{"fresh image changed during selection event", true, 111, 111, codes.FailedPrecondition},
 		{"reuse run edit during topology read", false, 111, 111, codes.FailedPrecondition},
 		{"reuse manual nonce after pin", true, 111, 111, codes.FailedPrecondition},
 		{"reuse run generation after pin", false, 111, 111, codes.FailedPrecondition},
@@ -702,10 +704,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					if event.Reason == eventReasonDatastoreSelected {
 						assert.EqualValues(t, 1, allocations.Load())
 						assert.Equal(t, claim.UID, event.InvolvedObject.UID)
-						if tc.manual {
+						switch tc.name {
+						case "fresh manual nonce during selection event":
 							ds.Spec.Validation.RunNonce = "nonce-2"
 							assert.NoError(t, inventory.Update(ctx, ds))
-						} else {
+						case "fresh run edit during selection event":
 							run.Generation++
 							assert.NoError(t, inventory.Update(ctx, run))
 						}
@@ -745,8 +748,37 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			initial := provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil)
 			freshLateChange := strings.HasPrefix(tc.name, "fresh ")
 			disableDuringPin := tc.name == "reuse provider disabled after image pin"
+			verifyFreshDisk := !reuse && !strings.HasPrefix(tc.name, "ordinary ") && (tc.code == codes.OK || freshLateChange)
 			if !reuse || disableDuringPin {
-				initial.Maybe()
+				if verifyFreshDisk {
+					initial.Once()
+				} else {
+					initial.Maybe()
+				}
+			}
+			if verifyFreshDisk {
+				var imageErr, placementErr error
+				placement := []opennebula.Datastore{datastore}
+				if tc.name == "fresh image changed during selection event" {
+					imageErr = status.Error(codes.FailedPrecondition, "validation image no longer has the claimed identity")
+				}
+				if tc.name == "fresh placement disabled during selection event" {
+					placement, placementErr = nil, errors.New("datastore is disabled")
+				}
+				provider.On("VerifyValidationDisk", mock.Anything, 7, datastore.ID, "claim-uid").
+					Return(imageErr).Maybe().Once().Run(func(mock.Arguments) {
+					if duringEvent {
+						assert.True(t, authorityChanged.Load())
+					}
+				})
+				if imageErr == nil {
+					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+						Return(placement, placementErr).Once().Run(func(mock.Arguments) {
+						if duringEvent {
+							assert.True(t, authorityChanged.Load())
+						}
+					})
+				}
 			}
 			if reuse && !disableDuringPin {
 				initial.Once()
@@ -916,7 +948,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			if duringEvent || duringTopology {
 				require.True(t, authorityChanged.Load())
 			}
-			if tc.name == "reuse topology changed after image pin" || disableDuringPin {
+			if tc.name == "reuse topology changed after image pin" || tc.name == "fresh placement disabled during selection event" || disableDuringPin {
 				require.Nil(t, response)
 				require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
 			}
@@ -982,6 +1014,69 @@ type unavailableValidationAuthority struct {
 
 func (*unavailableValidationAuthority) AuthorizeDatastore(context.Context, int) error {
 	return errors.New("inventory read timeout")
+}
+
+func TestCreateVolumeRechecksOrdinaryDiskTopologyAfterEvent(t *testing.T) {
+	for _, operation := range []string{"create", "clone"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := context.Background()
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			controller := getTestControllerServer(provider)
+			controller.driver.featureGates.TopologyAccessibility = true
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: "fixture-node", UID: "node-uid", Labels: map[string]string{topologySystemDSLabel: "200"},
+			}}
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "application", Namespace: "default", UID: "fixture-claim",
+				Annotations: map[string]string{"volume.kubernetes.io/selected-node": node.Name},
+			}}
+			kube := fake.NewSimpleClientset(claim, node)
+			controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
+			var changed atomic.Bool
+			kube.PrependReactor("create", "events", func(action ktesting.Action) (bool, runtime.Object, error) {
+				event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+				if event.Reason == eventReasonDatastoreSelected {
+					updated := node.DeepCopy()
+					updated.Labels[topologySystemDSLabel] = "201"
+					err := kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), updated, "")
+					assert.NoError(t, err)
+					changed.Store(true)
+				}
+				return false, nil, nil
+			})
+			datastore := opennebula.Datastore{ID: 100, Name: "local-disk", Backend: "local", CompatibleSystemDatastores: []int{200}}
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+				Return([]opennebula.Datastore{datastore}, nil).Once()
+			result := &opennebula.VolumeCreateResult{Datastore: datastore, CapacityBytes: volumeSize}
+			req := &csi.CreateVolumeRequest{
+				Name: "pvc-fixture-claim", CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
+				VolumeCapabilities: []*csi.VolumeCapability{{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+				}},
+				Parameters: map[string]string{
+					paramPVName: "pvc-fixture-claim", paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace,
+					storageClassParamDatastoreIDs: "100",
+				},
+			}
+			if operation == "clone" {
+				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source-volume"},
+				}}
+				provider.On("CloneVolume", mock.Anything, req.Name, "source-volume", mock.Anything).Return(result, nil).Once()
+			} else {
+				provider.On("VolumeExists", mock.Anything, req.Name).Return(-1, -1, nil).Once()
+				provider.On("CreateVolume", mock.Anything, req.Name, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
+					Return(result, nil).Once()
+			}
+			response, err := reviewControllerClient(t, controller).CreateVolume(ctx, req)
+			require.True(t, changed.Load())
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.ErrorContains(t, err, "selected claim or node topology changed")
+			require.Nil(t, response)
+			provider.AssertExpectations(t)
+		})
+	}
 }
 
 func TestCreateVolumeRejectsDiskOnConflictingTopologyNode(t *testing.T) {

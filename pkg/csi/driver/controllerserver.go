@@ -252,11 +252,35 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 	}
 
-	reauthorizeValidationResponse := func(datastoreID int) error {
-		if err := selection.CheckSelectedTopology(ctx); err != nil {
-			return err
+	checkDiskResponse := func(datastore opennebula.Datastore, imageID *int) (opennebula.Datastore, error) {
+		if claimAuthority != nil {
+			if imageID == nil || *imageID < 0 {
+				return datastore, status.Error(codes.Unavailable, "allocated disk has no verified validation image identity")
+			}
+			verifier, ok := s.volumeProvider.(opennebula.ValidationDiskVerifier)
+			if !ok {
+				return datastore, status.Error(codes.FailedPrecondition, "provider cannot verify disposable validation disk identity")
+			}
+			if err := verifier.VerifyValidationDisk(ctx, *imageID, claimAuthority.datastoreID, claimAuthority.claimUID); err != nil {
+				return datastore, validationClaimStatus(err)
+			}
+			current, err := opennebula.ReadProvisionedDiskDatastore(ctx, datastore, selection, s.volumeProvider.ResolveProvisioningDatastores)
+			if err != nil {
+				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+				return datastore, err
+			}
+			datastore = current
 		}
-		return selection.Authorize(ctx, datastoreID)
+		if err := selection.CheckSelectedTopology(ctx); err != nil {
+			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+			return datastore, err
+		}
+		if claimAuthority != nil {
+			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				return datastore, err
+			}
+		}
+		return datastore, nil
 	}
 
 	accessMode := volumeCapabilities[0].GetAccessMode()
@@ -508,14 +532,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if s.driver.featureGates.TopologyAccessibility {
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(result.Datastore)
 			}
-			s.driver.metrics.RecordOperation("create_volume", result.Datastore.Backend, "success", time.Since(started))
 			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
 			if result.FallbackUsed {
 				s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 			}
 			s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
-			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
-			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 				Backend:                     result.Datastore.Backend,
 				DatastoreID:                 result.Datastore.ID,
@@ -524,6 +545,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				FallbackUsed:                result.FallbackUsed,
 				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 			})
+			if _, err := checkDiskResponse(result.Datastore, nil); err != nil {
+				return nil, err
+			}
+			s.driver.metrics.RecordOperation("create_volume", result.Datastore.Backend, "success", time.Since(started))
+			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
+			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 			setVolumeContextPlacement(response.Volume, result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			return response, nil
@@ -561,19 +588,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		if int64(volumeSize) == requiredBytes {
 			var datastore opennebula.Datastore
+			var imageID *int
 			if claimAuthority != nil {
-				verifier, ok := s.volumeProvider.(opennebula.ValidationDiskVerifier)
-				if !ok {
-					return nil, status.Error(codes.FailedPrecondition, "provider cannot verify disposable validation disk identity")
-				}
-				if err := verifier.VerifyValidationDisk(ctx, volumeID, claimAuthority.datastoreID, claimAuthority.claimUID); err != nil {
-					return nil, validationClaimStatus(err)
-				}
-				datastore, err = opennebula.ReadProvisionedDiskDatastore(ctx, candidates[0], selection, s.volumeProvider.ResolveProvisioningDatastores)
-				if err != nil {
-					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-					return nil, err
-				}
+				datastore = candidates[0]
+				imageID = &volumeID
 			} else {
 				datastore, err = s.inspectVolumeDatastore(ctx, name, volumeID)
 				if err != nil {
@@ -584,21 +602,16 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 					return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
 				}
 			}
+			datastore, err = checkDiskResponse(datastore, imageID)
+			if err != nil {
+				return nil, err
+			}
 			if s.driver.featureGates.TopologyAccessibility {
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
-			}
-			if claimAuthority == nil {
-				if err := selection.CheckSelectedTopology(ctx); err != nil {
-					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-					return nil, err
-				}
 			}
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, "")
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			if claimAuthority != nil {
-				if err := reauthorizeValidationResponse(datastore.ID); err != nil {
-					return nil, err
-				}
 				volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
 			}
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
@@ -651,9 +664,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	if result.CapacityBytes > 0 {
 		response.Volume.CapacityBytes = result.CapacityBytes
 	}
-	if s.driver.featureGates.TopologyAccessibility {
-		response.Volume.AccessibleTopology = accessibleTopologyForDatastore(result.Datastore)
-	}
+
 	if result.FallbackUsed {
 		s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 	}
@@ -667,12 +678,16 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 	})
 
-	setVolumeContextPlacement(response.Volume, result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
+	datastore, err := checkDiskResponse(result.Datastore, result.ValidationImageID)
+	if err != nil {
+		return nil, err
+	}
+	if s.driver.featureGates.TopologyAccessibility {
+		response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
+	}
+	setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, string(selection.Policy))
 	ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 	if claimAuthority != nil {
-		if err := reauthorizeValidationResponse(result.Datastore.ID); err != nil {
-			return nil, err
-		}
 		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ValidationImageID)
 	}
 	s.driver.metrics.RecordOperation("create_volume", result.Datastore.Backend, "success", time.Since(started))
