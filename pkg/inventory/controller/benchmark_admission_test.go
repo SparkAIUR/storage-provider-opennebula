@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2092,6 +2093,7 @@ func historicalFIOFixture(t *testing.T, job *batchv1.Job, mode string, wantLogs 
 		retry.Name, retry.UID = "legacy-fio-retry", "other-pod"
 		attempts = append(attempts, retry)
 	}
+	var logStarted atomic.Bool
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/namespaces/default/pods":
@@ -2105,7 +2107,14 @@ func historicalFIOFixture(t *testing.T, job *batchv1.Job, mode string, wantLogs 
 			}); err != nil {
 				t.Error(err)
 			}
+		case "/api/v1/namespaces/default/pods/legacy-fio":
+			live := attempts[0].DeepCopy()
+			if mode == "Pod replaced during log read" && logStarted.Load() {
+				live.UID = "replacement-pod"
+			}
+			writeValidationPodFixture(t, w, live)
 		case "/api/v1/namespaces/default/pods/legacy-fio/log":
+			logStarted.Store(true)
 			if !wantLogs {
 				t.Errorf("unexpected log read for %s", mode)
 				w.WriteHeader(http.StatusNotFound)
@@ -2139,7 +2148,7 @@ func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 func TestManualHistoricalResultRequiresVerifiedFIO(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "missing time", "replacement claim", "missing recorded start", "foreign result",
 		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
-		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target"} {
+		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			ds := &inventoryv1alpha1.OpenNebulaDatastore{
@@ -2159,7 +2168,7 @@ func TestManualHistoricalResultRequiresVerifiedFIO(t *testing.T) {
 				ds.Status.Validation.LastRunTime = nil
 			}
 			job, claim, pv := rc4StorageObjects(rc4ManualJob, rc4ManualClaim, mode, "111", nil)
-			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "missing time")
+			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "missing time" || mode == "Pod replaced during log read")
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(ds).
 				WithObjects(ds, job, claim, pv).Build()
 			s := &Syncer{namespace: "default", client: client, apiReader: client,
@@ -2328,7 +2337,7 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 func TestBenchmarkHistoricalResultRequiresVerifiedFIO(t *testing.T) {
 	for _, mode := range []string{"matching", "failure", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
 		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
-		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target"} {
+		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
@@ -2341,7 +2350,7 @@ func TestBenchmarkHistoricalResultRequiresVerifiedFIO(t *testing.T) {
 			job, claim, pv := rc4StorageObjects(rc4ZeroJob, rc4ZeroClaim, mode, backing, map[string]string{
 				"app.kubernetes.io/component": "datastore-benchmark", "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
 			})
-			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "failure" || mode == "missing time")
+			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "failure" || mode == "missing time" || mode == "Pod replaced during log read")
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(run).
 				WithObjects(run, job, claim, pv).Build()
 			s := &Syncer{namespace: "default", client: client, apiReader: client,
@@ -2868,6 +2877,10 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 					}); err != nil {
 						t.Error(err)
 					}
+				case r.URL.Path == "/api/v1/namespaces/default/pods/successful-retry" && !tc.terminalFailure && !tc.retry:
+					writeValidationPodFixture(t, w, &attempts[2])
+				case r.URL.Path == "/api/v1/namespaces/default/pods/failed-first" && tc.terminalFailure:
+					writeValidationPodFixture(t, w, &attempts[0])
 				case strings.HasSuffix(r.URL.Path, "/successful-retry/log") && !tc.terminalFailure && !tc.retry:
 					_, _ = fmt.Fprint(w, tc.log)
 				case strings.HasSuffix(r.URL.Path, "/failed-first/log") && tc.terminalFailure:

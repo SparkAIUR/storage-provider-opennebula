@@ -422,7 +422,8 @@ func TestSharedFilesystemLegacySessionRecoversMissingStage(t *testing.T) {
 
 func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 	for _, scenario := range []string{"released alias", "prebound alias", "first stage retry", "first publish", "competing first binding",
-		"validation first binding", "single inventory name collision", "validation alias", "claim rebound",
+		"first publish wrong PV", "first publish unverified target", "first publish rebound claim",
+		"publish conflicts with persisted target", "validation first binding", "single inventory name collision", "validation alias", "claim rebound",
 		"different bound PV", "dynamic alias", "PV list denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
@@ -436,8 +437,9 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "active", mode)
 			_, err := ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
 			require.NoError(t, err)
-			beforePublish := scenario == "first stage retry" || scenario == "first publish" ||
-				scenario == "competing first binding" || scenario == "validation first binding"
+			publishRetry := strings.HasPrefix(scenario, "first publish") || scenario == "publish conflicts with persisted target"
+			beforePublish := (publishRetry && scenario != "publish conflicts with persisted target") ||
+				scenario == "first stage retry" || scenario == "competing first binding" || scenario == "validation first binding"
 			if !beforePublish {
 				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
 				require.NoError(t, err)
@@ -459,8 +461,6 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			case "single inventory name collision":
 				claim.Namespace, claim.Name = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2"
 				active.Spec.ClaimRef.Namespace, active.Spec.ClaimRef.Name = claim.Namespace, claim.Name
-			case "competing first binding":
-				prior.Status.Phase = corev1.VolumeBound
 			case "validation alias", "validation first binding":
 				prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "inventory", Name: "one-ds-validate-pvc-fixture-fed9e7e2", UID: "validation"}
 			case "claim rebound":
@@ -468,13 +468,19 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			case "different bound PV":
 				active.Name, claim.Spec.VolumeName = "another-bound-pv", "another-bound-pv"
 			}
+			if publishRetry || scenario == "competing first binding" {
+				prior.Status.Phase = corev1.VolumeBound
+			}
+			if scenario == "first publish rebound claim" {
+				claim.Spec.VolumeName = prior.Name
+			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: "active", UID: "pod-active"}}
 			kube := fake.NewSimpleClientset(active, claim, pod)
 			if scenario != "single inventory name collision" {
 				_, err := kube.CoreV1().PersistentVolumes().Create(ctx, prior, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
-			if scenario == "competing first binding" {
+			if prior.Status.Phase == corev1.VolumeBound {
 				otherClaim := claim.DeepCopy()
 				otherClaim.Namespace, otherClaim.Name, otherClaim.UID = prior.Spec.ClaimRef.Namespace, prior.Spec.ClaimRef.Name, prior.Spec.ClaimRef.UID
 				otherClaim.Spec.VolumeName = prior.Name
@@ -499,11 +505,28 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 				remounts++
 				return fuse(ctx, session, args)
 			}
+			publishTarget := target
 			switch scenario {
-			case "first stage retry":
+			case "first publish wrong PV", "publish conflicts with persisted target":
+				pvName := "absent-pv"
+				if scenario == "publish conflicts with persisted target" {
+					pvName = prior.Name
+				}
+				publishTarget = filepath.Join(filepath.Dir(filepath.Dir(target)), pvName, "mount")
+				require.NoError(t, os.MkdirAll(filepath.Dir(publishTarget), 0750))
+				data, err := json.Marshal(sharedFilesystemVolumeData{
+					DriverName: DefaultDriverName, VolumeHandle: id, SpecVolID: pvName, NodeName: ns.Driver.nodeID,
+				})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(publishTarget), "vol_data.json"), data, 0600))
+			case "first publish unverified target":
+				require.NoError(t, os.Remove(filepath.Join(filepath.Dir(target), "vol_data.json")))
+			}
+			switch {
+			case scenario == "first stage retry":
 				_, err = ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
-			case "first publish":
-				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
+			case publishRetry:
+				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, publishTarget))
 			default:
 				err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
 			}
@@ -522,8 +545,17 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 				if !beforePublish {
 					require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
 				}
-				if scenario == "PV list denied" {
+				switch scenario {
+				case "PV list denied":
 					require.ErrorContains(t, err, "live PV list")
+				case "first publish wrong PV":
+					require.ErrorContains(t, err, "exact static recovery PV binding is unverified")
+				case "first publish unverified target":
+					require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				case "first publish rebound claim":
+					require.ErrorContains(t, err, "shared validation claim use is unverified")
+				case "publish conflicts with persisted target":
+					require.ErrorContains(t, err, "target does not belong to recovery PV")
 				}
 			}
 		})

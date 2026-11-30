@@ -1335,7 +1335,10 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		body, logErr := s.validationJobLogs(ctx, job, attempt, nil, historicalClaim)
+		body, logErr, err := s.validationJobLogs(ctx, job, attempt, pvc, nil, historicalClaim != nil)
+		if err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
 		if historicalClaim != nil {
 			if logErr != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
@@ -1411,17 +1414,20 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		body, err := s.validationJobLogs(ctx, job, attempt, int64Ptr(80), historicalClaim)
+		body, logErr, err := s.validationJobLogs(ctx, job, attempt, pvc, int64Ptr(80), historicalClaim != nil)
+		if err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
 		if historicalClaim != nil {
-			if err != nil {
-				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			if logErr != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
 			}
 			nextStatus.Message += historicalValidationMessage
 			nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
 		}
 		nextStatus.FailureLog = validationLogExcerpt(body)
-		if err != nil {
-			nextStatus.FailureLog = err.Error()
+		if logErr != nil {
+			nextStatus.FailureLog = logErr.Error()
 		}
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
@@ -1745,12 +1751,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return nil
 	}
 
-	var historicalClaim *corev1.PersistentVolumeClaim
 	if legacy {
 		if err := s.verifyLegacyValidationBinding(ctx, pvc, *id); err != nil {
 			return recordWait(err)
 		}
-		historicalClaim = pvc
 	}
 	now := metav1.Now()
 	status := ds.Status.Validation
@@ -1767,7 +1771,10 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		body, logErr := s.validationJobLogs(ctx, job, attempt, nil, historicalClaim)
+		body, logErr, err := s.validationJobLogs(ctx, job, attempt, pvc, nil, legacy)
+		if err != nil {
+			return recordWait(err)
+		}
 		if legacy {
 			if logErr != nil {
 				return recordWait(logErr)
@@ -1790,13 +1797,17 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if !succeeded {
-		if _, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, legacy); err != nil {
+		attempt, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, legacy)
+		if err != nil {
 			return recordWait(err)
 		}
 		if legacy {
-			if err := s.recheckHistoricalValidation(ctx, job, historicalClaim); err != nil {
+			if err := s.recheckHistoricalValidation(ctx, job, pvc); err != nil {
 				return recordWait(err)
 			}
+		}
+		if err := s.recheckValidationResultPod(ctx, attempt, pvc.Name); err != nil {
+			return recordWait(err)
 		}
 	}
 	if legacy {
@@ -2171,36 +2182,61 @@ func validationJobTerminalCondition(job *batchv1.Job) *batchv1.JobCondition {
 	return terminal
 }
 
-func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, attempt string, tail *int64, historicalClaim *corev1.PersistentVolumeClaim) ([]byte, error) {
-	req := s.kube.CoreV1().Pods(job.Namespace).GetLogs(attempt, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
-	stream, err := req.Stream(ctx)
-	if err != nil {
-		return nil, err
+func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, attempt *corev1.Pod, claim *corev1.PersistentVolumeClaim, tail *int64, historical bool) (body []byte, logErr, proofErr error) {
+	if err := s.recheckValidationResultPod(ctx, attempt, claim.Name); err != nil {
+		return nil, nil, err
 	}
-	defer stream.Close()
-	body, err := io.ReadAll(stream)
-	if err != nil || historicalClaim == nil {
-		return body, err
+	req := s.kube.CoreV1().Pods(attempt.Namespace).GetLogs(attempt.Name, &corev1.PodLogOptions{Container: "fio", TailLines: tail})
+	stream, logErr := req.Stream(ctx)
+	if logErr == nil {
+		body, logErr = io.ReadAll(stream)
+		stream.Close()
 	}
-	if err := s.recheckHistoricalValidation(ctx, job, historicalClaim); err != nil {
-		return nil, err
+	if historical && logErr == nil {
+		if err := s.recheckHistoricalValidation(ctx, job, claim); err != nil {
+			return nil, nil, err
+		}
 	}
-	return body, nil
+	if err := s.recheckValidationResultPod(ctx, attempt, claim.Name); err != nil {
+		return nil, nil, err
+	}
+	return body, logErr, nil
 }
 
-func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, claim *corev1.PersistentVolumeClaim, historical bool) (string, error) {
+func (s *Syncer) recheckValidationResultPod(ctx context.Context, attempt *corev1.Pod, claimName string) error {
+	live, err := s.kube.CoreV1().Pods(attempt.Namespace).Get(ctx, attempt.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("recheck validation result Pod %s: %w", attempt.Name, err)
+	}
+	if live.UID != attempt.UID || live.Name != attempt.Name || live.Namespace != attempt.Namespace ||
+		live.Status.Phase != attempt.Status.Phase || !live.DeletionTimestamp.IsZero() ||
+		!apiequality.Semantic.DeepEqual(metav1.GetControllerOfNoCopy(live), metav1.GetControllerOfNoCopy(attempt)) {
+		return fmt.Errorf("validation result Pod %s identity changed", attempt.Name)
+	}
+	actual, err := verifiedFIOContainer(&live.Spec, claimName)
+	if err != nil {
+		return fmt.Errorf("recheck validation result Pod %s: %w", attempt.Name, err)
+	}
+	expected := &attempt.Spec.Containers[0]
+	if actual.Image != expected.Image || !slices.Equal(actual.Args, expected.Args) {
+		return fmt.Errorf("validation result Pod %s differs from the verified fio invocation", attempt.Name)
+	}
+	return nil
+}
+
+func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, claim *corev1.PersistentVolumeClaim, historical bool) (*corev1.Pod, error) {
 	if job.UID == "" {
-		return "", fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
+		return nil, fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
 	}
 	workload, err := verifiedFIOContainer(&job.Spec.Template.Spec, claim.Name)
 	if err != nil {
-		return "", fmt.Errorf("validation Job %s: %w", job.Name, err)
+		return nil, fmt.Errorf("validation Job %s: %w", job.Name, err)
 	}
 	pods, err := s.kube.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + job.Name,
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var attempt *corev1.Pod
 	for i := range pods.Items {
@@ -2212,17 +2248,17 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 			continue
 		}
 		if !pod.DeletionTimestamp.IsZero() {
-			return "", fmt.Errorf("validation result Pod %s is terminating", pod.Name)
+			return nil, fmt.Errorf("validation result Pod %s is terminating", pod.Name)
 		}
 		actual, err := verifiedFIOContainer(&pod.Spec, claim.Name)
 		if err != nil {
-			return "", fmt.Errorf("validation result Pod %s: %w", pod.Name, err)
+			return nil, fmt.Errorf("validation result Pod %s: %w", pod.Name, err)
 		}
 		if pod.Namespace != claim.Namespace || actual.Image != workload.Image || !slices.Equal(actual.Args, workload.Args) {
-			return "", fmt.Errorf("validation result Pod %s differs from the verified fio invocation", pod.Name)
+			return nil, fmt.Errorf("validation result Pod %s differs from the verified fio invocation", pod.Name)
 		}
 		if attempt != nil && phase == corev1.PodSucceeded {
-			return "", fmt.Errorf("multiple successful pods owned by validation Job %s (UID %s)", job.Name, job.UID)
+			return nil, fmt.Errorf("multiple successful pods owned by validation Job %s (UID %s)", job.Name, job.UID)
 		}
 		if attempt == nil || pod.CreationTimestamp.After(attempt.CreationTimestamp.Time) ||
 			(pod.CreationTimestamp.Equal(&attempt.CreationTimestamp) && pod.Name > attempt.Name) {
@@ -2230,12 +2266,12 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 		}
 	}
 	if attempt == nil {
-		return "", fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
+		return nil, fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
 	}
 	if historical && (attempt.CreationTimestamp.IsZero() || attempt.CreationTimestamp.Before(&job.CreationTimestamp)) {
-		return "", fmt.Errorf("historical fio pod does not identify the recorded claim")
+		return nil, fmt.Errorf("historical fio pod does not identify the recorded claim")
 	}
-	return attempt.Name, nil
+	return attempt, nil
 }
 
 func (s *Syncer) recheckHistoricalValidation(ctx context.Context, job *batchv1.Job, historicalClaim *corev1.PersistentVolumeClaim) error {

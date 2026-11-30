@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -158,7 +159,7 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		if err := ns.recordSharedFilesystemSession(session); err != nil {
 			return nil, err
 		}
-		if err := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, req.GetVolumeId()); err != nil {
+		if err := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, req.GetVolumeId(), ""); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "CephFS stage recovery failed: %v", err)
 		}
 		if err := ns.confirmSharedFilesystemStage(ctx, session.VolumeID, stagingTargetPath); err != nil {
@@ -171,7 +172,7 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		if err := ns.recordSharedFilesystemSession(session); err != nil {
 			return nil, err
 		}
-		if err := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, session.VolumeID); err != nil {
+		if err := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, session.VolumeID, ""); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "CephFS stage recovery failed: %v", err)
 		}
 		if err := ns.confirmSharedFilesystemStage(ctx, session.VolumeID, stagingTargetPath); err != nil {
@@ -334,7 +335,12 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 			ns.Driver.metrics.RecordCephFSSubvolume("stale_mount_detected", "failure")
 		}
 		if ns.Driver != nil && ns.Driver.featureGates.CephFSSelfHealing && ns.sharedFilesystemRecovery != nil {
-			if recoverErr := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, volumeID); recoverErr != nil {
+			targetPath := req.GetTargetPath()
+			if err := ns.verifySharedFilesystemTargetMode(volumeID, targetPath, false); err != nil {
+				return status.Error(codes.FailedPrecondition, err.Error())
+			}
+			targetPV := filepath.Base(filepath.Dir(targetPath))
+			if recoverErr := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, volumeID, targetPV); recoverErr != nil {
 				ns.sharedFilesystemRecovery.enqueue(volumeID, "publish_stage_stale")
 				return status.Errorf(codes.Unavailable, "stale shared filesystem staging target %s detected and recovery failed: %v", stagingTargetPath, recoverErr)
 			}

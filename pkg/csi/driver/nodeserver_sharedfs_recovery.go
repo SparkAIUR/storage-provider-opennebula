@@ -470,11 +470,11 @@ func (m *sharedFilesystemRecoveryManager) recoverVolume(ctx context.Context, vol
 	defer cancel()
 	ctx, release = fenceSharedFilesystemOperation(ctx, release, func() { m.enqueue(volumeID, "process_reaped") })
 	defer release()
-	return m.recoverVolumeLocked(ctx, volumeID)
+	return m.recoverVolumeLocked(ctx, volumeID, "")
 }
 
 // The caller owns sharedfs:<volumeID>. Never acquire that lock again here.
-func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Context, volumeID string) error {
+func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Context, volumeID, publishPV string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -504,7 +504,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		return err
 	}
 	if runtime := m.ns.Driver.kubeRuntime; runtime != nil {
-		if err := runtime.verifySharedRecoveryPV(ctx, session, metadata); err != nil {
+		if err := runtime.verifySharedRecoveryPV(ctx, session, metadata, publishPV); err != nil {
 			return err
 		}
 	}
@@ -561,7 +561,7 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	return nil
 }
 
-func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, session sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata) error {
+func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, session sharedFilesystemSession, metadata opennebula.SharedVolumeMetadata, publishPV string) error {
 	pvs, err := r.ownedPVsForHandle(ctx, firstNonEmpty(r.driverName, DefaultDriverName), session.VolumeID, -1)
 	if err != nil {
 		return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
@@ -573,24 +573,30 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, session shared
 		return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", session.VolumeID)
 	}
 
-	targetPV := pvs[0].Name
-	if len(pvs) > 1 {
-		if len(session.PublishedTargets) > 0 {
-			targetPV = filepath.Base(filepath.Dir(session.PublishedTargets[0].TargetPath))
-		} else {
-			targetPV = ""
-			for _, pv := range pvs {
-				if pv.Status.Phase != corev1.VolumeBound {
-					continue
-				}
-				if targetPV != "" {
-					return fmt.Errorf("cannot confirm recovery PV ownership: multiple bound PVs for handle %s", session.VolumeID)
-				}
-				targetPV = pv.Name
+	targetPV := ""
+	if metadata.Mode == opennebula.SharedVolumeModeStatic {
+		targetPV = publishPV
+	}
+	switch {
+	case len(pvs) == 1:
+		if targetPV != "" && targetPV != pvs[0].Name {
+			return fmt.Errorf("publish target does not belong to recovery PV")
+		}
+		targetPV = pvs[0].Name
+	case targetPV == "" && len(session.PublishedTargets) > 0:
+		targetPV = filepath.Base(filepath.Dir(session.PublishedTargets[0].TargetPath))
+	case targetPV == "":
+		for _, pv := range pvs {
+			if pv.Status.Phase != corev1.VolumeBound {
+				continue
 			}
-			if targetPV == "" {
-				return fmt.Errorf("cannot confirm recovery PV ownership: no bound PV for handle %s", session.VolumeID)
+			if targetPV != "" {
+				return fmt.Errorf("cannot confirm recovery PV ownership: multiple bound PVs for handle %s", session.VolumeID)
 			}
+			targetPV = pv.Name
+		}
+		if targetPV == "" {
+			return fmt.Errorf("cannot confirm recovery PV ownership: no bound PV for handle %s", session.VolumeID)
 		}
 	}
 	for _, target := range session.PublishedTargets {

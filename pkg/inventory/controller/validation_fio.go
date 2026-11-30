@@ -21,7 +21,8 @@ if ! command -v fio >/dev/null 2>&1; then
     fi
 fi
 workdir="$(mktemp -d /data/fio.XXXXXXXXXX)"
-exec fio "$@" --directory="$workdir" --output-format=json
+trap 'code=$?; rm -rf -- "$workdir" || :; exit "$code"' 0
+fio "$@" --directory="$workdir" --output-format=json
 `
 
 var (
