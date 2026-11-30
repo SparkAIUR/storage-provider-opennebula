@@ -352,6 +352,13 @@ def pod_ready(pod):
     )
 
 
+def node_ready(node):
+    return any(
+        c.get("type") == "Ready" and c.get("status") == "True"
+        for c in node.get("status", {}).get("conditions", [])
+    )
+
+
 def validate_approved_node(node, receipt, *, lab):
     require(
         (not lab or nonempty_text(node["metadata"]["uid"]))
@@ -364,13 +371,7 @@ def validate_approved_node(node, receipt, *, lab):
     require(
         node["spec"].get("unschedulable") is True, "node must be cordoned before drain"
     )
-    require(
-        any(
-            c.get("type") == "Ready" and c.get("status") == "True"
-            for c in node["status"].get("conditions", [])
-        ),
-        "node not Ready",
-    )
+    require(node_ready(node), "node not Ready")
 
 
 def pod_owned_by(pod, uid):
@@ -559,10 +560,33 @@ def main():
             hplzdev_node_account(ds["spec"]["template"]["spec"])
         return ds, pins
 
+    def peer_node_uids(pods):
+        identities = {}
+        seen = {receipt["nodeUID"]}
+        for pod in pods:
+            name = pod["spec"]["nodeName"]
+            if name == args.node:
+                continue
+            require(nonempty_text(name), "peer Node name is unverified")
+            try:
+                node = get("get", "node", name)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                raise EvidenceError(f"cannot verify peer Node {name}") from None
+            metadata = node.get("metadata", {})
+            uid = metadata.get("uid")
+            require(metadata.get("name") == name and nonempty_text(uid) and uid not in seen,
+                    f"peer Node {name} identity is unverified")
+            require_not_terminating(node, f"peer Node {name}")
+            require(node_ready(node), f"peer Node {name} is not Ready")
+            seen.add(uid)
+            identities[name] = uid
+        return identities
+
     def live_pod(ds):
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
         node = get("get", "node", args.node)
-        return validate_live(ds, pods, node, receipt, candidate, args.context)
+        pod = validate_live(ds, pods, node, receipt, candidate, args.context)
+        return pod, peer_node_uids(pods) if lab else None
 
     def lab_node_authority(expected_ds, phase):
         observed, pins = daemonset_evidence()
@@ -677,6 +701,7 @@ def main():
         identities = {peer["spec"]["nodeName"]: peer["metadata"].get("uid") for peer in census}
         require(all(nonempty_text(uid) for uid in identities.values()) and len(set(identities.values())) == len(identities),
                 "peer pod identity is unverified")
+        require(peer_node_uids(census) == admitted_peer_nodes, "peer Node identities changed during supervision")
         return identities
 
     def decision_pod(previous, expected_ds, phase, *, predelete_peers=None):
@@ -733,7 +758,7 @@ def main():
     if lab:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         frozen_authority, ds, _, _ = read_lab_authority(ds, "initial read")
-    pod = live_pod(ds)
+    pod, admitted_peer_nodes = live_pod(ds)
     validate_drain(
         receipt,
         candidate,
@@ -746,7 +771,7 @@ def main():
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
     current_ds, _ = daemonset_evidence()
-    current_pod = live_pod(current_ds)
+    current_pod, current_peer_nodes = live_pod(current_ds)
     require(
         current_ds["metadata"]["uid"] == ds["metadata"]["uid"]
         and current_ds["metadata"]["resourceVersion"]
@@ -754,6 +779,7 @@ def main():
         "daemonset changed during drain validation",
     )
     if lab:
+        require(current_peer_nodes == admitted_peer_nodes, "peer Node identities changed during supervision")
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
         pod, _, _, predelete_peers = decision_pod(current_pod, ds, "drain validation")
         validate_original_pod(pod, receipt, revision_hash, lab=True)

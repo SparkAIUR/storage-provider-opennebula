@@ -1312,6 +1312,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement final peer unowned": "unowned node pod",
                 "replacement final peer UID ambiguous": "peer pod identity is unverified",
                 "replacement final peer replaced": "peer pods changed during replacement",
+                "replacement peer Node NotReady": "peer Node 2 is not Ready",
+                "replacement peer Node recreated": "peer Node identities changed",
             }
             post_delete_interruptions = {
                 "replacement list fails": subprocess.CalledProcessError,
@@ -1380,6 +1382,14 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "final peer pod missing": "eligible pod coverage differs",
                 "final peer pod unowned": "unowned node pod",
                 "peer replaced between censuses": "peer pods changed during drain validation",
+                "initial peer Node NotReady": "peer Node 1 is not Ready",
+                "initial peer Node missing": "cannot verify peer Node 1",
+                "initial peer Node misnamed": "peer Node 1 identity is unverified",
+                "initial peer Node UID missing": "peer Node 1 identity is unverified",
+                "initial peer Node UID duplicated": "peer Node 2 identity is unverified",
+                "initial peer Node terminating": "peer Node 1 is terminating",
+                "final peer Node NotReady": "peer Node 2 is not Ready",
+                "final peer Node recreated": "peer Node identities changed",
                 "original consumer returns": "consumer still running",
                 "replacement consumer returns": "consumer replacement on node",
                 "peer goes unready during consumer read": "another node unavailable",
@@ -1464,11 +1474,13 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     authority_reads = {"initial": 0, "approved": 0, "replacement": 0}
                     redeployed = False
                     control_unready = False
+                    final_node_census = False
 
                     def output(command, **kwargs):
                         nonlocal now
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation, redeployed
+                        nonlocal final_node_census
                         self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
                         if mutate.called:
                             records = stderr.getvalue().splitlines()
@@ -1747,6 +1759,37 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 revision["metadata"]["ownerReferences"][0]["uid"] = "new-ds"
                             return json.dumps(revision)
                         if "node" in command:
+                            if command[7] != "0":
+                                name = command[7]
+                                self.assertIn(name, ("1", "2"))
+                                self.assertEqual(command[5:], ["get", "node", name, "-o", "json"])
+                                peer = {
+                                    "metadata": {"name": name, "uid": f"node-{name}", "resourceVersion": "20"},
+                                    "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                                }
+                                metadata = peer["metadata"]
+                                phase = "replacement" if mutate.called else "final"
+                                if final_node_census:
+                                    if name == "2" and scenario == f"{phase} peer Node NotReady":
+                                        peer["status"]["conditions"][0]["status"] = "False"
+                                    if name == "1" and scenario == f"{phase} peer Node recreated":
+                                        metadata.update(uid="recreated-peer-node", resourceVersion="35")
+                                    if scenario == "peer metadata changes between censuses":
+                                        metadata.update(resourceVersion="35", annotations={"fixture.example/observed": "true"})
+                                if name == "1":
+                                    if scenario == "initial peer Node NotReady":
+                                        peer["status"]["conditions"][0]["status"] = "False"
+                                    elif scenario == "initial peer Node missing":
+                                        raise subprocess.CalledProcessError(1, command)
+                                    elif scenario == "initial peer Node misnamed":
+                                        metadata["name"] = "unexpected-peer"
+                                    elif scenario == "initial peer Node UID missing":
+                                        del metadata["uid"]
+                                    elif scenario == "initial peer Node terminating":
+                                        metadata["deletionTimestamp"] = bundle["capturedAt"]
+                                if name == "2" and scenario == "initial peer Node UID duplicated":
+                                    metadata["uid"] = "node-1"
+                                return json.dumps(peer)
                             node_reads += 1
                             phase = "replacement" if mutate.called else "approved"
                             if last_pod_read == phase and scenario.startswith(phase) and scenario.endswith("during authority read"):
@@ -1806,6 +1849,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             last_pod_observation = observed
                             return json.dumps({"apiVersion": "v1", "kind": "Pod", **observed})
                         self.assertIn("pods", command)
+                        final_node_census = combined
                         if not combined and scenario == "valuesFrom redeployed during first CSI Pod census":
                             redeployed = True
                         census = copy.deepcopy(replacement if mutate.called else old)
