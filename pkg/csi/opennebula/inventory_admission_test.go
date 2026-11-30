@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	inventory "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -889,6 +892,7 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 	const name = "pvc-fixture-claim"
 	var allocatedTemplate string
 	var diskMarker string
+	var disabled atomic.Bool
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		switch method {
 		case "one.datastorepool.info":
@@ -904,7 +908,11 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 			}
 			return true, "42", 0
 		case "one.image.info":
-			return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>`, name, diskMarker), 0
+			state := 1
+			if disabled.Load() {
+				state = 3
+			}
+			return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>%s</NAME><STATE>%d</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>`, name, state, diskMarker), 0
 		default:
 			t.Errorf("unexpected OpenNebula request %s", method)
 			return false, "unexpected request", 0x800
@@ -915,14 +923,21 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 		}
 	})
 	ctx := context.Background()
-	result, err := p.CreateVolume(ctx, name, 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil,
-		DatastoreSelectionConfig{Identifiers: []string{"100"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}, ValidationClaimUID: uid})
+	selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}, ValidationClaimUID: uid}
+	result, err := p.CreateVolume(ctx, name, 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, selection)
 	require.NoError(t, err)
-	require.Equal(t, ptr.To(42), result.ValidationImageID)
+	require.Equal(t, ptr.To(42), result.ImageID)
 	require.NoError(t, p.VerifyValidationDisk(ctx, 42, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 100, "different-claim"))
 	require.Error(t, p.VerifyValidationDisk(ctx, 7, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 101, uid))
+	placement, err := p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, selection)
+	require.NoError(t, err)
+	require.Equal(t, 100, placement.ID)
+	disabled.Store(true)
+	_, err = p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, selection)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.ErrorContains(t, err, "readiness is unverified")
 }
 
 func TestProvisioningRanksOnlyEligiblePreferredTopology(t *testing.T) {

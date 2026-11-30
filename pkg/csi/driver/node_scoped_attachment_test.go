@@ -46,6 +46,7 @@ type nodeAttachmentProtocol struct {
 	attachRefusal       string
 	abortFirstAttach    bool
 	alterDirectImage    func(string) string
+	alterImageReadback  func(string) string
 	loseAttachReply     bool
 	loseDetachReply     bool
 	loseDeleteReply     bool
@@ -320,6 +321,9 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 					ok, body, code = 0, "image not found", 0x400
 				case state.imageInfoByID[number(1)] != "":
 					body = state.imageInfoByID[number(1)]
+				}
+				if ok == 1 && state.alterImageReadback != nil {
+					body = state.alterImageReadback(body)
 				}
 			case "one.vmpool.info", "one.vmpool.infoextended":
 				body = "<VM_POOL>"
@@ -5492,6 +5496,12 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"clone fresh target", "provider moved during selection event", "", 0},
 		{"clone readback", "provider moved during selection event", "", 0},
 		{"clone readback", "provider expanded during selection event", "", 0},
+		{"allocation readback", "image disabled during selection event", "", 0},
+		{"allocation readback", "image identity changed during selection event", "", 0},
+		{"clone fresh target", "image disabled during selection event", "", 0},
+		{"clone readback", "image datastore changed during selection event", "", 0},
+		{"reuse", "image disabled before response", "one.image.info", 4},
+		{"reuse", "image enters persistent use before response", "one.image.info", 4},
 	} {
 		t.Run(tc.path+"/"+tc.change, func(t *testing.T) {
 			ctx := context.Background()
@@ -5557,7 +5567,8 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					current.UID = "replacement-node"
 					_, err := nodes.Create(ctx, current, metav1.CreateOptions{})
 					require.NoError(t, err)
-				case "provider moved", "provider expanded", "bridge changed", "bridge changed with topology disabled":
+				case "provider moved", "provider expanded", "bridge changed", "bridge changed with topology disabled",
+					"image disabled before response", "image enters persistent use before response":
 					changedProvider.Store(true)
 				case "claim replacement", "unselected claim replaced during lookup", "reselection", "reselection during final pool read":
 					current := claim.DeepCopy()
@@ -5578,9 +5589,26 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			wire.disks = map[int]int{}
 			wire.marker = capacity
 			wire.imageName = name
+			wire.alterImageReadback = func(body string) string {
+				if !changedProvider.Load() {
+					return body
+				}
+				switch tc.change {
+				case "image disabled during selection event", "image disabled before response":
+					return strings.Replace(body, "<STATE>1</STATE>", "<STATE>3</STATE>", 1)
+				case "image enters persistent use before response":
+					return strings.Replace(body, "<STATE>1</STATE>", "<STATE>8</STATE>", 1)
+				case "image identity changed during selection event":
+					return strings.Replace(body, "<ID>7</ID>", "<ID>17</ID>", 1)
+				case "image datastore changed during selection event":
+					return strings.Replace(body, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID>", 1)
+				default:
+					return body
+				}
+			}
 			wire.alterDatastorePool = func(body string) string {
 				compatible := "200"
-				if changedProvider.Load() {
+				if changedProvider.Load() && !strings.HasPrefix(tc.change, "image ") {
 					switch {
 					case strings.HasPrefix(tc.change, "bridge changed"):
 						body = strings.Replace(body, "<BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST>", "<BRIDGE_LIST>unmapped.example.invalid</BRIDGE_LIST>", 1)
@@ -5649,7 +5677,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				require.Equal(t, "200", liveNode.Labels[topologySystemDSLabel])
 			}
 			expanded := strings.HasPrefix(tc.change, "provider expanded")
-			if tc.change == "unchanged" || tc.change == "custom volume name" || expanded {
+			if tc.change == "unchanged" || tc.change == "custom volume name" || expanded || tc.change == "image enters persistent use before response" {
 				require.NoError(t, err)
 				require.Equal(t, name, reply.GetVolume().GetVolumeId())
 				require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
@@ -5662,12 +5690,19 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 				if strings.HasPrefix(tc.change, "provider moved") || strings.HasPrefix(tc.change, "bridge changed") {
 					require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
+				} else if tc.change == "image datastore changed during selection event" {
+					require.ErrorContains(t, err, "disk image datastore differs from the verified placement")
+				} else if strings.HasPrefix(tc.change, "image ") {
+					require.ErrorContains(t, err, "disk image identity or readiness is unverified")
 				} else if tc.read == 0 {
 					require.ErrorContains(t, err, "volume request does not match the selected claim incarnation")
 				} else {
 					require.ErrorContains(t, err, "selected claim or node topology changed")
 				}
 				require.Nil(t, reply)
+			}
+			if strings.HasPrefix(tc.change, "image ") {
+				changedProvider.Store(false)
 			}
 			if tc.path == "allocation readback" {
 				id, size, err := provider.VolumeExists(ctx, name)

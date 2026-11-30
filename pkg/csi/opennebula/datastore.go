@@ -105,7 +105,7 @@ type Datastore struct {
 }
 
 type VolumeCreateResult struct {
-	ValidationImageID     *int
+	ImageID               *int
 	Datastore             Datastore
 	CapacityBytes         int64
 	FallbackUsed          bool

@@ -161,12 +161,10 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			return nil, fmt.Errorf("failed to wait for volume readiness: %w", err)
 		}
 
-		var validationImageID *int
 		if uid := selection.ValidationClaimUID; uid != "" {
 			if err := p.VerifyValidationDisk(ctx, imageID, datastore.ID, uid); err != nil {
 				return nil, err
 			}
-			validationImageID = &imageID
 		}
 		if selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0 {
 			image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE")
@@ -179,7 +177,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			return nil, err
 		}
 		return &VolumeCreateResult{
-			ValidationImageID:     validationImageID,
+			ImageID:               &imageID,
 			Datastore:             datastore,
 			CapacityBytes:         size,
 			FallbackUsed:          len(attemptedDatastores) > 1,
@@ -478,7 +476,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 					return nil, e
 				}
 
-				return &VolumeCreateResult{Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
+				return &VolumeCreateResult{ImageID: &existing, Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
 			}
 		}
 		return nil, fmt.Errorf("%w: existing clone is outside selected datastores", ErrCloneConflict)
@@ -570,6 +568,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 
 		return &VolumeCreateResult{
+			ImageID:               &cloneID,
 			Datastore:             datastore,
 			CapacityBytes:         targetSize,
 			FallbackUsed:          len(attemptedDatastores) > 1,
@@ -3093,46 +3092,89 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 	return attachments, vmNames, nil
 }
 
-type ValidationDiskVerifier interface {
-	VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error
-}
-
 func (p *PersistentDiskVolumeProvider) VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error {
-	return VerifyValidationDisk(ctx, p.ctrl, imageID, datastoreID, claimUID)
+	_, err := p.readValidationDisk(ctx, imageID, datastoreID, claimUID)
+	return err
 }
 
 func VerifyValidationDisk(ctx context.Context, ctrl *goca.Controller, imageID, datastoreID int, claimUID string) error {
-	if imageID < 0 || datastoreID < 0 || claimUID == "" {
-		return status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
-	}
-	if ctrl == nil {
-		return status.Error(codes.Unavailable, "OpenNebula validation disk readback is unavailable")
-	}
 	provider := PersistentDiskVolumeProvider{ctrl: ctrl}
-	info, err := provider.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", validationClaimTag, ownerTag)
+	return provider.VerifyValidationDisk(ctx, imageID, datastoreID, claimUID)
+}
+
+func (p *PersistentDiskVolumeProvider) readValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string, required ...string) (*img.Image, error) {
+	if imageID < 0 || datastoreID < 0 || claimUID == "" {
+		return nil, status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
+	}
+	if p.ctrl == nil {
+		return nil, status.Error(codes.Unavailable, "OpenNebula validation disk readback is unavailable")
+	}
+	info, err := p.readScopedImageInfo(ctx, imageID, append(required, "ID", "NAME", "DATASTORE_ID", validationClaimTag, ownerTag)...)
 	if err != nil {
 		if errors.Is(err, ErrConflictingAttachmentEvidence) {
-			return status.Errorf(codes.FailedPrecondition, "unverified validation image %d: %v", imageID, err)
+			return nil, status.Errorf(codes.FailedPrecondition, "unverified validation image %d: %v", imageID, err)
 		}
-		return status.Errorf(codes.Unavailable, "cannot read validation image %d: %v", imageID, err)
+		return nil, status.Errorf(codes.Unavailable, "cannot read validation image %d: %v", imageID, err)
 	}
 	markers := info.Template.GetStrs(validationClaimTag)
-	if info.ID != imageID || info.Name != "pvc-"+claimUID || info.DatastoreID == nil || *info.DatastoreID != datastoreID ||
+	if cloneTargetBoundTo(info, imageID, "pvc-"+claimUID, datastoreID) != nil ||
 		verifyCloneOwner(info) != nil || len(markers) != 1 || markers[0] != claimUID {
-		return status.Errorf(codes.FailedPrecondition, "image %d does not prove disposable disk backing for claim UID %s on datastore %d", imageID, claimUID, datastoreID)
+		return nil, status.Errorf(codes.FailedPrecondition, "image %d does not prove disposable disk backing for claim UID %s on datastore %d", imageID, claimUID, datastoreID)
 	}
-	return nil
+	return info, nil
+}
+
+func (p *PersistentDiskVolumeProvider) readBoundVolumeImage(ctx context.Context, volume string, imageID int, required ...string) (*img.Image, error) {
+	image, err := p.readScopedImageInfo(ctx, imageID, append(required, "ID", "NAME", "DATASTORE_ID")...)
+	if err != nil {
+		return nil, err
+	}
+	if imageID < 0 || image.ID != imageID || image.Name != volume || image.DatastoreID == nil || *image.DatastoreID < 0 {
+		return nil, fmt.Errorf("image or datastore identity is unverified")
+	}
+	return image, nil
 }
 
 func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Context, volume string, imageID int) (Datastore, error) {
-	image, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID")
+	image, err := p.readBoundVolumeImage(ctx, volume, imageID)
 	if err != nil {
 		return Datastore{}, err
 	}
-	if imageID < 0 || image.ID != imageID || image.Name != volume || image.DatastoreID == nil || *image.DatastoreID < 0 {
-		return Datastore{}, fmt.Errorf("image or datastore identity is unverified")
-	}
 	return p.attachmentDatastore(ctx, *image.DatastoreID)
+}
+
+func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Context, volume string, imageID int, expected *Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
+	var image *img.Image
+	var err error
+	if claimUID := selection.ValidationClaimUID; claimUID != "" {
+		if expected == nil || volume != "pvc-"+claimUID {
+			return Datastore{}, status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
+		}
+		image, err = p.readValidationDisk(ctx, imageID, expected.ID, claimUID, "STATE")
+		if err != nil {
+			return Datastore{}, err
+		}
+	} else {
+		image, err = p.readBoundVolumeImage(ctx, volume, imageID, "STATE")
+		if err != nil {
+			return Datastore{}, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+		}
+	}
+	state, err := image.State()
+	if err != nil || (state != img.Ready && !(expected == nil && state == img.UsedPers)) {
+		return Datastore{}, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+	}
+	if expected != nil {
+		if *image.DatastoreID != expected.ID {
+			return Datastore{}, status.Error(codes.Unavailable, "disk image datastore differs from the verified placement")
+		}
+		return ReadProvisionedDiskDatastore(ctx, *expected, selection, p.ResolveProvisioningDatastores)
+	}
+	datastore, err := p.attachmentDatastore(ctx, *image.DatastoreID)
+	if err != nil || (datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph) {
+		return Datastore{}, status.Error(codes.Unavailable, "volume datastore is unverified")
+	}
+	return datastore, nil
 }
 
 func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, datastoreID int) (Datastore, error) {

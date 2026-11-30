@@ -252,26 +252,22 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 	}
 
-	checkDiskResponse := func(datastore opennebula.Datastore, imageID *int, provisioned bool) (opennebula.Datastore, error) {
-		if claimAuthority != nil {
-			if imageID == nil || *imageID < 0 {
-				return datastore, status.Error(codes.Unavailable, "allocated disk has no verified validation image identity")
-			}
-			verifier, ok := s.volumeProvider.(opennebula.ValidationDiskVerifier)
-			if !ok {
-				return datastore, status.Error(codes.FailedPrecondition, "provider cannot verify disposable validation disk identity")
-			}
-			if err := verifier.VerifyValidationDisk(ctx, *imageID, claimAuthority.datastoreID, claimAuthority.claimUID); err != nil {
-				return datastore, validationClaimStatus(err)
-			}
+	checkDiskResponse := func(expected *opennebula.Datastore, imageID *int) (opennebula.Datastore, error) {
+		if imageID == nil || *imageID < 0 {
+			return opennebula.Datastore{}, status.Error(codes.Unavailable, "disk response has no verified image identity")
 		}
-		if provisioned || claimAuthority != nil {
-			current, err := opennebula.ReadProvisionedDiskDatastore(ctx, datastore, selection, s.volumeProvider.ResolveProvisioningDatastores)
-			if err != nil {
+		if claimAuthority != nil && (expected == nil || expected.ID != claimAuthority.datastoreID) {
+			return opennebula.Datastore{}, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
+		}
+		datastore, err := s.volumeProvider.InspectDiskForResponse(ctx, name, *imageID, expected, selection)
+		if err != nil {
+			if status.Code(err) == codes.Unavailable {
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-				return datastore, err
 			}
-			datastore = current
+			return datastore, err
+		}
+		if expected == nil && !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
+			return datastore, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
 		}
 		if err := selection.CheckSelectedTopology(ctx); err != nil {
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
@@ -544,7 +540,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				FallbackUsed:                result.FallbackUsed,
 				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 			})
-			datastore, err := checkDiskResponse(result.Datastore, nil, true)
+			datastore, err := checkDiskResponse(&result.Datastore, result.ImageID)
 			if err != nil {
 				return nil, err
 			}
@@ -590,22 +586,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				"volume with the same name already exists but is not ready")
 		}
 		if int64(volumeSize) == requiredBytes {
-			var datastore opennebula.Datastore
-			var imageID *int
+			var expected *opennebula.Datastore
 			if claimAuthority != nil {
-				datastore = candidates[0]
-				imageID = &volumeID
-			} else {
-				datastore, err = s.inspectVolumeDatastore(ctx, name, volumeID)
-				if err != nil {
-					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-					return nil, err
-				}
-				if !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
-					return nil, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
-				}
+				expected = &candidates[0]
 			}
-			datastore, err = checkDiskResponse(datastore, imageID, false)
+			datastore, err := checkDiskResponse(expected, &volumeID)
 			if err != nil {
 				return nil, err
 			}
@@ -661,9 +646,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			"policy", selection.Policy, "datastores", selection.Identifiers, "params", params)
 		return nil, status.Error(codes.Internal, "failed to create volume")
 	}
-	if claimAuthority != nil && (result.ValidationImageID == nil || *result.ValidationImageID < 0) {
-		return nil, status.Error(codes.Unavailable, "allocated disk has no verified validation image identity")
-	}
 	if result.CapacityBytes > 0 {
 		response.Volume.CapacityBytes = result.CapacityBytes
 	}
@@ -681,7 +663,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 	})
 
-	datastore, err := checkDiskResponse(result.Datastore, result.ValidationImageID, true)
+	datastore, err := checkDiskResponse(&result.Datastore, result.ImageID)
 	if err != nil {
 		return nil, err
 	}
@@ -691,7 +673,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, string(selection.Policy))
 	ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 	if claimAuthority != nil {
-		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ValidationImageID)
+		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ImageID)
 	}
 	s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
 	s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")

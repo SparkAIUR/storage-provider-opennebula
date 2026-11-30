@@ -283,7 +283,7 @@ func TestCreateVolume(t *testing.T) {
 						Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 						AllowedTypes: []string{"local"},
 					},
-				).Return(&opennebula.VolumeCreateResult{Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
+				).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
 			},
 		},
 		{
@@ -415,7 +415,7 @@ func TestCreateVolumeAddsUUIDToVolumeContext(t *testing.T) {
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local"},
 		},
-	).Return(&opennebula.VolumeCreateResult{Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
+	).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: "test-volume",
@@ -535,6 +535,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"fresh run edit during selection event", false, 111, 111, codes.FailedPrecondition},
 		{"fresh placement disabled during selection event", false, 111, 111, codes.Unavailable},
 		{"fresh image changed during selection event", true, 111, 111, codes.FailedPrecondition},
+		{"fresh validation image disabled during selection event", true, 111, 111, codes.Unavailable},
 		{"reuse run edit during topology read", false, 111, 111, codes.FailedPrecondition},
 		{"reuse manual nonce after pin", true, 111, 111, codes.FailedPrecondition},
 		{"reuse run generation after pin", false, 111, 111, codes.FailedPrecondition},
@@ -771,7 +772,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						assert.True(t, authorityChanged.Load())
 					}
 				})
-				if imageErr == nil {
+				if tc.name == "fresh validation image disabled during selection event" {
+					provider.On("InspectDiskForResponse", mock.Anything, volumeName, 7, &datastore, mock.Anything).
+						Return(opennebula.Datastore{}, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")).
+						Once().Run(func(mock.Arguments) { assert.True(t, authorityChanged.Load()) })
+				} else if imageErr == nil {
 					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 						Return(placement, placementErr).Once().Run(func(mock.Arguments) {
 						if duringEvent {
@@ -819,7 +824,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			} else if tc.code == codes.OK || strings.HasPrefix(tc.name, "late ") || freshLateChange {
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(-1, -1, nil).Once()
 				create := provider.On("CreateVolume", mock.Anything, volumeName, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
-					Return(&opennebula.VolumeCreateResult{Datastore: datastore}, nil).Once()
+					Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore}, nil).Once()
 				create.Run(func(args mock.Arguments) {
 					var changeErr error
 					if strings.HasSuffix(tc.name, "during run read") {
@@ -851,7 +856,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						}
 						assert.Error(t, selection.Authorize(ctx, tc.selected+1))
 						imageID := 7
-						create.Return(&opennebula.VolumeCreateResult{Datastore: datastore, ValidationImageID: &imageID}, nil)
+						create.Return(&opennebula.VolumeCreateResult{Datastore: datastore, ImageID: &imageID}, nil)
 					}
 					allocations.Add(1)
 					changeAfterProviderProof()
@@ -1047,7 +1052,7 @@ func TestCreateVolumeRechecksOrdinaryDiskTopologyAfterEvent(t *testing.T) {
 			datastore := opennebula.Datastore{ID: 100, Name: "local-disk", Backend: "local", CompatibleSystemDatastores: []int{200}}
 			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 				Return([]opennebula.Datastore{datastore}, nil).Twice()
-			result := &opennebula.VolumeCreateResult{Datastore: datastore, CapacityBytes: volumeSize}
+			result := &opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize}
 			req := &csi.CreateVolumeRequest{
 				Name: "pvc-fixture-claim", CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
 				VolumeCapabilities: []*csi.VolumeCapability{{
@@ -1160,7 +1165,7 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 			if !tc.conflict {
 				provider.On("VolumeExists", mock.Anything, name).Return(-1, -1, nil).Once()
 				provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
-					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+					Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: ds}, nil).Once()
 			}
 			requisite := topology
 			if tc.conflict {
@@ -1287,14 +1292,14 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 				if tc.wrongBacking {
 					existing.CompatibleSystemDatastores = []int{104}
 				}
-				provider.On("InspectVolumeDatastore", mock.Anything, volume, 7).Return(existing, nil).Once()
+				provider.On("InspectDiskForResponse", mock.Anything, volume, 7, (*opennebula.Datastore)(nil), selection).Return(existing, nil).Once()
 			} else if tc.clone && tc.code == codes.OK {
 				provider.On("CloneVolume", mock.Anything, volume, "source", selection).
-					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+					Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: ds}, nil).Once()
 			} else if tc.code == codes.OK {
 				provider.On("VolumeExists", mock.Anything, volume).Return(-1, -1, nil).Once()
 				provider.On("CreateVolume", mock.Anything, volume, mock.Anything, mock.Anything, false, "", mock.Anything, selection).
-					Return(&opennebula.VolumeCreateResult{Datastore: ds}, nil).Once()
+					Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: ds}, nil).Once()
 			}
 
 			req := &csi.CreateVolumeRequest{
@@ -1578,6 +1583,7 @@ func TestCreateVolumeIncludesAccessibleTopologyWhenEnabled(t *testing.T) {
 			AllowedTypes:              []string{"local"},
 		},
 	).Return(&opennebula.VolumeCreateResult{
+		ImageID:       ptr.To(7),
 		Datastore:     datastore,
 		CapacityBytes: int64(1024 * 1024 * 1024),
 	}, nil)
@@ -1654,6 +1660,7 @@ func TestCreateVolumePassesSelectedTopologyToDatastoreSelection(t *testing.T) {
 		map[string]string{},
 		expectedSelection,
 	).Return(&opennebula.VolumeCreateResult{
+		ImageID:       ptr.To(7),
 		Datastore:     datastore,
 		CapacityBytes: int64(1024 * 1024 * 1024),
 	}, nil)
@@ -1733,6 +1740,7 @@ func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
 		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 		AllowedTypes: []string{"local"},
 	}).Return(&opennebula.VolumeCreateResult{
+		ImageID:       ptr.To(7),
 		Datastore:     datastore,
 		CapacityBytes: int64(1024 * 1024 * 1024),
 	}, nil)
@@ -3916,6 +3924,19 @@ func (m *MockOpenNebulaVolumeProviderTestify) ResolveProvisioningDatastores(ctx 
 	}
 	args := m.Called(ctx, selection)
 	return args.Get(0).([]opennebula.Datastore), args.Error(1)
+}
+
+func (m *MockOpenNebulaVolumeProviderTestify) InspectDiskForResponse(ctx context.Context, volume string, imageID int, expected *opennebula.Datastore, selection opennebula.DatastoreSelectionConfig) (opennebula.Datastore, error) {
+	if claimUID := selection.ValidationClaimUID; claimUID != "" {
+		if err := m.VerifyValidationDisk(ctx, imageID, expected.ID, claimUID); err != nil {
+			return opennebula.Datastore{}, err
+		}
+	}
+	if expected != nil && !m.hasExpectation("InspectDiskForResponse") {
+		return opennebula.ReadProvisionedDiskDatastore(ctx, *expected, selection, m.ResolveProvisioningDatastores)
+	}
+	args := m.Called(ctx, volume, imageID, expected, selection)
+	return args.Get(0).(opennebula.Datastore), args.Error(1)
 }
 
 func (m *MockOpenNebulaVolumeProviderTestify) VerifyValidationDisk(ctx context.Context, imageID, datastoreID int, claimUID string) error {
