@@ -1344,11 +1344,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
 			}
 		} else {
-			backing, name, err := s.boundValidationDatastore(ctx, pvc, datastoreID)
+			name, err := s.verifyValidationResultBacking(ctx, pvc, datastoreID)
 			if err != nil {
-				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-			}
-			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
 			nextStatus.SelectedDatastoreID = ptr.To(datastoreID)
@@ -1424,6 +1421,8 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			nextStatus.Message += historicalValidationMessage
 			nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
+		} else if _, err := s.verifyValidationResultBacking(ctx, pvc, datastoreID); err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
 		nextStatus.FailureLog = validationLogExcerpt(body)
 		if logErr != nil {
@@ -1775,18 +1774,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if err != nil {
 			return recordWait(err)
 		}
-		if legacy {
-			if logErr != nil {
-				return recordWait(logErr)
-			}
-		} else {
-			backing, _, err := s.boundValidationDatastore(ctx, pvc, *id)
-			if err != nil {
-				return recordWait(err)
-			}
-			if err := s.recheckValidationClaimBacking(ctx, pvc, backing); err != nil {
-				return recordWait(err)
-			}
+		if legacy && logErr != nil {
+			return recordWait(logErr)
 		}
 		status.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
 		status.Message = "validation completed successfully"
@@ -1812,6 +1801,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	}
 	if legacy {
 		status.Message += historicalValidationMessage
+	} else if _, err := s.verifyValidationResultBacking(ctx, pvc, *id); err != nil {
+		return recordWait(err)
 	}
 	ds.Status.Validation = status
 	if err := s.client.Status().Update(ctx, ds); err != nil {
@@ -2970,6 +2961,14 @@ func (s *Syncer) recheckValidationClaimBacking(ctx context.Context, pvc *corev1.
 		return err
 	}
 	return s.verifyValidationClaim(ctx, pvc)
+}
+
+func (s *Syncer) verifyValidationResultBacking(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) (string, error) {
+	backing, name, err := s.boundValidationDatastore(ctx, pvc, requested)
+	if err != nil {
+		return "", err
+	}
+	return name, s.recheckValidationClaimBacking(ctx, pvc, backing)
 }
 
 func (s *Syncer) verifyLegacyValidationBinding(ctx context.Context, pvc *corev1.PersistentVolumeClaim, requested int) error {

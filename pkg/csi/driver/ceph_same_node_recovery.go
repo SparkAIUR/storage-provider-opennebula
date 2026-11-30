@@ -581,11 +581,11 @@ func (s *ControllerServer) checkSharedValidationClaim(ctx context.Context, volum
 	if metadata.Mode != opennebula.SharedVolumeModeStatic {
 		return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 	}
-	return runtime.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, "")
+	return runtime.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, nil)
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*corev1.PersistentVolume, datastoreID int, targetPV string) error {
-	foundTarget := false
+func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*corev1.PersistentVolume, datastoreID int, targetPVs map[string]struct{}) error {
+	verifiedTargets := 0
 	for _, pv := range pvs {
 		ref := pv.Spec.ClaimRef
 		available := pv.Status.Phase == corev1.VolumeAvailable && pv.DeletionTimestamp.IsZero()
@@ -604,14 +604,17 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 		if strings.TrimSpace(string(ref.UID)) == "" {
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
-		if scoped || pv.Name == targetPV {
+		_, target := targetPVs[pv.Name]
+		if scoped || target {
 			if err := r.verifyOrdinaryStaticClaim(ctx, pv, datastoreID, true); err != nil {
 				return err
 			}
-			foundTarget = foundTarget || pv.Name == targetPV
+			if target {
+				verifiedTargets++
+			}
 		}
 	}
-	if targetPV != "" && !foundTarget {
+	if verifiedTargets != len(targetPVs) {
 		return attachmentEvidenceUnavailable("exact static recovery PV binding is unverified", nil)
 	}
 	return nil

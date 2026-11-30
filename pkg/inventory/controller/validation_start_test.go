@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +42,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 			"Pod disappears during log read", "Pod is replaced during log read", "failed Job Pod identity is lost",
+			"attributed failed Job", "failed Job claim disappears", "failed Job backing changes",
 			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
 			"successful Job with changed Pod argv", "successful Job with changed Pod command",
 			"successful Job with shadowing Pod mount", "successful Job with Pod subpath",
@@ -65,8 +67,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				wrongPodInvocation := scenario == "successful Job with changed Pod argv" || scenario == "successful Job with changed Pod command"
 				wrongPodMount := scenario == "successful Job with shadowing Pod mount" || scenario == "successful Job with Pod subpath"
 				lostPodIdentity := scenario == "Pod disappears during log read" || scenario == "Pod is replaced during log read" || scenario == "failed Job Pod identity is lost"
+				failedJob := scenario == "attributed failed Job" || scenario == "failed Job claim disappears" || scenario == "failed Job backing changes"
 				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" ||
-					nonterminal || wrongPodStorage || lostPodIdentity
+					nonterminal || wrongPodStorage || lostPodIdentity || failedJob
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -229,8 +232,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						job.Status.Conditions[0].Type = batchv1.JobFailed
 						pod.Status.Phase = corev1.PodFailed
 						pod.Spec.Containers[0].VolumeMounts = nil
-					case "attributed Pod without logs", "Pod disappears during log read", "Pod is replaced during log read", "failed Job Pod identity is lost":
-						if scenario == "failed Job Pod identity is lost" {
+					case "attributed Pod without logs", "Pod disappears during log read", "Pod is replaced during log read",
+						"failed Job Pod identity is lost", "attributed failed Job", "failed Job claim disappears", "failed Job backing changes":
+						if failedJob || scenario == "failed Job Pod identity is lost" {
 							job.Status.Succeeded, job.Status.Failed = 0, 1
 							job.Status.Conditions[0].Type = batchv1.JobFailed
 							pod.Status.Phase = corev1.PodFailed
@@ -241,7 +245,28 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 							Name: "kube-api-access-test", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true,
 						})
-						var podRead, logStarted atomic.Bool
+						var podRead, logStarted, backingChanged atomic.Bool
+						changeBacking := func() {
+							if !backingChanged.CompareAndSwap(false, true) {
+								return
+							}
+							switch scenario {
+							case "failed Job claim disappears":
+								if err := client.Delete(ctx, claim.DeepCopy()); err != nil {
+									t.Error(err)
+								}
+							case "failed Job backing changes":
+								var live corev1.PersistentVolume
+								if err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &live); err != nil {
+									t.Error(err)
+									return
+								}
+								live.Spec.ClaimRef.UID = "unrelated-claim"
+								if err := client.Update(ctx, &live); err != nil {
+									t.Error(err)
+								}
+							}
+						}
 						podPath := "/api/v1/namespaces/default/pods/" + pod.Name
 						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 							switch r.URL.Path {
@@ -254,12 +279,15 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 								}
 							case podPath:
 								podRead.Store(true)
+								if workflow == "manual" || logStarted.Load() {
+									changeBacking()
+								}
 								if logStarted.Load() && scenario == "Pod disappears during log read" {
 									http.NotFound(w, r)
 									return
 								}
 								live := pod.DeepCopy()
-								if (logStarted.Load() && scenario != "attributed Pod without logs") ||
+								if (logStarted.Load() && (scenario == "Pod is replaced during log read" || scenario == "failed Job Pod identity is lost")) ||
 									(workflow == "manual" && scenario == "failed Job Pod identity is lost") {
 									live.UID = "replacement-pod"
 								}
@@ -273,10 +301,14 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 									http.NotFound(w, r)
 									return
 								}
-								if workflow == "manual" && scenario == "failed Job Pod identity is lost" {
+								if workflow == "manual" && pod.Status.Phase == corev1.PodFailed {
 									t.Error("manual failure must not read logs")
 								}
-								_, _ = w.Write([]byte(`{"jobs":[{"read":{"iops":999}}]}`))
+								if pod.Status.Phase == corev1.PodFailed {
+									_, _ = w.Write([]byte("fio attempt failed"))
+								} else {
+									_, _ = w.Write([]byte(`{"jobs":[{"read":{"iops":999}}]}`))
+								}
 							default:
 								t.Errorf("unexpected API request %s", r.URL.Path)
 								http.NotFound(w, r)
@@ -335,6 +367,25 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Empty(t, run.Status.FailureLog)
 						require.NoError(t, jobErr)
 						require.NoError(t, claimErr)
+					} else if scenario == "attributed failed Job" {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, phase)
+						require.True(t, apierrors.IsNotFound(jobErr))
+						require.True(t, apierrors.IsNotFound(claimErr))
+						if workflow == "benchmark" {
+							require.Equal(t, "fio attempt failed", run.Status.FailureLog)
+						}
+					} else if failedJob {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+						require.Empty(t, run.Status.FailureLog)
+						require.NoError(t, jobErr)
+						if scenario == "failed Job claim disappears" {
+							require.Contains(t, message, "not found")
+							require.True(t, apierrors.IsNotFound(claimErr))
+						} else {
+							require.Contains(t, message, "does not verify its binding to PVC")
+							require.NoError(t, claimErr)
+						}
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), &corev1.PersistentVolume{}))
 					} else if scenario == "attributed Pod without logs" {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, phase)
 						require.True(t, apierrors.IsNotFound(jobErr))
@@ -595,17 +646,33 @@ printf 'data' > "$FIXTURE_TARGET/fio-data"
 ln -s "$FIXTURE_KEEP" "$FIXTURE_TARGET/other"
 exit "$FIXTURE_EXIT"
 `), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "rm"), []byte(`#!/bin/sh
+set -eu
+test "$#" -eq 3
+test "$1" = "-rf"
+test "$2" = "--"
+test "$3" = "$FIXTURE_TARGET"
+if [ "$FIXTURE_CLEANUP_FAILS" = "true" ]; then exit 23; fi
+exec /bin/rm "$@"
+`), 0700))
 	for _, result := range []struct {
 		name, status string
 		code         int
-	}{{"success", "0", 0}, {"failed fio", "17", 17}} {
+		cleanupFails bool
+	}{
+		{"success", "0", 0, false},
+		{"failed fio", "17", 17, false},
+		{"successful fio with cleanup error", "0", 1, true},
+		{"failed fio with cleanup error", "17", 17, true},
+	} {
 		t.Run(result.name, func(t *testing.T) {
-			target := filepath.Join(pvc, "fio.fixture")
+			target := filepath.Join(pvc, "fio."+strings.ReplaceAll(result.name, " ", "-"))
 			command, args, err := validationFIOInvocation([]string{"--runtime", "12", "--directory=/data"})
 			require.NoError(t, err)
 			execution := exec.Command(command[0], append(command[1:], args...)...)
 			execution.Env = []string{"PATH=" + bin + ":/bin:/usr/bin", "FIXTURE_TARGET=" + target,
-				"FIXTURE_KEEP=" + keep, "FIXTURE_EXIT=" + result.status}
+				"FIXTURE_KEEP=" + keep, "FIXTURE_EXIT=" + result.status,
+				fmt.Sprintf("FIXTURE_CLEANUP_FAILS=%t", result.cleanupFails)}
 			output, err := execution.CombinedOutput()
 			if result.code == 0 {
 				require.NoError(t, err, "%s", output)
@@ -614,11 +681,17 @@ exit "$FIXTURE_EXIT"
 				require.ErrorAs(t, err, &failure)
 				require.Equal(t, result.code, failure.ExitCode(), "%s", output)
 			}
-			require.Equal(t, []string{
+			expected := []string{
 				"--name=validate", "--bs=4k", "--iodepth=16", "--runtime=12", "--rw=randrw", "--size=256Mi",
 				"--time_based=1", "--directory=" + target, "--output-format=json",
-			}, strings.Split(strings.TrimSpace(string(output)), "\n"))
-			require.NoDirExists(t, target)
+			}
+			if result.cleanupFails {
+				expected = append(expected, "fio: could not remove managed attempt directory "+target)
+				require.FileExists(t, filepath.Join(target, "fio-data"))
+			} else {
+				require.NoDirExists(t, target)
+			}
+			require.Equal(t, expected, strings.Split(strings.TrimSpace(string(output)), "\n"))
 			surviving, err := os.ReadFile(keep)
 			require.NoError(t, err)
 			require.Equal(t, "keep", string(surviving))

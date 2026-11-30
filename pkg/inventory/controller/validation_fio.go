@@ -21,7 +21,15 @@ if ! command -v fio >/dev/null 2>&1; then
     fi
 fi
 workdir="$(mktemp -d /data/fio.XXXXXXXXXX)"
-trap 'code=$?; rm -rf -- "$workdir" || :; exit "$code"' 0
+cleanup() {
+    code=$?
+    if ! rm -rf -- "$workdir"; then
+        printf 'fio: could not remove managed attempt directory %s\n' "$workdir" >&2
+        if [ "$code" -eq 0 ]; then code=1; fi
+    fi
+    exit "$code"
+}
+trap cleanup 0
 fio "$@" --directory="$workdir" --output-format=json
 `
 
