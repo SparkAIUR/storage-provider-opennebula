@@ -110,20 +110,41 @@ func verifyValidationStartReceipt(job *batchv1.Job, claim *corev1.PersistentVolu
 	return receipt.verifyJob(job, claim)
 }
 
+func readHeldValidationStartReceipt(job *batchv1.Job, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume) (validationClaimStartReceipt, error) {
+	if claim.Annotations[validationStartJobUID] != string(job.UID) {
+		return validationClaimStartReceipt{}, fmt.Errorf("PVC %s/%s does not hold the exact fio Job UID; resources retained", claim.Namespace, claim.Name)
+	}
+	receipt, err := readValidationClaimStartReceipt(claim, backing)
+	if err != nil {
+		return receipt, err
+	}
+	return receipt, receipt.verifyJob(job, claim)
+}
+
 func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
 	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
 	authorize func() error) error {
+	if requestGeneration < 1 || backing.UID == "" || backing.ResourceVersion == "" || claim.ResourceVersion == "" {
+		return fmt.Errorf("fio start identity is incomplete for PVC %s/%s", claim.Namespace, claim.Name)
+	}
 	bindValidationJobClaim(expected, claim)
 	identity := validationStartBacking(claim, backing, requestGeneration)
+	if !create {
+		receipt, err := readHeldValidationStartReceipt(job, claim, backing)
+		if err != nil {
+			return err
+		}
+		request, _ := inventoryv1alpha1.ParseValidationRequestIdentity(receipt.Request)
+		if request.Kind == inventoryv1alpha1.ValidationDatastoreKind {
+			identity.RequestGeneration = receipt.RequestGeneration
+		}
+	}
 	binding, err := json.Marshal(identity)
 	if err != nil {
 		return err
 	}
 	expected.Spec.Template.Annotations[validationStartBinding] = string(binding)
 	expected.Spec.Suspend = ptr.To(true)
-	if requestGeneration < 1 || backing.UID == "" || backing.ResourceVersion == "" || claim.ResourceVersion == "" {
-		return fmt.Errorf("fio start identity is incomplete for PVC %s/%s", claim.Namespace, claim.Name)
-	}
 	if create {
 		expected.DeepCopyInto(job)
 		if err := s.client.Create(ctx, job); err != nil {
@@ -142,16 +163,9 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		if err := s.recordValidationJobUID(ctx, claim, string(job.UID), string(proof)); err != nil {
 			return err
 		}
-	}
-	if claim.Annotations[validationStartJobUID] != string(job.UID) {
-		return fmt.Errorf("PVC %s/%s does not hold the exact fio Job UID; resources retained", claim.Namespace, claim.Name)
-	}
-	receipt, err := readValidationClaimStartReceipt(claim, backing)
-	if err != nil {
-		return err
-	}
-	if err := receipt.verifyJob(job, claim); err != nil {
-		return err
+		if _, err := readHeldValidationStartReceipt(job, claim, backing); err != nil {
+			return err
+		}
 	}
 	if err := authorize(); err != nil {
 		return err

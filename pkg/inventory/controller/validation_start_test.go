@@ -40,6 +40,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"PV changed after create", "workload changed after create", "unexpected workload admitted",
 			"resume held Job", "resume after PV metadata update", "resume after PV rebinding",
 			"resume after PV starts terminating", "replacement Job after restart",
+			"resume manual after display edit", "resume manual after maintenance enabled", "resume manual after workload edit",
 			"create acknowledgement lost", "release acknowledgement lost",
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
@@ -58,7 +59,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"nonterminal conflicting conditions", "nonterminal Complete with failure target",
 		} {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
-				if (strings.HasPrefix(scenario, "manual generation") && workflow != "manual") ||
+				manualResume := strings.HasPrefix(scenario, "resume manual ")
+				if ((strings.HasPrefix(scenario, "manual generation") || manualResume) && workflow != "manual") ||
 					((strings.HasPrefix(scenario, "generation rollover") || strings.HasPrefix(scenario, "parent deletion")) && workflow != "benchmark") {
 					t.Skip("scenario applies to the other workflow")
 				}
@@ -718,9 +720,32 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						replacement.UID, replacement.ResourceVersion = "replacement-job", ""
 						require.NoError(t, client.Create(ctx, replacement))
 					}
+					var heldJob batchv1.Job
+					var heldClaim corev1.PersistentVolumeClaim
+					if manualResume {
+						jobKey := ctrlclient.ObjectKey{Namespace: s.namespace, Name: inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, ds.Spec.Validation.RunNonce)}
+						require.NoError(t, client.Get(ctx, jobKey, &heldJob))
+						require.True(t, ptr.Deref(heldJob.Spec.Suspend, false))
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &heldClaim))
+						require.Equal(t, string(heldJob.UID), heldClaim.Annotations[validationStartJobUID])
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+						ds.Generation++
+						ds.Spec.DisplayName = "Updated display name"
+						switch scenario {
+						case "resume manual after maintenance enabled":
+							ds.Spec.MaintenanceMode = true
+						case "resume manual after workload edit":
+							ds.Spec.Validation.JobTemplate.FioArgs = []string{"--runtime=31"}
+						}
+						require.NoError(t, client.Update(ctx, ds))
+					}
 					restarted := &Syncer{namespace: "default", ctrl: ctrl, kube: s.kube, client: client, apiReader: client}
 					err := reconcile(restarted)
 					switch scenario {
+					case "resume manual after maintenance enabled":
+						require.ErrorContains(t, err, "inventory authority rejected datastore")
+					case "resume manual after workload edit":
+						require.ErrorContains(t, err, "differs from the held workload")
 					case "replacement Job after restart", "create acknowledgement lost":
 						require.ErrorContains(t, err, "does not hold the exact fio Job UID")
 					case "resume after PV rebinding", "resume after PV starts terminating":
@@ -728,12 +753,30 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					default:
 						require.NoError(t, err)
 					}
+					if manualResume {
+						var job batchv1.Job
+						var currentClaim corev1.PersistentVolumeClaim
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&heldJob), &job))
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(&heldClaim), &currentClaim))
+						require.Equal(t, heldJob.UID, job.UID)
+						require.Equal(t, heldJob.Spec.Template, job.Spec.Template)
+						require.Equal(t, heldClaim.UID, currentClaim.UID)
+						require.Equal(t, heldClaim.Annotations[validationStartBinding], currentClaim.Annotations[validationStartBinding])
+						if scenario == "resume manual after display edit" {
+							require.Equal(t, 2, attempts)
+							require.Equal(t, string(job.UID)+validationStartedSuffix, currentClaim.Annotations[validationStartJobUID])
+						} else {
+							require.Equal(t, 1, attempts)
+							require.Equal(t, heldClaim.Annotations[validationStartJobUID], currentClaim.Annotations[validationStartJobUID])
+						}
+					}
 				}
 				var jobs batchv1.JobList
 				require.NoError(t, client.List(ctx, &jobs))
 				require.Len(t, jobs.Items, 1)
 				if scenario == "unchanged" || scenario == "resume held Job" ||
-					scenario == "resume after PV metadata update" || scenario == "release acknowledgement lost" {
+					scenario == "resume after PV metadata update" || scenario == "release acknowledgement lost" ||
+					scenario == "resume manual after display edit" {
 					require.Equal(t, 1, creates)
 					require.Equal(t, 1, starts)
 					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
