@@ -12,6 +12,7 @@ import tempfile
 from contextlib import ExitStack
 from ipaddress import IPv6Address
 from pathlib import Path
+from posixpath import normpath
 
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
@@ -167,10 +168,31 @@ HPLZDEV_BINDING_READS = (
 )
 
 
+KUBE_API_CREDENTIAL_PATH = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+
+def credential_mounts(driver):
+    return [mount for mount in driver.get("volumeMounts", [])
+            if (path := normpath(mount["mountPath"])) == KUBE_API_CREDENTIAL_PATH
+            or path.startswith(KUBE_API_CREDENTIAL_PATH + "/")
+            or KUBE_API_CREDENTIAL_PATH.startswith(path.rstrip("/") + "/")]
+
+
+def require_node_automount(spec, account_setting):
+    pod_setting = spec.get("automountServiceAccountToken")
+    require(all(setting is None or type(setting) is bool for setting in (pod_setting, account_setting)),
+            "hplzdev node ServiceAccount automount policy is unverified")
+    effective = account_setting if pod_setting is None else pod_setting
+    require(effective is not False, "hplzdev node ServiceAccount token automount is disabled")
+
+
 def hplzdev_node_account(spec):
     driver = containers_by_name(spec["containers"]).get("opennebula-csi")
     require(driver is not None, "hplzdev node driver container is missing")
     env = driver.get("env", [])
+    require(not driver.get("envFrom") and not any(
+        entry.get("name") in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT") for entry in env
+    ), "hplzdev node driver overrides in-cluster Kubernetes settings")
     for name, value in HPLZDEV_NODE_ENV.items():
         entries = [entry for entry in env if entry.get("name") == name]
         require(entries == [{"name": name, "value": value}], f"hplzdev node driver requires literal {name}={value}")
@@ -180,10 +202,47 @@ def hplzdev_node_account(spec):
     return account
 
 
-def require_hplzdev_node_pod(pod, account):
+def require_hplzdev_node_pod(pod, account, account_automount):
+    spec = pod["spec"]
     require(pod["metadata"].get("namespace") == "kube-system"
-            and hplzdev_node_account(pod["spec"]) == account,
+            and hplzdev_node_account(spec) == account,
             "replacement node ServiceAccount or namespace differs")
+    require_node_automount(spec, account_automount)
+    driver = containers_by_name(spec["containers"])["opennebula-csi"]
+    mounts = credential_mounts(driver)
+    require(len(mounts) == 1 and mounts[0].get("mountPath") == KUBE_API_CREDENTIAL_PATH
+            and mounts[0].get("readOnly") is True
+            and not mounts[0].get("subPath") and not mounts[0].get("subPathExpr"),
+            "hplzdev node driver Kubernetes credential mount is unverified")
+    volumes = [volume for volume in spec.get("volumes", []) if volume.get("name") == mounts[0].get("name")]
+    require(len(volumes) == 1 and set(volumes[0]) == {"name", "projected"},
+            "hplzdev node driver credential volume is not projected")
+    projected = volumes[0]["projected"]
+    sources = projected.get("sources", [])
+    mode = projected.get("defaultMode", 0o644)
+    require(len(sources) == 3 and all(len(source) == 1 for source in sources)
+            and type(mode) is int and 0 <= mode <= 0o777 and mode & 0o400,
+            "hplzdev node driver credential projection is incomplete")
+    token, ca, namespace = (next((source[key] for source in sources if key in source), {}) for key in (
+        "serviceAccountToken", "configMap", "downwardAPI",
+    ))
+    expiry = token.get("expirationSeconds", 3600)
+    require(token.get("path") == "token" and token.get("audience", "") == ""
+            and type(expiry) is int and expiry >= 600,
+            "hplzdev node driver Kubernetes token projection is unverified")
+    require(ca.get("name") == "kube-root-ca.crt" and ca.get("optional", False) is False
+            and ca.get("items") == [{"key": "ca.crt", "path": "ca.crt"}],
+            "hplzdev node driver Kubernetes CA projection is unverified")
+    require(namespace.get("items") == [{
+        "path": "namespace", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"},
+    }], "hplzdev node driver Kubernetes namespace projection is unverified")
+
+
+def require_hplzdev_node_template(ds, account_automount):
+    spec = ds["spec"]["template"]["spec"]
+    require_node_automount(spec, account_automount)
+    driver = containers_by_name(spec["containers"])["opennebula-csi"]
+    require(not credential_mounts(driver), "hplzdev node template masks the Kubernetes credential mount")
 
 
 def hplzdev_binding_authority(kc, get, ds, revision, account):
@@ -193,9 +252,10 @@ def hplzdev_binding_authority(kc, get, ds, revision, account):
         require(obj.get("kind") == "ServiceAccount" and meta.get("name") == account
                 and meta.get("namespace") == "kube-system" and nonempty_text(meta.get("uid"))
                 and not meta.get("deletionTimestamp"), "hplzdev node ServiceAccount identity is unverified")
-        return meta["uid"]
+        return meta["uid"], obj.get("automountServiceAccountToken")
 
-    uid = read_account()
+    uid, automount = read_account()
+    require_hplzdev_node_template(ds, automount)
     subject = (
         f"--as=system:serviceaccount:kube-system:{account}",
         "--as-group=system:serviceaccounts",
@@ -212,10 +272,11 @@ def hplzdev_binding_authority(kc, get, ds, revision, account):
             raise EvidenceError(f"hplzdev node ServiceAccount cannot verify {key}") from None
         require(answer == "yes", f"hplzdev node ServiceAccount denied {key}")
         reads[key] = True
-    require(read_account() == uid, "hplzdev node ServiceAccount changed during binding authority check")
+    require(read_account() == (uid, automount), "hplzdev node ServiceAccount changed during binding authority check")
     return {
         "daemonSetUID": ds["metadata"]["uid"], "generation": ds["metadata"]["generation"],
-        "revision": revision, "serviceAccount": account, "serviceAccountUID": uid, "reads": reads,
+        "revision": revision, "serviceAccount": account, "serviceAccountUID": uid,
+        "serviceAccountAutomount": automount, "reads": reads,
     }
 
 
@@ -232,6 +293,10 @@ def require_hplzdev_binding_readback(bundle, ds, revision, account):
     require(isinstance(reads, dict) and all(reads.get(f"{verb} {resource}") is True
                                            for verb, resource, _ in HPLZDEV_BINDING_READS),
             "hplzdev node ServiceAccount binding reads are unverified")
+    require("serviceAccountAutomount" in proof, "hplzdev node ServiceAccount automount evidence is missing")
+    automount = proof["serviceAccountAutomount"]
+    require_hplzdev_node_template(ds, automount)
+    return automount
 
 
 def require_shared_driver_image(images):
@@ -639,7 +704,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     if lab:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
         node_account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account)
+        node_automount = require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account)
     else:
         require_not_terminating(revision, "node ControllerRevision")
     strict_pods = stable or lab
@@ -674,7 +739,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
             require(REQUIRED_NODE_CONTAINERS <= actual_images.keys(), "required node containers missing from pod")
         if lab:
             require(actual_images == node_pins, "node pod template differs")
-            require_hplzdev_node_pod(pod, node_account)
+            require_hplzdev_node_pod(pod, node_account, node_automount)
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
     if lab:
@@ -1101,7 +1166,10 @@ def collect(context, candidate=None):
         require(len(matches) == 1, "hplzdev node ControllerRevision is unverified")
         rollout_node_images(ds, matches[0], revision, candidate["images"])
         account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        bundle["cephfsNodeBindingAuthority"] = hplzdev_binding_authority(kc, get, ds, revision, account)
+        proof = hplzdev_binding_authority(kc, get, ds, revision, account)
+        for pod in bundle["nodePods"]["items"]:
+            require_hplzdev_node_pod(pod, account, proof["serviceAccountAutomount"])
+        bundle["cephfsNodeBindingAuthority"] = proof
     return bundle
 
 

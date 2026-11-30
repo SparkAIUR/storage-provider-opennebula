@@ -694,9 +694,9 @@ def main():
         revisions, replica_sets = get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS)
         observed_ds, pins, workloads = lab_authority(expected_ds, phase)
         account = hplzdev_node_account(observed_ds["spec"]["template"]["spec"])
+        proof = hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account)
         if not before_delete:
-            require_hplzdev_node_pod(before, account)
-        hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account)
+            require_hplzdev_node_pod(before, account, proof["serviceAccountAutomount"])
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(

@@ -41,6 +41,19 @@ NODE_ACCOUNT_RESPONSE = {
     "kind": "ServiceAccount",
     "metadata": {"name": NODE_ACCOUNT, "namespace": "kube-system", "uid": "fixture-node-account"},
 }
+NODE_CREDENTIAL_MOUNT = {
+    "name": "kube-api-access-fixture", "readOnly": True,
+    "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+}
+NODE_CREDENTIAL_VOLUME = {
+    "name": "kube-api-access-fixture",
+    "projected": {"defaultMode": 420, "sources": [
+        {"serviceAccountToken": {"path": "token", "expirationSeconds": 3607}},
+        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        {"downwardAPI": {"items": [{"path": "namespace",
+                                  "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}}]}},
+    ]},
+}
 NODE_AUTH_QUERIES = {
     ("auth", "can-i", verb, resource,
      "--as=system:serviceaccount:kube-system:opennebula-csi-node-sa",
@@ -99,6 +112,8 @@ def hplzdev_evidence(candidate, bundle):
         pod["spec"]["serviceAccountName"] = NODE_ACCOUNT
         pod["metadata"]["labels"]["app.kubernetes.io/component"] = "node"
         pod["spec"]["containers"] = copy.deepcopy(containers)
+        pod["spec"]["containers"][0]["volumeMounts"] = [copy.deepcopy(NODE_CREDENTIAL_MOUNT)]
+        pod["spec"]["volumes"] = [copy.deepcopy(NODE_CREDENTIAL_VOLUME)]
         pod["status"]["containerStatuses"] = [
             {"name": name, "ready": True, "imageID": pin} for name, pin in node_pins.items()
         ]
@@ -106,6 +121,7 @@ def hplzdev_evidence(candidate, bundle):
         "daemonSetUID": bundle["daemonset"]["metadata"]["uid"],
         "generation": bundle["daemonset"]["metadata"]["generation"],
         "revision": "ds-new", "serviceAccount": NODE_ACCOUNT, "serviceAccountUID": "fixture-node-account",
+        "serviceAccountAutomount": None,
         "reads": {"get persistentvolumes": True, "list persistentvolumes": True, "get persistentvolumeclaims": True},
     }
     for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
@@ -365,6 +381,48 @@ class EvidenceTest(unittest.TestCase):
                     del pod["spec"]["containers"][0]["env"]
                 with self.assertRaisesRegex(ValueError, "binding authority|binding reads|ServiceAccount|literal ONE_CSI"):
                     evaluate(bundle, candidate)
+
+    def test_hplzdev_readback_checks_node_credentials(self):
+        for scenario, message in (
+            ("disabled on account", "automount is disabled"),
+            ("disabled on template", "automount is disabled"),
+            ("disabled on pod", "automount is disabled"),
+            ("wrong audience", "token projection"),
+            ("missing ca", "projection is incomplete"),
+            ("writable mount", "credential mount"),
+            ("unprojected mount", "credential volume is not projected"),
+            ("explicit pod override", None),
+        ):
+            with self.subTest(scenario=scenario):
+                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                template = bundle["daemonset"]["spec"]["template"]
+                pods = bundle["nodePods"]["items"]
+                pod = pods[0]["spec"]
+                proof = bundle["cephfsNodeBindingAuthority"]
+                if scenario in ("disabled on account", "explicit pod override"):
+                    proof["serviceAccountAutomount"] = False
+                if scenario in ("disabled on template", "explicit pod override"):
+                    enabled = scenario == "explicit pod override"
+                    template["spec"]["automountServiceAccountToken"] = enabled
+                    bundle["revisions"]["items"][0]["data"]["spec"]["template"] = {"$patch": "replace", **copy.deepcopy(template)}
+                    if enabled:
+                        for item in pods:
+                            item["spec"]["automountServiceAccountToken"] = True
+                if scenario == "disabled on pod":
+                    pod["automountServiceAccountToken"] = False
+                if scenario == "wrong audience":
+                    pod["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["audience"] = "another-api"
+                if scenario == "missing ca":
+                    pod["volumes"][0]["projected"]["sources"].pop(1)
+                if scenario == "writable mount":
+                    pod["containers"][0]["volumeMounts"][0]["readOnly"] = False
+                if scenario == "unprojected mount":
+                    pod["volumes"][0] = {"name": NODE_CREDENTIAL_MOUNT["name"], "emptyDir": {}}
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        evaluate(bundle, candidate)
+                else:
+                    self.assertTrue(evaluate(bundle, candidate)["ready"])
 
     def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
@@ -1192,6 +1250,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             c.write_text(json.dumps(candidate))
             argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
+                "replacement credential mount missing": "credential mount is unverified",
                 "replacement strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "replacement binding read denied": "denied get persistentvolumeclaims",
                 "replacement proof expires during final census": "mount/process evidence expired",
@@ -1252,6 +1311,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
+                "node account automount disabled": "token automount is disabled",
+                "template in-cluster settings overridden": "overrides in-cluster Kubernetes settings",
                 "template strict env missing": "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING",
                 "predelete binding read denied": "denied get persistentvolumeclaims",
                 "node DaemonSet terminates before delete": "node DaemonSet is terminating",
@@ -1397,7 +1458,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     raise subprocess.CalledProcessError(1, command)
                                 raise KeyboardInterrupt()
                         if tuple(command[5:-2]) == NODE_ACCOUNT_QUERY:
-                            return json.dumps(NODE_ACCOUNT_RESPONSE)
+                            account = copy.deepcopy(NODE_ACCOUNT_RESPONSE)
+                            if scenario == "node account automount disabled":
+                                account["automountServiceAccountToken"] = False
+                            return json.dumps(account)
                         if command[5:7] == ["auth", "can-i"]:
                             self.assertIn(tuple(command[5:]), NODE_AUTH_QUERIES)
                             denied_at = "replacement binding read denied" if mutate.called else "predelete binding read denied"
@@ -1617,6 +1681,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             readback = copy.deepcopy(ds)
                             if scenario == "template strict env missing":
                                 del readback["spec"]["template"]["spec"]["containers"][0]["env"]
+                            if scenario == "template in-cluster settings overridden":
+                                readback["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"})
                             if not mutate.called and last_pod_read == "approved":
                                 if scenario == "final daemonset ready count fell":
                                     readback["status"]["numberReady"] = 2
@@ -1641,6 +1707,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             revision = copy.deepcopy(current)
                             if scenario == "template strict env missing":
                                 del revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"]
+                            if scenario == "template in-cluster settings overridden":
+                                revision["data"]["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"})
                             if last_pod_read == "approved" and scenario == "node ControllerRevision terminates before delete":
                                 revision["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             if revision_drift or scenario == "foreign revision" or (mutate.called and scenario == "revision owner changed"):
@@ -1672,6 +1740,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             observed = copy.deepcopy(replacement[0] if mutate.called else old[0])
                             if mutate.called and scenario == "replacement strict env missing":
                                 del observed["spec"]["containers"][0]["env"]
+                            if mutate.called and scenario == "replacement credential mount missing":
+                                del observed["spec"]["containers"][0]["volumeMounts"]
                             phase = "replacement" if mutate.called else "approved"
                             last_pod_read = phase
                             if pod_drift:

@@ -931,11 +931,11 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 100, "different-claim"))
 	require.Error(t, p.VerifyValidationDisk(ctx, 7, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 101, uid))
-	placement, err := p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, selection)
+	placement, _, err := p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, nil, selection)
 	require.NoError(t, err)
 	require.Equal(t, 100, placement.ID)
 	disabled.Store(true)
-	_, err = p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, selection)
+	_, _, err = p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, nil, selection)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.ErrorContains(t, err, "readiness is unverified")
 }

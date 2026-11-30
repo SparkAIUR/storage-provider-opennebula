@@ -476,7 +476,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 					return nil, e
 				}
 
-				return &VolumeCreateResult{ImageID: &existing, Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
+				return &VolumeCreateResult{ImageID: &existing, CloneSourceImageID: &sourceVolumeID, Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
 			}
 		}
 		return nil, fmt.Errorf("%w: existing clone is outside selected datastores", ErrCloneConflict)
@@ -569,6 +569,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 
 		return &VolumeCreateResult{
 			ImageID:               &cloneID,
+			CloneSourceImageID:    &sourceVolumeID,
 			Datastore:             datastore,
 			CapacityBytes:         targetSize,
 			FallbackUsed:          len(attemptedDatastores) > 1,
@@ -2024,8 +2025,8 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 	for _, template := range image.Templates {
 		for _, field := range template.Fields {
 			key := field.XMLName.Local
-			validationField := (key == validationClaimTag || key == ownerTag) && slices.Contains(required, key)
-			if key != requestedSizeTag && key != "FORCE_DELETE" && !validationField {
+			identityField := (key == validationClaimTag || key == ownerTag || key == imageSelfTag || key == cloneParentTag) && slices.Contains(required, key)
+			if key != requestedSizeTag && key != "FORCE_DELETE" && !identityField {
 				continue
 			}
 			if slices.Contains(required, key) && len(field.Children) != 0 {
@@ -3143,38 +3144,63 @@ func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Contex
 	return p.attachmentDatastore(ctx, *image.DatastoreID)
 }
 
-func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Context, volume string, imageID int, expected *Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
-	var image *img.Image
+func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Context, volume string, imageID int, expected *Datastore, cloneSourceID *int, selection DatastoreSelectionConfig) (Datastore, int64, error) {
+	claimUID := selection.ValidationClaimUID
+	if claimUID != "" && (expected == nil || volume != "pvc-"+claimUID) {
+		return Datastore{}, 0, status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
+	}
+	var datastore Datastore
 	var err error
-	if claimUID := selection.ValidationClaimUID; claimUID != "" {
-		if expected == nil || volume != "pvc-"+claimUID {
-			return Datastore{}, status.Error(codes.FailedPrecondition, "validation disk identity is incomplete")
-		}
-		image, err = p.readValidationDisk(ctx, imageID, expected.ID, claimUID, "STATE")
+	if expected != nil {
+		datastore, err = ReadProvisionedDiskDatastore(ctx, *expected, selection, p.ResolveProvisioningDatastores)
 		if err != nil {
-			return Datastore{}, err
+			return Datastore{}, 0, err
 		}
 	} else {
-		image, err = p.readBoundVolumeImage(ctx, volume, imageID, "STATE")
+		initial, err := p.readBoundVolumeImage(ctx, volume, imageID)
 		if err != nil {
-			return Datastore{}, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+		}
+		datastore, err = p.attachmentDatastore(ctx, *initial.DatastoreID)
+		if err != nil || (datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph) {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
+		}
+	}
+
+	var image *img.Image
+	if claimUID != "" {
+		image, err = p.readValidationDisk(ctx, imageID, datastore.ID, claimUID, "STATE")
+		if err != nil {
+			return Datastore{}, 0, err
+		}
+	} else {
+		required := []string{"STATE"}
+		if cloneSourceID != nil {
+			required = append(required, "SIZE", ownerTag, imageSelfTag, cloneParentTag)
+		}
+		image, err = p.readBoundVolumeImage(ctx, volume, imageID, required...)
+		if err != nil {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 		}
 	}
 	state, err := image.State()
 	if err != nil || (state != img.Ready && !(expected == nil && state == img.UsedPers)) {
-		return Datastore{}, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+		return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 	}
-	if expected != nil {
-		if *image.DatastoreID != expected.ID {
-			return Datastore{}, status.Error(codes.Unavailable, "disk image datastore differs from the verified placement")
+	if *image.DatastoreID != datastore.ID {
+		return Datastore{}, 0, status.Error(codes.Unavailable, "disk image datastore differs from the verified placement")
+	}
+	var capacity int64
+	if cloneSourceID != nil {
+		capacity, err = validatedCloneCapacity(image, *cloneSourceID, selection)
+		if errors.Is(err, ErrCloneCapacity) {
+			return Datastore{}, 0, status.Error(codes.OutOfRange, err.Error())
 		}
-		return ReadProvisionedDiskDatastore(ctx, *expected, selection, p.ResolveProvisioningDatastores)
+		if err != nil {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "clone lineage or capacity is unverified")
+		}
 	}
-	datastore, err := p.attachmentDatastore(ctx, *image.DatastoreID)
-	if err != nil || (datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph) {
-		return Datastore{}, status.Error(codes.Unavailable, "volume datastore is unverified")
-	}
-	return datastore, nil
+	return datastore, capacity, nil
 }
 
 func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, datastoreID int) (Datastore, error) {
@@ -3274,6 +3300,10 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	if target.StateRaw != int(img.Ready) {
 		return 0, fmt.Errorf("clone target %d is not ready on the final observation", imageID)
 	}
+	return validatedCloneCapacity(target, sourceID, selection)
+}
+
+func validatedCloneCapacity(target *img.Image, sourceID int, selection DatastoreSelectionConfig) (int64, error) {
 	if err := verifyCloneLineage(target, sourceID); err != nil {
 		return 0, err
 	}
@@ -3290,7 +3320,7 @@ func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Contex
 	}
 	if (size < selection.CloneRequiredBytes && recorded >= selection.CloneRequiredBytes) ||
 		(selection.CloneLimitBytes > 0 && recorded > selection.CloneLimitBytes) {
-		return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof for the requested range (required %d, limit %d); verify the target's capacity before retrying", ErrCloneCapacity, imageID, size, recorded, selection.CloneRequiredBytes, selection.CloneLimitBytes)
+		return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof for the requested range (required %d, limit %d); verify the target's capacity before retrying", ErrCloneCapacity, target.ID, size, recorded, selection.CloneRequiredBytes, selection.CloneLimitBytes)
 	}
 	if size < selection.CloneRequiredBytes {
 		return 0, ErrCloneCapacity

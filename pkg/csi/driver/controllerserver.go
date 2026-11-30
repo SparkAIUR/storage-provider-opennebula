@@ -252,33 +252,33 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 	}
 
-	checkDiskResponse := func(expected *opennebula.Datastore, imageID *int) (opennebula.Datastore, error) {
+	checkDiskResponse := func(expected *opennebula.Datastore, imageID, cloneSourceID *int) (opennebula.Datastore, int64, error) {
 		if imageID == nil || *imageID < 0 {
-			return opennebula.Datastore{}, status.Error(codes.Unavailable, "disk response has no verified image identity")
+			return opennebula.Datastore{}, 0, status.Error(codes.Unavailable, "disk response has no verified image identity")
 		}
 		if claimAuthority != nil && (expected == nil || expected.ID != claimAuthority.datastoreID) {
-			return opennebula.Datastore{}, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
+			return opennebula.Datastore{}, 0, status.Error(codes.FailedPrecondition, "selected datastore differs from validation claim expectation")
 		}
-		datastore, err := s.volumeProvider.InspectDiskForResponse(ctx, name, *imageID, expected, selection)
+		datastore, cloneCapacity, err := s.volumeProvider.InspectDiskForResponse(ctx, name, *imageID, expected, cloneSourceID, selection)
 		if err != nil {
 			if status.Code(err) == codes.Unavailable {
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 			}
-			return datastore, err
+			return datastore, 0, err
 		}
 		if expected == nil && !opennebula.DatastoreSatisfiesRequiredSystemDatastores(datastore, selection.RequiredSystemDatastores) {
-			return datastore, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
+			return datastore, 0, status.Error(codes.Unavailable, "existing disk datastore is unverified for the required system datastores")
 		}
 		if err := selection.CheckSelectedTopology(ctx); err != nil {
 			s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
-			return datastore, err
+			return datastore, 0, err
 		}
 		if claimAuthority != nil {
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
-				return datastore, err
+				return datastore, 0, err
 			}
 		}
-		return datastore, nil
+		return datastore, cloneCapacity, nil
 	}
 
 	accessMode := volumeCapabilities[0].GetAccessMode()
@@ -311,9 +311,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	contentSource := req.GetVolumeContentSource()
 
 	response.Volume.VolumeContext = volumeContext
-	if contentSource != nil {
-		response.Volume.ContentSource = contentSource
-	}
 
 	if volumeAccessModel == opennebula.VolumeAccessModelSharedFS {
 		if cephFSValidationHeld {
@@ -412,6 +409,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			})
 			setVolumeContextPlacement(response.Volume, result.Metadata.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
+			response.Volume.ContentSource = contentSource
 			return response, nil
 		}
 
@@ -524,8 +522,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				return nil, status.Error(codes.Internal, "failed to clone volume")
 			}
 
-			if result.CapacityBytes > 0 {
-				response.Volume.CapacityBytes = result.CapacityBytes
+			if result.CloneSourceImageID == nil || *result.CloneSourceImageID < 0 {
+				return nil, status.Error(codes.Unavailable, "clone response has no verified source image identity")
 			}
 			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
 			if result.FallbackUsed {
@@ -540,10 +538,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				FallbackUsed:                result.FallbackUsed,
 				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 			})
-			datastore, err := checkDiskResponse(&result.Datastore, result.ImageID)
+			datastore, cloneCapacity, err := checkDiskResponse(&result.Datastore, result.ImageID, result.CloneSourceImageID)
 			if err != nil {
 				return nil, err
 			}
+			response.Volume.ContentSource = contentSource
+			response.Volume.CapacityBytes = cloneCapacity
 			if s.driver.featureGates.TopologyAccessibility {
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
 			}
@@ -590,7 +590,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if claimAuthority != nil {
 				expected = &candidates[0]
 			}
-			datastore, err := checkDiskResponse(expected, &volumeID)
+			datastore, _, err := checkDiskResponse(expected, &volumeID, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -663,7 +663,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 	})
 
-	datastore, err := checkDiskResponse(&result.Datastore, result.ImageID)
+	datastore, _, err := checkDiskResponse(&result.Datastore, result.ImageID, nil)
 	if err != nil {
 		return nil, err
 	}

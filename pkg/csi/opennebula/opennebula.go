@@ -245,7 +245,7 @@ type OpenNebulaVolumeProvider interface {
 	ResolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error)
 	CreateVolume(ctx context.Context, name string, size int64, owner string, immutable bool, fsType string, params map[string]string, selection DatastoreSelectionConfig) (*VolumeCreateResult, error)
 	CloneVolume(ctx context.Context, name string, sourceVolume string, selection DatastoreSelectionConfig) (*VolumeCreateResult, error)
-	InspectDiskForResponse(ctx context.Context, name string, imageID int, expected *Datastore, selection DatastoreSelectionConfig) (Datastore, error)
+	InspectDiskForResponse(ctx context.Context, name string, imageID int, expected *Datastore, cloneSourceID *int, selection DatastoreSelectionConfig) (Datastore, int64, error)
 	DeleteVolume(ctx context.Context, volume string) error
 	ExpandVolume(ctx context.Context, volume string, size int64, allowDetached bool) (int64, error)
 	AttachVolume(ctx context.Context, volume string, node string, immutable bool, params map[string]string) error

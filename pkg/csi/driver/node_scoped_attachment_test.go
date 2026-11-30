@@ -5500,6 +5500,13 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"allocation readback", "image identity changed during selection event", "", 0},
 		{"clone fresh target", "image disabled during selection event", "", 0},
 		{"clone readback", "image datastore changed during selection event", "", 0},
+		{"allocation readback", "image disabled during final datastore read", "", 0},
+		{"clone readback", "image disabled during final datastore read", "", 0},
+		{"reuse", "image disabled during final datastore read", "one.datastorepool.info", 2},
+		{"clone fresh target", "clone lineage changed during selection event", "", 0},
+		{"clone readback", "clone shrinks during selection event", "", 0},
+		{"clone readback", "clone marker changes during selection event", "", 0},
+		{"clone readback", "clone expands during selection event", "", 0},
 		{"reuse", "image disabled before response", "one.image.info", 4},
 		{"reuse", "image enters persistent use before response", "one.image.info", 4},
 	} {
@@ -5536,18 +5543,25 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			nodes := driver.kubeRuntime.client.CoreV1().Nodes()
 			claims := driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace)
 			var reads atomic.Int32
-			var changedProvider atomic.Bool
-			duringEvent := strings.HasSuffix(tc.change, "during selection event")
+			var changedProvider, eventObserved atomic.Bool
+			duringFinalDatastore := tc.change == "image disabled during final datastore read"
+			duringEvent := strings.HasSuffix(tc.change, "during selection event") || (duringFinalDatastore && tc.path != "reuse")
 			if duringEvent {
 				driver.kubeRuntime.client.(*fake.Clientset).PrependReactor("create", "events", func(action ktesting.Action) (bool, kruntime.Object, error) {
 					event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
 					if event.Reason == eventReasonDatastoreSelected {
-						changedProvider.Store(true)
+						eventObserved.Store(true)
+						if !duringFinalDatastore {
+							changedProvider.Store(true)
+						}
 					}
 					return false, nil, nil
 				})
 			}
 			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if duringFinalDatastore && method == "one.datastorepool.info" && eventObserved.Load() {
+					changedProvider.Store(true)
+				}
 				if method != tc.method || reads.Add(1) != int32(tc.read) {
 					return
 				}
@@ -5568,7 +5582,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					_, err := nodes.Create(ctx, current, metav1.CreateOptions{})
 					require.NoError(t, err)
 				case "provider moved", "provider expanded", "bridge changed", "bridge changed with topology disabled",
-					"image disabled before response", "image enters persistent use before response":
+					"image disabled before response", "image enters persistent use before response", "image disabled during final datastore read":
 					changedProvider.Store(true)
 				case "claim replacement", "unselected claim replaced during lookup", "reselection", "reselection during final pool read":
 					current := claim.DeepCopy()
@@ -5594,7 +5608,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					return body
 				}
 				switch tc.change {
-				case "image disabled during selection event", "image disabled before response":
+				case "image disabled during selection event", "image disabled before response", "image disabled during final datastore read":
 					return strings.Replace(body, "<STATE>1</STATE>", "<STATE>3</STATE>", 1)
 				case "image enters persistent use before response":
 					return strings.Replace(body, "<STATE>1</STATE>", "<STATE>8</STATE>", 1)
@@ -5602,13 +5616,21 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					return strings.Replace(body, "<ID>7</ID>", "<ID>17</ID>", 1)
 				case "image datastore changed during selection event":
 					return strings.Replace(body, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID>", 1)
+				case "clone lineage changed during selection event":
+					return strings.Replace(body, "<CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID>", "<CSI_CLONE_SOURCE_IMAGE_ID>9</CSI_CLONE_SOURCE_IMAGE_ID>", 1)
+				case "clone shrinks during selection event":
+					return strings.Replace(body, "<SIZE>128</SIZE>", "<SIZE>64</SIZE>", 1)
+				case "clone expands during selection event":
+					return strings.Replace(body, "<SIZE>128</SIZE>", "<SIZE>160</SIZE>", 1)
+				case "clone marker changes during selection event":
+					return strings.Replace(body, "</TEMPLATE>", "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES></TEMPLATE>", 1)
 				default:
 					return body
 				}
 			}
 			wire.alterDatastorePool = func(body string) string {
 				compatible := "200"
-				if changedProvider.Load() && !strings.HasPrefix(tc.change, "image ") {
+				if changedProvider.Load() && (strings.HasPrefix(tc.change, "provider ") || strings.HasPrefix(tc.change, "bridge ")) {
 					switch {
 					case strings.HasPrefix(tc.change, "bridge changed"):
 						body = strings.Replace(body, "<BRIDGE_LIST>bridge.example.invalid</BRIDGE_LIST>", "<BRIDGE_LIST>unmapped.example.invalid</BRIDGE_LIST>", 1)
@@ -5664,6 +5686,9 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"},
 				}}
 			}
+			if tc.change == "clone marker changes during selection event" {
+				req.CapacityRange.LimitBytes = 160 * 1024 * 1024
+			}
 			if tc.change == "wrong explicit UID" {
 				req.Parameters[paramPVCUID] = "4cf63eb2-1aef-4d30-b3e4-df686630ef51"
 			}
@@ -5671,24 +5696,36 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			reply, err := client.CreateVolume(ctx, req)
 			require.GreaterOrEqual(t, int(reads.Load()), tc.read)
 			if duringEvent {
+				require.True(t, eventObserved.Load())
 				require.True(t, changedProvider.Load())
 				liveNode, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
 				require.NoError(t, err)
 				require.Equal(t, "200", liveNode.Labels[topologySystemDSLabel])
 			}
 			expanded := strings.HasPrefix(tc.change, "provider expanded")
-			if tc.change == "unchanged" || tc.change == "custom volume name" || expanded || tc.change == "image enters persistent use before response" {
+			cloneExpanded := tc.change == "clone expands during selection event"
+			if tc.change == "unchanged" || tc.change == "custom volume name" || expanded || cloneExpanded || tc.change == "image enters persistent use before response" {
 				require.NoError(t, err)
 				require.Equal(t, name, reply.GetVolume().GetVolumeId())
-				require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
+				if cloneExpanded {
+					require.EqualValues(t, 160*1024*1024, reply.GetVolume().GetCapacityBytes())
+					require.Equal(t, "source", reply.GetVolume().GetContentSource().GetVolume().GetVolumeId())
+				} else {
+					require.EqualValues(t, capacity, reply.GetVolume().GetCapacityBytes())
+				}
 				wantTopology := []*csi.Topology{topologyForSystemDatastore("200")}
 				if expanded {
 					wantTopology = append(wantTopology, topologyForSystemDatastore("201"))
 				}
 				require.Equal(t, wantTopology, reply.GetVolume().GetAccessibleTopology())
+			} else if tc.change == "clone shrinks during selection event" || tc.change == "clone marker changes during selection event" {
+				require.Equal(t, codes.OutOfRange, status.Code(err), "%v", err)
+				require.Nil(t, reply)
 			} else {
 				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
-				if strings.HasPrefix(tc.change, "provider moved") || strings.HasPrefix(tc.change, "bridge changed") {
+				if tc.change == "clone lineage changed during selection event" {
+					require.ErrorContains(t, err, "clone lineage or capacity is unverified")
+				} else if strings.HasPrefix(tc.change, "provider moved") || strings.HasPrefix(tc.change, "bridge changed") {
 					require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
 				} else if tc.change == "image datastore changed during selection event" {
 					require.ErrorContains(t, err, "disk image datastore differs from the verified placement")
@@ -5703,6 +5740,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			}
 			if strings.HasPrefix(tc.change, "image ") {
 				changedProvider.Store(false)
+				eventObserved.Store(false)
 			}
 			if tc.path == "allocation readback" {
 				id, size, err := provider.VolumeExists(ctx, name)
