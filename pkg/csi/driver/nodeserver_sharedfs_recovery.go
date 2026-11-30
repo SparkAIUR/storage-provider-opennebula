@@ -20,6 +20,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 )
@@ -565,32 +566,46 @@ func (r *KubeRuntime) verifySharedRecoveryPV(ctx context.Context, session shared
 	if err != nil {
 		return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
 	}
-	var targetPV string
-	switch len(pvs) {
-	case 0:
+	if len(pvs) == 0 {
 		return fmt.Errorf("cannot confirm recovery PV ownership: no owned PV for handle %s", session.VolumeID)
-	case 1:
-		targetPV = pvs[0].Name
-		if metadata.Mode != opennebula.SharedVolumeModeStatic || len(session.PublishedTargets) == 0 {
-			if err := r.checkSharedValidationClaimReference(ctx, pvs[0].Spec.ClaimRef, targetPV, metadata.DatastoreID); err != nil {
-				return err
+	}
+	if len(pvs) > 1 && metadata.Mode != opennebula.SharedVolumeModeStatic {
+		return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", session.VolumeID)
+	}
+
+	targetPV := pvs[0].Name
+	if len(pvs) > 1 {
+		if len(session.PublishedTargets) > 0 {
+			targetPV = filepath.Base(filepath.Dir(session.PublishedTargets[0].TargetPath))
+		} else {
+			targetPV = ""
+			for _, pv := range pvs {
+				if pv.Status.Phase != corev1.VolumeBound {
+					continue
+				}
+				if targetPV != "" {
+					return fmt.Errorf("cannot confirm recovery PV ownership: multiple bound PVs for handle %s", session.VolumeID)
+				}
+				targetPV = pv.Name
+			}
+			if targetPV == "" {
+				return fmt.Errorf("cannot confirm recovery PV ownership: no bound PV for handle %s", session.VolumeID)
 			}
 		}
-	default:
-		if metadata.Mode != opennebula.SharedVolumeModeStatic || len(session.PublishedTargets) == 0 {
-			return fmt.Errorf("cannot confirm recovery PV ownership: multiple owned PVs for handle %s", session.VolumeID)
-		}
-		targetPV = filepath.Base(filepath.Dir(session.PublishedTargets[0].TargetPath))
 	}
 	for _, target := range session.PublishedTargets {
 		if filepath.Base(filepath.Dir(target.TargetPath)) != targetPV {
 			return fmt.Errorf("target does not belong to recovery PV")
 		}
 	}
-	if metadata.Mode == opennebula.SharedVolumeModeStatic && len(session.PublishedTargets) > 0 {
+	if len(pvs) > 1 {
 		return r.verifyOrdinaryStaticAliases(ctx, pvs, metadata.DatastoreID, targetPV)
 	}
-	return nil
+	pv := pvs[0]
+	if metadata.Mode == opennebula.SharedVolumeModeStatic {
+		return r.verifyOrdinaryStaticClaim(ctx, pv, metadata.DatastoreID, false)
+	}
+	return r.checkSharedValidationClaimReference(ctx, pv.Spec.ClaimRef, pv.Name, metadata.DatastoreID)
 }
 
 func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Context) {

@@ -421,11 +421,14 @@ func TestSharedFilesystemLegacySessionRecoversMissingStage(t *testing.T) {
 }
 
 func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
-	for _, scenario := range []string{"released alias", "prebound alias", "validation alias", "claim rebound", "different bound PV", "dynamic alias", "PV list denied"} {
+	for _, scenario := range []string{"released alias", "prebound alias", "first stage retry", "first publish", "competing first binding",
+		"validation first binding", "single inventory name collision", "validation alias", "claim rebound",
+		"different bound PV", "dynamic alias", "PV list denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
 			ns := getTestNodeServer(nil)
+			ns.Driver.featureGates.CephFSSelfHealing = true
 			mode := opennebula.SharedVolumeModeStatic
 			if scenario == "dynamic alias" {
 				mode = opennebula.SharedVolumeModeDynamic
@@ -433,8 +436,12 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "active", mode)
 			_, err := ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
 			require.NoError(t, err)
-			_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
-			require.NoError(t, err)
+			beforePublish := scenario == "first stage retry" || scenario == "first publish" ||
+				scenario == "competing first binding" || scenario == "validation first binding"
+			if !beforePublish {
+				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
+				require.NoError(t, err)
+			}
 			active, claim := newLocalPVAndPVC(id, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
 			active.Name, active.UID = "pvc-active", "active-pv"
 			claim.Name, claim.UID = "active-claim", "active-claim-uid"
@@ -449,16 +456,31 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 			case "prebound alias":
 				prior.Status.Phase = corev1.VolumeAvailable
 				prior.Spec.ClaimRef.UID = ""
-			case "validation alias":
+			case "single inventory name collision":
+				claim.Namespace, claim.Name = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2"
+				active.Spec.ClaimRef.Namespace, active.Spec.ClaimRef.Name = claim.Namespace, claim.Name
+			case "competing first binding":
+				prior.Status.Phase = corev1.VolumeBound
+			case "validation alias", "validation first binding":
 				prior.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "inventory", Name: "one-ds-validate-pvc-fixture-fed9e7e2", UID: "validation"}
 			case "claim rebound":
 				claim.Spec.VolumeName = prior.Name
 			case "different bound PV":
 				active.Name, claim.Spec.VolumeName = "another-bound-pv", "another-bound-pv"
 			}
-			kube := fake.NewSimpleClientset(active, prior, claim, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-				Namespace: claim.Namespace, Name: "active", UID: "pod-active",
-			}})
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: "active", UID: "pod-active"}}
+			kube := fake.NewSimpleClientset(active, claim, pod)
+			if scenario != "single inventory name collision" {
+				_, err := kube.CoreV1().PersistentVolumes().Create(ctx, prior, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			if scenario == "competing first binding" {
+				otherClaim := claim.DeepCopy()
+				otherClaim.Namespace, otherClaim.Name, otherClaim.UID = prior.Spec.ClaimRef.Namespace, prior.Spec.ClaimRef.Name, prior.Spec.ClaimRef.UID
+				otherClaim.Spec.VolumeName = prior.Name
+				_, err := kube.CoreV1().PersistentVolumeClaims(otherClaim.Namespace).Create(ctx, otherClaim, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
 			if scenario == "PV list denied" {
 				kube.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "", fmt.Errorf("fixture node role denies PV list"))
@@ -477,15 +499,29 @@ func TestSharedFilesystemRecoveryUsesPersistedStaticAliasBinding(t *testing.T) {
 				remounts++
 				return fuse(ctx, session, args)
 			}
-			err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
-			if scenario == "released alias" || scenario == "prebound alias" {
+			switch scenario {
+			case "first stage retry":
+				_, err = ns.NodeStageVolume(ctx, newSharedFilesystemStageRequest(id, stage, "fuse"))
+			case "first publish":
+				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
+			default:
+				err = ns.sharedFilesystemRecovery.recoverVolume(ctx, id)
+			}
+			switch scenario {
+			case "released alias", "prebound alias", "single inventory name collision", "first stage retry", "first publish":
 				require.NoError(t, err)
 				require.Equal(t, 1, remounts)
+				if scenario == "first stage retry" {
+					_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, target))
+					require.NoError(t, err)
+				}
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
-			} else {
+			default:
 				require.Error(t, err)
 				require.Zero(t, remounts)
-				require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+				if !beforePublish {
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
+				}
 				if scenario == "PV list denied" {
 					require.ErrorContains(t, err, "live PV list")
 				}

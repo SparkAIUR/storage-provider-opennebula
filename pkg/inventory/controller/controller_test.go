@@ -513,66 +513,37 @@ func TestBuildBenchmarkPVCRejectsUnsupportedAccessMode(t *testing.T) {
 	require.Nil(t, pvc)
 }
 
-func TestBuildValidationCommandMergesPartialOverrides(t *testing.T) {
-	command := buildValidationCommand([]string{
-		"--name=smoke",
-		"--iodepth=8",
-		"--runtime=15",
-		"--time_based=1",
+func TestValidationFIOCanonicalTuning(t *testing.T) {
+	_, args, err := validationFIOInvocation([]string{
+		"--name", "smoke", "--iodepth=8", "--runtime", "15", "--time_based",
+		"--size", "1Gi", "--direct", "0", "--filename=/data/validation.bin",
 	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"--name=smoke", "--bs=4k", "--direct=0", "--iodepth=8", "--runtime=15",
+		"--rw=randrw", "--size=1Gi", "--time_based=1",
+	}, args[2:])
 
-	for _, expected := range []string{
-		"fio",
-		"--name=smoke",
-		"--filename=/data/validation.bin",
-		"--rw=randrw",
-		"--bs=4k",
-		"--size=256Mi",
-		"--iodepth=8",
-		"--runtime=15",
-		"--time_based=1",
-		"--output-format=json",
-	} {
-		if !strings.Contains(command, expected) {
-			t.Fatalf("expected command %q to contain %q", command, expected)
-		}
-	}
-	for _, unexpected := range []string{
-		"--name=validate",
-		"--iodepth=16",
-		"--runtime=30",
-		" --time_based ",
-	} {
-		if strings.Contains(command, unexpected) {
-			t.Fatalf("expected command %q not to contain %q", command, unexpected)
-		}
-	}
-}
-
-func TestBuildValidationCommandSupportsSeparateValueOverrides(t *testing.T) {
-	command := buildValidationCommand([]string{
-		"--size", "1Gi",
-		"--filename", "/data/custom.bin",
-		"--name", "bench",
-	})
-
-	for _, expected := range []string{
-		"--size 1Gi",
-		"--filename /data/custom.bin",
-		"--name bench",
-	} {
-		if !strings.Contains(command, expected) {
-			t.Fatalf("expected command %q to contain %q", command, expected)
-		}
-	}
-	for _, unexpected := range []string{
-		"--size=256Mi",
-		"--filename=/data/validation.bin",
-		"--name=validate",
-	} {
-		if strings.Contains(command, unexpected) {
-			t.Fatalf("expected command %q not to contain %q", command, unexpected)
-		}
+	for _, profile := range []string{"smoke", "latency", "throughput", "metadata", "rwx-contention"} {
+		t.Run(profile, func(t *testing.T) {
+			run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{Profile: profile}}
+			applyBenchmarkProfileDefaults(&run)
+			job, err := (&Syncer{}).buildBenchmarkJob(&run, "bench", "bench-claim")
+			require.NoError(t, err)
+			args := job.Spec.Template.Spec.Containers[0].Args[2:]
+			switch profile {
+			case "smoke":
+				require.Contains(t, args, "--runtime=30")
+			case "latency":
+				require.Contains(t, args, "--iodepth=1")
+			case "throughput":
+				require.Contains(t, args, "--bs=1M")
+			case "metadata":
+				require.Contains(t, args, "--nrfiles=1024")
+			case "rwx-contention":
+				require.Contains(t, args, "--size=512Mi")
+			}
+		})
 	}
 }
 

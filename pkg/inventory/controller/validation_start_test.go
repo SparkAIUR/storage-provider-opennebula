@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,6 +40,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
+			"successful Job with changed Pod argv", "successful Job with changed Pod command",
+			"successful Job with shadowing Pod mount", "successful Job with Pod subpath",
 			"nonterminal success criteria", "nonterminal failure target", "nonterminal terminating Pod",
 			"nonterminal conflicting conditions", "nonterminal Complete with failure target",
 		} {
@@ -55,6 +60,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				nonterminal := strings.HasPrefix(scenario, "nonterminal ")
 				wrongPodStorage := scenario == "successful Job with wrong Pod claim" ||
 					scenario == "successful Job with wrong Pod mount" || scenario == "failed Job with missing Pod mount"
+				wrongPodInvocation := scenario == "successful Job with changed Pod argv" || scenario == "successful Job with changed Pod command"
+				wrongPodMount := scenario == "successful Job with shadowing Pod mount" || scenario == "successful Job with Pod subpath"
 				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" || nonterminal || wrongPodStorage
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -200,12 +207,31 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other-claim"
 					case "successful Job with wrong Pod mount":
 						pod.Spec.Containers[0].VolumeMounts[0].MountPath = "/other"
+					case "successful Job with changed Pod argv":
+						for i, arg := range pod.Spec.Containers[0].Args {
+							if arg == "--runtime=30" {
+								pod.Spec.Containers[0].Args[i] = "--runtime=31"
+							}
+						}
+					case "successful Job with changed Pod command":
+						pod.Spec.Containers[0].Command = []string{"/usr/bin/fio"}
+					case "successful Job with shadowing Pod mount":
+						pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "other", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+						pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/data/fio-shadow"})
+					case "successful Job with Pod subpath":
+						pod.Spec.Containers[0].VolumeMounts[0].SubPath = "alternate"
 					case "failed Job with missing Pod mount":
 						job.Status.Succeeded, job.Status.Failed = 0, 1
 						job.Status.Conditions[0].Type = batchv1.JobFailed
 						pod.Status.Phase = corev1.PodFailed
 						pod.Spec.Containers[0].VolumeMounts = nil
 					case "attributed Pod without logs":
+						pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "kube-api-access-test", VolumeSource: corev1.VolumeSource{
+							Projected: &corev1.ProjectedVolumeSource{},
+						}})
+						pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+							Name: "kube-api-access-test", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true,
+						})
 						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 							if r.URL.Path == "/api/v1/namespaces/default/pods" {
 								w.Header().Set("Content-Type", "application/json")
@@ -233,7 +259,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					case "nonterminal Complete with failure target":
 						job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue})
 					}
-					if nonterminal || wrongPodStorage {
+					if nonterminal || wrongPodStorage || wrongPodInvocation || wrongPodMount {
 						waitingKube = fake.NewSimpleClientset(pod)
 						s.kube = waitingKube
 					}
@@ -254,9 +280,9 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Empty(t, waitingKube.Actions())
 						require.NoError(t, jobErr)
 						require.NoError(t, claimErr)
-					} else if wrongPodStorage {
+					} else if wrongPodStorage || wrongPodInvocation || wrongPodMount {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
-						require.Contains(t, message, "does not mount the verified claim at /data")
+						require.Contains(t, message, "validation result Pod")
 						for _, action := range waitingKube.Actions() {
 							require.True(t, action.Matches("list", "pods"), "%v", action)
 						}
@@ -421,4 +447,98 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestValidationFIORejectsUnmanagedWorkBeforeProvisioning(t *testing.T) {
+	for _, workflow := range []string{"manual", "benchmark", "auto"} {
+		for _, input := range [][]string{
+			{"--filename=/tmp/validation.bin"},
+			{"--filename", "/data/link"},
+			{"--directory=/data/../tmp"},
+			{"--filename_format=../../../tmp/output"},
+			{"--ioengine=external:/tmp/library"},
+			{"--read_iolog=/tmp/replay"},
+			{"/data/validation.fio"},
+			{"--name=$(printf foo)"},
+			{"--runtime", "30; true"},
+		} {
+			t.Run(workflow+"/"+input[0], func(t *testing.T) {
+				ctx := context.Background()
+				ds := benchmarkAdmissionDatastore()
+				ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+				ds.Spec.Validation.RunNonce = "fixture"
+				ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+				ds.Spec.Validation.JobTemplate.FioArgs = input
+				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+					ObjectMeta: metav1.ObjectMeta{Name: workflow, Generation: 1, UID: "fixture-run"},
+					Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
+						DatastoreID: ptr.To(111), StorageClassName: "local", FioArgs: input,
+					},
+				}
+				ctrl, provider := benchmarkProviderFixture(t)
+				datastoreReads := 0
+				provider.beforeDatastoreRead = func() { datastoreReads++ }
+				scheme := rc4FixtureScheme(t)
+				require.NoError(t, storagev1.AddToScheme(scheme))
+				client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds, run).
+					WithObjects(ds, run, benchmarkFixtureClass("local", 111)).Build()
+				s := &Syncer{namespace: "default", ctrl: ctrl, client: client, apiReader: client, kube: fake.NewSimpleClientset()}
+				if workflow == "manual" {
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.NoError(t, s.reconcileValidation(ctx, ds))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+					require.Contains(t, ds.Status.Validation.Message, "fioArgs")
+				} else {
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					require.NoError(t, s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil))
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+					require.Contains(t, run.Status.Message, "fioArgs")
+				}
+				var jobs batchv1.JobList
+				var claims corev1.PersistentVolumeClaimList
+				var runs inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+				require.NoError(t, client.List(ctx, &jobs))
+				require.NoError(t, client.List(ctx, &claims))
+				require.NoError(t, client.List(ctx, &runs))
+				require.Empty(t, jobs.Items)
+				require.Empty(t, claims.Items)
+				require.Len(t, runs.Items, 1)
+				provider.mu.Lock()
+				defer provider.mu.Unlock()
+				require.Zero(t, datastoreReads)
+			})
+		}
+	}
+}
+
+func TestValidationFIOProgramUsesManagedDirectory(t *testing.T) {
+	bin := t.TempDir()
+	target := filepath.Join(t.TempDir(), "new-pvc-directory")
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mktemp"), []byte(`#!/bin/sh
+set -eu
+test "$#" -eq 2
+test "$1" = "-d"
+test "$2" = /data/fio.XXXXXXXXXX
+/bin/mkdir -m 700 "$FIXTURE_TARGET"
+printf '%s\n' "$FIXTURE_TARGET"
+`), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "fio"), []byte(`#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        --directory=*) test -d "${arg#*=}" ;;
+    esac
+    printf '%s\n' "$arg"
+done
+`), 0700))
+	command, args, err := validationFIOInvocation([]string{"--runtime", "12", "--directory=/data"})
+	require.NoError(t, err)
+	execution := exec.Command(command[0], append(command[1:], args...)...)
+	execution.Env = []string{"PATH=" + bin, "FIXTURE_TARGET=" + target}
+	output, err := execution.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.Equal(t, []string{
+		"--name=validate", "--bs=4k", "--iodepth=16", "--runtime=12", "--rw=randrw", "--size=256Mi",
+		"--time_based=1", "--directory=" + target, "--output-format=json",
+	}, strings.Split(strings.TrimSpace(string(output)), "\n"))
 }

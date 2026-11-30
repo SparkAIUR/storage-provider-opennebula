@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1077,6 +1078,9 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 	}
 	if current.Status.ObservedGeneration == resolved.Generation && isTerminalValidationPhase(current.Status.Phase) {
+		if strings.Contains(current.Status.Message, historicalValidationMessage) {
+			return nil
+		}
 		return s.cleanupBenchmarkResources(ctx, &resolved, jobName, pvcName)
 	}
 	if err := s.cleanupUnrecordedBenchmarkResources(ctx, &resolved, children, jobName, pvcName); err != nil {
@@ -1122,6 +1126,13 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 	}
 	held := jobExists && validationJobHeld(job, pvc)
+	var expectedJob *batchv1.Job
+	if !jobExists || held {
+		expectedJob, err = s.buildBenchmarkJob(&resolved, jobName, pvcName)
+		if err != nil {
+			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+		}
+	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
 		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkStorage)
 		if !held && errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
@@ -1247,7 +1258,6 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			}
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		expectedJob := s.buildBenchmarkJob(&resolved, jobName, pvcName)
 		if err := s.startValidationJob(ctx, job, expectedJob, !jobExists, pvc, backing, resolved.Generation, func() error {
 			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, datastoreID); err != nil {
 				return err
@@ -1397,14 +1407,11 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 		nextStatus.Message = "benchmark failed"
 		nextStatus.Result = inventoryv1alpha1.ValidationResult{}
-		var body []byte
 		attempt, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, historicalClaim != nil)
-		if err != nil && (historicalClaim != nil || !errors.Is(err, errNoValidationResultPod)) {
+		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		if err == nil {
-			body, err = s.validationJobLogs(ctx, job, attempt, int64Ptr(80), historicalClaim)
-		}
+		body, err := s.validationJobLogs(ctx, job, attempt, int64Ptr(80), historicalClaim)
 		if historicalClaim != nil {
 			if err != nil {
 				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
@@ -1551,6 +1558,9 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: s.namespace}}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: s.namespace}}
 	if nonce == ds.Status.Validation.LastRunNonce && isTerminalValidationPhase(ds.Status.Validation.Phase) {
+		if strings.Contains(ds.Status.Validation.Message, historicalValidationMessage) {
+			return nil
+		}
 		return s.cleanupManualValidation(ctx, ds, job, pvc)
 	}
 	if id == nil {
@@ -1615,13 +1625,30 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 		return s.client.Status().Update(ctx, ds)
 	}
-	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc); apierrors.IsNotFound(err) {
-		if jobErr == nil {
-			if validationJobHeld(job, pvc) {
-				return fmt.Errorf("held validation Job %s has no current request claim", jobName)
-			}
-			return recordWait(fmt.Errorf("validation Job %s has no observed PVC", jobName))
+	pvcErr := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(pvc), pvc)
+	missingClaim := apierrors.IsNotFound(pvcErr)
+	held := jobErr == nil && validationJobHeld(job, pvc)
+	if missingClaim && jobErr == nil {
+		if held {
+			return fmt.Errorf("held validation Job %s has no current request claim", jobName)
 		}
+		return recordWait(fmt.Errorf("validation Job %s has no observed PVC", jobName))
+	}
+	if pvcErr != nil && !missingClaim {
+		if jobErr == nil && succeeded {
+			return recordWait(pvcErr)
+		}
+		return pvcErr
+	}
+	var expectedJob *batchv1.Job
+	if createJob || held {
+		var err error
+		expectedJob, err = s.buildValidationJob(ds, jobName, pvcName)
+		if err != nil {
+			return recordWait(err)
+		}
+	}
+	if missingClaim {
 		pvcObj, err := s.buildValidationPVC(ds, pvcName)
 		if err != nil {
 			return recordWait(err)
@@ -1639,13 +1666,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			return err
 		}
 		pvc = pvcObj
-	} else if err != nil {
-		if jobErr == nil && succeeded {
-			return recordWait(err)
-		}
-		return err
 	}
-	held := jobErr == nil && validationJobHeld(job, pvc)
 	if createJob {
 		if err := requireUnpinnedValidationClaim(pvc); err != nil {
 			return err
@@ -1677,7 +1698,6 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			}
 			return recordWait(err)
 		}
-		expectedJob := s.buildValidationJob(ds, jobName, pvcName)
 		if err := s.startValidationJob(ctx, job, expectedJob, createJob, pvc, backing, ds.Generation, func() error {
 			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, *id); err != nil {
 				return err
@@ -1770,7 +1790,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		}
 	}
 	if !succeeded {
-		if _, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, legacy); err != nil && (legacy || !errors.Is(err, errNoValidationResultPod)) {
+		if _, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, legacy); err != nil {
 			return recordWait(err)
 		}
 		if legacy {
@@ -2011,7 +2031,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 	}, nil
 }
 
-func (s *Syncer) buildValidationJob(ds *inventoryv1alpha1.OpenNebulaDatastore, jobName, pvcName string) *batchv1.Job {
+func (s *Syncer) buildValidationJob(ds *inventoryv1alpha1.OpenNebulaDatastore, jobName, pvcName string) (*batchv1.Job, error) {
 	image := ds.Spec.Validation.JobTemplate.Image
 	if strings.TrimSpace(image) == "" {
 		image = s.defaultValidationImage
@@ -2021,8 +2041,10 @@ func (s *Syncer) buildValidationJob(ds *inventoryv1alpha1.OpenNebulaDatastore, j
 		policy = defaultValidationImagePullPolicy
 	}
 	ttl := ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished
-	command := []string{"/bin/sh", "-c"}
-	args := []string{buildValidationCommand(ds.Spec.Validation.JobTemplate.FioArgs)}
+	command, args, err := validationFIOInvocation(ds.Spec.Validation.JobTemplate.FioArgs)
+	if err != nil {
+		return nil, err
+	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            jobName,
@@ -2060,10 +2082,10 @@ func (s *Syncer) buildValidationJob(ds *inventoryv1alpha1.OpenNebulaDatastore, j
 				},
 			},
 		},
-	}
+	}, nil
 }
 
-func (s *Syncer) buildBenchmarkJob(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, jobName, pvcName string) *batchv1.Job {
+func (s *Syncer) buildBenchmarkJob(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, jobName, pvcName string) (*batchv1.Job, error) {
 	image := run.Spec.Image
 	if strings.TrimSpace(image) == "" {
 		image = s.defaultValidationImage
@@ -2073,8 +2095,10 @@ func (s *Syncer) buildBenchmarkJob(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 		policy = defaultValidationImagePullPolicy
 	}
 	ttl := run.Spec.TTLSecondsAfterFinished
-	command := []string{"/bin/sh", "-c"}
-	args := []string{buildValidationCommand(run.Spec.FioArgs)}
+	command, args, err := validationFIOInvocation(run.Spec.FioArgs)
+	if err != nil {
+		return nil, err
+	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            jobName,
@@ -2116,7 +2140,7 @@ func (s *Syncer) buildBenchmarkJob(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 				},
 			},
 		},
-	}
+	}, nil
 }
 
 func validationJobTerminalCondition(job *batchv1.Job) *batchv1.JobCondition {
@@ -2164,11 +2188,13 @@ func (s *Syncer) validationJobLogs(ctx context.Context, job *batchv1.Job, attemp
 	return body, nil
 }
 
-var errNoValidationResultPod = errors.New("validation result Pod is absent")
-
 func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phase corev1.PodPhase, claim *corev1.PersistentVolumeClaim, historical bool) (string, error) {
 	if job.UID == "" {
 		return "", fmt.Errorf("validation Job %s has no Kubernetes UID", job.Name)
+	}
+	workload, err := verifiedFIOContainer(&job.Spec.Template.Spec, claim.Name)
+	if err != nil {
+		return "", fmt.Errorf("validation Job %s: %w", job.Name, err)
 	}
 	pods, err := s.kube.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + job.Name,
@@ -2185,9 +2211,15 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 			owner.APIVersion != batchv1.SchemeGroupVersion.String() {
 			continue
 		}
-		if pod.Namespace != claim.Namespace || !validationVolumesReferenceClaim(pod.Spec.Volumes, claim.Name) ||
-			!fioMountsValidationData(pod.Spec.Containers) {
-			return "", fmt.Errorf("validation result Pod %s does not mount the verified claim at /data", pod.Name)
+		if !pod.DeletionTimestamp.IsZero() {
+			return "", fmt.Errorf("validation result Pod %s is terminating", pod.Name)
+		}
+		actual, err := verifiedFIOContainer(&pod.Spec, claim.Name)
+		if err != nil {
+			return "", fmt.Errorf("validation result Pod %s: %w", pod.Name, err)
+		}
+		if pod.Namespace != claim.Namespace || actual.Image != workload.Image || !slices.Equal(actual.Args, workload.Args) {
+			return "", fmt.Errorf("validation result Pod %s differs from the verified fio invocation", pod.Name)
 		}
 		if attempt != nil && phase == corev1.PodSucceeded {
 			return "", fmt.Errorf("multiple successful pods owned by validation Job %s (UID %s)", job.Name, job.UID)
@@ -2198,26 +2230,12 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 		}
 	}
 	if attempt == nil {
-		return "", fmt.Errorf("no %s pod owned by validation Job %s (UID %s): %w", phase, job.Name, job.UID, errNoValidationResultPod)
+		return "", fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
 	}
 	if historical && (attempt.CreationTimestamp.IsZero() || attempt.CreationTimestamp.Before(&job.CreationTimestamp)) {
 		return "", fmt.Errorf("historical fio pod does not identify the recorded claim")
 	}
 	return attempt.Name, nil
-}
-
-func fioMountsValidationData(containers []corev1.Container) bool {
-	for _, container := range containers {
-		if container.Name != "fio" {
-			continue
-		}
-		for _, mount := range container.VolumeMounts {
-			if mount.MountPath == "/data" {
-				return mount.Name == "data"
-			}
-		}
-	}
-	return false
 }
 
 func (s *Syncer) recheckHistoricalValidation(ctx context.Context, job *batchv1.Job, historicalClaim *corev1.PersistentVolumeClaim) error {
@@ -2343,90 +2361,6 @@ func fioIOPS(value *float64) *int64 {
 		return nil
 	}
 	return ptr.To(int64(*value))
-}
-
-func buildValidationCommand(args []string) string {
-	defaultArgs := []string{
-		"--name=validate",
-		"--filename=/data/validation.bin",
-		"--rw=randrw",
-		"--bs=4k",
-		"--size=256Mi",
-		"--iodepth=16",
-		"--runtime=30",
-		"--time_based",
-	}
-	args = mergeValidationArgs(defaultArgs, args)
-	return "set -eu; if ! command -v fio >/dev/null 2>&1; then if command -v apk >/dev/null 2>&1; then apk add --no-cache fio >/dev/null; else echo 'fio binary is unavailable and apk is not installed' >&2; exit 1; fi; fi; fio " + strings.Join(args, " ") + " --output-format=json"
-}
-
-type validationArgEntry struct {
-	key    string
-	tokens []string
-}
-
-func mergeValidationArgs(defaultArgs, overrideArgs []string) []string {
-	if len(overrideArgs) == 0 {
-		return append([]string(nil), defaultArgs...)
-	}
-
-	entries := parseValidationArgs(defaultArgs)
-	for _, entry := range parseValidationArgs(overrideArgs) {
-		if entry.key == "" {
-			entries = append(entries, entry)
-			continue
-		}
-
-		replaced := false
-		for i := range entries {
-			if entries[i].key == entry.key {
-				entries[i] = entry
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			entries = append(entries, entry)
-		}
-	}
-
-	merged := make([]string, 0, len(defaultArgs)+len(overrideArgs))
-	for _, entry := range entries {
-		merged = append(merged, entry.tokens...)
-	}
-	return merged
-}
-
-func parseValidationArgs(args []string) []validationArgEntry {
-	entries := make([]validationArgEntry, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		current := strings.TrimSpace(args[i])
-		if current == "" {
-			continue
-		}
-
-		entry := validationArgEntry{tokens: []string{current}}
-		if strings.HasPrefix(current, "--") {
-			entry.key = validationArgKey(current)
-			if !strings.Contains(current, "=") && i+1 < len(args) {
-				next := strings.TrimSpace(args[i+1])
-				if next != "" && !strings.HasPrefix(next, "--") {
-					entry.tokens = append(entry.tokens, next)
-					i++
-				}
-			}
-		}
-
-		entries = append(entries, entry)
-	}
-	return entries
-}
-
-func validationArgKey(arg string) string {
-	if idx := strings.Index(arg, "="); idx >= 0 {
-		return arg[:idx]
-	}
-	return arg
 }
 
 func isTerminalValidationPhase(phase string) bool {

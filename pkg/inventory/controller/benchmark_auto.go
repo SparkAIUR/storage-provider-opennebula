@@ -93,6 +93,9 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	child := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 	key := ctrlclient.ObjectKey{Name: name}
 	if err := s.apiReader.Get(ctx, key, child); apierrors.IsNotFound(err) {
+		if _, err := canonicalValidationFIOArgs(spec.FioArgs); err != nil {
+			return s.recordRejectedBenchmark(ctx, item, err.Error())
+		}
 		_, message, err := s.admitBenchmarkWrite(ctx, item, nil, nil)
 		if errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return s.recordRejectedBenchmark(ctx, item, err.Error())

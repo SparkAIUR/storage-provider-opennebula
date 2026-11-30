@@ -605,7 +605,7 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 			return attachmentEvidenceUnavailable("shared validation PV is unreadable", nil)
 		}
 		if scoped || pv.Name == targetPV {
-			if err := r.verifyOrdinaryStaticAliasClaim(ctx, pv, datastoreID, scoped); err != nil {
+			if err := r.verifyOrdinaryStaticClaim(ctx, pv, datastoreID, true); err != nil {
 				return err
 			}
 			foundTarget = foundTarget || pv.Name == targetPV
@@ -617,8 +617,8 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 	return nil
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticAliasClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int, scoped bool) error {
-	if pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
+func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.PersistentVolume, datastoreID int, requireSelector bool) error {
+	if pv.Spec.ClaimRef == nil || pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
 		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
 	ref := pv.Spec.ClaimRef
@@ -627,10 +627,16 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliasClaim(ctx context.Context, pv *co
 		claim.Status.Phase != corev1.ClaimBound || !claim.DeletionTimestamp.IsZero() {
 		return attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
 	}
-	if !scoped {
+	if !r.scopedValidationClaimName(claim.Namespace, claim.Name) {
 		return nil
 	}
-	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) || claim.Spec.Selector == nil {
+	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pv.Name, datastoreID) {
+		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
+	}
+	if !requireSelector {
+		return nil
+	}
+	if claim.Spec.Selector == nil {
 		return attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
 	}
 	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
