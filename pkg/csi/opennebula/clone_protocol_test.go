@@ -143,7 +143,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.Equal(t, 1, mutations)
 			sizes[7] = tc.grownSourceSize
 			restarted := *p
-			selection.CloneLimitBytes = 134217728
+			selection.LimitBytes = 134217728
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
 			require.NoError(t, err)
 			require.EqualValues(t, 128*sizeConversion, result.CapacityBytes)
@@ -162,7 +162,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.ErrorContains(t, err, "no independent target capacity proof for the requested range")
 			require.Nil(t, result)
 			unbounded := selection
-			unbounded.CloneLimitBytes = 0
+			unbounded.LimitBytes = 0
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", unbounded)
 			require.NoError(t, err)
 			require.EqualValues(t, 134217728, result.CapacityBytes)
@@ -177,7 +177,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			for _, invalidSize := range []int{64, 256} {
 				sizes[8] = invalidSize
 				bounded := selection
-				bounded.CloneRequiredBytes = 128 * sizeConversion
+				bounded.RequiredBytes = 128 * sizeConversion
 				_, err = restarted.CloneVolume(context.Background(), "child", "source", bounded)
 				require.ErrorIs(t, err, ErrCloneCapacity)
 				require.Equal(t, 1, mutations)
@@ -266,7 +266,7 @@ func TestCloneFinalReadbackRequiresLineageAndNativeCapacity(t *testing.T) {
 					}
 				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
 				requested := max(128, tc.requiredMiB) * 1024 * 1024
-				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneRequiredBytes: requested, CloneLimitBytes: requested}
+				selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredBytes: requested, LimitBytes: requested}
 				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
 				require.Equal(t, 3, targetReads)
 				if existing {
@@ -320,7 +320,7 @@ func TestCloneFreshTargetCapacityReadback(t *testing.T) {
 					return false, "unexpected", 0x800
 				}
 			}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, CloneRequiredBytes: 128 * sizeConversion, CloneLimitBytes: 128 * sizeConversion}
+			selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, RequiredBytes: 128 * sizeConversion, LimitBytes: 128 * sizeConversion}
 			result, err := p.CloneVolume(context.Background(), "child", "source", selection)
 			if capacity == 128 {
 				require.NoError(t, err)

@@ -50,11 +50,11 @@ func (d *Driver) datastoreSelectionConfig(params map[string]string, liveValidati
 		return opennebula.DatastoreSelectionConfig{}, fmt.Errorf("no eligible datastores remain after inventory authority filtering")
 	}
 
-	var authorize func(context.Context, int) error
+	var authorize func(context.Context, ...int) error
 	if provider, ok := d.inventoryEligibility.(interface {
-		AuthorizeDatastore(context.Context, int) error
+		AuthorizeDatastores(context.Context, ...int) error
 	}); ok && d.inventoryEligibility.Enabled() {
-		authorize = provider.AuthorizeDatastore
+		authorize = provider.AuthorizeDatastores
 	}
 	return opennebula.DatastoreSelectionConfig{
 		Authorize:    authorize,

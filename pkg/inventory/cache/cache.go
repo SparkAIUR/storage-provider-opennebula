@@ -334,26 +334,32 @@ func (p *Provider) refresh(ctx context.Context) error {
 
 // AuthorizeDatastore always refreshes mutation authority; cached observations never authorize allocation.
 func (p *Provider) AuthorizeDatastore(ctx context.Context, id int) error {
+	return p.AuthorizeDatastores(ctx, id)
+}
+
+func (p *Provider) AuthorizeDatastores(ctx context.Context, ids ...int) error {
 	var list inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := p.client.List(ctx, &list); err != nil {
 		return fmt.Errorf("inventory authority unavailable: %w", err)
 	}
-	item, found, err := ResolveDatastoreRecord(list.Items, id)
-	if err != nil {
-		return fmt.Errorf("inventory authority rejected datastore %d: %w", id, err)
-	}
-	if found {
-		if err := datastoreHold(item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Status.Phase, id); err != nil {
-			return err
+	for _, id := range ids {
+		item, found, err := ResolveDatastoreRecord(list.Items, id)
+		if err != nil {
+			return fmt.Errorf("inventory authority rejected datastore %d: %w", id, err)
 		}
-		if !statusOnlyRecord(item, id) {
-			return nil
+		if found {
+			if err := datastoreHold(item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Status.Phase, id); err != nil {
+				return err
+			}
+			if !statusOnlyRecord(item, id) {
+				continue
+			}
+			// A legacy status-only record may hold a datastore but cannot grant
+			// authority; fall through to the no-record policy.
 		}
-		// A legacy status-only record may hold a datastore but cannot grant
-		// authority; fall through to the no-record policy.
-	}
-	if p.authorityMode == AuthorityModeStrict {
-		return fmt.Errorf("inventory authority has no datastore %d", id)
+		if p.authorityMode == AuthorityModeStrict {
+			return fmt.Errorf("inventory authority has no datastore %d", id)
+		}
 	}
 	return nil
 }

@@ -1013,7 +1013,7 @@ type unavailableValidationAuthority struct {
 	fakeInventoryEligibilityProvider
 }
 
-func (*unavailableValidationAuthority) AuthorizeDatastore(context.Context, int) error {
+func (*unavailableValidationAuthority) AuthorizeDatastores(context.Context, ...int) error {
 	return errors.New("inventory read timeout")
 }
 
@@ -1289,7 +1289,7 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 				if tc.wrongBacking {
 					existing.CompatibleSystemDatastores = []int{104}
 				}
-				provider.On("InspectDiskForResponse", mock.Anything, volume, 7, (*opennebula.Datastore)(nil), (*int)(nil), selection).Return(existing, int64(0), nil).Once()
+				provider.On("InspectDiskForResponse", mock.Anything, volume, 7, (*opennebula.Datastore)(nil), (*int)(nil), selection).Return(existing, int64(volumeSize), nil).Once()
 			} else if tc.clone && tc.code == codes.OK {
 				provider.On("CloneVolume", mock.Anything, volume, "source", selection).
 					Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), CloneSourceImageID: ptr.To(6), Datastore: ds}, nil).Once()
@@ -1732,7 +1732,7 @@ func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 		Return([]opennebula.Datastore{datastore}, nil).Twice()
 
-	mockProvider.On("CloneVolume", mock.Anything, "clone-volume", "source-volume", opennebula.DatastoreSelectionConfig{CloneRequiredBytes: 1024 * 1024 * 1024,
+	mockProvider.On("CloneVolume", mock.Anything, "clone-volume", "source-volume", opennebula.DatastoreSelectionConfig{RequiredBytes: 1024 * 1024 * 1024,
 		Identifiers:  []string{"100"},
 		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 		AllowedTypes: []string{"local"},
@@ -3939,7 +3939,7 @@ func (m *MockOpenNebulaVolumeProviderTestify) InspectDiskForResponse(ctx context
 		}
 	}
 	if expected != nil && !m.hasExpectation("InspectDiskForResponse") {
-		return datastore, selection.CloneRequiredBytes, nil
+		return datastore, selection.RequiredBytes, nil
 	}
 	args := m.Called(ctx, volume, imageID, expected, cloneSourceID, selection)
 	return args.Get(0).(opennebula.Datastore), args.Get(1).(int64), args.Error(2)

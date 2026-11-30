@@ -252,12 +252,23 @@ func cephFSSourceVolumeID(t *testing.T) string {
 }
 
 func cephFSCloneRequest(t *testing.T, authorize func(context.Context, int) error) SharedVolumeCloneRequest {
+	var authorizeDatastores func(context.Context, ...int) error
+	if authorize != nil {
+		authorizeDatastores = func(ctx context.Context, ids ...int) error {
+			for _, id := range ids {
+				if err := authorize(ctx, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	return SharedVolumeCloneRequest{
 		Name:           "pvc-clone",
 		SourceVolumeID: cephFSSourceVolumeID(t),
 		Secrets:        map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"},
 		Selection: DatastoreSelectionConfig{
-			Authorize:    authorize,
+			Authorize:    authorizeDatastores,
 			Identifiers:  []string{"300"},
 			Policy:       DatastoreSelectionPolicyOrdered,
 			AllowedTypes: []string{"cephfs"},
@@ -729,7 +740,7 @@ func TestCephFSStaticRegistrationHonoursHold(t *testing.T) {
 		Parameters: map[string]string{sharedFilesystemPathParam: "/kubernetes/static"},
 		Secrets:    map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"},
 		Selection: DatastoreSelectionConfig{
-			Authorize:    func(context.Context, int) error { return denied },
+			Authorize:    func(context.Context, ...int) error { return denied },
 			Identifiers:  []string{"300"},
 			AllowedTypes: []string{"cephfs"},
 		},
@@ -1062,8 +1073,8 @@ func TestCephFSCreateAndRegistrationRecheckHoldAfterProviderRead(t *testing.T) {
 				Secrets: map[string]string{"adminID": "admin", "adminKey": "key"},
 				Selection: DatastoreSelectionConfig{
 					Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
-					Authorize: func(_ context.Context, id int) error {
-						require.Equal(t, 300, id)
+					Authorize: func(_ context.Context, ids ...int) error {
+						require.Equal(t, []int{300}, ids)
 						if held.Load() {
 							return denied
 						}
@@ -1096,12 +1107,18 @@ func TestCephFSSeedRechecksBothHoldsAfterProviderRead(t *testing.T) {
 			}
 			p := cephFSCloneFixture(t, model)
 			denied := fmt.Errorf("datastore %d entered maintenance", heldDatastore)
-			req := cephFSCloneRequest(t, func(_ context.Context, id int) error {
-				if id == heldDatastore && held.Load() {
-					return denied
+			req := cephFSCloneRequest(t, nil)
+			req.Selection.Authorize = func(_ context.Context, ids ...int) error {
+				if held.Load() {
+					require.Equal(t, []int{301, 300}, ids)
+					for _, id := range ids {
+						if id == heldDatastore {
+							return denied
+						}
+					}
 				}
 				return nil
-			})
+			}
 			req.Selection.Identifiers = []string{"301"}
 			_, err := p.CloneSharedVolume(context.Background(), req)
 			require.ErrorIs(t, err, denied)

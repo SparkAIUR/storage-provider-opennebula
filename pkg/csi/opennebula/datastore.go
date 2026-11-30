@@ -53,11 +53,11 @@ const (
 )
 
 type DatastoreSelectionConfig struct {
-	Authorize                 func(context.Context, int) error
+	Authorize                 func(context.Context, ...int) error
 	RecheckSelectedTopology   func(context.Context) error
 	VerifyProvisionedTopology bool
-	CloneRequiredBytes        int64
-	CloneLimitBytes           int64
+	RequiredBytes             int64
+	LimitBytes                int64
 	Identifiers               []string
 	Policy                    DatastoreSelectionPolicy
 	AllowedTypes              []string
@@ -71,20 +71,6 @@ func (s DatastoreSelectionConfig) CheckSelectedTopology(ctx context.Context) err
 		return nil
 	}
 	return s.RecheckSelectedTopology(ctx)
-}
-
-func (s DatastoreSelectionConfig) diskAuthorizer() func(context.Context, int) error {
-	if s.RecheckSelectedTopology == nil {
-		return s.Authorize
-	}
-	return func(ctx context.Context, datastoreID int) error {
-		if s.Authorize != nil {
-			if err := s.Authorize(ctx, datastoreID); err != nil {
-				return err
-			}
-		}
-		return s.CheckSelectedTopology(ctx)
-	}
 }
 
 type Datastore struct {

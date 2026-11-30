@@ -470,9 +470,9 @@ func TestBridgeIdentityCloneMetadataRequiresPrerequisitesAndAuthority(t *testing
 						return false, "unexpected mutation", 0x800
 					}
 				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
-				selection := DatastoreSelectionConfig{Identifiers: []string{"42"}, AllowedTypes: []string{"ceph"}, CloneRequiredBytes: 128 * sizeConversion, CloneLimitBytes: 128 * sizeConversion,
-					Authorize: func(_ context.Context, id int) error {
-						require.Equal(t, 42, id)
+				selection := DatastoreSelectionConfig{Identifiers: []string{"42"}, AllowedTypes: []string{"ceph"}, RequiredBytes: 128 * sizeConversion, LimitBytes: 128 * sizeConversion,
+					Authorize: func(_ context.Context, ids ...int) error {
+						require.Equal(t, []int{42}, ids)
 						authorizations.Add(1)
 						if scenario == "authorization-denied" {
 							return fmt.Errorf("datastore authorization denied")

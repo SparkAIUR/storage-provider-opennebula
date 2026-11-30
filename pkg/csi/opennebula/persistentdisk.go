@@ -85,14 +85,20 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		return nil, fmt.Errorf("volume name cannot be empty")
 	}
 
-	if size <= 0 {
-		return nil, fmt.Errorf("invalid volume size: must be greater than 0")
+	if size <= 0 || selection.LimitBytes < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
 	}
 
-	// size is in bytes and we need it in MB
 	sizeMB := size / sizeConversion
-	if sizeMB <= 0 {
-		return nil, fmt.Errorf("invalid volume size: must be greater than 0 MB")
+	if size%sizeConversion != 0 {
+		sizeMB++
+	}
+	if sizeMB > math.MaxInt64/sizeConversion || sizeMB > int64(math.MaxInt) {
+		return nil, status.Error(codes.OutOfRange, "rounded disk capacity exceeds the supported range")
+	}
+	size = sizeMB * sizeConversion
+	if selection.LimitBytes > 0 && size > selection.LimitBytes {
+		return nil, status.Error(codes.OutOfRange, "rounded disk capacity exceeds the requested limit")
 	}
 
 	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
@@ -125,7 +131,6 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		tpl.Add(imk.DevPrefix, params["devPrefix"])
 	}
 
-	authorize := selection.diskAuthorizer()
 	var insufficientCapacity []string
 	attemptedDatastores := make([]int, 0, len(candidates))
 	for _, datastore := range candidates {
@@ -139,7 +144,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		if err := ProvisioningFeasible(ctx, p.ctrl, datastore, p.bridgeIdentities); err != nil {
 			return nil, err
 		}
-		if err := p.diskMutationAuthorizer(datastore, selection, authorize)(ctx, datastore.ID); err != nil {
+		if err := p.diskMutationAuthorizer(datastore, selection)(ctx, datastore.ID); err != nil {
 			return nil, err
 		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
@@ -436,7 +441,6 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, err
 	}
 
-	authorize := selection.diskAuthorizer()
 	if name == sourceVolume {
 		return nil, fmt.Errorf("%w: clone target equals source", ErrCloneConflict)
 	}
@@ -464,7 +468,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 						return nil, e
 					}
 				}
-				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(candidate, selection, authorize)); e != nil {
+				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(candidate, selection)); e != nil {
 					return nil, e
 				}
 				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
@@ -487,7 +491,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	if err != nil {
 		return nil, err
 	}
-	if selection.CloneRequiredBytes > sourceSizeBytes || (selection.CloneLimitBytes > 0 && sourceSizeBytes > selection.CloneLimitBytes) {
+	if selection.RequiredBytes > sourceSizeBytes || (selection.LimitBytes > 0 && sourceSizeBytes > selection.LimitBytes) {
 		return nil, fmt.Errorf("%w: source capacity %d is outside requested clone range", ErrCloneCapacity, sourceSizeBytes)
 	}
 	attemptedDatastores := make([]int, 0, len(candidates))
@@ -511,7 +515,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, err
 			}
 		}
-		check := p.diskMutationAuthorizer(datastore, selection, authorize)
+		check := p.diskMutationAuthorizer(datastore, selection)
 		sourceImage, err = p.normalizeImageIdentity(ctx, sourceImage, check)
 		if err != nil {
 			return nil, err
@@ -554,7 +558,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				return nil, e
 			}
 		}
-		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection, authorize)); e != nil {
+		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection)); e != nil {
 			return nil, e
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
@@ -3169,14 +3173,14 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 
 	var image *img.Image
 	if claimUID != "" {
-		image, err = p.readValidationDisk(ctx, imageID, datastore.ID, claimUID, "STATE")
+		image, err = p.readValidationDisk(ctx, imageID, datastore.ID, claimUID, "STATE", "SIZE")
 		if err != nil {
 			return Datastore{}, 0, err
 		}
 	} else {
-		required := []string{"STATE"}
+		required := []string{"STATE", "SIZE"}
 		if cloneSourceID != nil {
-			required = append(required, "SIZE", ownerTag, imageSelfTag, cloneParentTag)
+			required = append(required, ownerTag, imageSelfTag, cloneParentTag)
 		}
 		image, err = p.readBoundVolumeImage(ctx, volume, imageID, required...)
 		if err != nil {
@@ -3198,6 +3202,12 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 		}
 		if err != nil {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "clone lineage or capacity is unverified")
+		}
+	} else {
+		var verified bool
+		capacity, verified = nativeImageCapacity(image)
+		if !verified {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image capacity is unverified")
 		}
 	}
 	return datastore, capacity, nil
@@ -3242,20 +3252,21 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 	return datastore, selection.CheckSelectedTopology(ctx)
 }
 
-func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig, authorize func(context.Context, int) error) func(context.Context, int) error {
+func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig) func(context.Context, int) error {
 	return func(ctx context.Context, id int) error {
 		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores); err != nil {
 			return err
 		}
-		if id != expected.ID && selection.Authorize != nil && (selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0) {
-			if err := selection.Authorize(ctx, expected.ID); err != nil {
+		if selection.Authorize != nil {
+			ids := []int{expected.ID}
+			if id != expected.ID {
+				ids = append(ids, id)
+			}
+			if err := selection.Authorize(ctx, ids...); err != nil {
 				return err
 			}
 		}
-		if authorize != nil {
-			return authorize(ctx, id)
-		}
-		return nil
+		return selection.CheckSelectedTopology(ctx)
 	}
 }
 
@@ -3311,28 +3322,36 @@ func validatedCloneCapacity(target *img.Image, sourceID int, selection Datastore
 	if err != nil {
 		return 0, err
 	}
-	if selection.CloneLimitBytes > 0 && size > selection.CloneLimitBytes {
+	if selection.LimitBytes > 0 && size > selection.LimitBytes {
 		return 0, ErrCloneCapacity
 	}
 	recorded, err := effectiveImageSize(target)
 	if err != nil {
 		return 0, err
 	}
-	if (size < selection.CloneRequiredBytes && recorded >= selection.CloneRequiredBytes) ||
-		(selection.CloneLimitBytes > 0 && recorded > selection.CloneLimitBytes) {
-		return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof for the requested range (required %d, limit %d); verify the target's capacity before retrying", ErrCloneCapacity, target.ID, size, recorded, selection.CloneRequiredBytes, selection.CloneLimitBytes)
+	if (size < selection.RequiredBytes && recorded >= selection.RequiredBytes) ||
+		(selection.LimitBytes > 0 && recorded > selection.LimitBytes) {
+		return 0, fmt.Errorf("%w: clone %d's native capacity is %d bytes; the legacy marker of %d bytes has no independent target capacity proof for the requested range (required %d, limit %d); verify the target's capacity before retrying", ErrCloneCapacity, target.ID, size, recorded, selection.RequiredBytes, selection.LimitBytes)
 	}
-	if size < selection.CloneRequiredBytes {
+	if size < selection.RequiredBytes {
 		return 0, ErrCloneCapacity
 	}
 	return size, nil
 }
 
 func nativeCloneCapacity(target *img.Image) (int64, error) {
-	if target.Size <= 0 || int64(target.Size) > math.MaxInt64/sizeConversion {
+	size, verified := nativeImageCapacity(target)
+	if !verified {
 		return 0, ErrCloneCapacity
 	}
-	return int64(target.Size) * sizeConversion, nil
+	return size, nil
+}
+
+func nativeImageCapacity(image *img.Image) (int64, bool) {
+	if image.Size <= 0 || int64(image.Size) > math.MaxInt64/sizeConversion {
+		return 0, false
+	}
+	return int64(image.Size) * sizeConversion, true
 }
 
 func latestHistoryDatastoreID(vmInfo *vm.VM) (int, error) {

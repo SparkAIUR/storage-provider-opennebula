@@ -32,7 +32,7 @@ func inventoryRecord(name string, id int, enabled, maintenance bool) *inventory.
 	return item
 }
 
-func inventoryAuthority(t *testing.T, mode string, records ...*inventory.OpenNebulaDatastore) func(context.Context, int) error {
+func inventoryAuthority(t *testing.T, mode string, records ...*inventory.OpenNebulaDatastore) func(context.Context, ...int) error {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, inventory.AddToScheme(scheme))
@@ -40,7 +40,7 @@ func inventoryAuthority(t *testing.T, mode string, records ...*inventory.OpenNeb
 	for _, record := range records {
 		builder = builder.WithObjects(record)
 	}
-	return inventorycache.NewProviderForClient(builder.Build(), mode).AuthorizeDatastore
+	return inventorycache.NewProviderForClient(builder.Build(), mode).AuthorizeDatastores
 }
 
 // createThroughAdmission drives the caller-visible CreateVolume path against a
@@ -202,15 +202,15 @@ func TestDiskCloneRechecksAdmissionAtDispatch(t *testing.T) {
 	})
 	denied := fmt.Errorf("datastore 100 entered maintenance")
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
-		Authorize: func(context.Context, int) error {
+		Authorize: func(context.Context, ...int) error {
 			if held {
 				return denied
 			}
 			return nil
 		},
-		Identifiers:        []string{"100"},
-		AllowedTypes:       []string{"local"},
-		CloneRequiredBytes: 128 * sizeConversion,
+		Identifiers:   []string{"100"},
+		AllowedTypes:  []string{"local"},
+		RequiredBytes: 128 * sizeConversion,
 	})
 	require.True(t, normalized, "the fixture must exercise source normalization")
 	require.ErrorIs(t, err, denied)
@@ -236,16 +236,54 @@ func TestDiskCloneSourceHoldBlocksLegacyNormalizationAcrossDatastores(t *testing
 	var checked []int
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 		Identifiers: []string{"101"}, AllowedTypes: []string{"local"},
-		Authorize: func(_ context.Context, id int) error {
-			checked = append(checked, id)
-			if id == 100 {
-				return denied
+		Authorize: func(_ context.Context, ids ...int) error {
+			checked = append(checked, ids...)
+			for _, id := range ids {
+				if id == 100 {
+					return denied
+				}
 			}
 			return nil
 		},
 	})
 	require.ErrorIs(t, err, denied)
-	require.Equal(t, []int{101, 100}, checked)
+	require.Equal(t, []int{101, 101, 100}, checked)
+}
+
+func TestDiskCloneDestinationHoldPreventsSourceNormalization(t *testing.T) {
+	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
+	sourceRecord := inventoryRecord("source", 100, true, false)
+	healthy := inventoryAuthority(t, inventorycache.AuthorityModeStrict, sourceRecord, inventoryRecord("destination", 101, true, false))
+	held := inventoryAuthority(t, inventorycache.AuthorityModeStrict, sourceRecord, inventoryRecord("destination", 101, true, true))
+	var poolReads, writes atomic.Int32
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.imagepool.info":
+			return true, "<IMAGE_POOL>" + source + "</IMAGE_POOL>", 0
+		case "one.image.info":
+			return true, source, 0
+		case "one.datastorepool.info":
+			poolReads.Add(1)
+			return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 101, "destination") + "</DATASTORE_POOL>", 0
+		case "one.image.update", "one.image.clone":
+			writes.Add(1)
+		}
+		return false, "unexpected provider request", 0x800
+	})
+	var checks [][]int
+	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+		Identifiers: []string{"101"}, AllowedTypes: []string{"local"},
+		Authorize: func(ctx context.Context, ids ...int) error {
+			checks = append(checks, ids)
+			if poolReads.Load() >= 3 {
+				return held(ctx, ids...)
+			}
+			return healthy(ctx, ids...)
+		},
+	})
+	require.ErrorContains(t, err, "inventory authority rejected datastore 101")
+	require.Equal(t, [][]int{{101}, {101, 100}}, checks)
+	require.Zero(t, writes.Load())
 }
 
 func TestDiskCloneChecksSourceDatastoreEvidenceAndReadback(t *testing.T) {
@@ -289,9 +327,9 @@ func TestDiskCloneChecksSourceDatastoreEvidenceAndReadback(t *testing.T) {
 			var checked []int
 			_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
 				Identifiers: []string{"101"}, AllowedTypes: []string{"local"},
-				Authorize: func(_ context.Context, id int) error {
-					checked = append(checked, id)
-					if len(checked) == 3 {
+				Authorize: func(_ context.Context, ids ...int) error {
+					checked = append(checked, ids...)
+					if len(checked) == 4 {
 						return stopBeforeDispatch
 					}
 					return nil
@@ -300,11 +338,11 @@ func TestDiskCloneChecksSourceDatastoreEvidenceAndReadback(t *testing.T) {
 			require.Equal(t, tc.writes, writes)
 			if tc.name == "canonical zero" {
 				require.ErrorIs(t, err, stopBeforeDispatch)
-				require.Equal(t, []int{101, 0, 101}, checked)
+				require.Equal(t, []int{101, 101, 0, 101}, checked)
 			} else {
 				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 				if tc.writes == 1 {
-					require.Equal(t, []int{101, 0}, checked)
+					require.Equal(t, []int{101, 101, 0}, checked)
 				} else {
 					require.Empty(t, checked)
 				}
@@ -462,15 +500,15 @@ func TestDiskCloneHoldAfterDispatchBlocksProvenanceWrite(t *testing.T) {
 	p, updates, cloned, _ := diskCloneProvenanceFixture(t, diskCloneTargetXML, func() error { held = true; return nil }, nil)
 	denied := fmt.Errorf("datastore 100 entered maintenance")
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
-		Authorize: func(context.Context, int) error {
+		Authorize: func(context.Context, ...int) error {
 			if held {
 				return denied
 			}
 			return nil
 		},
-		Identifiers:        []string{"100"},
-		AllowedTypes:       []string{"local"},
-		CloneRequiredBytes: 128 * sizeConversion,
+		Identifiers:   []string{"100"},
+		AllowedTypes:  []string{"local"},
+		RequiredBytes: 128 * sizeConversion,
 	})
 	require.True(t, *cloned)
 	require.ErrorIs(t, err, denied)
@@ -496,8 +534,8 @@ func TestDiskCloneRechecksDatastoreAfterTargetAuthorityRead(t *testing.T) {
 			})
 			selection := DatastoreSelectionConfig{
 				Identifiers: []string{"100"}, AllowedTypes: []string{"local"},
-				Authorize: func(_ context.Context, id int) error {
-					require.Equal(t, 100, id)
+				Authorize: func(_ context.Context, ids ...int) error {
+					require.Equal(t, []int{100}, ids)
 					if held {
 						return denied
 					}
@@ -521,10 +559,10 @@ func TestDiskCloneRechecksDatastoreAfterTargetAuthorityRead(t *testing.T) {
 func TestDiskCloneAdmittedTargetReceivesProvenance(t *testing.T) {
 	p, updates, cloned, target := diskCloneProvenanceFixture(t, diskCloneTargetXML, nil, nil)
 	result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
-		Authorize:          func(context.Context, int) error { return nil },
-		Identifiers:        []string{"100"},
-		AllowedTypes:       []string{"local"},
-		CloneRequiredBytes: 128 * sizeConversion,
+		Authorize:     func(context.Context, ...int) error { return nil },
+		Identifiers:   []string{"100"},
+		AllowedTypes:  []string{"local"},
+		RequiredBytes: 128 * sizeConversion,
 	})
 	require.NoError(t, err)
 	require.True(t, *cloned)
@@ -538,10 +576,10 @@ func TestDiskCloneRepeatedTargetDatastoreIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<DATASTORE_ID>100</DATASTORE_ID>", "<DATASTORE_ID>101</DATASTORE_ID><DATASTORE_ID>100</DATASTORE_ID>", 1)
 	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, nil, nil)
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
-		Authorize:          func(context.Context, int) error { return nil },
-		Identifiers:        []string{"100"},
-		AllowedTypes:       []string{"local"},
-		CloneRequiredBytes: 128 * sizeConversion,
+		Authorize:     func(context.Context, ...int) error { return nil },
+		Identifiers:   []string{"100"},
+		AllowedTypes:  []string{"local"},
+		RequiredBytes: 128 * sizeConversion,
 	})
 	require.True(t, *cloned)
 	require.Error(t, err)
@@ -718,10 +756,10 @@ func TestDiskCloneRepeatedLineageIsNotWritten(t *testing.T) {
 	repeated := strings.Replace(diskCloneTargetXML, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>", "<CSI_IMAGE_ID>7</CSI_IMAGE_ID><CSI_IMAGE_ID>9</CSI_IMAGE_ID>", 1)
 	p, updates, cloned, _ := diskCloneProvenanceFixture(t, repeated, nil, nil)
 	_, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
-		Authorize:          func(context.Context, int) error { return nil },
-		Identifiers:        []string{"100"},
-		AllowedTypes:       []string{"local"},
-		CloneRequiredBytes: 128 * sizeConversion,
+		Authorize:     func(context.Context, ...int) error { return nil },
+		Identifiers:   []string{"100"},
+		AllowedTypes:  []string{"local"},
+		RequiredBytes: 128 * sizeConversion,
 	})
 	require.True(t, *cloned)
 	require.Error(t, err)
@@ -912,7 +950,7 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 			if disabled.Load() {
 				state = 3
 			}
-			return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>%s</NAME><STATE>%d</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>`, name, state, diskMarker), 0
+			return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>%s</NAME><STATE>%d</STATE><SIZE>2</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_VALIDATION_CLAIM_UID>%s</CSI_VALIDATION_CLAIM_UID></TEMPLATE></IMAGE>`, name, state, diskMarker), 0
 		default:
 			t.Errorf("unexpected OpenNebula request %s", method)
 			return false, "unexpected request", 0x800
@@ -923,17 +961,19 @@ func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 		}
 	})
 	ctx := context.Background()
-	selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}, ValidationClaimUID: uid}
-	result, err := p.CreateVolume(ctx, name, 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, selection)
+	selection := DatastoreSelectionConfig{Identifiers: []string{"100"}, Policy: DatastoreSelectionPolicyOrdered, AllowedTypes: []string{"local"}, ValidationClaimUID: uid, LimitBytes: 2 * sizeConversion}
+	result, err := p.CreateVolume(ctx, name, 1100*1024, "csi.opennebula.io", false, "ext4", nil, selection)
 	require.NoError(t, err)
 	require.Equal(t, ptr.To(42), result.ImageID)
 	require.NoError(t, p.VerifyValidationDisk(ctx, 42, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 100, "different-claim"))
 	require.Error(t, p.VerifyValidationDisk(ctx, 7, 100, uid))
 	require.Error(t, p.VerifyValidationDisk(ctx, 42, 101, uid))
-	placement, _, err := p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, nil, selection)
+	placement, capacity, err := p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, nil, selection)
 	require.NoError(t, err)
 	require.Equal(t, 100, placement.ID)
+	require.EqualValues(t, 2*sizeConversion, result.CapacityBytes)
+	require.EqualValues(t, 2*sizeConversion, capacity)
 	disabled.Store(true)
 	_, _, err = p.InspectDiskForResponse(ctx, name, 42, &result.Datastore, nil, selection)
 	require.Equal(t, codes.Unavailable, status.Code(err))

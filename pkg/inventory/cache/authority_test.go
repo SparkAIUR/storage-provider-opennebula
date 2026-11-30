@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type delayedAuthorityClient struct {
@@ -61,6 +62,30 @@ func TestFreshAuthorityRejectsMaintenanceAndMissing(t *testing.T) {
 	p := &Provider{client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(item).Build(), enabled: true, authorityMode: AuthorityModeStrict}
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 100))
 	require.Error(t, p.AuthorizeDatastore(context.Background(), 101))
+}
+
+func TestFreshAuthorityChecksClonePairInOneObservation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventory.AddToScheme(scheme))
+	var reads int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+			reads++
+			list.(*inventory.OpenNebulaDatastoreList).Items = []inventory.OpenNebulaDatastore{
+				*authorityRecord("destination", 101, reads == 2),
+				*authorityRecord("source", 100, reads == 1),
+			}
+			return nil
+		},
+	}).Build()
+	p := NewProviderForClient(c, AuthorityModeStrict)
+	ctx := context.Background()
+	require.ErrorContains(t, p.AuthorizeDatastores(ctx, 101, 100), "rejected datastore 100")
+	require.Equal(t, 1, reads)
+	require.ErrorContains(t, p.AuthorizeDatastores(ctx, 101, 100), "rejected datastore 101")
+	require.Equal(t, 2, reads)
+	require.NoError(t, p.AuthorizeDatastores(ctx, 101, 100))
+	require.Equal(t, 3, reads)
 }
 
 func TestTerminatingDatastoreRetiresLiveAndCachedEligibility(t *testing.T) {

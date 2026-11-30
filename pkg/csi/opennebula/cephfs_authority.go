@@ -26,7 +26,7 @@ func cephFSBackingIdentity(ds Datastore) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authorize func(context.Context, int) error, target Datastore, related ...Datastore) error {
+func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authorize func(context.Context, ...int) error, target Datastore, related ...Datastore) error {
 	resolve, err := ReadProvisioningDatastoreResolver(ctx, p.ctrl)
 	if err != nil {
 		return err

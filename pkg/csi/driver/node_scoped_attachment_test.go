@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -99,6 +100,7 @@ type nodeAttachmentProtocol struct {
 	replacementDisk     bool
 	imageDatastoreID    int
 	imageSizeMiB        int
+	allocatedSizeMiB    int
 	extraImages         string
 	imageInfoByID       map[int]string
 	prependImageID      bool
@@ -506,6 +508,11 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 						name, err := strconv.Unquote(strings.TrimSpace(value))
 						require.NoError(t, err)
 						state.imageName = name
+					}
+					if strings.TrimSpace(key) == "SIZE" {
+						size, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), `"`))
+						require.NoError(t, err)
+						state.allocatedSizeMiB = size
 					}
 				}
 				state.missingImage = false
@@ -5448,6 +5455,68 @@ func TestCreateVolumeRetryReturnsObservedBackend(t *testing.T) {
 	for _, mode := range []string{"valid", "ambiguous-selected-name", "unrelated-ambiguous-transfer", "unverified-compatible-system"} {
 		t.Run(mode, func(t *testing.T) {
 			testCreateVolumeRetryReturnsObservedBackend(t, mode)
+		})
+	}
+}
+
+func TestCreateVolumeVerifiesNativeDiskCapacity(t *testing.T) {
+	const mib = 1024 * 1024
+	for _, tc := range []struct {
+		name            string
+		required, limit int64
+		nativeMiB       int
+		allocatedMiB    int
+		code            codes.Code
+	}{
+		{"round and retry", 1100 * 1024, 2 * mib, 2, 2, codes.OK},
+		{"sub MiB minimum", 1, mib, 1, 1, codes.OK},
+		{"limit below rounded size", 1100 * 1024, 2*mib - 1, 2, 0, codes.OutOfRange},
+		{"rounded bytes overflow", math.MaxInt64, 0, 2, 0, codes.OutOfRange},
+		{"smaller than requested despite marker", 1100 * 1024, 0, 1, 2, codes.Unavailable},
+		{"larger than limit", 1100 * 1024, 2 * mib, 3, 2, codes.Unavailable},
+		{"report actual usable capacity", 1100 * 1024, 0, 3, 2, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const name = "capacity-fixture"
+			driver := newStickyTestDriver(t)
+			provider, wire := nodeAttachmentProvider(t)
+			wire.mu.Lock()
+			wire.allowImageAllocate = true
+			wire.missingImage = true
+			wire.disks = map[int]int{}
+			wire.imageSizeMiB = tc.nativeMiB
+			wire.marker = 2 * mib
+			wire.mu.Unlock()
+			client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
+			req := &csi.CreateVolumeRequest{
+				Name: name, CapacityRange: &csi.CapacityRange{RequiredBytes: tc.required, LimitBytes: tc.limit},
+				VolumeCapabilities: []*csi.VolumeCapability{newPublishReq(name, "worker").VolumeCapability},
+				Parameters:         map[string]string{storageClassParamDatastoreIDs: "100"},
+			}
+			reply, err := client.CreateVolume(ctx, req)
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if tc.code == codes.OK {
+				require.EqualValues(t, tc.nativeMiB*mib, reply.GetVolume().GetCapacityBytes())
+				retry, err := client.CreateVolume(ctx, req)
+				require.NoError(t, err)
+				require.Equal(t, reply.GetVolume().GetVolumeId(), retry.GetVolume().GetVolumeId())
+				require.Equal(t, reply.GetVolume().GetCapacityBytes(), retry.GetVolume().GetCapacityBytes())
+				req.CapacityRange.RequiredBytes = int64(tc.nativeMiB*mib + 1)
+				req.CapacityRange.LimitBytes = 0
+				_, err = client.CreateVolume(ctx, req)
+				require.Equal(t, codes.AlreadyExists, status.Code(err))
+			} else {
+				require.Nil(t, reply)
+			}
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			require.Equal(t, tc.allocatedMiB, wire.allocatedSizeMiB)
+			if tc.allocatedMiB == 0 {
+				require.Empty(t, wire.mutations)
+			} else {
+				require.Equal(t, []string{"allocate:100"}, wire.mutations)
+			}
 		})
 	}
 }
