@@ -531,6 +531,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"fresh manual nonce after allocation", true, 111, 111, codes.FailedPrecondition},
 		{"fresh maintenance after allocation", true, 111, 111, codes.Unavailable},
 		{"fresh topology after allocation", false, 111, 111, codes.Unavailable},
+		{"fresh manual nonce during selection event", true, 111, 111, codes.FailedPrecondition},
+		{"fresh run edit during selection event", false, 111, 111, codes.FailedPrecondition},
+		{"reuse run edit during topology read", false, 111, 111, codes.FailedPrecondition},
 		{"reuse manual nonce after pin", true, 111, 111, codes.FailedPrecondition},
 		{"reuse run generation after pin", false, 111, 111, codes.FailedPrecondition},
 		{"late run edit", false, 111, 111, codes.FailedPrecondition},
@@ -673,7 +676,44 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 						return nil
 					},
 				}).Build()
-			kube := fake.NewSimpleClientset(claim)
+			selected := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: "fixture-node", UID: "fixture-node-uid", Labels: map[string]string{topologySystemDSLabel: "200"},
+			}}
+			duringTopology := tc.name == "reuse run edit during topology read"
+			if duringTopology {
+				claim.Annotations["volume.kubernetes.io/selected-node"] = selected.Name
+			}
+			kube := fake.NewSimpleClientset(claim, selected)
+			var allocations atomic.Int32
+			var providerVerified, authorityChanged atomic.Bool
+			if duringTopology {
+				kube.PrependReactor("get", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+					if providerVerified.Load() && authorityChanged.CompareAndSwap(false, true) {
+						run.Generation++
+						assert.NoError(t, inventory.Update(ctx, run))
+					}
+					return false, nil, nil
+				})
+			}
+			duringEvent := strings.HasSuffix(tc.name, "during selection event")
+			if duringEvent {
+				kube.PrependReactor("create", "events", func(action ktesting.Action) (bool, runtime.Object, error) {
+					event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+					if event.Reason == eventReasonDatastoreSelected {
+						assert.EqualValues(t, 1, allocations.Load())
+						assert.Equal(t, claim.UID, event.InvolvedObject.UID)
+						if tc.manual {
+							ds.Spec.Validation.RunNonce = "nonce-2"
+							assert.NoError(t, inventory.Update(ctx, ds))
+						} else {
+							run.Generation++
+							assert.NoError(t, inventory.Update(ctx, run))
+						}
+						authorityChanged.Store(true)
+					}
+					return false, nil, nil
+				})
+			}
 			changeAfterProviderProof := func() {
 				switch tc.name {
 				case "fresh run edit after allocation", "reuse run generation after pin":
@@ -703,7 +743,6 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				datastore.Type, datastore.Backend = "cephfs", "cephfs"
 			}
 			initial := provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil)
-			var allocations atomic.Int32
 			freshLateChange := strings.HasPrefix(tc.name, "fresh ")
 			disableDuringPin := tc.name == "reuse provider disabled after image pin"
 			if !reuse || disableDuringPin {
@@ -719,9 +758,8 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				}
 				proof := provider.On("VerifyValidationDisk", mock.Anything, 7, datastore.ID, "claim-uid").Return(proofErr).Once()
 				if proofErr == nil {
-					var verified bool
 					proof.Run(func(mock.Arguments) {
-						verified = true
+						providerVerified.Store(true)
 						changeAfterProviderProof()
 					})
 					current := datastore
@@ -740,7 +778,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 						Return(candidates, resolveErr).Once().
 						Run(func(args mock.Arguments) {
-							assert.True(t, verified, "final placement read must follow image-pin proof")
+							assert.True(t, providerVerified.Load(), "final placement read must follow image-pin proof")
 							if tc.name == "reuse topology changed after image pin" {
 								assert.Equal(t, []int{200}, args.Get(1).(opennebula.DatastoreSelectionConfig).RequiredSystemDatastores)
 							}
@@ -849,7 +887,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				client: kube, inventoryClient: inventory, inventoryNamespace: "inventory", enabled: true,
 			}
 			var topology *csi.TopologyRequirement
-			if tc.name == "reuse topology changed after image pin" || tc.name == "reuse authorized" || tc.name == "fresh topology after allocation" {
+			if tc.name == "reuse topology changed after image pin" || tc.name == "reuse authorized" || tc.name == "fresh topology after allocation" || duringTopology {
 				controller.driver.featureGates.TopologyAccessibility = true
 				topology = &csi.TopologyRequirement{Requisite: []*csi.Topology{topologyForSystemDatastore("200")}}
 			}
@@ -875,6 +913,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				AccessibilityRequirements: topology,
 			})
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if duringEvent || duringTopology {
+				require.True(t, authorityChanged.Load())
+			}
 			if tc.name == "reuse topology changed after image pin" || disableDuringPin {
 				require.Nil(t, response)
 				require.ErrorContains(t, err, "provisioned disk datastore or topology changed")
@@ -1928,7 +1969,7 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 	for _, scenario := range []string{"ordinary static path", "available alias", "outside namespace name collision",
 		"ordinary prebinding", "validation prebinding", "terminating prebinding", "scoped ordinary binding", "single scoped ordinary binding",
 		"scoped ownerless collision", "scoped selector mismatch", "scoped nonreciprocal binding", "scoped replaced claim",
-		"enrolled claim", "legacy benchmark claim", "legacy benchmark conflicting datastore", "missing validation claim", "unreadable validation claim",
+		"enrolled claim", "legacy benchmark claim", "legacy benchmark conflicting datastore", "legacy benchmark operator-named PV", "missing validation claim", "unreadable validation claim",
 		"incomplete claim reference", "bound alias without claim", "terminating available alias", "dynamic handle"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
@@ -1997,15 +2038,17 @@ func TestControllerSharedPathReuseRequiresOrdinaryClaimReferences(t *testing.T) 
 				claim.Annotations = map[string]string{inventoryv1alpha1.ValidationClaimDatastoreAnnotation: "300"}
 				current.Labels = map[string]string{"fixture.example/static-path": "data"}
 				claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"fixture.example/static-path": "data"}}
-			case "legacy benchmark claim", "legacy benchmark conflicting datastore":
+			case "legacy benchmark claim", "legacy benchmark conflicting datastore", "legacy benchmark operator-named PV":
 				claim.Name = "one-ds-bench-pvc-legacy-7978faad"
 				claim.Labels = map[string]string{
 					"app.kubernetes.io/component":                            "datastore-benchmark",
 					"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
 					"storage-provider.opennebula.sparkaiur.io/datastore-id":  "300",
 				}
-				current.Name, claim.Spec.VolumeName = "pvc-current-claim", "pvc-current-claim"
-				if scenario == "legacy benchmark conflicting datastore" {
+				if scenario != "legacy benchmark operator-named PV" {
+					current.Name, claim.Spec.VolumeName = "pvc-current-claim", "pvc-current-claim"
+				}
+				if scenario != "legacy benchmark claim" {
 					claim.Labels["storage-provider.opennebula.sparkaiur.io/datastore-id"] = "299"
 					current.Labels = map[string]string{"fixture.example/static-path": "data"}
 					claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: current.Labels}

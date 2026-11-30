@@ -131,19 +131,19 @@ func (r *KubeRuntime) readScopedValidationClaim(ctx context.Context, ref *corev1
 	return claim, nil
 }
 
-func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName string) bool {
+func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim) bool {
 	labels := claim.Labels
 	run := labels["storage-provider.opennebula.sparkaiur.io/benchmark-run"]
 	component := labels["app.kubernetes.io/component"]
 	return component == "datastore-benchmark" && run != "" &&
-		len(claim.OwnerReferences) == 0 && pvName == "pvc-"+string(claim.UID) &&
+		len(claim.OwnerReferences) == 0 &&
 		inventoryv1alpha1.IsValidationClaimName(claim.Name) &&
 		claim.Name[:len(claim.Name)-8] ==
 			inventoryv1alpha1.ValidationResourcePrefix(inventoryv1alpha1.BenchmarkClaimNamePrefix, run)
 }
 
-func possibleCephFSValidationClaim(claim *corev1.PersistentVolumeClaim, pvName string, provenOrdinaryStatic bool) bool {
-	return claim != nil && (hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName) ||
+func possibleCephFSValidationClaim(claim *corev1.PersistentVolumeClaim, provenOrdinaryStatic bool) bool {
+	return claim != nil && (hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim) ||
 		(!provenOrdinaryStatic && strings.HasPrefix(claim.Name, inventoryv1alpha1.ValidationClaimNamePrefix)))
 }
 
@@ -162,10 +162,10 @@ func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, r
 	if claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name {
 		return attachmentEvidenceUnavailable("validation claim identity is unverified", nil)
 	}
-	if possibleCephFSValidationClaim(claim, pvName, true) {
+	if possibleCephFSValidationClaim(claim, true) {
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 	}
-	if possibleCephFSValidationClaim(claim, pvName, false) {
+	if possibleCephFSValidationClaim(claim, false) {
 		metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
 		if err == nil && metadata.Mode == opennebula.SharedVolumeModeStatic && pvName != "" {
 			pv, err := r.client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})

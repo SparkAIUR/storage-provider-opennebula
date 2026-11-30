@@ -32,6 +32,7 @@ const (
 	OpenNebulaCredentialsVar                   = "ONE_AUTH"
 	DefaultDatastoresVar                       = "ONE_CSI_DEFAULT_DATASTORES"
 	CephBridgeIdentitiesVar                    = "ONE_CSI_CEPH_BRIDGE_IDENTITIES"
+	CephFSStrictNodeBindingVar                 = "ONE_CSI_CEPHFS_STRICT_NODE_BINDING"
 	DatastorePolicyVar                         = "ONE_CSI_DATASTORE_SELECTION_POLICY"
 	AllowedDatastoreTypesVar                   = "ONE_CSI_ALLOWED_DATASTORE_TYPES"
 	FeatureGatesVar                            = "ONE_CSI_FEATURE_GATES"
@@ -238,6 +239,7 @@ func initViper() *viper.Viper {
 
 	viper.SetDefault(OpenNebulaRPCEndpointVar, defaultOpenNebulaRPCEndpoint)
 	viper.SetDefault(CephBridgeIdentitiesVar, "")
+	viper.SetDefault(CephFSStrictNodeBindingVar, false)
 	setDatastoreDefaults(viper)
 	viper.SetDefault(FeatureGatesVar, defaultFeatureGates)
 	viper.SetDefault(MetricsEndpointVar, defaultMetricsEndpoint)

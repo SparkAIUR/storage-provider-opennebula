@@ -38,9 +38,28 @@ func isSharedFilesystemRequest(volumeID string, publishContext map[string]string
 	return opennebula.IsSharedFilesystemVolumeID(volumeID) || strings.TrimSpace(publishContext[sharedPublishContextShareBackend]) != ""
 }
 
-func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID string, volumeContext map[string]string) error {
-	if _, err := opennebula.DecodeSharedVolumeID(volumeID); err != nil {
+func (ns *NodeServer) checkSharedValidationMount(ctx context.Context, volumeID, stagePath, targetPath string, volumeContext map[string]string) error {
+	metadata, err := opennebula.DecodeSharedVolumeID(volumeID)
+	if err != nil {
 		return status.Error(codes.FailedPrecondition, "CephFS volume handle is invalid")
+	}
+	if ns.Driver.featureGates.CephFSStrictNodeBinding {
+		if targetPath != "" {
+			if err := ns.verifySharedFilesystemTargetMode(volumeID, targetPath, false); err != nil {
+				return status.Error(codes.FailedPrecondition, err.Error())
+			}
+		}
+		session := sharedFilesystemSession{VolumeID: volumeID, StagingTargetPath: stagePath}
+		if ns.sharedFilesystemRecovery != nil {
+			stored, exists, err := ns.sharedFilesystemRecovery.store.Load(volumeID)
+			if err != nil {
+				return attachmentEvidenceUnavailable("CephFS binding history is unreadable", err)
+			}
+			if exists {
+				session = stored
+			}
+		}
+		return ns.verifySharedRecoveryBindings(ctx, &session, metadata, targetPath, false, volumeContext)
 	}
 	uid := volumeContext[paramPVCUID]
 	if uid == "" {
@@ -64,7 +83,7 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	}
 	defer release()
 
-	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetStagingTargetPath(), "", req.GetVolumeContext()); err != nil {
 		return nil, err
 	}
 
@@ -253,7 +272,7 @@ func (ns *NodeServer) handleSharedFilesystemPublish(ctx context.Context, req *cs
 	}
 	defer release()
 
-	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
+	if err := ns.checkSharedValidationMount(ctx, req.GetVolumeId(), req.GetStagingTargetPath(), req.GetTargetPath(), req.GetVolumeContext()); err != nil {
 		return nil, err
 	}
 

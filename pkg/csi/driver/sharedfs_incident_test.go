@@ -1569,3 +1569,96 @@ func TestOwnerlessManualCephFSRequiresOrdinaryStaticBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictCephFSNodeBinding(t *testing.T) {
+	t.Setenv(config.CephFSStrictNodeBindingVar, "true")
+	for _, scenario := range []string{"ordinary first mount", "ordinary static aliases", "legacy manual healthy stage",
+		"legacy benchmark static PV", "conflicting metadata", "forbidden PV list", "forbidden PVC get", "missing PV", "wrong target"} {
+		t.Run(scenario, func(t *testing.T) {
+			withSharedFilesystemTestPaths(t)
+			ctx := context.Background()
+			ns := getTestNodeServer(nil)
+			id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "operator-volume", opennebula.SharedVolumeModeStatic)
+			stageRequest := newSharedFilesystemStageRequest(id, stage, "fuse")
+			publishRequest := newSharedFilesystemPublishRequest(id, stage, target)
+			ordinary := strings.HasPrefix(scenario, "ordinary ")
+			if !ordinary {
+				_, err := ns.NodeStageVolume(ctx, stageRequest)
+				require.NoError(t, err)
+			}
+
+			pv, claim := newLocalPVAndPVC(id, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
+			pv.Name, pv.UID, pv.Status.Phase = "pvc-operator-volume", "operator-pv-uid", corev1.VolumeBound
+			claim.Namespace, claim.Name, claim.UID = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2", "claim-uid"
+			claim.Spec.VolumeName, claim.Status.Phase = pv.Name, corev1.ClaimBound
+			pv.Labels = map[string]string{"fixture.example/path": "ordinary"}
+			claim.Spec.Selector = &metav1.LabelSelector{MatchLabels: pv.Labels}
+			switch scenario {
+			case "legacy manual healthy stage":
+				claim.Spec.Selector = nil
+			case "legacy benchmark static PV":
+				claim.Name = "one-ds-bench-pvc-legacy-7978faad"
+				claim.Labels = map[string]string{
+					"app.kubernetes.io/component":                            "datastore-benchmark",
+					"storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
+					"storage-provider.opennebula.sparkaiur.io/datastore-id":  "124",
+				}
+			case "conflicting metadata":
+				stageRequest.VolumeContext = map[string]string{paramPVCNamespace: "application", paramPVCName: "other"}
+				publishRequest.VolumeContext = stageRequest.VolumeContext
+			case "wrong target":
+				publishRequest.TargetPath = sharedFilesystemAliasTarget(t, ns, id, target, "pod-wrong", "pv-other")
+			}
+			pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+			objects := []runtime.Object{pv, claim}
+			if scenario == "missing PV" {
+				objects = []runtime.Object{claim}
+			}
+			if scenario == "ordinary static aliases" {
+				aliasPV, aliasClaim := pv.DeepCopy(), claim.DeepCopy()
+				aliasPV.Name, aliasPV.UID = "second-pv", "second-pv-uid"
+				aliasClaim.Name, aliasClaim.UID, aliasClaim.Spec.VolumeName = "ordinary-data", "second-claim-uid", aliasPV.Name
+				aliasPV.Spec.ClaimRef.Name, aliasPV.Spec.ClaimRef.UID = aliasClaim.Name, aliasClaim.UID
+				objects = append(objects, aliasPV, aliasClaim)
+				publishRequest.TargetPath = sharedFilesystemAliasTarget(t, ns, id, target, "pod-second", aliasPV.Name)
+			}
+			kube := fake.NewSimpleClientset(objects...)
+			if strings.HasPrefix(scenario, "forbidden ") {
+				verb, resource := "list", "persistentvolumes"
+				if scenario == "forbidden PVC get" {
+					verb, resource = "get", "persistentvolumeclaims"
+				}
+				kube.PrependReactor(verb, resource, func(action ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", fmt.Errorf("fixture binding read denied"))
+				})
+			}
+			ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
+			ns.Driver.featureGates = loadFeatureGates(config.LoadConfiguration())
+			require.True(t, ns.Driver.featureGates.CephFSStrictNodeBinding)
+
+			before, err := ns.mounter.List()
+			require.NoError(t, err)
+			_, stageErr := ns.NodeStageVolume(ctx, stageRequest)
+			_, publishErr := ns.NodePublishVolume(ctx, publishRequest)
+			if ordinary {
+				require.NoError(t, stageErr)
+				require.NoError(t, publishErr)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, publishRequest.TargetPath))
+				require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+			} else {
+				if scenario == "wrong target" {
+					require.NoError(t, stageErr)
+				} else {
+					require.Equal(t, codes.Unavailable, status.Code(stageErr), "%v", stageErr)
+				}
+				require.Equal(t, codes.Unavailable, status.Code(publishErr), "%v", publishErr)
+				if strings.HasPrefix(scenario, "legacy ") || strings.HasPrefix(scenario, "forbidden ") {
+					require.Error(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id))
+				}
+				after, err := ns.mounter.List()
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			}
+		})
+	}
+}

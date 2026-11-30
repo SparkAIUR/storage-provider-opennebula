@@ -515,6 +515,8 @@ With the Kubernetes runtime enabled, the driver reads system datastore topology 
 
 The default node ServiceAccount has no permission to list PersistentVolumes. An explicit PV list denial still permits a healthy static CephFS session with a single PV identity when kubelet paths and local mount ownership prove the operation. A second PV alias and recovery that would remount or rebind a target require live PV and PVC binding verification. The separately authorized hplzdev recovery overlay supplies those reads.
 
+For hplzdev only, set `ONE_CSI_CEPHFS_STRICT_NODE_BINDING` to `"true"` in `node.extraEnv` once the node ServiceAccount can list and get PVs and get PVCs in all namespaces. Set `ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE` to the namespace containing the inventory fio claims. The switch defaults to off. It requires live reciprocal bindings for CephFS stage, publish, and recovery even when the stage is healthy or CSI volume attributes omit the claim. An unreadable binding holds the operation.
+
 ### Controller
 
 | Parameter | Description | Default | Required |

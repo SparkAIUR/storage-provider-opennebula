@@ -15,6 +15,7 @@ type FeatureGates struct {
 	CephFSClones                bool
 	CephFSSelfHealing           bool
 	CephFSPersistentRecovery    bool
+	CephFSStrictNodeBinding     bool
 	CephFSKernelMounts          bool
 	LocalRWOStaleMountRecovery  bool
 	LocalRWOAutoProtection      bool
@@ -39,6 +40,7 @@ func defaultFeatureGates() FeatureGates {
 
 func loadFeatureGates(cfg config.CSIPluginConfig) FeatureGates {
 	gates := defaultFeatureGates()
+	gates.CephFSStrictNodeBinding, _ = cfg.GetBool(config.CephFSStrictNodeBindingVar)
 	raw, ok := cfg.GetString(config.FeatureGatesVar)
 	if !ok {
 		return gates

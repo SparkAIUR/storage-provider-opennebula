@@ -623,22 +623,33 @@ func (r *KubeRuntime) verifyOrdinaryStaticAliases(ctx context.Context, pvs []*co
 	return nil
 }
 
-func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.PersistentVolume, requireSelector bool) (bool, error) {
-	if pv.Spec.ClaimRef == nil || pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() {
-		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
-	}
+func (r *KubeRuntime) readBoundSharedClaim(ctx context.Context, pv *corev1.PersistentVolume) (*corev1.PersistentVolumeClaim, error) {
 	ref := pv.Spec.ClaimRef
+	if ref == nil || pv.Status.Phase != corev1.VolumeBound || !pv.DeletionTimestamp.IsZero() ||
+		strings.TrimSpace(string(ref.UID)) == "" ||
+		len(validation.IsDNS1123Label(ref.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(ref.Name)) != 0 ||
+		(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") {
+		return nil, attachmentEvidenceUnavailable("shared validation claim use is unverified", nil)
+	}
 	claim, replaced, err := r.attachmentClaim(ctx, pv)
 	if err != nil || replaced || claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name ||
 		claim.Status.Phase != corev1.ClaimBound || !claim.DeletionTimestamp.IsZero() {
-		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
+		return nil, attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
+	}
+	return claim, nil
+}
+
+func (r *KubeRuntime) verifyOrdinaryStaticClaim(ctx context.Context, pv *corev1.PersistentVolume, requireSelector bool) (bool, error) {
+	claim, err := r.readBoundSharedClaim(ctx, pv)
+	if err != nil {
+		return false, err
 	}
 	if !r.scopedValidationClaimName(claim.Namespace, claim.Name) {
 		return false, nil
 	}
 	selector, err := metav1.LabelSelectorAsSelector(claim.Spec.Selector)
 	provenOrdinary := claim.Spec.Selector != nil && err == nil && !selector.Empty() && selector.Matches(labels.Set(pv.Labels))
-	if possibleCephFSValidationClaim(claim, pv.Name, provenOrdinary) || (requireSelector && !provenOrdinary) {
+	if possibleCephFSValidationClaim(claim, provenOrdinary) || (requireSelector && !provenOrdinary) {
 		return false, attachmentEvidenceUnavailable("shared validation claim use is unverified", err)
 	}
 	return provenOrdinary, nil
