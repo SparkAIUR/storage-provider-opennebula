@@ -714,7 +714,9 @@ def main():
                 f"node pod changed during {phase}")
         if check_peers:
             require(pod_ready(current[0]), "approved pod is no longer Ready")
-            require(peer_census(observed_ds, pod, nodes) == peers, "peer pods changed during drain validation")
+        final_peers = peer_census(observed_ds, pod, nodes)
+        if check_peers:
+            require(final_peers == peers, "peer pods changed during drain validation")
         else:
             require(all(item["metadata"]["uid"] != receipt["nodePodUID"] for item in nodes),
                     "old node pod remains")

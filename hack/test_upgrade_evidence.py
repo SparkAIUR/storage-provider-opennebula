@@ -1144,10 +1144,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "strategy changed": "wrong live update strategy",
                 "revision owner changed": "candidate revision not owned",
                 "daemonset replaced": "daemonset changed during replacement",
-                "replacement became unready": "replacement not ready",
-                "replacement started terminating": "replacement not ready",
+                "replacement readiness counters lag": "another node unavailable",
+                "replacement became unready": "another node unavailable",
+                "replacement started terminating": "another node unavailable",
                 "replacement UID changed": "node pod changed during final read",
-                "replacement owner changed": "replacement unowned",
+                "replacement owner changed": "unowned node pod",
                 "replacement revision changed": "replacement revision differs",
                 "replacement runtime digest changed": "not ready at candidate digest",
                 "revision drift during replacement pod read": "candidate revision not owned",
@@ -1160,6 +1161,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
                 "replacement control readiness lost during final authority read": "pod Ready condition is not True",
+                "replacement final peer unready": "another node unavailable",
+                "replacement final peer terminating": "another node unavailable",
+                "replacement final peer missing": "eligible pod coverage differs",
+                "replacement final peer unowned": "unowned node pod",
+                "replacement final peer UID ambiguous": "peer pod identity is unverified",
             }
             post_delete_interruptions = {
                 "replacement list fails": subprocess.CalledProcessError,
@@ -1240,7 +1246,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
+                "dry run", "execute", "execute with snapshotter",
                 "no named consumers", "peer metadata changes between censuses", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors,
                 *post_delete_interruptions, *bad_candidates,
@@ -1618,6 +1624,17 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             census[0] = copy.deepcopy(last_pod_observation)
                             if scenario == "target changed during final census":
                                 census[0]["metadata"]["resourceVersion"] = "35"
+                            if mutate.called:
+                                if scenario == "replacement final peer unready":
+                                    census[1]["status"]["conditions"][0]["status"] = "False"
+                                elif scenario == "replacement final peer terminating":
+                                    census[1]["metadata"]["deletionTimestamp"] = "2026-06-27T00:30:00Z"
+                                elif scenario == "replacement final peer missing":
+                                    census.pop()
+                                elif scenario == "replacement final peer unowned":
+                                    census[1]["metadata"]["ownerReferences"][0]["uid"] = "other"
+                                elif scenario == "replacement final peer UID ambiguous":
+                                    census[1]["metadata"]["uid"] = census[0]["metadata"]["uid"]
                             if not mutate.called and scenario == "peer metadata changes between censuses":
                                 census[1]["metadata"].update(resourceVersion="35", annotations={"fixture.example/observed": "true"})
                             if not mutate.called and scenario == "peer replaced between censuses":

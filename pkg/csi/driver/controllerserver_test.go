@@ -1816,15 +1816,44 @@ func TestControllerRejectsInventoryCephFSPublishAndReclaim(t *testing.T) {
 	shared.AssertNotCalled(t, "PublishSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 	shared.AssertNotCalled(t, "DeleteSharedVolume", mock.Anything, mock.Anything, mock.Anything)
 
+	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+	pv.Status.Phase = corev1.VolumeReleased
+	_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assertHeld := func() {
+		_, err := controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	}
+	assertHeld()
 	ordinary := claim.DeepCopy()
+	ordinary.UID = "new-ordinary-claim"
 	ordinary.Labels = nil
-	_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
+	_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Create(ctx, ordinary, metav1.CreateOptions{})
+	require.NoError(t, err)
+	assertHeld()
+	pv.Spec.ClaimRef.UID = ""
+	_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assertHeld()
+	shared.AssertNotCalled(t, "PublishSharedVolume", mock.Anything, mock.Anything, mock.Anything)
+	shared.AssertNotCalled(t, "DeleteSharedVolume", mock.Anything, mock.Anything, mock.Anything)
+
+	pv.Spec.ClaimRef.UID = ordinary.UID
+	pv.Status.Phase = corev1.VolumeBound
+	_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	shared.On("PublishSharedVolume", mock.Anything, sharedFilesystemTestVolumeID, false).
-		Return(map[string]string{"shareBackend": "cephfs"}, nil).Once()
+		Return(map[string]string{"shareBackend": "cephfs"}, nil).Twice()
 	_, err = controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
 	require.NoError(t, err)
-	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+
+	pv.Spec.ClaimRef.Namespace = "application"
+	_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = controller.ControllerPublishVolume(ctx, newSharedFilesystemControllerPublishReq())
+	require.NoError(t, err)
 	shared.On("DeleteSharedVolume", mock.Anything, sharedFilesystemTestVolumeID, mock.Anything).Return(nil).Once()
 	_, err = controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: sharedFilesystemTestVolumeID})
 	require.NoError(t, err)

@@ -146,12 +146,26 @@ func legacyCephFSBenchmarkClaim(claim *corev1.PersistentVolumeClaim, pvName stri
 }
 
 func (r *KubeRuntime) checkSharedValidationClaimReference(ctx context.Context, ref *corev1.ObjectReference, pvName string, datastoreID int) error {
+	if r == nil || ref == nil || !r.scopedValidationClaimName(ref.Namespace, ref.Name) {
+		return nil
+	}
+	if strings.TrimSpace(string(ref.UID)) == "" ||
+		(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") || (ref.APIVersion != "" && ref.APIVersion != "v1") {
+		return attachmentEvidenceUnavailable("validation claim identity is unverified", nil)
+	}
 	claim, err := r.readScopedValidationClaim(ctx, ref)
 	if err != nil {
 		return attachmentEvidenceUnavailable("validation claim authority is unreadable", err)
 	}
-	if claim != nil && (hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName, datastoreID)) {
+	if claim == nil || claim.Namespace != ref.Namespace || claim.Name != ref.Name {
+		return attachmentEvidenceUnavailable("validation claim identity is unverified", nil)
+	}
+	if hasValidationClaimContract(claim) || legacyCephFSBenchmarkClaim(claim, pvName, datastoreID) {
 		return status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
+	}
+	if !claim.DeletionTimestamp.IsZero() || claim.Status.Phase != corev1.ClaimBound ||
+		pvName == "" || claim.Spec.VolumeName != pvName {
+		return attachmentEvidenceUnavailable("validation claim binding is unverified", nil)
 	}
 	return nil
 }

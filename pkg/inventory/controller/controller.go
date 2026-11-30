@@ -1411,22 +1411,29 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		if err != nil {
 			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
-		body, logErr, err := s.validationJobLogs(ctx, job, attempt, pvc, int64Ptr(80), historicalClaim != nil)
-		if err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
-		if historicalClaim != nil {
-			if logErr != nil {
-				return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
+		nextStatus.FailureLog = ""
+		if attempt == nil {
+			if err := s.verifyValidationFailureWithoutPod(ctx, job, pvc, datastoreID, resolved.Generation); err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
 			}
-			nextStatus.Message += historicalValidationMessage
-			nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
-		} else if _, err := s.verifyValidationResultBacking(ctx, pvc, datastoreID); err != nil {
-			return s.recordBenchmarkBackingWait(ctx, current, &item, err)
-		}
-		nextStatus.FailureLog = validationLogExcerpt(body)
-		if logErr != nil {
-			nextStatus.FailureLog = logErr.Error()
+		} else {
+			body, logErr, err := s.validationJobLogs(ctx, job, attempt, pvc, int64Ptr(80), historicalClaim != nil)
+			if err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			if historicalClaim != nil {
+				if logErr != nil {
+					return s.recordBenchmarkBackingWait(ctx, current, &item, logErr)
+				}
+				nextStatus.Message += historicalValidationMessage
+				nextStatus.Summary = historicalValidationDisplay(nextStatus.Phase, nextStatus.Summary)
+			} else if _, err := s.verifyValidationResultBacking(ctx, pvc, datastoreID); err != nil {
+				return s.recordBenchmarkBackingWait(ctx, current, &item, err)
+			}
+			nextStatus.FailureLog = validationLogExcerpt(body)
+			if logErr != nil {
+				nextStatus.FailureLog = logErr.Error()
+			}
 		}
 		current.Status = nextStatus
 		if err := s.client.Status().Patch(ctx, current, ctrlclient.MergeFromWithOptions(item.DeepCopy(), ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
@@ -1785,6 +1792,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 			}
 		}
 	}
+	failureWithoutPod := false
 	if !succeeded {
 		attempt, err := s.validationResultPod(ctx, job, corev1.PodFailed, pvc, legacy)
 		if err != nil {
@@ -1795,12 +1803,19 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 				return recordWait(err)
 			}
 		}
-		if err := s.recheckValidationResultPod(ctx, attempt, pvc.Name); err != nil {
-			return recordWait(err)
+		failureWithoutPod = attempt == nil
+		if !failureWithoutPod {
+			if err := s.recheckValidationResultPod(ctx, attempt, pvc.Name); err != nil {
+				return recordWait(err)
+			}
 		}
 	}
 	if legacy {
 		status.Message += historicalValidationMessage
+	} else if failureWithoutPod {
+		if err := s.verifyValidationFailureWithoutPod(ctx, job, pvc, *id, ds.Generation); err != nil {
+			return recordWait(err)
+		}
 	} else if _, err := s.verifyValidationResultBacking(ctx, pvc, *id); err != nil {
 		return recordWait(err)
 	}
@@ -2229,6 +2244,9 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 	if err != nil {
 		return nil, err
 	}
+	if pods.Continue != "" {
+		return nil, fmt.Errorf("incomplete Pod census for validation Job %s", job.Name)
+	}
 	var attempt *corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -2257,6 +2275,12 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 		}
 	}
 	if attempt == nil {
+		uncounted := job.Status.UncountedTerminatedPods
+		if phase == corev1.PodFailed && !historical && len(pods.Items) == 0 &&
+			job.Status.Failed == 0 && job.Status.Succeeded == 0 &&
+			(uncounted == nil || (len(uncounted.Failed) == 0 && len(uncounted.Succeeded) == 0)) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("no %s pod owned by validation Job %s (UID %s)", phase, job.Name, job.UID)
 	}
 	if historical && (attempt.CreationTimestamp.IsZero() || attempt.CreationTimestamp.Before(&job.CreationTimestamp)) {
@@ -2266,14 +2290,45 @@ func (s *Syncer) validationResultPod(ctx context.Context, job *batchv1.Job, phas
 }
 
 func (s *Syncer) recheckHistoricalValidation(ctx context.Context, job *batchv1.Job, historicalClaim *corev1.PersistentVolumeClaim) error {
+	if err := s.recheckValidationResultJob(ctx, job); err != nil {
+		return err
+	}
+	return s.verifyValidationClaim(ctx, historicalClaim)
+}
+
+func (s *Syncer) recheckValidationResultJob(ctx context.Context, job *batchv1.Job) error {
 	current := &batchv1.Job{}
 	if err := s.apiReader.Get(ctx, ctrlclient.ObjectKeyFromObject(job), current); err != nil {
 		return err
 	}
-	if current.UID != job.UID || current.ResourceVersion != job.ResourceVersion || !current.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("historical Job %s changed during result verification", job.Name)
+	if job.UID == "" || job.ResourceVersion == "" || current.UID != job.UID ||
+		current.ResourceVersion != job.ResourceVersion || !current.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("validation Job %s changed during result verification", job.Name)
 	}
-	return s.verifyValidationClaim(ctx, historicalClaim)
+	return nil
+}
+
+func (s *Syncer) verifyValidationFailureWithoutPod(ctx context.Context, job *batchv1.Job, claim *corev1.PersistentVolumeClaim, datastoreID int, generation int64) error {
+	if generation < 1 || job.UID == "" || ptr.Deref(job.Spec.Suspend, false) ||
+		job.Annotations[validationStartAuthorized] != string(job.UID) ||
+		claim.Annotations[validationStartJobUID] != string(job.UID)+validationStartedSuffix {
+		return fmt.Errorf("failed Job %s lacks an exact fio start receipt", job.Name)
+	}
+	backing, _, err := s.boundValidationDatastore(ctx, claim, datastoreID)
+	if err != nil {
+		return err
+	}
+	binding, err := validationJobStartBinding(claim, backing, generation)
+	if err != nil {
+		return err
+	}
+	if job.Spec.Template.Annotations[validationStartBinding] != binding {
+		return fmt.Errorf("failed Job %s does not match its verified fio start binding", job.Name)
+	}
+	if err := s.recheckValidationResultJob(ctx, job); err != nil {
+		return err
+	}
+	return s.recheckValidationClaimBacking(ctx, claim, backing)
 }
 
 func validationLogExcerpt(body []byte) string {

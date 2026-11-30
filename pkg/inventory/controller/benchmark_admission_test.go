@@ -2012,7 +2012,7 @@ func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, l
 		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 	}}
 	switch variant {
-	case "failure", "failed Pod missing data mount":
+	case "failure", "failed Pod missing data mount", "failure without Pod":
 		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
 			{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 		}}
@@ -2076,6 +2076,8 @@ func historicalFIOFixture(t *testing.T, job *batchv1.Job, mode string, wantLogs 
 	}
 	attempts := []corev1.Pod{pod}
 	switch mode {
+	case "failure without Pod":
+		attempts = nil
 	case "Pod uses emptyDir":
 		attempts[0].Spec.Volumes[0].VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
 	case "Pod mounts wrong source":
@@ -2146,7 +2148,7 @@ func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 }
 
 func TestManualHistoricalResultRequiresVerifiedFIO(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "missing time", "replacement claim", "missing recorded start", "foreign result",
+	for _, mode := range []string{"matching", "failure", "failure without Pod", "missing time", "replacement claim", "missing recorded start", "foreign result",
 		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
 		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
 		t.Run(mode, func(t *testing.T) {
@@ -2335,7 +2337,7 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 }
 
 func TestBenchmarkHistoricalResultRequiresVerifiedFIO(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
+	for _, mode := range []string{"matching", "failure", "failure without Pod", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
 		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
 		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
 		t.Run(mode, func(t *testing.T) {

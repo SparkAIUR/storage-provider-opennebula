@@ -38,10 +38,7 @@ func requireUnpinnedValidationClaim(claim *corev1.PersistentVolumeClaim) error {
 	return nil
 }
 
-func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
-	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
-	authorize func() error) error {
-	bindValidationJobClaim(expected, claim)
+func validationJobStartBinding(claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64) (string, error) {
 	binding, err := json.Marshal(struct {
 		RequestGeneration int64
 		Request           string
@@ -49,10 +46,18 @@ func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.
 		ImageID           string
 	}{requestGeneration, claim.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], backing.UID,
 		backing.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]})
+	return string(binding), err
+}
+
+func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
+	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
+	authorize func() error) error {
+	bindValidationJobClaim(expected, claim)
+	binding, err := validationJobStartBinding(claim, backing, requestGeneration)
 	if err != nil {
 		return err
 	}
-	expected.Spec.Template.Annotations[validationStartBinding] = string(binding)
+	expected.Spec.Template.Annotations[validationStartBinding] = binding
 	expected.Spec.Suspend = ptr.To(true)
 	if requestGeneration < 1 || backing.UID == "" || backing.ResourceVersion == "" || claim.ResourceVersion == "" {
 		return fmt.Errorf("fio start identity is incomplete for PVC %s/%s", claim.Namespace, claim.Name)

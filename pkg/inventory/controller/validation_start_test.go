@@ -21,9 +21,11 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -43,6 +45,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 			"Pod disappears during log read", "Pod is replaced during log read", "failed Job Pod identity is lost",
 			"attributed failed Job", "failed Job claim disappears", "failed Job backing changes",
+			"failed Job without Pod", "failed Job Pod census denied", "failed Job Pod identity ambiguous", "failed Job without Pod loses backing",
 			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
 			"successful Job with changed Pod argv", "successful Job with changed Pod command",
 			"successful Job with shadowing Pod mount", "successful Job with Pod subpath",
@@ -68,8 +71,10 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				wrongPodMount := scenario == "successful Job with shadowing Pod mount" || scenario == "successful Job with Pod subpath"
 				lostPodIdentity := scenario == "Pod disappears during log read" || scenario == "Pod is replaced during log read" || scenario == "failed Job Pod identity is lost"
 				failedJob := scenario == "attributed failed Job" || scenario == "failed Job claim disappears" || scenario == "failed Job backing changes"
+				podlessFailure := strings.HasPrefix(scenario, "failed Job without Pod") ||
+					scenario == "failed Job Pod census denied" || scenario == "failed Job Pod identity ambiguous"
 				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" ||
-					nonterminal || wrongPodStorage || lostPodIdentity || failedJob
+					nonterminal || wrongPodStorage || lostPodIdentity || failedJob || podlessFailure
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -207,6 +212,28 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					markValidationJobComplete(job)
 					var waitingKube *fake.Clientset
 					switch scenario {
+					case "failed Job without Pod", "failed Job Pod census denied", "failed Job Pod identity ambiguous", "failed Job without Pod loses backing":
+						job.Status.Succeeded = 0
+						job.Status.Conditions[0].Type = batchv1.JobFailed
+						job.Status.Conditions[0].Reason = "DeadlineExceeded"
+						waitingKube = fake.NewSimpleClientset()
+						if scenario == "failed Job Pod identity ambiguous" {
+							pod.Status.Phase = corev1.PodFailed
+							pod.OwnerReferences[0].UID = "another-job"
+							waitingKube = fake.NewSimpleClientset(pod)
+						}
+						waitingKube.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+							switch scenario {
+							case "failed Job Pod census denied":
+								return true, nil, fmt.Errorf("fixture Pod census denied")
+							case "failed Job without Pod loses backing":
+								if err := client.Delete(ctx, claim.DeepCopy()); err != nil {
+									return true, nil, err
+								}
+							}
+							return false, nil, nil
+						})
+						s.kube = waitingKube
 					case "successful Job with mismatched Pod":
 						pod.OwnerReferences[0].UID = "another-job"
 						s.kube = fake.NewSimpleClientset(pod)
@@ -367,6 +394,30 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						require.Empty(t, run.Status.FailureLog)
 						require.NoError(t, jobErr)
 						require.NoError(t, claimErr)
+					} else if podlessFailure {
+						require.Empty(t, run.Status.FailureLog)
+						for _, action := range waitingKube.Actions() {
+							require.True(t, action.Matches("list", "pods"), "%v", action)
+						}
+						if scenario == "failed Job without Pod" {
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, phase)
+							require.True(t, apierrors.IsNotFound(jobErr))
+							require.True(t, apierrors.IsNotFound(claimErr))
+						} else {
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+							require.NoError(t, jobErr)
+							switch scenario {
+							case "failed Job Pod census denied":
+								require.Contains(t, message, "fixture Pod census denied")
+								require.NoError(t, claimErr)
+							case "failed Job Pod identity ambiguous":
+								require.Contains(t, message, "no Failed pod owned by validation Job")
+								require.NoError(t, claimErr)
+							default:
+								require.Contains(t, message, "not found")
+								require.True(t, apierrors.IsNotFound(claimErr))
+							}
+						}
 					} else if scenario == "attributed failed Job" {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, phase)
 						require.True(t, apierrors.IsNotFound(jobErr))

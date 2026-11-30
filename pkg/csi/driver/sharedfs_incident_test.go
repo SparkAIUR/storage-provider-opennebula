@@ -674,7 +674,7 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 
 func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 	for _, scenario := range []string{"background recovery", "stage retry", "replaced claim", "inventory alias",
-		"replay before stage", "replay before publish", "replay before seed", "replay before reconstructed publish"} {
+		"replay before stage", "replay before publish", "replay before seed", "replay before reconstructed publish", "replay before scoped retirement"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -698,6 +698,14 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 			}
 			firstPV, firstClaim, firstPod := binding("first")
 			secondPV, secondClaim, secondPod := binding("second")
+			if scenario == "replay before scoped retirement" {
+				firstClaim.Namespace, firstClaim.Name = "inventory", "one-ds-validate-pvc-fixture-fed9e7e2"
+				firstPV.Spec.ClaimRef.Namespace, firstPV.Spec.ClaimRef.Name = firstClaim.Namespace, firstClaim.Name
+				firstPV.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+				firstPV.Labels = map[string]string{"fixture.example/path": "first"}
+				firstClaim.Spec.Selector = &metav1.LabelSelector{MatchLabels: firstPV.Labels}
+				firstPod.Namespace = firstClaim.Namespace
+			}
 			kube := fake.NewSimpleClientset(firstPV, firstClaim, firstPod, secondPV, secondClaim, secondPod)
 			for _, verb := range []string{"get", "list"} {
 				kube.PrependReactor(verb, "*", func(action ktesting.Action) (bool, runtime.Object, error) {
@@ -767,6 +775,9 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					require.Len(t, stale.PublishedTargets, 2)
 				}
 				require.NoError(t, kube.CoreV1().PersistentVolumeClaims(firstClaim.Namespace).Delete(ctx, firstClaim.Name, metav1.DeleteOptions{}))
+				firstPV.Status.Phase = corev1.VolumeReleased
+				_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
+				require.NoError(t, err)
 				ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
 				switch scenario {
 				case "replay before stage":
@@ -774,6 +785,11 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					require.NoError(t, err)
 				case "replay before seed":
 					ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
+				case "replay before scoped retirement":
+					_, err = ns.NodePublishVolume(ctx, secondRequest)
+					require.ErrorContains(t, err, "claim use is unverified")
+					require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "claim use is unverified")
+					require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
 				default:
 					secondRequest.PublishContext = newSharedFilesystemStageRequest(id, stage, "fuse").PublishContext
 					_, err = ns.NodePublishVolume(ctx, secondRequest)
@@ -796,14 +812,33 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, unpublished)
 
-				_, err = kube.CoreV1().PersistentVolumeClaims(firstClaim.Namespace).Create(ctx, firstClaim, metav1.CreateOptions{})
+				if scenario == "replay before scoped retirement" {
+					return
+				}
+				newClaim := firstClaim.DeepCopy()
+				newClaim.UID, newClaim.ResourceVersion = "claim-first-next", ""
+				_, err = kube.CoreV1().PersistentVolumeClaims(newClaim.Namespace).Create(ctx, newClaim, metav1.CreateOptions{})
 				require.NoError(t, err)
 				_, err = ns.NodePublishVolume(ctx, firstRequest)
+				require.ErrorContains(t, err, "claim use is unverified")
+
+				firstPV.Spec.ClaimRef.UID = newClaim.UID
+				firstPV.Status.Phase = corev1.VolumeBound
+				_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: newClaim.Namespace, Name: "first-next", UID: "pod-first-next"}}
+				_, err = kube.CoreV1().Pods(newPod.Namespace).Create(ctx, newPod, metav1.CreateOptions{})
+				require.NoError(t, err)
+				newTarget := sharedFilesystemAliasTarget(t, ns, id, first, string(newPod.UID), firstPV.Name)
+				_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, newTarget))
 				require.NoError(t, err)
 				unpublished, err = ns.sharedFilesystemRecovery.store.isUnpublished(id, first)
 				require.NoError(t, err)
-				require.False(t, unpublished)
-				require.NoError(t, ns.verifySharedFilesystemBind(stage, first))
+				require.True(t, unpublished)
+				_, mounted, err = ns.mountPointForPath(first)
+				require.NoError(t, err)
+				require.False(t, mounted)
+				require.NoError(t, ns.verifySharedFilesystemBind(stage, newTarget))
 				require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
 				return
 			}
@@ -1156,9 +1191,30 @@ func TestNodeRejectsInventoryCephFSEvenWithHealthyStage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Empty(t, session.PublishedTargets)
+	kube := ns.Driver.kubeRuntime.client
+	require.NoError(t, kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+	assertHeld := func() {
+		_, err := ns.NodeStageVolume(ctx, reqStage)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		_, err = ns.NodePublishVolume(ctx, reqPublish)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "claim identity is unverified")
+	}
+	assertHeld()
 	ordinary := claim.DeepCopy()
+	ordinary.UID = "recreated-ordinary"
 	ordinary.Labels = nil
-	_, err = ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(claim.Namespace).Update(ctx, ordinary, metav1.UpdateOptions{})
+	_, err = kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Create(ctx, ordinary, metav1.CreateOptions{})
+	require.NoError(t, err)
+	assertHeld()
+
+	claimContext[paramPVName] = "existing-application"
+	_, err = ns.NodePublishVolume(ctx, reqPublish)
+	require.ErrorContains(t, err, "claim identity is unverified")
+	claimContext[paramPVName] = pv.Name
+	claimContext[paramPVCUID] = string(ordinary.UID)
+	pv.Spec.ClaimRef.UID = ordinary.UID
+	_, err = kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	_, err = ns.NodeStageVolume(ctx, reqStage)
 	require.NoError(t, err)
