@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2000,46 +1999,34 @@ func rc4Time(minute int) metav1.Time {
 	return metav1.NewTime(time.Date(2026, 11, 1, 0, minute, 0, 0, time.UTC))
 }
 
-func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, labels map[string]string) (*batchv1.Job, *corev1.PersistentVolumeClaim, *corev1.PersistentVolume) {
-	created := rc4Time(1)
-	if variant == "replacement claim" {
-		created = rc4Time(4)
-	}
+func rc4StorageObjects(jobName, claimName, datastoreID string, failed bool, labels map[string]string) (*batchv1.Job, *corev1.PersistentVolumeClaim, *corev1.PersistentVolume) {
 	volume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
 	}}
 	jobStatus := batchv1.JobStatus{Succeeded: 1, CompletionTime: ptr.To(rc4Time(5)), Conditions: []batchv1.JobCondition{
 		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 	}}
-	switch variant {
-	case "failure", "failed Pod missing data mount", "failure without Pod":
+	if failed {
 		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
 			{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: rc4Time(5)},
 		}}
-	case "missing time":
-		jobStatus.CompletionTime = nil
-		jobStatus.Conditions[0].LastTransitionTime = metav1.Time{}
-	case "success criteria met":
-		jobStatus.CompletionTime = nil
-		jobStatus.Conditions[0].Type = batchv1.JobSuccessCriteriaMet
-	case "failure target":
-		jobStatus = batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{
-			{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue},
-		}}
-	case "terminating Pod":
-		jobStatus.Terminating = ptr.To(int32(1))
-	case "conflicting terminal conditions":
-		jobStatus.Conditions = append(jobStatus.Conditions, batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue})
 	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "default", UID: "legacy-job", CreationTimestamp: rc4Time(2), Labels: labels},
-		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Volumes: []corev1.Volume{volume}, Containers: []corev1.Container{{Name: "fio"}},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Volumes:       []corev1.Volume{volume},
+			Containers: []corev1.Container{{
+				Name: "fio", Image: "alpine:3.22", ImagePullPolicy: corev1.PullIfNotPresent,
+				Command:      []string{"/bin/sh", "-c"},
+				Args:         []string{"set -eu; if ! command -v fio >/dev/null 2>&1; then if command -v apk >/dev/null 2>&1; then apk add --no-cache fio >/dev/null; else echo 'fio binary is unavailable and apk is not installed' >&2; exit 1; fi; fi; fio --name=validate --filename=/data/validation.bin --rw=randrw --bs=4k --size=256Mi --iodepth=16 --runtime=30 --time_based --output-format=json"},
+				VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+			}},
 		}}},
 		Status: jobStatus,
 	}
 	claim := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: "legacy-claim", CreationTimestamp: created, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: "legacy-claim", CreationTimestamp: rc4Time(1), Labels: labels},
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-legacy-claim", StorageClassName: ptr.To("local")},
 		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
@@ -2056,88 +2043,6 @@ func rc4StorageObjects(jobName, claimName, variant string, datastoreID string, l
 	return job, claim, pv
 }
 
-func historicalFIOFixture(t *testing.T, job *batchv1.Job, mode string, wantLogs bool) kubernetes.Interface {
-	t.Helper()
-	container := &job.Spec.Template.Spec.Containers[0]
-	container.Image = "alpine:3.22"
-	container.VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
-	if mode == "RC4 shell target" {
-		container.Command = []string{"/bin/sh", "-c"}
-		container.Args = []string{"set -eu; if ! command -v fio >/dev/null 2>&1; then if command -v apk >/dev/null 2>&1; then apk add --no-cache fio >/dev/null; else echo 'fio binary is unavailable and apk is not installed' >&2; exit 1; fi; fi; fio --name=validate --filename=/data/validation.bin --rw=randrw --bs=4k --size=256Mi --iodepth=16 --runtime=30 --time_based --output-format=json"}
-	} else {
-		var err error
-		container.Command, container.Args, err = validationFIOInvocation(nil)
-		require.NoError(t, err)
-	}
-	pod := *successfulValidationPod(job)
-	pod.Name, pod.UID, pod.CreationTimestamp = "legacy-fio", "legacy-pod", rc4Time(3)
-	if mode == "failure" || mode == "failed Pod missing data mount" {
-		pod.Status.Phase = corev1.PodFailed
-	}
-	attempts := []corev1.Pod{pod}
-	switch mode {
-	case "failure without Pod":
-		attempts = nil
-	case "Pod uses emptyDir":
-		attempts[0].Spec.Volumes[0].VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
-	case "Pod mounts wrong source":
-		attempts[0].Spec.Containers[0].VolumeMounts[0].Name = "other"
-	case "failed Pod missing data mount":
-		attempts[0].Spec.Containers[0].VolumeMounts = nil
-	case "Pod changes fio argv":
-		attempts[0].Spec.Containers[0].Args = append(attempts[0].Spec.Containers[0].Args, "--filename=/tmp/validation.bin")
-	}
-	if mode == "foreign result" {
-		attempts[0].OwnerReferences[0].UID = "other-job"
-	}
-	if mode == "ambiguous result" {
-		retry := *pod.DeepCopy()
-		retry.Name, retry.UID = "legacy-fio-retry", "other-pod"
-		attempts = append(attempts, retry)
-	}
-	var logStarted atomic.Bool
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/namespaces/default/pods":
-			switch mode {
-			case "success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions", "RC4 shell target":
-				t.Errorf("unexpected result Pod list for %s", mode)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(corev1.PodList{
-				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: attempts,
-			}); err != nil {
-				t.Error(err)
-			}
-		case "/api/v1/namespaces/default/pods/legacy-fio":
-			live := attempts[0].DeepCopy()
-			if mode == "Pod replaced during log read" && logStarted.Load() {
-				live.UID = "replacement-pod"
-			}
-			writeValidationPodFixture(t, w, live)
-		case "/api/v1/namespaces/default/pods/legacy-fio/log":
-			logStarted.Store(true)
-			if !wantLogs {
-				t.Errorf("unexpected log read for %s", mode)
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			if mode == "failure" {
-				_, _ = fmt.Fprint(w, "fio failed on the recorded RC4 attempt")
-			} else {
-				_, _ = fmt.Fprint(w, `{"jobs":[{"read":{"iops":120}}]}`)
-			}
-		default:
-			t.Errorf("unexpected request %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(endpoint.Close)
-	client, err := kubernetes.NewForConfig(&rest.Config{Host: endpoint.URL})
-	require.NoError(t, err)
-	return client
-}
-
 func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -2147,10 +2052,8 @@ func rc4FixtureScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
-func TestManualHistoricalResultRequiresVerifiedFIO(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "failure without Pod", "missing time", "replacement claim", "missing recorded start", "foreign result",
-		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
-		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
+func TestManualRetainsOwnerlessRC4FIO(t *testing.T) {
+	for _, mode := range []string{"unrecorded success", "unrecorded failure", "stored historical result"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			ds := &inventoryv1alpha1.OpenNebulaDatastore{
@@ -2166,60 +2069,53 @@ func TestManualHistoricalResultRequiresVerifiedFIO(t *testing.T) {
 					LastRunNonce: "manual", JobName: rc4ManualJob, LastRunTime: ptr.To(rc4Time(3)), Phase: "Running",
 				}},
 			}
-			if mode == "missing recorded start" {
-				ds.Status.Validation.LastRunTime = nil
+			failed := mode == "unrecorded failure"
+			if mode == "stored historical result" {
+				ds.Status.Validation.Phase = "Succeeded"
+				ds.Status.Validation.Message = "validation completed successfully" + historicalValidationMessage
+				ds.Status.Validation.Result.ReadIops = ptr.To(int64(120))
+				ds.Status.Validation.LastCompletedTime = ptr.To(rc4Time(5))
 			}
-			job, claim, pv := rc4StorageObjects(rc4ManualJob, rc4ManualClaim, mode, "111", nil)
-			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "missing time" || mode == "Pod replaced during log read")
+			job, claim, pv := rc4StorageObjects(rc4ManualJob, rc4ManualClaim, "111", failed, nil)
+			kube := fake.NewSimpleClientset(rc4ResultPod(job, failed))
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(ds).
 				WithObjects(ds, job, claim, pv).Build()
-			s := &Syncer{namespace: "default", client: client, apiReader: client,
-				kube: kube}
+			s := &Syncer{namespace: "default", client: client, apiReader: client, kube: kube}
 			key := ctrlclient.ObjectKeyFromObject(ds)
+			require.NoError(t, client.Get(ctx, key, ds))
+			before := ds.DeepCopy().Status.Validation
 			for range 2 {
 				require.NoError(t, client.Get(ctx, key, ds))
 				require.NoError(t, s.reconcileValidation(ctx, ds))
 			}
 			require.NoError(t, client.Get(ctx, key, ds))
 			got := ds.Status.Validation
-			switch mode {
-			case "matching", "missing time", "failure":
-				wantPhase := "Succeeded"
-				if mode == "failure" {
-					wantPhase = "Failed"
-				} else {
-					require.Equal(t, ptr.To(int64(120)), got.Result.ReadIops)
-				}
-				require.Equal(t, wantPhase, got.Phase)
-				require.Equal(t, "Historical "+wantPhase, validationLastOutcome(got))
-				require.Equal(t, "Historical "+wantPhase, validationPhaseDisplay(got))
-				require.Contains(t, validationSummaryDisplay(got), "Historical "+wantPhase)
-				if mode == "missing time" {
-					require.Nil(t, got.LastCompletedTime)
-					require.Contains(t, validationAgeDisplay(got), "unavailable")
-				} else {
-					require.True(t, got.LastCompletedTime.Equal(ptr.To(rc4Time(5))))
-				}
-				conditions := datastoreConditions(*ds, opennebula.Datastore{}, ds.Status, nil)
-				var observed bool
-				for _, condition := range conditions {
-					if condition.Type == "ValidationHealthy" {
-						require.Equal(t, metav1.ConditionUnknown, condition.Status)
-						require.Equal(t, "ValidationHistorical", condition.Reason)
-						observed = true
-					}
-				}
-				require.True(t, observed)
-			default:
+			if mode == "stored historical result" {
+				require.Equal(t, before, got)
+				require.Equal(t, "Historical Succeeded", validationLastOutcome(got))
+			} else {
 				require.Equal(t, "Running", got.Phase)
-				require.Nil(t, got.Result.ReadIops)
+				require.Empty(t, got.Result)
+				require.Nil(t, got.LastCompletedTime)
+				require.Contains(t, got.Message, "resources retained for operator verification")
 			}
+			require.Empty(t, kube.Actions())
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
 			require.Empty(t, job.OwnerReferences)
 			require.Empty(t, claim.OwnerReferences)
 		})
 	}
+}
+
+func rc4ResultPod(job *batchv1.Job, failed bool) *corev1.Pod {
+	pod := successfulValidationPod(job)
+	pod.Name, pod.UID, pod.CreationTimestamp = "legacy-fio", "legacy-pod", rc4Time(3)
+	if failed {
+		pod.Status.Phase = corev1.PodFailed
+	}
+	return pod
 }
 
 const rc4ZeroBenchmarkWire = `{
@@ -2290,7 +2186,7 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 			require.NoError(t, json.Unmarshal([]byte(rc4ZeroBenchmarkWire), run))
-			_, claim, _ := rc4StorageObjects(run.Status.JobName, run.Status.PVCName, "matching", "0", map[string]string{
+			_, claim, _ := rc4StorageObjects(run.Status.JobName, run.Status.PVCName, "0", false, map[string]string{
 				benchmarkLabelComponent: benchmarkComponentValue,
 				benchmarkLabelRun:       run.Name,
 			})
@@ -2336,60 +2232,49 @@ func TestBenchmarkHoldsRecordedRC4StartWithSurvivingClaim(t *testing.T) {
 	}
 }
 
-func TestBenchmarkHistoricalResultRequiresVerifiedFIO(t *testing.T) {
-	for _, mode := range []string{"matching", "failure", "failure without Pod", "missing time", "foreign result", "ambiguous result", "replacement claim", "wrong datastore",
-		"success criteria met", "failure target", "terminating Pod", "conflicting terminal conditions",
-		"Pod uses emptyDir", "Pod mounts wrong source", "failed Pod missing data mount", "Pod changes fio argv", "RC4 shell target", "Pod replaced during log read"} {
+func TestBenchmarkRetainsOwnerlessRC4FIO(t *testing.T) {
+	for _, mode := range []string{"unrecorded success", "unrecorded failure", "stored historical result"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 			require.NoError(t, json.Unmarshal([]byte(rc4ZeroBenchmarkWire), run))
-			require.Nil(t, run.Status.DatastoreID)
-			backing := "0"
-			if mode == "wrong datastore" {
-				backing = "1"
+			failed := mode == "unrecorded failure"
+			if mode == "stored historical result" {
+				run.Status.Phase = "Succeeded"
+				run.Status.Message = "benchmark completed successfully" + historicalValidationMessage
+				run.Status.Result.ReadIops = ptr.To(int64(120))
+				run.Status.DatastoreID, run.Status.SelectedDatastoreID = ptr.To(0), ptr.To(0)
+				run.Status.CompletedAt = ptr.To(rc4Time(5))
 			}
-			job, claim, pv := rc4StorageObjects(rc4ZeroJob, rc4ZeroClaim, mode, backing, map[string]string{
+			job, claim, pv := rc4StorageObjects(rc4ZeroJob, rc4ZeroClaim, "0", failed, map[string]string{
 				"app.kubernetes.io/component": "datastore-benchmark", "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
 			})
-			kube := historicalFIOFixture(t, job, mode, mode == "matching" || mode == "failure" || mode == "missing time" || mode == "Pod replaced during log read")
+			kube := fake.NewSimpleClientset(rc4ResultPod(job, failed))
 			client := ctrlfake.NewClientBuilder().WithScheme(rc4FixtureScheme(t)).WithStatusSubresource(run).
 				WithObjects(run, job, claim, pv).Build()
-			s := &Syncer{namespace: "default", client: client, apiReader: client,
-				kube: kube}
-			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
-			require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			s := &Syncer{namespace: "default", client: client, apiReader: client, kube: kube}
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
-			switch mode {
-			case "matching", "failure", "missing time":
-				phase := "Succeeded"
-				if mode == "failure" {
-					phase = "Failed"
-					require.Contains(t, run.Status.FailureLog, "recorded RC4 attempt")
-				} else {
-					require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
-				}
-				require.Equal(t, phase, run.Status.Phase)
-				require.Equal(t, ptr.To(0), run.Status.DatastoreID)
-				require.True(t, run.Status.StartedAt.Equal(ptr.To(rc4Time(3))))
-				if mode == "missing time" {
-					require.Nil(t, run.Status.CompletedAt)
-				} else {
-					require.True(t, run.Status.CompletedAt.Equal(ptr.To(rc4Time(5))))
-				}
-				require.Contains(t, run.Status.Summary, "Historical "+phase)
-				require.Contains(t, run.Status.Message, "without claim-specific backing proof")
-			default:
+			before := run.DeepCopy().Status
+			for range 2 {
+				require.NoError(t, s.reconcileBenchmarkRuns(ctx, nil, nil))
+			}
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			if mode == "stored historical result" {
+				require.Equal(t, before, run.Status)
+			} else {
 				require.Equal(t, "Running", run.Status.Phase)
-				require.Nil(t, run.Status.Result.ReadIops)
+				require.Empty(t, run.Status.Result)
+				require.Nil(t, run.Status.CompletedAt)
+				require.Contains(t, run.Status.Message, "verify its Run attribution against original run records")
 			}
 			results, err := s.loadLatestBenchmarkResults(ctx)
 			require.NoError(t, err)
 			require.Empty(t, results)
-			require.Nil(t, run.Status.SelectedDatastoreID)
+			require.Empty(t, kube.Actions())
 			require.Contains(t, run.Finalizers, benchmarkFinalizer)
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
 			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), pv))
 			require.Empty(t, job.OwnerReferences)
 			require.Empty(t, claim.OwnerReferences)
 		})
@@ -2407,7 +2292,7 @@ func TestBenchmarkReportsAndRetainsOwnerlessRC4Children(t *testing.T) {
 			s := &Syncer{namespace: "default"}
 			const jobName = "one-ds-bench-job-legacy-fcb285c9"
 			const pvcName = "one-ds-bench-pvc-legacy-fcb285c9"
-			job, pvc, _ := rc4StorageObjects(jobName, pvcName, "matching", "111", map[string]string{
+			job, pvc, _ := rc4StorageObjects(jobName, pvcName, "111", false, map[string]string{
 				"app.kubernetes.io/component": "datastore-benchmark", "storage-provider.opennebula.sparkaiur.io/benchmark-run": "legacy",
 				"storage-provider.opennebula.sparkaiur.io/datastore-id": "111",
 			})

@@ -722,7 +722,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 		"replay before scoped retirement", "replay before scoped retirement with multiple targets",
 		"replay before scoped retirement with active target", "replay before scoped retirement with missing proof",
 		"replay before scoped retirement with different PV UID", "replay before scoped retirement with forged intent",
-		"replay before scoped retirement with interrupted cleanup"} {
+		"replay before scoped retirement with interrupted cleanup", "replay before scoped retirement with recreated PV"} {
 		t.Run(scenario, func(t *testing.T) {
 			withSharedFilesystemTestPaths(t)
 			ctx := context.Background()
@@ -936,7 +936,14 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 
 				firstPV.Spec.ClaimRef.UID = newClaim.UID
 				firstPV.Status.Phase = corev1.VolumeBound
-				_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
+				recreatedPV := scenario == "replay before scoped retirement with recreated PV"
+				if recreatedPV {
+					require.NoError(t, kube.CoreV1().PersistentVolumes().Delete(ctx, firstPV.Name, metav1.DeleteOptions{}))
+					firstPV.UID, firstPV.ResourceVersion = "recreated-first-pv", ""
+					_, err = kube.CoreV1().PersistentVolumes().Create(ctx, firstPV, metav1.CreateOptions{})
+				} else {
+					_, err = kube.CoreV1().PersistentVolumes().Update(ctx, firstPV, metav1.UpdateOptions{})
+				}
 				require.NoError(t, err)
 				newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: newClaim.Namespace, Name: "first-next", UID: "pod-first-next"}}
 				_, err = kube.CoreV1().Pods(newPod.Namespace).Create(ctx, newPod, metav1.CreateOptions{})
@@ -956,7 +963,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					_, err = ns.NodePublishVolume(ctx, firstRequest)
 					require.ErrorContains(t, err, "persisted ordinary CephFS target binding changed")
 				}
-				if scenario == "replay before scoped retirement" {
+				if scenario == "replay before scoped retirement" || recreatedPV {
 					unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: newTarget}
 					_, err = ns.NodeUnpublishVolume(ctx, unpublish)
 					require.NoError(t, err)

@@ -44,7 +44,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
 			"Pod disappears during log read", "Pod is replaced during log read", "failed Job Pod identity is lost",
-			"attributed failed Job", "failed Job claim disappears", "failed Job backing changes",
+			"attributed successful Job", "successful Job with recreated PV", "stored result with recreated PV",
+			"attributed failed Job", "failed Job claim disappears", "failed Job backing changes", "failed Job with recreated PV",
 			"failed Job without Pod", "failed Job Pod census denied", "failed Job Pod identity ambiguous", "failed Job without Pod loses backing",
 			"successful Job with wrong Pod claim", "successful Job with wrong Pod mount", "failed Job with missing Pod mount",
 			"successful Job with changed Pod argv", "successful Job with changed Pod command",
@@ -70,11 +71,15 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				wrongPodInvocation := scenario == "successful Job with changed Pod argv" || scenario == "successful Job with changed Pod command"
 				wrongPodMount := scenario == "successful Job with shadowing Pod mount" || scenario == "successful Job with Pod subpath"
 				lostPodIdentity := scenario == "Pod disappears during log read" || scenario == "Pod is replaced during log read" || scenario == "failed Job Pod identity is lost"
-				failedJob := scenario == "attributed failed Job" || scenario == "failed Job claim disappears" || scenario == "failed Job backing changes"
+				failedJob := scenario == "attributed failed Job" || scenario == "failed Job claim disappears" ||
+					scenario == "failed Job backing changes" || scenario == "failed Job with recreated PV"
+				recreatedPV := scenario == "successful Job with recreated PV" || scenario == "failed Job with recreated PV"
+				storedResult := scenario == "stored result with recreated PV"
 				podlessFailure := strings.HasPrefix(scenario, "failed Job without Pod") ||
 					scenario == "failed Job Pod census denied" || scenario == "failed Job Pod identity ambiguous"
 				completing := strings.HasPrefix(scenario, "successful Job") || scenario == "attributed Pod without logs" ||
-					nonterminal || wrongPodStorage || lostPodIdentity || failedJob || podlessFailure
+					nonterminal || wrongPodStorage || lostPodIdentity || failedJob || podlessFailure ||
+					scenario == "attributed successful Job" || storedResult
 				if ttlRemoved {
 					ds.Spec.Validation.JobTemplate.TTLSecondsAfterFinished = ptr.To(int32(0))
 					run.Spec.TTLSecondsAfterFinished = ptr.To(int32(0))
@@ -203,6 +208,17 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					require.Error(t, err)
 				}
 				require.Equal(t, 1, creates)
+				recreatePV := func() error {
+					replacement := new(corev1.PersistentVolume)
+					if err := client.Get(ctx, ctrlclient.ObjectKeyFromObject(pv), replacement); err != nil {
+						return err
+					}
+					if err := client.Delete(ctx, replacement); err != nil {
+						return err
+					}
+					replacement.UID, replacement.ResourceVersion = "replacement-pv", ""
+					return client.Create(ctx, replacement)
+				}
 				if completing {
 					var jobs batchv1.JobList
 					require.NoError(t, client.List(ctx, &jobs))
@@ -210,6 +226,35 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					job := &jobs.Items[0]
 					pod := successfulValidationPod(job)
 					markValidationJobComplete(job)
+					if storedResult {
+						require.NoError(t, client.Status().Update(ctx, job))
+						result := inventoryv1alpha1.ValidationResult{ReadIops: ptr.To(int64(321))}
+						if workflow == "manual" {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+							ds.Status.Validation.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
+							ds.Status.Validation.Result = result
+							require.NoError(t, client.Status().Update(ctx, ds))
+						} else {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+							run.Status.Phase = inventoryv1alpha1.ValidationPhaseSucceeded
+							run.Status.Result = result
+							require.NoError(t, client.Status().Update(ctx, run))
+						}
+						require.NoError(t, recreatePV())
+						require.ErrorContains(t, reconcile(s), "does not match its verified fio start binding")
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(job), job))
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), claim))
+						if workflow == "manual" {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(ds), ds))
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, ds.Status.Validation.Phase)
+							require.Equal(t, result, ds.Status.Validation.Result)
+						} else {
+							require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+							require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, run.Status.Phase)
+							require.Equal(t, result, run.Status.Result)
+						}
+						return
+					}
 					var waitingKube *fake.Clientset
 					switch scenario {
 					case "failed Job without Pod", "failed Job Pod census denied", "failed Job Pod identity ambiguous", "failed Job without Pod loses backing":
@@ -260,7 +305,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 						pod.Status.Phase = corev1.PodFailed
 						pod.Spec.Containers[0].VolumeMounts = nil
 					case "attributed Pod without logs", "Pod disappears during log read", "Pod is replaced during log read",
-						"failed Job Pod identity is lost", "attributed failed Job", "failed Job claim disappears", "failed Job backing changes":
+						"failed Job Pod identity is lost", "attributed failed Job", "failed Job claim disappears", "failed Job backing changes",
+						"attributed successful Job", "successful Job with recreated PV", "failed Job with recreated PV":
 						if failedJob || scenario == "failed Job Pod identity is lost" {
 							job.Status.Succeeded, job.Status.Failed = 0, 1
 							job.Status.Conditions[0].Type = batchv1.JobFailed
@@ -278,6 +324,10 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 								return
 							}
 							switch scenario {
+							case "successful Job with recreated PV", "failed Job with recreated PV":
+								if err := recreatePV(); err != nil {
+									t.Error(err)
+								}
 							case "failed Job claim disappears":
 								if err := client.Delete(ctx, claim.DeepCopy()); err != nil {
 									t.Error(err)
@@ -306,7 +356,7 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 								}
 							case podPath:
 								podRead.Store(true)
-								if workflow == "manual" || logStarted.Load() {
+								if (workflow == "manual" && pod.Status.Phase == corev1.PodFailed) || logStarted.Load() {
 									changeBacking()
 								}
 								if logStarted.Load() && scenario == "Pod disappears during log read" {
@@ -418,6 +468,22 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 								require.True(t, apierrors.IsNotFound(claimErr))
 							}
 						}
+					} else if recreatedPV {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, phase)
+						require.Contains(t, message, "does not match its verified fio start binding")
+						require.Empty(t, ds.Status.Validation.Result)
+						require.Empty(t, run.Status.Result)
+						require.NoError(t, jobErr)
+						require.NoError(t, claimErr)
+					} else if scenario == "attributed successful Job" {
+						require.Equal(t, inventoryv1alpha1.ValidationPhaseSucceeded, phase)
+						if workflow == "manual" {
+							require.Equal(t, ptr.To(int64(999)), ds.Status.Validation.Result.ReadIops)
+						} else {
+							require.Equal(t, ptr.To(int64(999)), run.Status.Result.ReadIops)
+						}
+						require.True(t, apierrors.IsNotFound(jobErr))
+						require.True(t, apierrors.IsNotFound(claimErr))
 					} else if scenario == "attributed failed Job" {
 						require.Equal(t, inventoryv1alpha1.ValidationPhaseFailed, phase)
 						require.True(t, apierrors.IsNotFound(jobErr))

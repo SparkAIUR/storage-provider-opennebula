@@ -49,6 +49,36 @@ func validationJobStartBinding(claim *corev1.PersistentVolumeClaim, backing core
 	return string(binding), err
 }
 
+func validationStartEnrolled(job *batchv1.Job, claim *corev1.PersistentVolumeClaim) bool {
+	_, gated := job.Spec.Template.Annotations[validationStartBinding]
+	_, authorized := job.Annotations[validationStartAuthorized]
+	if gated || authorized {
+		return true
+	}
+	if claim == nil {
+		return false
+	}
+	_, pinned := claim.Annotations[validationStartJobUID]
+	return pinned
+}
+
+func verifyValidationStartReceipt(job *batchv1.Job, claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, generation int64) error {
+	if generation < 1 || job.UID == "" || ptr.Deref(job.Spec.Suspend, false) ||
+		job.Annotations[validationStartAuthorized] != string(job.UID) ||
+		claim == nil || !validationJobOwnsClaimBinding(job, claim) ||
+		claim.Annotations[validationStartJobUID] != string(job.UID)+validationStartedSuffix {
+		return fmt.Errorf("validation Job %s lacks an exact fio start receipt", job.Name)
+	}
+	binding, err := validationJobStartBinding(claim, backing, generation)
+	if err != nil {
+		return err
+	}
+	if job.Spec.Template.Annotations[validationStartBinding] != binding {
+		return fmt.Errorf("validation Job %s does not match its verified fio start binding", job.Name)
+	}
+	return nil
+}
+
 func (s *Syncer) startValidationJob(ctx context.Context, job, expected *batchv1.Job, create bool,
 	claim *corev1.PersistentVolumeClaim, backing corev1.PersistentVolume, requestGeneration int64,
 	authorize func() error) error {

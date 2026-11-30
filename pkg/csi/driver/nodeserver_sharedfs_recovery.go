@@ -727,10 +727,11 @@ func (ns *NodeServer) proveRetiredStaticAlias(ctx context.Context, session share
 		}
 		binding := target.OrdinaryBinding
 		if binding == nil || binding.Driver != expected.Driver || binding.VolumeID != expected.VolumeID ||
-			binding.PVName != expected.PVName || binding.PVUID != expected.PVUID ||
+			binding.PVName != expected.PVName || strings.TrimSpace(string(binding.PVUID)) == "" ||
 			strings.TrimSpace(string(binding.ClaimUID)) == "" ||
 			!ns.Driver.kubeRuntime.scopedValidationClaimName(binding.ClaimNamespace, binding.ClaimName) ||
-			(binding.ClaimUID == expected.ClaimUID && *binding != expected) ||
+			(binding.ClaimUID == expected.ClaimUID &&
+				(binding.ClaimNamespace != expected.ClaimNamespace || binding.ClaimName != expected.ClaimName)) ||
 			!filepath.IsAbs(target.TargetPath) || filepath.Clean(target.TargetPath) != target.TargetPath ||
 			filepath.Base(target.TargetPath) != "mount" || filepath.Base(filepath.Dir(filepath.Dir(target.TargetPath))) != "kubernetes.io~csi" ||
 			podUIDFromKubeletPath(target.TargetPath) == "" ||
