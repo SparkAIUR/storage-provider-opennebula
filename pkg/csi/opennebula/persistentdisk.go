@@ -522,9 +522,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
-		// Source normalization can take provider round trips; recheck
-		// destination authority at the dispatch boundary.
-		currentDatastore, err := p.authorizeDiskMutation(ctx, datastore, selection, datastore.ID)
+		currentDatastore, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveProvisioningDatastores)
 		if err != nil {
 			return nil, err
 		}
@@ -548,6 +546,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			recordDatastoreProvisioningResult(datastore.ID, false)
 			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
 			continue
+		}
+		if err := authorizeDiskMutation(ctx, selection, datastore.ID, datastore.ID); err != nil {
+			return nil, err
 		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
@@ -3278,26 +3279,24 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 
 func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig) func(context.Context, int) error {
 	return func(ctx context.Context, id int) error {
-		_, err := p.authorizeDiskMutation(ctx, expected, selection, id)
-		return err
+		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores); err != nil {
+			return err
+		}
+		return authorizeDiskMutation(ctx, selection, expected.ID, id)
 	}
 }
 
-func (p *PersistentDiskVolumeProvider) authorizeDiskMutation(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig, id int) (Datastore, error) {
-	current, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores)
-	if err != nil {
-		return Datastore{}, err
-	}
+func authorizeDiskMutation(ctx context.Context, selection DatastoreSelectionConfig, destinationID, imageDatastoreID int) error {
 	if selection.Authorize != nil {
-		ids := []int{expected.ID}
-		if id != expected.ID {
-			ids = append(ids, id)
+		ids := []int{destinationID}
+		if imageDatastoreID != destinationID {
+			ids = append(ids, imageDatastoreID)
 		}
 		if err := selection.Authorize(ctx, ids...); err != nil {
-			return Datastore{}, err
+			return err
 		}
 	}
-	return current, selection.CheckSelectedTopology(ctx)
+	return selection.CheckSelectedTopology(ctx)
 }
 
 func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID int) (Datastore, error) {

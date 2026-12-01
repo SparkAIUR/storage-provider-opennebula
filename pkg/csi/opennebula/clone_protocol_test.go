@@ -305,6 +305,64 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 	}
 }
 
+func TestFreshCloneRechecksAuthorityAfterFinalSourceRead(t *testing.T) {
+	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+	for _, attempt := range []string{"primary", "fallback"} {
+		for _, authority := range []string{"inventory", "topology"} {
+			t.Run(attempt+"/"+authority, func(t *testing.T) {
+				var args []fixtureParam
+				var attempted []int
+				sourceReads := 0
+				revoked := false
+				p := lifecycleFixture(t, func(method string) (bool, string, int) {
+					switch method {
+					case "one.imagepool.info":
+						return true, "<IMAGE_POOL>" + source + "</IMAGE_POOL>", 0
+					case "one.image.info":
+						sourceReads++
+						if sourceReads == 3 && attempt == "primary" || len(attempted) == 1 && attempt == "fallback" {
+							revoked = true
+						}
+						return true, source, 0
+					case "one.datastorepool.info":
+						return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary") +
+							fmt.Sprintf(admissionLocalDatastoreXML, 101, "fallback") + "</DATASTORE_POOL>", 0
+					case "one.image.clone":
+						attempted = append(attempted, args[3].number())
+						return false, "not enough free space", 0x800
+					default:
+						t.Errorf("unexpected operation %s", method)
+						return false, "unexpected operation", 0x800
+					}
+				}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+				denied := fmt.Errorf("%s authorization revoked during source read", authority)
+				check := func() error {
+					if revoked {
+						return denied
+					}
+					return nil
+				}
+				selection := DatastoreSelectionConfig{
+					Identifiers: []string{"100", "101"}, AllowedTypes: []string{"local"}, Policy: DatastoreSelectionPolicyOrdered,
+				}
+				if authority == "inventory" {
+					selection.Authorize = func(context.Context, ...int) error { return check() }
+				} else {
+					selection.RecheckSelectedTopology = func(context.Context) error { return check() }
+				}
+				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
+				require.Nil(t, result)
+				if attempt == "fallback" {
+					require.Equal(t, []int{100}, attempted)
+				} else {
+					require.Empty(t, attempted)
+				}
+				require.ErrorIs(t, err, denied)
+			})
+		}
+	}
+}
+
 func TestCloneProvenanceRejectsNameOnlyWithoutMutation(t *testing.T) {
 	mutations := 0
 	p := lifecycleFixture(t, func(string) (bool, string, int) { mutations++; return false, "unexpected", 0x800 })

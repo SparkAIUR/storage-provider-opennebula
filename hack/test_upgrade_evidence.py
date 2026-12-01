@@ -1066,6 +1066,10 @@ class SupervisionTest(unittest.TestCase):
                     ("complete", ""), ("suspended", "can still run or retry" if not labels else ""),
                     ("RC4 deployed", "Flux chart version differs"),
                     ("unready Node", "peer Node 2 is not Ready"),
+                    ("Node becomes unready during census", "peer Node 2 is not Ready"),
+                    ("DaemonSet becomes unready during census", "another node unavailable"),
+                    ("CSI Pod becomes unready during census", "another node unavailable"),
+                    ("receipt expires during final readiness", "quiescence evidence expired"),
                     ("retry", "can still run or retry"),
                     ("running pod", "can still run"), ("proven native disk running", ""),
                     ("foreign owner", "cannot attribute"),
@@ -1224,14 +1228,24 @@ class SupervisionTest(unittest.TestCase):
                             if query == ["version", "-o", "json"]:
                                 return json.dumps({"serverVersion": {"gitVersion": "v1.36.6"}})
                             if query == ["-n", "kube-system", "get", "ds", "opennebula-csi-node", "-o", "json"]:
-                                return json.dumps(bundle["daemonset"])
+                                observed = copy.deepcopy(bundle["daemonset"])
+                                if inventory_reads == 2 and scenario == "DaemonSet becomes unready during census":
+                                    observed["status"]["numberReady"] = 2
+                                return json.dumps(observed)
                             if query == ["-n", "kube-system", "get", "pods", "-l",
                                          "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi", "-o", "json"]:
-                                return json.dumps(bundle["nodePods"])
+                                observed = copy.deepcopy(bundle["nodePods"])
+                                if inventory_reads == 2 and scenario == "CSI Pod becomes unready during census":
+                                    observed["items"][2]["status"]["containerStatuses"][0]["ready"] = False
+                                return json.dumps(observed)
                             if query == ["get", "--raw", "/api/v1/nodes"]:
                                 census = ready_node_census()
-                                if scenario == "unready Node":
+                                if scenario == "unready Node" or (
+                                    inventory_reads == 2 and scenario == "Node becomes unready during census"
+                                ):
                                     census["items"][2]["status"]["conditions"][0]["status"] = "False"
+                                if inventory_reads == 2 and scenario == "receipt expires during final readiness":
+                                    now = verified_at + dt.timedelta(seconds=301)
                                 return json.dumps(census)
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(release)

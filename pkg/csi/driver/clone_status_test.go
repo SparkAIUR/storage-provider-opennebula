@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,17 +54,19 @@ func TestCreateVolumeCloneSentinelStatuses(t *testing.T) {
 func TestCreateVolumeCloneWaitsForSourceExpansion(t *testing.T) {
 	provider := &MockOpenNebulaVolumeProviderTestify{}
 	server := getTestControllerServer(provider)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	expandStarted, allowExpansion := make(chan struct{}), make(chan struct{})
-	cloneResolved, cloneStarted := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(allowExpansion) })
+	defer resume()
+	cloneStarted := make(chan struct{})
 	provider.On("ExpandVolume", mock.Anything, "source", int64(256*1024*1024), mock.Anything).
 		Return(int64(256*1024*1024), nil).Once().Run(func(mock.Arguments) {
 		close(expandStarted)
 		<-allowExpansion
 	})
 	provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
-		Return([]opennebula.Datastore{{ID: 100, Type: "local", Backend: "local"}}, nil).Once().
-		Run(func(mock.Arguments) { close(cloneResolved) })
+		Return([]opennebula.Datastore{{ID: 100, Type: "local", Backend: "local"}}, nil).Once()
 	provider.On("CloneVolume", mock.Anything, "child", "source", mock.Anything).
 		Return((*opennebula.VolumeCreateResult)(nil), opennebula.ErrCloneCapacity).Once().
 		Run(func(mock.Arguments) { close(cloneStarted) })
@@ -75,7 +78,13 @@ func TestCreateVolumeCloneWaitsForSourceExpansion(t *testing.T) {
 		})
 		expandResult <- err
 	}()
-	<-expandStarted
+	select {
+	case <-expandStarted:
+	case err := <-expandResult:
+		t.Fatalf("expansion returned before reaching the provider: %v", err)
+	case <-ctx.Done():
+		t.Fatal("expansion did not reach the provider")
+	}
 	go func() {
 		_, err := server.CreateVolume(ctx, &csi.CreateVolumeRequest{
 			Name: "child", VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("child", "node").VolumeCapability},
@@ -86,15 +95,35 @@ func TestCreateVolumeCloneWaitsForSourceExpansion(t *testing.T) {
 		})
 		cloneResult <- err
 	}()
-	<-cloneResolved
+	locks := server.driver.operationLocks
+	require.Eventually(t, func() bool {
+		if len(cloneResult) != 0 {
+			return true
+		}
+		locks.mu.Lock()
+		defer locks.mu.Unlock()
+		ref := locks.locks[controllerVolumeLockKey("source")]
+		return ref != nil && ref.refs == 2
+	}, 5*time.Second, time.Millisecond, "clone must queue on the source operation lock")
 	select {
 	case <-cloneStarted:
-		t.Error("clone reached the provider while its source was expanding")
-	case <-time.After(20 * time.Millisecond):
+		t.Fatal("clone reached the provider while its source was expanding")
+	default:
 	}
-	close(allowExpansion)
-	require.NoError(t, <-expandResult)
-	require.Equal(t, codes.OutOfRange, status.Code(<-cloneResult))
+	require.Empty(t, cloneResult)
+	resume()
+	select {
+	case err := <-expandResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("expansion did not complete")
+	}
+	select {
+	case err := <-cloneResult:
+		require.Equal(t, codes.OutOfRange, status.Code(err))
+	case <-ctx.Done():
+		t.Fatal("clone did not complete")
+	}
 	provider.AssertExpectations(t)
 }
 

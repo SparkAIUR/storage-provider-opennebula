@@ -529,16 +529,22 @@ def main():
 
     if args.check_inventory_fio:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
-        ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
-        require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
-        require(nonempty_text(ds["metadata"].get("uid"))
-                and ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
-                "stale daemonset")
-        pods = get("-n", "kube-system", "get", "pods", "-l", selector)
-        require(not pods.get("metadata", {}).get("continue"), "incomplete CSI pod census")
-        validate_peer_readiness(ds, pods["items"], args.context, rc1=True)
-        require_rc1_ready_nodes(read_rc1_node_census(kc), rc1_node_names({"nodePods": pods}))
+
+        def verify_rc3_node_readiness():
+            ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
+            require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
+            require(nonempty_text(ds["metadata"].get("uid"))
+                    and ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
+                    "stale daemonset")
+            pods = get("-n", "kube-system", "get", "pods", "-l", selector)
+            require(not pods.get("metadata", {}).get("continue"), "incomplete CSI pod census")
+            validate_peer_readiness(ds, pods["items"], args.context, rc1=True)
+            require_rc1_ready_nodes(read_rc1_node_census(kc), rc1_node_names({"nodePods": pods}))
+
+        verify_rc3_node_readiness()
         inventory_fio_quiescent(before_activation=True)
+        verify_rc3_node_readiness()
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
         return
 
