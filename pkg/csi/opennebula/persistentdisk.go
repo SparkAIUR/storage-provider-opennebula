@@ -525,9 +525,6 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
-		if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
-			return nil, err
-		}
 		currentSource, err := p.readBoundVolumeImage(ctx, sourceVolume, sourceVolumeID, "SIZE", ownerTag, imageSelfTag)
 		if err != nil {
 			return nil, err
@@ -1552,7 +1549,7 @@ func (p *PersistentDiskVolumeProvider) resolveDiskProvisioningDatastores(ctx con
 }
 
 func isDiskProvisioningDatastore(datastore Datastore) bool {
-	return (datastore.Category == "" || datastore.Category == string(datastoreSchema.Image)) &&
+	return datastore.Category == string(datastoreSchema.Image) &&
 		(datastore.Backend == datastoreTypeLocal || datastore.Backend == datastoreTypeCeph)
 }
 

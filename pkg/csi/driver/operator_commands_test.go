@@ -34,7 +34,7 @@ func TestValidationSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 			Message: "validation completed",
 		},
 	}
-	if got := validationSummaryForCommand(status); got != "R:12k W:8k p99:4ms" {
+	if got := validationSummaryForCommand(status); got != "R:12k W:8k first-job read p99:4ms" {
 		t.Fatalf("unexpected validation summary: %q", got)
 	}
 }
@@ -45,8 +45,12 @@ func TestBenchmarkSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 		Summary: "R:12k W:8k p99:4ms",
 		Message: "benchmark completed",
 	}
-	if got := benchmarkSummaryForCommand(status); got != "R:12k W:8k p99:4ms" {
-		t.Fatalf("unexpected benchmark summary: %q", got)
+	const want = "R:12k W:8k first-job read p99:4ms"
+	for _, summary := range []string{status.Summary, want} {
+		status.Summary = summary
+		if got := benchmarkSummaryForCommand(status); got != want {
+			t.Fatalf("unexpected benchmark summary: %q", got)
+		}
 	}
 }
 

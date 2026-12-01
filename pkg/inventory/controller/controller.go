@@ -2168,10 +2168,10 @@ func benchmarkThresholdFailure(result inventoryv1alpha1.ValidationResult, p99Nan
 	}
 	if limit := thresholds.MaxLatencyP99Micros; limit != nil {
 		if p99Nanoseconds == nil {
-			return fmt.Sprintf("p99 latency is missing: want <= %d us", *limit)
+			return fmt.Sprintf("p99 latency is missing for an active fio direction: want <= %d us", *limit)
 		}
 		if *p99Nanoseconds > float64(*limit)*1000 {
-			return fmt.Sprintf("p99 latency above threshold: got %g us, want <= %d us", *p99Nanoseconds/1000, *limit)
+			return fmt.Sprintf("maximum reported p99 latency above threshold: got %g us, want <= %d us", *p99Nanoseconds/1000, *limit)
 		}
 	}
 	return ""
@@ -2465,7 +2465,7 @@ func validationMetricsDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValida
 	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded || (status.Result.ReadIops == nil && status.Result.WriteIops == nil && status.Result.LatencyP99Micros == nil) {
 		return "-"
 	}
-	metrics := fmt.Sprintf("R:%s W:%s p99:%s", compactIOPS(status.Result.ReadIops), compactIOPS(status.Result.WriteIops), humanizeLatency(status.Result.LatencyP99Micros))
+	metrics := fioMetricsDisplay(status.Result)
 	if strings.Contains(status.Message, historicalValidationMessage) {
 		return historicalValidationDisplay(status.Phase, metrics)
 	}
@@ -2476,7 +2476,11 @@ func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchma
 	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded || (status.Result.ReadIops == nil && status.Result.WriteIops == nil && status.Result.LatencyP99Micros == nil) {
 		return "-"
 	}
-	return fmt.Sprintf("R:%s W:%s p99:%s", compactIOPS(status.Result.ReadIops), compactIOPS(status.Result.WriteIops), humanizeLatency(status.Result.LatencyP99Micros))
+	return fioMetricsDisplay(status.Result)
+}
+
+func fioMetricsDisplay(result inventoryv1alpha1.ValidationResult) string {
+	return fmt.Sprintf("R:%s W:%s first-job read p99:%s", compactIOPS(result.ReadIops), compactIOPS(result.WriteIops), humanizeLatency(result.LatencyP99Micros))
 }
 
 func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, datastore opennebula.Datastore) bool {

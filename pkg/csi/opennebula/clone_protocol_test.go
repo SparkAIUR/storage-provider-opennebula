@@ -268,8 +268,8 @@ func TestFreshCloneRejectsUnverifiedNativeSourceSize(t *testing.T) {
 
 func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 	for _, scenario := range []string{
-		"growth during normalization", "shrink during datastore read", "free space drops", "growth before fallback",
-		"unconverged growth at admission", "unconverged growth at dispatch", "unconverged growth before fallback",
+		"growth during normalization", "shrink during initial selection", "free space drops", "growth before fallback",
+		"unconverged growth at admission", "unconverged growth during initial selection", "unconverged growth before fallback",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			var args []fixtureParam
@@ -301,10 +301,10 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 					return true, "7", 0
 				case "one.datastorepool.info":
 					reads++
-					if reads == 2 && scenario == "shrink during datastore read" {
+					if reads == 1 && scenario == "shrink during initial selection" {
 						size = 64
 					}
-					if reads == 2 && scenario == "unconverged growth at dispatch" {
+					if reads == 1 && scenario == "unconverged growth during initial selection" {
 						unconverged = true
 					}
 					destination := fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary")

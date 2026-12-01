@@ -227,6 +227,7 @@ func newPublishReq(volumeID, nodeID string) *csi.ControllerPublishVolumeRequest 
 
 func TestCreateVolume(t *testing.T) {
 	const volumeSize = int64(1024 * 1024 * 1024) // 1GiB
+	const verifiedCapacity = volumeSize + 32*1024*1024
 
 	tcs := []struct {
 		name                string
@@ -241,6 +242,7 @@ func TestCreateVolume(t *testing.T) {
 				Name: "test-volume",
 				CapacityRange: &csi.CapacityRange{
 					RequiredBytes: volumeSize,
+					LimitBytes:    2 * volumeSize,
 				},
 				VolumeCapabilities: []*csi.VolumeCapability{
 					{
@@ -262,11 +264,12 @@ func TestCreateVolume(t *testing.T) {
 			expectResponse: &csi.CreateVolumeResponse{
 				Volume: &csi.Volume{
 					VolumeId:      "test-volume",
-					CapacityBytes: volumeSize,
+					CapacityBytes: verifiedCapacity,
 				},
 			},
 			expectError: false,
 			setupMock: func(m *MockOpenNebulaVolumeProviderTestify) {
+				datastore := opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local", Category: "IMAGE"}
 				m.On("VolumeExists", mock.Anything, "test-volume").
 					Return(-1, -1, nil)
 				m.On(
@@ -282,8 +285,11 @@ func TestCreateVolume(t *testing.T) {
 						Identifiers:  []string{"100"},
 						Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 						AllowedTypes: []string{"local"},
+						LimitBytes:   2 * volumeSize,
 					},
-				).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
+				).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize}, nil)
+				m.On("InspectDiskForResponse", mock.Anything, "test-volume", 7, &datastore, (*int)(nil), mock.Anything).
+					Return(datastore, verifiedCapacity, nil).Once()
 			},
 		},
 		{
@@ -415,7 +421,7 @@ func TestCreateVolumeAddsUUIDToVolumeContext(t *testing.T) {
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local"},
 		},
-	).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local"}}, nil)
+	).Return(&opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: opennebula.Datastore{ID: 100, Name: "ds-100", Type: "local", Backend: "local", Category: "IMAGE"}}, nil)
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: "test-volume",
@@ -769,9 +775,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			shared := &MockSharedFilesystemProviderTestify{}
 			reuse := strings.HasPrefix(tc.name, "reuse ")
 			sharedValidation := strings.HasSuffix(tc.name, "dynamic CephFS")
-			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local", Enabled: true}
+			datastore := opennebula.Datastore{ID: tc.selected, Name: fmt.Sprintf("ds-%d", tc.selected), Type: "local", Backend: "local", Category: "IMAGE", Enabled: true}
 			if sharedValidation {
-				datastore.Type, datastore.Backend = "cephfs", "cephfs"
+				datastore.Type, datastore.Backend, datastore.Category = "cephfs", "cephfs", "FILE"
 			}
 			initial := provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{datastore}, nil)
 			freshLateChange := strings.HasPrefix(tc.name, "fresh ")
@@ -1082,7 +1088,7 @@ func TestCreateVolumeRechecksOrdinaryDiskTopologyAfterEvent(t *testing.T) {
 				}
 				return false, nil, nil
 			})
-			datastore := opennebula.Datastore{ID: 100, Name: "local-disk", Backend: "local", CompatibleSystemDatastores: []int{200}}
+			datastore := opennebula.Datastore{ID: 100, Name: "local-disk", Type: "local", Backend: "local", Category: "IMAGE", CompatibleSystemDatastores: []int{200}}
 			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 				Return([]opennebula.Datastore{datastore}, nil).Twice()
 			result := &opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize}
@@ -1182,7 +1188,7 @@ func TestAdvertisedNodeTopologyIsUsableForProvisioning(t *testing.T) {
 				Annotations: map[string]string{annotationSelectedNode: info.GetNodeId()},
 			}}
 			cs.driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(node, claim), enabled: true}
-			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{tc.requiredID}}
+			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", Category: "IMAGE", CompatibleSystemDatastores: []int{tc.requiredID}}
 			selection := mock.MatchedBy(func(cfg opennebula.DatastoreSelectionConfig) bool {
 				if tc.conflict {
 					return len(cfg.RequiredSystemDatastores) == 0
@@ -1310,7 +1316,7 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 				return reflect.DeepEqual(tc.required, cfg.RequiredSystemDatastores) &&
 					reflect.DeepEqual(tc.ranking, cfg.PreferredSystemDatastores)
 			})
-			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{0}}
+			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", Category: "IMAGE", CompatibleSystemDatastores: []int{0}}
 			resolver := provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil)
 			if !tc.reuse && tc.code == codes.OK {
 				resolver.Twice()
@@ -1973,7 +1979,7 @@ func TestCreateVolumePassesSelectedTopologyToDatastoreSelection(t *testing.T) {
 		RequiredSystemDatastores:  []int{123},
 		PreferredSystemDatastores: []int{104},
 	}
-	datastore := opennebula.Datastore{ID: 131, Name: "PRODKUBE2", Backend: "local"}
+	datastore := opennebula.Datastore{ID: 131, Name: "PRODKUBE2", Type: "local", Backend: "local", Category: "IMAGE"}
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 		Return([]opennebula.Datastore{datastore}, nil).Twice()
 
@@ -2056,15 +2062,18 @@ func TestCreateVolumeRejectsReadWriteManyBlockVolume(t *testing.T) {
 }
 
 func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
+	const requiredCapacity = int64(1024 * 1024 * 1024)
+	const verifiedCapacity = requiredCapacity + 64*1024*1024
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}
 	cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local")
 
-	datastore := opennebula.Datastore{ID: 100, Name: "fast-local", Backend: "local"}
+	datastore := opennebula.Datastore{ID: 100, Name: "fast-local", Type: "local", Backend: "local", Category: "IMAGE"}
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
 		Return([]opennebula.Datastore{datastore}, nil).Twice()
 
-	mockProvider.On("CloneVolume", mock.Anything, "clone-volume", "source-volume", opennebula.DatastoreSelectionConfig{RequiredBytes: 1024 * 1024 * 1024,
+	mockProvider.On("CloneVolume", mock.Anything, "clone-volume", "source-volume", opennebula.DatastoreSelectionConfig{RequiredBytes: requiredCapacity,
+		LimitBytes:   2 * requiredCapacity,
 		Identifiers:  []string{"100"},
 		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 		AllowedTypes: []string{"local"},
@@ -2072,13 +2081,16 @@ func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
 		ImageID:            ptr.To(7),
 		CloneSourceImageID: ptr.To(6),
 		Datastore:          datastore,
-		CapacityBytes:      int64(1024 * 1024 * 1024),
+		CapacityBytes:      requiredCapacity,
 	}, nil)
+	mockProvider.On("InspectDiskForResponse", mock.Anything, "clone-volume", 7, &datastore, ptr.To(6), mock.Anything).
+		Return(datastore, verifiedCapacity, nil).Once()
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: "clone-volume",
 		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: int64(1024 * 1024 * 1024),
+			RequiredBytes: requiredCapacity,
+			LimitBytes:    2 * requiredCapacity,
 		},
 		VolumeCapabilities: []*csi.VolumeCapability{
 			{
@@ -2102,7 +2114,7 @@ func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, "clone-volume", resp.GetVolume().GetVolumeId())
-	assert.Equal(t, int64(1024*1024*1024), resp.GetVolume().GetCapacityBytes())
+	assert.Equal(t, verifiedCapacity, resp.GetVolume().GetCapacityBytes())
 	if assert.NotNil(t, resp.GetVolume().GetContentSource()) {
 		assert.Equal(t, "source-volume", resp.GetVolume().GetContentSource().GetVolume().GetVolumeId())
 	}
@@ -4268,10 +4280,11 @@ func (m *MockOpenNebulaVolumeProviderTestify) CreateVolume(ctx context.Context, 
 func (m *MockOpenNebulaVolumeProviderTestify) ResolveProvisioningDatastores(ctx context.Context, selection opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error) {
 	if !m.hasExpectation("ResolveProvisioningDatastores") {
 		return []opennebula.Datastore{{
-			ID:      100,
-			Name:    "ds-100",
-			Backend: "local",
-			Type:    "local",
+			ID:       100,
+			Name:     "ds-100",
+			Backend:  "local",
+			Type:     "local",
+			Category: "IMAGE",
 		}}, nil
 	}
 	args := m.Called(ctx, selection)

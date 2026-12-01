@@ -2785,10 +2785,10 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 		{name: "passing retry", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":5000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseSucceeded},
 		{name: "missing fio output", log: "invalid log from successful attempt", phase: inventoryv1alpha1.ValidationPhaseFailed, message: "metrics are unavailable"},
 		{name: "missing latency", log: `{"jobs":[{"read":{"iops":120}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
-		{name: "fraction over threshold", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":10490}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 10.49 us"},
+		{name: "fraction over threshold", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":10490}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "maximum reported p99 latency above threshold: got 10.49 us"},
 		{name: "write-only with inactive read", log: `{"jobs":[{"read":{"iops":0,"total_ios":0},"write":{"iops":120,"clat_ns":{"percentile":{"99.000000":5000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseSucceeded},
-		{name: "slow write direction", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"iops":120,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 30 us"},
-		{name: "slow later job", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}}},{"read":{"iops":20,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency above threshold: got 30 us"},
+		{name: "slow write direction", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"iops":120,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "maximum reported p99 latency above threshold: got 30 us"},
+		{name: "slow later job", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}}},{"read":{"iops":20,"clat_ns":{"percentile":{"99.000000":30000}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "maximum reported p99 latency above threshold: got 30 us"},
 		{name: "missing active write latency", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"total_ios":12}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
 		{name: "null active write latency", log: `{"jobs":[{"read":{"iops":120,"clat_ns":{"percentile":{"99.000000":8000}}},"write":{"total_ios":12,"clat_ns":{"percentile":{"99.000000":null}}}}]}`, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "p99 latency is missing"},
 		{name: "terminal failure", terminalFailure: true, phase: inventoryv1alpha1.ValidationPhaseFailed, message: "benchmark failed"},
@@ -2898,6 +2898,10 @@ func TestBenchmarkMetricsComeFromOwnedSuccessfulAttempt(t *testing.T) {
 			case tc.name == "write-only with inactive read":
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.WriteIops)
 				require.Nil(t, run.Status.Result.LatencyP99Micros)
+				require.Contains(t, run.Status.Summary, "first-job read p99:-")
+			case tc.name == "slow write direction" || tc.name == "slow later job":
+				require.Equal(t, ptr.To(int64(8)), run.Status.Result.LatencyP99Micros)
+				require.Contains(t, run.Status.Summary, "first-job read p99:8µs")
 			case tc.phase == inventoryv1alpha1.ValidationPhaseSucceeded:
 				require.Equal(t, ptr.To(int64(120)), run.Status.Result.ReadIops)
 			case tc.loseBacking || tc.name == "missing start receipt":

@@ -376,7 +376,7 @@ func TestValidationMetricsDisplayAndCapacityFallback(t *testing.T) {
 			LatencyP99Micros: &p99,
 		},
 	}
-	if got := validationMetricsDisplay(status); got != "R:12k W:8k p99:4ms" {
+	if got := validationMetricsDisplay(status); got != "R:12k W:8k first-job read p99:4ms" {
 		t.Fatalf("unexpected metrics display: %q", got)
 	}
 	if got := validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{}); got != "-" {
@@ -427,7 +427,7 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 		},
 	}
 	status := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, benchmark)
-	if status.MetricsDisplay != "R:12k W:8k p99:4ms" {
+	if status.MetricsDisplay != "R:12k W:8k first-job read p99:4ms" {
 		t.Fatalf("expected benchmark metrics display to win, got %q", status.MetricsDisplay)
 	}
 }
