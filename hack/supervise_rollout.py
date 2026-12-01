@@ -32,6 +32,7 @@ INVENTORY_FIO_JOBS = {
 }
 MANUAL_FIO_JOB = "one-ds-validate-job-"
 INVENTORY_FIO_CLAIM = re.compile(r"one-ds-(bench|validate)-pvc-[a-z0-9][a-z0-9.-]{0,39}-[0-9a-f]{8}")
+BENCHMARK_RUNS = "opennebuladatastorebenchmarkruns.storageprovider.opennebula.sparkaiur.io"
 
 
 def inventory_claim_kind(name):
@@ -98,6 +99,21 @@ def inventory_fio_uses_bound_disk(claim, volume, namespace, claim_name):
         and backend in ("local", "ceph", "ceph-rbd")
         and vm.get("annotations", {}).get("storage-provider.opennebula.sparkaiur.io/backend", backend) == backend
     )
+
+
+def require_no_pending_auto_benchmark_runs(runs):
+    for run in runs:
+        metadata = run.get("metadata") if isinstance(run, dict) else None
+        require(isinstance(metadata, dict) and nonempty_text(metadata.get("name")),
+                "inventory benchmark Run identity is unverified")
+        if metadata["name"].lower() != "auto" or nonempty_text(metadata.get("deletionTimestamp")):
+            continue
+        status = run.get("status")
+        generation = metadata.get("generation")
+        require(isinstance(status, dict) and type(generation) is int and generation > 0
+                and type(status.get("observedGeneration")) is int and status["observedGeneration"] == generation
+                and status.get("phase") in ("Succeeded", "Failed"),
+                "unresolved auto benchmark Run blocks hpldb rollout")
 
 
 def require_inventory_fio_quiescent(jobs, pods, volumes, claims):
@@ -519,6 +535,7 @@ def main():
             deployment = rc3_deployment()
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
+        require_no_pending_auto_benchmark_runs(complete_census(BENCHMARK_RUNS))
         jobs, pods = complete_census("jobs"), complete_census("pods")
         volumes, claims = complete_census("pv"), complete_census("pvc")
         fio_claims = require_inventory_fio_quiescent(jobs, pods, volumes, claims)

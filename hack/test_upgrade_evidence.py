@@ -15,6 +15,11 @@ from upgrade_evidence import evaluate, validate_receipt
 from supervise_rollout import validate_drain
 
 
+BENCHMARK_RUN_LIST_QUERY = [
+    "get", "opennebuladatastorebenchmarkruns.storageprovider.opennebula.sparkaiur.io", "-A", "-o", "json",
+]
+
+
 def set_control_pod_images(bundle, images):
     for pod, workload, names in zip(
         bundle["controlPods"]["items"], ("controller", "inventory"),
@@ -496,11 +501,30 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(evaluate(bundle, candidate))
 
     def test_hpldb_readback_rejects_external_helm_values(self):
-        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
-        bundle["helmRelease"]["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "fixture",
-                                                       "targetPath": "preflight.enabled"}]
-        with self.assertRaisesRegex(ValueError, "must use inline Helm values"):
-            evaluate(bundle, candidate)
+        for override, error in (
+            ({"valuesFrom": [{"kind": "ConfigMap", "name": "fixture", "targetPath": "preflight.enabled"}]},
+             "must use inline Helm values"),
+            ({"upgrade": {"preserveValues": True}}, "must not preserve prior release values"),
+            ({"chart": {"spec": {"chart": "opennebula-csi", "version": "0.6.0-rc.1.one.7.4.2",
+                                 "valuesFiles": ["alternate.yaml"]}}}, "must use the chart's default values file"),
+        ):
+            with self.subTest(override=override):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                bundle["helmRelease"]["spec"].update(override)
+                with self.assertRaisesRegex(ValueError, error):
+                    evaluate(bundle, candidate)
+
+    def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
+        for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
+            with self.subTest(audited=audited):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                candidate["hpldbPreflightDatastores"] = audited
+                bundle["helmRelease"]["spec"]["values"]["preflight"]["datastores"] = audited
+                bundle["candidateSHA256"] = hashlib.sha256(
+                    json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                with self.assertRaisesRegex(ValueError, "audit must contain six distinct datastore IDs"):
+                    evaluate(bundle, candidate)
 
     def test_hpldb_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -1211,8 +1235,10 @@ class SupervisionTest(unittest.TestCase):
                 (("metadata", "namespace"), "other", "unexpected hpldb HelmRelease identity"),
                 (("spec", "chart", "spec", "chart"), "other", "chart name is unverified"),
                 (("spec", "chart", "spec", "version"), "0.6.0-rc.4", "Flux chart version differs"),
+                (("spec", "chart", "spec", "valuesFiles"), ["alternate.yaml"], "must use the chart's default values file"),
                 (("spec", "valuesFrom"), [{"kind": "ConfigMap", "name": "fixture",
                                             "targetPath": "preflight.enabled"}], "must use inline Helm values"),
+                (("spec", "upgrade"), {"preserveValues": True}, "must not preserve prior release values"),
                 (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
                 (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
                 (("spec", "values", "driver", "lastNodePreference", "webhook", "enabled"),
@@ -1239,6 +1265,10 @@ class SupervisionTest(unittest.TestCase):
             ):
                 for scenario, error in (
                     ("complete", ""), ("suspended", "can still run or retry" if not labels else ""),
+                    ("interrupted auto benchmark handoff", "unresolved auto benchmark Run"),
+                    ("stale terminal auto benchmark", "unresolved auto benchmark Run"),
+                    ("terminal auto benchmark", ""), ("terminating auto benchmark", ""),
+                    ("incomplete benchmark census", "incomplete inventory fio opennebuladatastorebenchmarkruns"),
                     ("RC4 deployed", "Flux chart version differs"),
                     ("unready Node", "peer Node 2 is not Ready"),
                     ("Node becomes unready during census", "peer Node 2 is not Ready"),
@@ -1515,17 +1545,32 @@ class SupervisionTest(unittest.TestCase):
                                     "status": {"observedGeneration": 1, "conditions": [{"type": "Ready", "status": "True"}],
                                                "artifact": {"revision": "sha256:fixture"}},
                                 })
+                            if query == BENCHMARK_RUN_LIST_QUERY:
+                                self.assertEqual(inventory_reads, 1)
+                                runs = []
+                                if scenario == "interrupted auto benchmark handoff":
+                                    runs = [{"metadata": {"name": "auto", "generation": 1}, "spec": {"datastoreID": 42}},
+                                            {"metadata": {"name": "ds-42-legacy-child", "generation": 1},
+                                             "spec": {"datastoreID": 42}}]
+                                elif scenario in ("stale terminal auto benchmark", "terminal auto benchmark"):
+                                    runs = [{"metadata": {"name": "auto", "generation": 2},
+                                             "status": {"phase": "Failed",
+                                                        "observedGeneration": 1 if scenario.startswith("stale") else 2}}]
+                                elif scenario == "terminating auto benchmark":
+                                    runs = [{"metadata": {"name": "auto", "deletionTimestamp": verified_at.isoformat()}}]
+                                metadata = {"continue": "fixture-next-page"} if scenario == "incomplete benchmark census" else {}
+                                return json.dumps({"items": runs, "metadata": metadata})
                             if query == ["get", "jobs", "-A", "-o", "json"]:
                                 self.assertEqual(inventory_reads, 1)
                                 self.assertNotIn(scenario, ("old inventory controller", "unfrozen inventory deployment"))
                                 return json.dumps({"items": [] if scenario in (
                                     "released PV missing claim", "legacy claim without Job",
-                                    "ownerless bound Retain", "ownerless unverified backing",
+                                    "ownerless bound Retain", "ownerless unverified backing", "interrupted auto benchmark handoff",
                                 ) or scenario.startswith("pending ") else [job]})
                             if query == ["get", "pods", "-A", "-o", "json"]:
                                 return json.dumps({"items": pods[1:] if scenario in (
                                     "released PV missing claim", "legacy claim without Job",
-                                    "ownerless bound Retain", "ownerless unverified backing",
+                                    "ownerless bound Retain", "ownerless unverified backing", "interrupted auto benchmark handoff",
                                 ) or scenario.startswith("pending ") else pods})
                             if query == ["get", "pv", "-A", "-o", "json"]:
                                 return json.dumps({"items": volumes})
@@ -1678,6 +1723,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement peer Node NotReady": "peer Node 2 is not Ready",
                 "replacement peer Node recreated": "peer Node identities changed",
                 "replacement peer readiness rotates": "peer Node 2 is not Ready",
+                "auto benchmark appears after deletion": "unresolved auto benchmark Run",
             }
             post_delete_interruptions = {
                 "replacement list fails": subprocess.CalledProcessError,
@@ -1709,6 +1755,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "drain expires during final census": "mount/process evidence expired",
                 "bound legacy Delete PV after chart": "unresolved CephFS reclaim custody",
                 "manual Retain PV after chart": "may resume fio",
+                "auto benchmark remains after chart": "unresolved auto benchmark Run",
                 "missing inventory fio proof": "RC3 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "extra CSI controller Pod before deletion": "exactly one observed CSI controller Pod",
@@ -1934,6 +1981,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         )
                         has_legacy_pv = manual or scenario == "bound legacy Delete PV after chart"
                         claim_name = "one-ds-validate-pvc-manual-store-cef08194" if manual else "one-ds-bench-pvc-legacy-69f2c525"
+                        if command[5:] == BENCHMARK_RUN_LIST_QUERY:
+                            pending = scenario == "auto benchmark remains after chart" or (
+                                scenario == "auto benchmark appears after deletion" and mutate.called
+                            )
+                            return json.dumps({"items": [{"metadata": {"name": "auto", "generation": 1}}] if pending else []})
                         if command[5:] in (["get", "jobs", "-A", "-o", "json"], ["get", "pods", "-A", "-o", "json"]):
                             return json.dumps({"items": []})
                         if command[5:] == ["get", "pv", "-A", "-o", "json"]:

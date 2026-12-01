@@ -674,7 +674,8 @@ def require_rc1_preflight(spec, candidate):
         return ids
 
     audited = datastore_ids(candidate.get("hpldbPreflightDatastores"))
-    require(audited and datastore_ids(preflight.get("datastores")) == audited,
+    require(len(audited) == 6, "private hpldb preflight audit must contain six distinct datastore IDs")
+    require(datastore_ids(preflight.get("datastores")) == audited,
             "hpldb preflight must cover the exact reviewed audit datastore scope")
 
     driver = values["driver"]
@@ -711,7 +712,11 @@ def require_rc1_desired_release(release, candidate):
     chart_spec = chart.get("spec", {}) if isinstance(chart, dict) else {}
     require(isinstance(chart_spec, dict) and chart_spec.get("chart") == "opennebula-csi"
             and chart_spec.get("version") == RC1_CHART_VERSION, "Flux chart version differs or chart name is unverified")
+    require(chart_spec.get("valuesFiles") in (None, []), "hpldb HelmRelease must use the chart's default values file")
     require(spec.get("valuesFrom") in (None, []), "hpldb HelmRelease must use inline Helm values")
+    upgrade = spec.get("upgrade", {})
+    require(isinstance(upgrade, dict) and upgrade.get("preserveValues", False) is False,
+            "hpldb HelmRelease must not preserve prior release values")
     values = spec.get("values")
     require(isinstance(values, dict), "hpldb HelmRelease must use inline Helm values")
     controller = values.get("controller", {})

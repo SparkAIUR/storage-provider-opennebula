@@ -17,7 +17,8 @@ import (
 )
 
 func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
-	for _, bridges := range []string{"192.0.2.10", " \t192.0.2.10\n", "192.0.2.10\u00a0", "\u00a0192.0.2.10", "192.0.2.10\r"} {
+	const registeredName = "bridge-a.example.invalid"
+	for _, bridges := range []string{"192.0.2.10", " \t192.0.2.10\n", "192.0.2.10\u00a0", "\u00a0192.0.2.10", "192.0.2.10\r", registeredName} {
 		t.Run(fmt.Sprintf("%q", bridges), func(t *testing.T) {
 			t.Setenv("KUBERNETES_SERVICE_HOST", "")
 			t.Setenv("KUBERNETES_SERVICE_PORT", "")
@@ -36,6 +37,7 @@ func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
 					require.NoError(t, xml.EscapeText(&bridgeXML, []byte(bridges)))
 					body = `<DATASTORE_POOL><DATASTORE><ID>42</ID><NAME>fixture</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>192.0.2.10</BRIDGE_LIST><CEPH_HOST>monitor.example.invalid:6789</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture-secret-reference</CEPH_SECRET></TEMPLATE></DATASTORE></DATASTORE_POOL>`
 					body = strings.Replace(body, "<BRIDGE_LIST>192.0.2.10</BRIDGE_LIST>", "<BRIDGE_LIST>"+bridgeXML.String()+"</BRIDGE_LIST>", 1)
+					body = strings.Replace(body, "monitor.example.invalid:6789", r.Host, 1)
 				case "one.hostpool.info":
 					body = `<HOST_POOL><HOST><ID>7</ID><NAME>bridge-a.example.invalid</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 				default:
@@ -49,8 +51,15 @@ func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
 			defer endpoint.Close()
 			// Independent documented canonical bytes, not a hash obtained from the production helper.
 			canonical := `{"version":1,"datastoreID":42,"category":"IMAGE","backend":"ceph-rbd","dsMad":"ceph","tmMad":"ceph","diskType":"RBD","bridges":["192.0.2.10"],"monitors":["monitor.example.invalid:6789"],"pool":"volumes","user":"csi","rbdFormat":"","ecPool":""}`
+			canonical = strings.Replace(canonical, "monitor.example.invalid:6789", endpoint.Listener.Addr().String(), 1)
+			if bridges == registeredName {
+				canonical = strings.Replace(canonical, "192.0.2.10", registeredName, 1)
+			}
 			hash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(canonical)))
 			binding := fmt.Sprintf(`{"version":1,"datastores":[{"datastoreID":42,"configFingerprint":%q,"endpoints":[{"endpoint":"192.0.2.10","hostID":7,"hostName":"bridge-a.example.invalid"}]}]}`, hash)
+			if bridges == registeredName {
+				binding = ""
+			}
 			cfg := config.LoadConfiguration()
 			cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, endpoint.URL)
 			cfg.OverrideVal(config.OpenNebulaCredentialsVar, "fixture:fixture")
@@ -58,7 +67,7 @@ func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
 			cfg.OverrideVal("ONE_CSI_CEPH_BRIDGE_IDENTITIES", binding)
 			report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(path string) (string, error) { return path, nil }}, PreflightOptions{Datastores: []string{"42"}}).Run(context.Background())
 			wantOutcome := "fail"
-			if bridges == "192.0.2.10" || bridges == " \t192.0.2.10\n" {
+			if bridges == "192.0.2.10" || bridges == " \t192.0.2.10\n" || bridges == registeredName {
 				wantOutcome = "pass"
 			}
 			checked := 0
@@ -67,10 +76,12 @@ func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
 					require.Equal(t, wantOutcome, result.Outcome, result.Message)
 					if wantOutcome == "fail" {
 						require.Contains(t, result.Message, "unsupported Ceph bridge endpoint")
-					} else if result.Check == "datastore_42_feasibility" {
-						require.Equal(t, "bridge identities and current registered-host eligibility verified", result.Message)
+					} else if result.Check == "datastore_42_bridge_fingerprint" {
+						require.Equal(t, "computed Ceph bridge configuration fingerprint: "+hash, result.Message)
+					} else if bridges == registeredName {
+						require.Equal(t, "literal registered Ceph bridge hosts are eligible", result.Message)
 					} else {
-						require.Contains(t, result.Message, hash)
+						require.Equal(t, "reviewed Ceph bridge binding and current registered-host eligibility verified", result.Message)
 					}
 					checked++
 				}
