@@ -101,7 +101,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		return nil, status.Error(codes.OutOfRange, "rounded disk capacity exceeds the requested limit")
 	}
 
-	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+	candidates, err := p.resolveDiskProvisioningDatastores(ctx, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +444,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		return nil, fmt.Errorf("%w: clone source identity differs from request", ErrCloneConflict)
 	}
 
-	candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+	candidates, err := p.resolveDiskProvisioningDatastores(ctx, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +513,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			return nil, err
 		}
 		if selection.Authorize != nil {
-			if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveProvisioningDatastores); err != nil {
+			if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
 				return nil, err
 			}
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
@@ -525,8 +525,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
-		currentDatastore, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveProvisioningDatastores)
-		if err != nil {
+		if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
 			return nil, err
 		}
 		currentSource, err := p.readBoundVolumeImage(ctx, sourceVolume, sourceVolumeID, "SIZE", ownerTag, imageSelfTag)
@@ -542,6 +541,10 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		sourceImage = currentSource
 		sourceSizeBytes, err = cloneSourceCapacity(sourceImage, selection)
+		if err != nil {
+			return nil, err
+		}
+		currentDatastore, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores)
 		if err != nil {
 			return nil, err
 		}
@@ -1532,11 +1535,25 @@ func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selectio
 }
 
 func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return p.resolveProvisioningDatastores(ctx, selection)
+	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
 }
 
-func (p *PersistentDiskVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
+func (p *PersistentDiskVolumeProvider) resolveDiskProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
+	candidates, err := p.ResolveProvisioningDatastores(ctx, selection)
+	if err != nil {
+		return nil, err
+	}
+	for _, datastore := range candidates {
+		if !isDiskProvisioningDatastore(datastore) {
+			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d is not an image-backed disk datastore", datastore.ID)}
+		}
+	}
+	return candidates, nil
+}
+
+func isDiskProvisioningDatastore(datastore Datastore) bool {
+	return (datastore.Category == "" || datastore.Category == string(datastoreSchema.Image)) &&
+		(datastore.Backend == datastoreTypeLocal || datastore.Backend == datastoreTypeCeph)
 }
 
 func (p *PersistentDiskVolumeProvider) findAttachedVolumeDisk(ctx context.Context, volumeID int) (int, int, bool, int64, error) {
@@ -3184,7 +3201,7 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 	var datastore Datastore
 	var err error
 	if expected != nil {
-		datastore, err = ReadProvisionedDiskDatastore(ctx, *expected, selection, p.ResolveProvisioningDatastores)
+		datastore, err = ReadProvisionedDiskDatastore(ctx, *expected, selection, p.resolveDiskProvisioningDatastores)
 		if err != nil {
 			return Datastore{}, 0, err
 		}
@@ -3193,7 +3210,7 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 		if err != nil {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 		}
-		candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+		candidates, err := p.resolveDiskProvisioningDatastores(ctx, selection)
 		if err != nil {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
 		}
@@ -3202,9 +3219,6 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
 		}
 		datastore = candidates[index]
-		if datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph {
-			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
-		}
 	}
 
 	var image *img.Image
@@ -3270,7 +3284,7 @@ func ReadProvisionedDiskDatastore(ctx context.Context, expected Datastore, selec
 }
 
 func sameProvisionedDiskDatastore(expected, observed Datastore) bool {
-	if observed.ID != expected.ID || observed.Name != expected.Name || observed.Type != expected.Type || observed.Backend != expected.Backend ||
+	if !isDiskProvisioningDatastore(observed) || observed.ID != expected.ID || observed.Name != expected.Name || observed.Type != expected.Type || observed.Backend != expected.Backend ||
 		observed.Category != expected.Category || observed.DSMad != expected.DSMad || observed.TMMad != expected.TMMad ||
 		observed.DiskType != expected.DiskType {
 		return false
@@ -3284,7 +3298,7 @@ func sameProvisionedDiskDatastore(expected, observed Datastore) bool {
 }
 
 func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig) (Datastore, error) {
-	datastore, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores)
+	datastore, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveDiskProvisioningDatastores)
 	if err != nil {
 		return Datastore{}, err
 	}
@@ -3293,7 +3307,7 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 
 func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig) func(context.Context, int) error {
 	return func(ctx context.Context, id int) error {
-		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores); err != nil {
+		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveDiskProvisioningDatastores); err != nil {
 			return err
 		}
 		return authorizeDiskMutation(ctx, selection, expected.ID, id)

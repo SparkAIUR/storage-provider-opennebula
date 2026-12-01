@@ -114,6 +114,9 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 	if err != nil {
 		return nil, err
 	}
+	if err := p.verifyCephFSBacking(ctx, &req.Selection, result.Datastore, sourceDatastore); err != nil {
+		return nil, err
+	}
 	if err := req.Selection.CheckProvisioningClaim(ctx); err != nil {
 		return nil, err
 	}

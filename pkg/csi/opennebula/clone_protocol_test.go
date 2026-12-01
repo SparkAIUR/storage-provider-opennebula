@@ -352,8 +352,9 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 
 func TestFreshCloneRechecksAuthorityAfterFinalSourceRead(t *testing.T) {
 	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
 	for _, attempt := range []string{"primary", "fallback"} {
-		for _, authority := range []string{"inventory", "topology"} {
+		for _, authority := range []string{"inventory", "topology", "selector"} {
 			t.Run(attempt+"/"+authority, func(t *testing.T) {
 				var args []fixtureParam
 				var attempted []int
@@ -370,8 +371,11 @@ func TestFreshCloneRechecksAuthorityAfterFinalSourceRead(t *testing.T) {
 						}
 						return true, source, 0
 					case "one.datastorepool.info":
-						return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary") +
-							fmt.Sprintf(admissionLocalDatastoreXML, 101, "fallback") + "</DATASTORE_POOL>", 0
+						fallback := fmt.Sprintf(admissionLocalDatastoreXML, 101, "default")
+						if authority == "selector" && revoked {
+							fallback = sharedDefault
+						}
+						return true, "<DATASTORE_POOL>" + fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary") + fallback + "</DATASTORE_POOL>", 0
 					case "one.image.clone":
 						attempted = append(attempted, args[3].number())
 						return false, "not enough free space", 0x800
@@ -388,11 +392,12 @@ func TestFreshCloneRechecksAuthorityAfterFinalSourceRead(t *testing.T) {
 					return nil
 				}
 				selection := DatastoreSelectionConfig{
-					Identifiers: []string{"100", "101"}, AllowedTypes: []string{"local"}, Policy: DatastoreSelectionPolicyOrdered,
+					Identifiers: []string{"100", "default"}, AllowedTypes: []string{"local", "cephfs"}, Policy: DatastoreSelectionPolicyOrdered,
 				}
-				if authority == "inventory" {
+				switch authority {
+				case "inventory":
 					selection.Authorize = func(context.Context, ...int) error { return check() }
-				} else {
+				case "topology":
 					selection.RecheckSelectedTopology = func(context.Context) error { return check() }
 				}
 				result, err := p.CloneVolume(context.Background(), "child", "source", selection)
@@ -402,7 +407,11 @@ func TestFreshCloneRechecksAuthorityAfterFinalSourceRead(t *testing.T) {
 				} else {
 					require.Empty(t, attempted)
 				}
-				require.ErrorIs(t, err, denied)
+				if authority == "selector" {
+					require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				} else {
+					require.ErrorIs(t, err, denied)
+				}
 			})
 		}
 	}

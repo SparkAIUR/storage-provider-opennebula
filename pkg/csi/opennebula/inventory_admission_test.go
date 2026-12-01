@@ -925,6 +925,63 @@ func TestStrictImageDriversAgreeBeforeAllocation(t *testing.T) {
 	}
 }
 
+func TestDiskProvisioningRejectsCephFSAfterRouting(t *testing.T) {
+	const source = `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
+	const reply = `<IMAGE><ID>42</ID><NAME>volume</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>301</DATASTORE_ID><TEMPLATE></TEMPLATE></IMAGE>`
+	diskDefault := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
+	selection := DatastoreSelectionConfig{Identifiers: []string{"default"}, AllowedTypes: []string{"local", "cephfs"}}
+	for _, operation := range []string{"create", "clone", "reply"} {
+		t.Run(operation, func(t *testing.T) {
+			var moved atomic.Bool
+			var mutations atomic.Int32
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.datastorepool.info":
+					row := diskDefault
+					if moved.Load() {
+						row = sharedDefault
+					}
+					return true, "<DATASTORE_POOL>" + row + "</DATASTORE_POOL>", 0
+				case "one.imagepool.info":
+					return true, "<IMAGE_POOL>" + source + "</IMAGE_POOL>", 0
+				case "one.image.info":
+					if operation == "reply" {
+						return true, reply, 0
+					}
+					return true, source, 0
+				case "one.image.allocate", "one.image.update", "one.image.clone":
+					mutations.Add(1)
+				}
+				return false, "unexpected " + method, 0x800
+			})
+			ctx := context.Background()
+			routing, err := p.ResolveProvisioningDatastores(ctx, selection)
+			require.NoError(t, err)
+			require.Len(t, routing, 1)
+			require.Equal(t, 100, routing[0].ID)
+			moved.Store(true)
+			switch operation {
+			case "create":
+				_, err = p.CreateVolume(ctx, "volume", 128*sizeConversion, "csi.opennebula.io", false, "", nil, selection)
+			case "clone":
+				_, err = p.CloneVolume(ctx, "volume", "source", selection)
+			case "reply":
+				wrong, err := p.ResolveProvisioningDatastores(ctx, selection)
+				require.NoError(t, err)
+				require.Len(t, wrong, 1)
+				require.Equal(t, 301, wrong[0].ID)
+				_, _, err = p.InspectDiskForResponse(ctx, "volume", 42, &wrong[0], nil, selection)
+				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				require.Zero(t, mutations.Load())
+				return
+			}
+			require.True(t, IsDatastoreConfigError(err), "%v", err)
+			require.Zero(t, mutations.Load())
+		})
+	}
+}
+
 func TestDiskProvisioningRechecksOriginalSelector(t *testing.T) {
 	const name = "new-volume"
 	const pinned = `<IMAGE><ID>42</ID><NAME>new-volume</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE></TEMPLATE></IMAGE>`

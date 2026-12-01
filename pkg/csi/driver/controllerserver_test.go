@@ -1887,6 +1887,9 @@ func TestCreateVolumeIncludesAccessibleTopologyWhenEnabled(t *testing.T) {
 	datastore := opennebula.Datastore{
 		ID:                         100,
 		Name:                       "image-ds",
+		Type:                       "local",
+		Backend:                    "local",
+		Category:                   "IMAGE",
 		CompatibleSystemDatastores: []int{111, 112},
 	}
 	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).

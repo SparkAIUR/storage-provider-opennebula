@@ -768,6 +768,25 @@ func TestCephFSCreateRejectsMixedBackendsAfterDefaultMoves(t *testing.T) {
 	require.Equal(t, 100, candidates[1].ID)
 }
 
+func TestCephFSProvisioningRejectsDiskOnlySelector(t *testing.T) {
+	model := newCephModel()
+	model.pool = fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300) + fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	provider := cephFSCloneFixture(t, model)
+	ctx := context.Background()
+	clone := cephFSCloneRequest(t, nil)
+	clone.Selection.Identifiers = []string{"default"}
+	clone.Selection.AllowedTypes = []string{"local", "cephfs"}
+	result, err := provider.CreateSharedVolume(ctx, SharedVolumeRequest{
+		Name: clone.Name, Selection: clone.Selection, Secrets: clone.Secrets,
+	})
+	require.Nil(t, result)
+	require.ErrorContains(t, err, "datastore 100 does not expose CephFS metadata")
+	result, err = provider.CloneSharedVolume(ctx, clone)
+	require.Nil(t, result)
+	require.ErrorContains(t, err, "datastore 100 does not expose CephFS metadata")
+	require.Empty(t, model.commands)
+}
+
 func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
 	for _, stage := range []string{"registration", "before create", "after create"} {
 		t.Run(stage, func(t *testing.T) {
@@ -857,6 +876,56 @@ func TestCephFSProvisioningRechecksOriginalSelector(t *testing.T) {
 				require.Len(t, model.mentioning("fs subvolume create"), 1)
 			} else {
 				require.Empty(t, model.commands)
+			}
+		})
+	}
+}
+
+func TestCephFSCloneAndRestoreRecheckSelectorAfterReadback(t *testing.T) {
+	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
+	diskDefault := fmt.Sprintf(admissionLocalDatastoreXML, 100, "default")
+	for _, tc := range []struct {
+		name, command string
+		restore       bool
+	}{
+		{"clone path", "fs subvolume getpath", false},
+		{"clone quota", "fs subvolume info", false},
+		{"seed cleanup", seedRemove, false},
+		{"restore path", "fs subvolume getpath", true},
+		{"restore quota", "fs subvolume info", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newCephModel()
+			model.poolReply = func(_ int, rows string) string {
+				if len(model.mentioning(tc.command)) != 0 {
+					return rows + diskDefault
+				}
+				return rows + sharedDefault
+			}
+			p := cephFSCloneFixture(t, model)
+			req := cephFSCloneRequest(t, nil)
+			req.Selection.Identifiers = []string{"300", "default"}
+			req.Selection.AllowedTypes = []string{"cephfs", "local"}
+			if tc.restore {
+				model.snapshots["user-snap"] = true
+				snapshotID, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+					DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+					SubvolumeName: "src", SnapshotName: "user-snap", SourceVolumeID: req.SourceVolumeID,
+				})
+				require.NoError(t, err)
+				req.SourceVolumeID, req.SourceSnapshotID = "", snapshotID
+			}
+			result, err := p.CloneSharedVolume(context.Background(), req)
+			require.Nil(t, result)
+			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			require.ErrorContains(t, err, "mixes CephFS and disk datastores")
+			require.Len(t, model.mentioning(tc.command), 1)
+			if tc.restore {
+				require.True(t, model.hasSnapshot("user-snap"))
+				require.Zero(t, model.count(seedRemove))
+			} else {
+				require.Equal(t, 1, model.count(seedRemove))
+				require.False(t, model.hasSnapshot(reservedSeed))
 			}
 		})
 	}

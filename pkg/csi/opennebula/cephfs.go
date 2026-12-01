@@ -66,10 +66,6 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 
 	for _, datastore := range candidates {
 		attemptedDatastores = append(attemptedDatastores, datastore.ID)
-		if datastore.CephFS == nil {
-			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d does not expose CephFS metadata", datastore.ID)}
-		}
-
 		metadata := SharedVolumeMetadata{
 			DatastoreID:    datastore.ID,
 			FSName:         datastore.CephFS.FSName,
@@ -509,7 +505,16 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
+	candidates, err := resolveProvisioningDatastores(ctx, p.ctrl, selection)
+	if err != nil {
+		return nil, err
+	}
+	for _, datastore := range candidates {
+		if datastore.Backend != datastoreTypeCephFS || datastore.CephFS == nil {
+			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d does not expose CephFS metadata", datastore.ID)}
+		}
+	}
+	return candidates, nil
 }
 
 func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) (int64, error) {
@@ -752,9 +757,6 @@ func (p *CephFSVolumeProvider) runCephCommand(ctx context.Context, datastore Dat
 }
 
 func validateCephFSCloneTarget(source, target Datastore) error {
-	if source.CephFS == nil || target.CephFS == nil {
-		return &datastoreConfigError{message: "source or target datastore is missing CephFS metadata"}
-	}
 	if source.CephFS.FSName != target.CephFS.FSName {
 		return &datastoreConfigError{message: fmt.Sprintf("CephFS clone requires matching filesystem names but source uses %q and target uses %q", source.CephFS.FSName, target.CephFS.FSName)}
 	}
