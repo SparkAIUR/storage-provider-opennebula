@@ -517,6 +517,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"legacy manual pending CephFS", true, 111, 111, codes.FailedPrecondition},
 		{"legacy benchmark pending CephFS", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark exact datastore", false, 111, 111, codes.OK},
+		{"benchmark changed claim size", false, 111, 111, codes.FailedPrecondition},
+		{"benchmark changed claim access modes", false, 111, 111, codes.FailedPrecondition},
+		{"benchmark equivalent default claim", false, 111, 111, codes.OK},
+		{"benchmark profile claim", false, 111, 111, codes.OK},
 		{"ordinary other namespace", false, 111, 222, codes.OK},
 		{"ordinary malformed lookalike", false, 111, 222, codes.OK},
 		{"ordinary scoped lookalike", false, 111, 222, codes.OK},
@@ -534,6 +538,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"fresh topology after allocation", false, 111, 111, codes.Unavailable},
 		{"fresh manual nonce during selection event", true, 111, 111, codes.FailedPrecondition},
 		{"fresh run edit during selection event", false, 111, 111, codes.FailedPrecondition},
+		{"fresh benchmark claim size changed after allocation", false, 111, 111, codes.FailedPrecondition},
 		{"fresh placement disabled during selection event", false, 111, 111, codes.Unavailable},
 		{"fresh image changed during selection event", true, 111, 111, codes.FailedPrecondition},
 		{"fresh validation image disabled during selection event", true, 111, 111, codes.Unavailable},
@@ -577,7 +582,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "run-uid", Generation: 1},
 				Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{
-					DatastoreID: &tc.intended, StorageClassName: className,
+					DatastoreID: &tc.intended, StorageClassName: className, Size: "4Gi",
 				},
 			}
 			claimName, request := "one-ds-bench-pvc-fixture-fed9e7e2", "OpenNebulaDatastoreBenchmarkRun/fixture/run-uid/1"
@@ -620,6 +625,16 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				ds.Spec.Validation.JobTemplate.Size = "4096Mi"
 				ds.Spec.Validation.JobTemplate.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany, corev1.ReadWriteOnce}
 				claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce, corev1.ReadOnlyMany}
+			case "benchmark changed claim size":
+				claim.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("8Gi")
+			case "benchmark changed claim access modes":
+				claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+			case "benchmark equivalent default claim":
+				run.Spec.Size = ""
+				claim.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("1024Mi")
+			case "benchmark profile claim":
+				run.Spec.Size, run.Spec.Profile = "", "rwx-contention"
+				claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
 			case "ordinary other namespace":
 				claim.Namespace, claim.Annotations, claim.OwnerReferences = "application", nil, nil
 			case "ordinary malformed lookalike":
@@ -732,6 +747,11 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				case "fresh maintenance after allocation":
 					ds.Spec.MaintenanceMode = true
 					require.NoError(t, inventory.Update(ctx, ds))
+				case "fresh benchmark claim size changed after allocation":
+					live := claim.DeepCopy()
+					live.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("8Gi")
+					_, err := kube.CoreV1().PersistentVolumeClaims(live.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+					require.NoError(t, err)
 				case "fresh topology after allocation":
 					live, err := kube.CoreV1().PersistentVolumeClaims(claim.Namespace).Get(ctx, claim.Name, metav1.GetOptions{})
 					require.NoError(t, err)
@@ -1204,12 +1224,12 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 		requisite, preferred       []*csi.Topology
 		required, ranking          []int
 		clone, reuse, wrongBacking bool
-		disabled, noProvider       bool
+		disabled                   bool
 		code                       codes.Code
 	}{
-		{name: "decimal label cannot authorize allocation", requisite: []*csi.Topology{malformed}, noProvider: true, code: codes.ResourceExhausted},
-		{name: "compound term cannot authorize clone", requisite: []*csi.Topology{compound}, clone: true, noProvider: true, code: codes.ResourceExhausted},
-		{name: "empty and unusable terms cannot authorize reuse", selected: "0", requisite: []*csi.Topology{nil, malformed, compound}, reuse: true, noProvider: true, code: codes.ResourceExhausted},
+		{name: "decimal label cannot authorize allocation", requisite: []*csi.Topology{malformed}, code: codes.ResourceExhausted},
+		{name: "compound term cannot authorize clone", requisite: []*csi.Topology{compound}, clone: true, code: codes.ResourceExhausted},
+		{name: "empty and unusable terms cannot authorize reuse", selected: "0", requisite: []*csi.Topology{nil, malformed, compound}, reuse: true, code: codes.ResourceExhausted},
 		{name: "complete alternative authorizes placement", requisite: []*csi.Topology{compound, malformed, topologyForSystemDatastore("0")}, required: []int{0}},
 		{name: "unsupported preference stays advisory", preferred: []*csi.Topology{compound, malformed, topologyForSystemDatastore("0")}, ranking: []int{0}},
 		{name: "selected zero drift before create", selected: "0", requisite: []*csi.Topology{topologyForSystemDatastore("104")}, code: codes.Unavailable},
@@ -1273,13 +1293,11 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 					reflect.DeepEqual(tc.ranking, cfg.PreferredSystemDatastores)
 			})
 			ds := opennebula.Datastore{ID: 100, Type: "local", Backend: "local", CompatibleSystemDatastores: []int{0}}
-			if !tc.noProvider {
-				resolver := provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil)
-				if !tc.reuse && tc.code == codes.OK {
-					resolver.Twice()
-				} else {
-					resolver.Once()
-				}
+			resolver := provider.On("ResolveProvisioningDatastores", mock.Anything, selection).Return([]opennebula.Datastore{ds}, nil)
+			if !tc.reuse && tc.code == codes.OK {
+				resolver.Twice()
+			} else {
+				resolver.Once()
 			}
 			if tc.reuse && (tc.code == codes.OK || tc.wrongBacking) {
 				cs.volumeProvider = staleAttachmentTestProvider{provider}
@@ -1320,15 +1338,30 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 					require.NotEqual(t, "nodes", action.GetResource().Resource)
 				}
 			}
-			if tc.noProvider {
-				require.Empty(t, provider.Calls)
-				if tc.selected != "" {
-					require.Empty(t, cs.driver.kubeRuntime.client.(*fake.Clientset).Actions())
-				}
-			}
 			provider.AssertExpectations(t)
 		})
 	}
+}
+
+func TestCreateVolumeRejectsWrongClaimWithUnsupportedRequisite(t *testing.T) {
+	provider := &MockOpenNebulaVolumeProviderTestify{}
+	shared := &MockSharedFilesystemProviderTestify{}
+	cs := getTestControllerServerWithAllowedTypes(provider, shared, "cephfs")
+	params := selectConflictingTopologyNode(cs)
+	params[paramPVCUID] = "predecessor-claim-uid"
+	response, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name:               "cephfs-claim",
+		Parameters:         params,
+		VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("cephfs-claim", "node").VolumeCapability},
+		AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{
+			{Segments: map[string]string{"topology.kubernetes.io/zone": "east"}},
+		}},
+	})
+	require.Nil(t, response)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.ErrorContains(t, err, "selected claim incarnation")
+	require.Empty(t, provider.Calls)
+	require.Empty(t, shared.Calls)
 }
 
 func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
@@ -1371,6 +1404,9 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 	}, nil)
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{
+			{Segments: map[string]string{"topology.kubernetes.io/zone": "east"}},
+		}},
 		Name: "rwx-volume",
 		CapacityRange: &csi.CapacityRange{
 			RequiredBytes: int64(1024 * 1024 * 1024),
@@ -2691,6 +2727,9 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 	}, nil)
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{
+			{Segments: map[string]string{"topology.kubernetes.io/zone": "east"}},
+		}},
 		Name: "rwx-clone",
 		CapacityRange: &csi.CapacityRange{
 			RequiredBytes: int64(1024 * 1024 * 1024),
@@ -2762,6 +2801,9 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 	}, nil)
 
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{
+			{Segments: map[string]string{"topology.kubernetes.io/zone": "east"}},
+		}},
 		Name: "rwx-restore",
 		CapacityRange: &csi.CapacityRange{
 			RequiredBytes: int64(1024 * 1024 * 1024),

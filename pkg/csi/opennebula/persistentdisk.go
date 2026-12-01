@@ -409,6 +409,9 @@ func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context
 }
 
 func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name string, sourceVolume string, selection DatastoreSelectionConfig) (*VolumeCreateResult, error) {
+	if selection.RequiredBytes < 0 || selection.LimitBytes < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
+	}
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("clone name cannot be empty")
 	}

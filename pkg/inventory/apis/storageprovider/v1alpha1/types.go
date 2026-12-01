@@ -487,6 +487,50 @@ func ManualValidationClaimRequirements(ds *OpenNebulaDatastore) (resource.Quanti
 	return quantity, modes, err
 }
 
+func DefaultBenchmarkClaimTemplate(spec *OpenNebulaDatastoreBenchmarkRunSpec, backend string) {
+	profile := strings.ToLower(strings.TrimSpace(spec.Profile))
+	if strings.TrimSpace(spec.Size) == "" {
+		switch profile {
+		case "latency", "metadata", "rwx-contention":
+			spec.Size = "4Gi"
+		case "throughput":
+			spec.Size = "8Gi"
+		default:
+			spec.Size = "1Gi"
+		}
+	}
+	if len(spec.AccessModes) == 0 {
+		if profile == "rwx-contention" {
+			spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+		} else {
+			spec.AccessModes = DefaultValidationPVCAccessModes(backend)
+		}
+	}
+}
+
+func BenchmarkClaimRequirements(spec OpenNebulaDatastoreBenchmarkRunSpec, backend string) (resource.Quantity, []corev1.PersistentVolumeAccessMode, error) {
+	DefaultBenchmarkClaimTemplate(&spec, backend)
+	size, err := resource.ParseQuantity(strings.TrimSpace(spec.Size))
+	if err != nil || size.Sign() <= 0 {
+		return resource.Quantity{}, nil, fmt.Errorf("invalid benchmark PVC size %q", spec.Size)
+	}
+	modes, err := NormalizeValidationPVCAccessModes(spec.AccessModes, backend)
+	return size, modes, err
+}
+
+func CheckBenchmarkClaimTemplate(run *OpenNebulaDatastoreBenchmarkRun, backend string, claim *corev1.PersistentVolumeClaim) error {
+	class := run.Spec.StorageClassName
+	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" ||
+		(strings.TrimSpace(class) != "" && *claim.Spec.StorageClassName != class) {
+		return fmt.Errorf("PVC %s/%s StorageClass differs from the current benchmark template", claim.Namespace, claim.Name)
+	}
+	size, modes, err := BenchmarkClaimRequirements(run.Spec, backend)
+	if err != nil {
+		return err
+	}
+	return checkValidationClaimRequirements(claim, size, modes, "benchmark")
+}
+
 func CheckManualValidationClaimTemplate(ds *OpenNebulaDatastore, claim *corev1.PersistentVolumeClaim) error {
 	class := ds.Spec.Validation.JobTemplate.StorageClassName
 	if strings.TrimSpace(class) == "" {
@@ -499,8 +543,12 @@ func CheckManualValidationClaimTemplate(ds *OpenNebulaDatastore, claim *corev1.P
 	if err != nil {
 		return err
 	}
+	return checkValidationClaimRequirements(claim, size, modes, "manual validation")
+}
+
+func checkValidationClaimRequirements(claim *corev1.PersistentVolumeClaim, size resource.Quantity, modes []corev1.PersistentVolumeAccessMode, template string) error {
 	if claim.Spec.Resources.Requests.Storage().Cmp(size) != 0 {
-		return fmt.Errorf("PVC %s/%s storage request differs from the current manual validation template", claim.Namespace, claim.Name)
+		return fmt.Errorf("PVC %s/%s storage request differs from the current %s template", claim.Namespace, claim.Name, template)
 	}
 	actual, err := NormalizeValidationPVCAccessModes(claim.Spec.AccessModes, "")
 	if err != nil {
@@ -509,7 +557,7 @@ func CheckManualValidationClaimTemplate(ds *OpenNebulaDatastore, claim *corev1.P
 	slices.Sort(actual)
 	slices.Sort(modes)
 	if len(claim.Spec.AccessModes) == 0 || !slices.Equal(actual, modes) {
-		return fmt.Errorf("PVC %s/%s access modes differ from the current manual validation template", claim.Namespace, claim.Name)
+		return fmt.Errorf("PVC %s/%s access modes differ from the current %s template", claim.Namespace, claim.Name, template)
 	}
 	return nil
 }

@@ -51,6 +51,36 @@ func TestCreateVolumeCloneSentinelStatuses(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeCloneRejectsNegativeCapacityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		required, limit int64
+	}{
+		{"required", -1, 0},
+		{"limit", 128 * 1024 * 1024, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+				Return([]opennebula.Datastore{{ID: 100, Type: "local", Backend: "local"}}, nil).Once()
+			client := reviewControllerClient(t, getTestControllerServer(provider))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			response, err := client.CreateVolume(ctx, &csi.CreateVolumeRequest{
+				Name:                "child",
+				CapacityRange:       &csi.CapacityRange{RequiredBytes: tc.required, LimitBytes: tc.limit},
+				VolumeCapabilities:  []*csi.VolumeCapability{newPublishReq("child", "node").VolumeCapability},
+				Parameters:          map[string]string{storageClassParamDatastoreIDs: "100"},
+				VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"}}},
+			})
+			require.Nil(t, response)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			provider.AssertNotCalled(t, "CloneVolume", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			provider.AssertExpectations(t)
+		})
+	}
+}
+
 func TestCreateVolumeCloneWaitsForSourceExpansion(t *testing.T) {
 	provider := &MockOpenNebulaVolumeProviderTestify{}
 	server := getTestControllerServer(provider)

@@ -28,7 +28,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -1125,7 +1124,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 	}
 	admit := func(claim *corev1.PersistentVolumeClaim, checkStorage func(opennebula.Datastore) error) (bool, error) {
-		fresh, message, err := s.admitBenchmarkWrite(ctx, &resolved, claim, checkStorage)
+		fresh, message, err := s.admitBenchmarkWrite(ctx, &item, claim, checkStorage)
 		if !held && errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
 			return false, s.recordBenchmarkBackingWait(ctx, current, &item, err)
 		}
@@ -1253,7 +1252,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			if err := s.verifyDisposableValidationBacking(ctx, pvc, backing, datastoreID); err != nil {
 				return err
 			}
-			_, message, err := s.admitBenchmarkWrite(ctx, &resolved, pvc, nil)
+			_, message, err := s.admitBenchmarkWrite(ctx, &item, pvc, nil)
 			if err != nil {
 				return err
 			}
@@ -1427,13 +1426,8 @@ func (s *Syncer) recordRejectedBenchmark(ctx context.Context, item *inventoryv1a
 
 func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, backend string) inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun {
 	resolved := *item.DeepCopy()
-	applyBenchmarkProfileDefaults(&resolved)
-	if strings.TrimSpace(resolved.Spec.Size) == "" {
-		resolved.Spec.Size = "1Gi"
-	}
-	if len(resolved.Spec.AccessModes) == 0 {
-		resolved.Spec.AccessModes = inventoryv1alpha1.DefaultValidationPVCAccessModes(backend)
-	}
+	applyBenchmarkFIOProfileDefaults(&resolved)
+	inventoryv1alpha1.DefaultBenchmarkClaimTemplate(&resolved.Spec, backend)
 	if strings.TrimSpace(resolved.Spec.Image) == "" {
 		resolved.Spec.Image = s.defaultValidationImage
 	}
@@ -1446,45 +1440,23 @@ func (s *Syncer) resolveBenchmarkRun(item inventoryv1alpha1.OpenNebulaDatastoreB
 	return resolved
 }
 
-func applyBenchmarkProfileDefaults(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) {
-	if run == nil {
-		return
-	}
+func applyBenchmarkFIOProfileDefaults(run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) {
 	switch strings.ToLower(strings.TrimSpace(run.Spec.Profile)) {
 	case "latency":
-		if strings.TrimSpace(run.Spec.Size) == "" {
-			run.Spec.Size = "4Gi"
-		}
 		if len(run.Spec.FioArgs) == 0 {
 			run.Spec.FioArgs = []string{"--name=latency", "--filename=/data/validation.bin", "--rw=randread", "--bs=4k", "--size=256Mi", "--iodepth=1", "--runtime=60", "--time_based"}
 		}
 	case "throughput":
-		if strings.TrimSpace(run.Spec.Size) == "" {
-			run.Spec.Size = "8Gi"
-		}
 		if len(run.Spec.FioArgs) == 0 {
 			run.Spec.FioArgs = []string{"--name=throughput", "--filename=/data/validation.bin", "--rw=read", "--bs=1M", "--size=1Gi", "--iodepth=32", "--runtime=60", "--time_based"}
 		}
 	case "metadata":
-		if strings.TrimSpace(run.Spec.Size) == "" {
-			run.Spec.Size = "4Gi"
-		}
 		if len(run.Spec.FioArgs) == 0 {
 			run.Spec.FioArgs = []string{"--name=metadata", "--directory=/data", "--rw=randrw", "--bs=4k", "--nrfiles=1024", "--filesize=64k", "--iodepth=16", "--runtime=60", "--time_based"}
 		}
 	case "rwx-contention":
-		if strings.TrimSpace(run.Spec.Size) == "" {
-			run.Spec.Size = "4Gi"
-		}
-		if len(run.Spec.AccessModes) == 0 {
-			run.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
-		}
 		if len(run.Spec.FioArgs) == 0 {
 			run.Spec.FioArgs = []string{"--name=rwx-contention", "--filename=/data/validation.bin", "--rw=randrw", "--bs=4k", "--size=512Mi", "--iodepth=16", "--runtime=60", "--time_based"}
-		}
-	case "smoke":
-		if strings.TrimSpace(run.Spec.Size) == "" {
-			run.Spec.Size = "1Gi"
 		}
 	}
 }
@@ -1900,11 +1872,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 	if id < 0 {
 		return nil, fmt.Errorf("benchmark claims require a nonnegative spec.datastoreID")
 	}
-	size := run.Spec.Size
-	if strings.TrimSpace(size) == "" {
-		size = "1Gi"
-	}
-	accessModes, err := inventoryv1alpha1.NormalizeValidationPVCAccessModes(run.Spec.AccessModes, backend)
+	size, accessModes, err := inventoryv1alpha1.BenchmarkClaimRequirements(run.Spec, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -1924,7 +1892,7 @@ func (s *Syncer) buildBenchmarkPVC(run *inventoryv1alpha1.OpenNebulaDatastoreBen
 			StorageClassName: stringPtr(run.Spec.StorageClassName),
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: resourceMustParse(size),
+					corev1.ResourceStorage: size,
 				},
 			},
 		},
@@ -3379,6 +3347,9 @@ func (s *Syncer) admitBenchmarkWrite(ctx context.Context, run *inventoryv1alpha1
 			current.ResourceVersion != claim.ResourceVersion || !current.DeletionTimestamp.IsZero() {
 			return opennebula.Datastore{}, "", fmt.Errorf("benchmark claim %s/%s changed before admission", claim.Namespace, claim.Name)
 		}
+		if err := inventoryv1alpha1.CheckBenchmarkClaimTemplate(run, datastore.Backend, current); err != nil {
+			return opennebula.Datastore{}, "", err
+		}
 	}
 	if err := s.verifyBenchmarkRun(ctx, run); err != nil {
 		return opennebula.Datastore{}, "", err
@@ -3892,10 +3863,6 @@ func percentileMicros(values map[string]*float64, key string) *int64 {
 
 func stringPtr(value string) *string {
 	return &value
-}
-
-func resourceMustParse(value string) resource.Quantity {
-	return resource.MustParse(value)
 }
 
 func maxInt64(left, right int64) int64 {

@@ -31,11 +31,14 @@ func (s *ControllerServer) applyCreateVolumeTopology(ctx context.Context, select
 	}
 	requisite := requirements.GetRequisite()
 	required := systemDatastoresFromTopologies(requisite)
+	selected, err := s.selectedNodeSystemDatastore(ctx, volumeName, params)
+	if errors.Is(err, errSelectedClaimIncarnation) {
+		return selection, err
+	}
 	if len(requisite) > 0 && len(required) == 0 {
 		return selection, errUnsatisfiableCSIRequisite
 	}
 	selection.RequiredSystemDatastores = required
-	selected, err := s.selectedNodeSystemDatastore(ctx, volumeName, params)
 	if err != nil {
 		return selection, err
 	}

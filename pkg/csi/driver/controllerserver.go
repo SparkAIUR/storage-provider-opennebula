@@ -174,10 +174,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	selection, topologyErr := s.applyCreateVolumeTopology(ctx, selection, name, rawParams, req.GetAccessibilityRequirements())
-	if errors.Is(topologyErr, errUnsatisfiableCSIRequisite) {
-		s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
-		return nil, status.Error(codes.ResourceExhausted, topologyErr.Error())
-	}
 	if errors.Is(topologyErr, errSelectedClaimIncarnation) {
 		s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 		return nil, status.Error(codes.Unavailable, topologyErr.Error())
@@ -297,6 +293,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if topologyErr != nil && volumeAccessModel != opennebula.VolumeAccessModelSharedFS {
+		if errors.Is(topologyErr, errUnsatisfiableCSIRequisite) {
+			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
+			return nil, status.Error(codes.ResourceExhausted, topologyErr.Error())
+		}
 		return nil, status.Error(codes.Unavailable, topologyErr.Error())
 	}
 
@@ -480,6 +480,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	backend = "disk"
 	selection.VerifyProvisionedTopology = s.driver.featureGates.TopologyAccessibility
 	selection.LimitBytes = req.GetCapacityRange().GetLimitBytes()
+	if requiredBytes < 0 || selection.LimitBytes < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
+	}
 
 	if contentSource != nil {
 		switch source := contentSource.Type.(type) {
@@ -565,9 +568,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 	}
 
-	if requiredBytes < 0 || selection.LimitBytes < 0 {
-		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
-	}
 	capacityFits := func(capacity int64) bool {
 		return capacity >= requiredBytes && (selection.LimitBytes == 0 || capacity <= selection.LimitBytes)
 	}

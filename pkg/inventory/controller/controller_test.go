@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -527,7 +528,7 @@ func TestValidationFIOCanonicalTuning(t *testing.T) {
 	for _, profile := range []string{"smoke", "latency", "throughput", "metadata", "rwx-contention"} {
 		t.Run(profile, func(t *testing.T) {
 			run := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{Spec: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{Profile: profile}}
-			applyBenchmarkProfileDefaults(&run)
+			applyBenchmarkFIOProfileDefaults(&run)
 			job, err := (&Syncer{}).buildBenchmarkJob(&run, "bench", "bench-claim")
 			require.NoError(t, err)
 			args := job.Spec.Template.Spec.Containers[0].Args[2:]
@@ -602,7 +603,7 @@ func TestBuildDatastoreStatusCountsPVCsAndClaims(t *testing.T) {
 		},
 		Spec: corev1.PersistentVolumeSpec{
 			StorageClassName: "sc-a",
-			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resourceMustParse("2Gi")},
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")},
 			ClaimRef: &corev1.ObjectReference{
 				Namespace: "db",
 				Name:      "claim-a",
@@ -614,7 +615,7 @@ func TestBuildDatastoreStatusCountsPVCsAndClaims(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "claim-a"},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceStorage: resourceMustParse("1Gi")},
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			},
 		},
 	}

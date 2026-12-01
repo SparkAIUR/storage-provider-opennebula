@@ -228,12 +228,10 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 		return nil, status.Error(codes.Unavailable, "inventory runtime is not enabled")
 	}
 
-	var expectedName, requestVersion, benchmarkClass string
+	var expectedName, requestVersion string
+	var run *inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun
 	if request.Kind == inventoryv1alpha1.ValidationBenchmarkKind {
-		if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName == "" {
-			return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
-		}
-		run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
+		run = &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 		if err := r.inventoryClient.Get(ctx, types.NamespacedName{Name: request.Name}, run); err != nil {
 			if errors.IsNotFound(err) {
 				return nil, status.Error(codes.FailedPrecondition, "benchmark request no longer exists")
@@ -245,12 +243,20 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, fmt.Errorf("benchmark request identity or datastore changed")
 		}
 		expectedName = inventoryv1alpha1.BenchmarkResourceName(inventoryv1alpha1.BenchmarkClaimNamePrefix, *run)
-		benchmarkClass = run.Spec.StorageClassName
 		requestVersion = strconv.FormatInt(run.Generation, 10)
 	}
 	record, err := inventorycache.ReadValidationDatastore(ctx, r.inventoryClient, id, nil)
 	if err != nil {
 		return nil, validationInventoryReadStatus(err)
+	}
+	if run != nil {
+		backend := strings.TrimSpace(record.Status.Backend)
+		if backend == "" {
+			backend = record.Spec.Discovery.ExpectedBackend
+		}
+		if err := inventoryv1alpha1.CheckBenchmarkClaimTemplate(run, backend, claim); err != nil {
+			return nil, err
+		}
 	}
 	if request.Kind == inventoryv1alpha1.ValidationDatastoreKind {
 		validation := record.Spec.Validation
@@ -264,8 +270,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 			return nil, err
 		}
 	}
-	if claimName != expectedName || request.Version != requestVersion ||
-		(strings.TrimSpace(benchmarkClass) != "" && *claim.Spec.StorageClassName != benchmarkClass) {
+	if claimName != expectedName || request.Version != requestVersion {
 		return nil, fmt.Errorf("validation claim no longer matches the current inventory request")
 	}
 	return &validationClaimAuthority{

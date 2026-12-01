@@ -10,6 +10,8 @@ import (
 
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fixtureParam struct {
@@ -195,6 +197,30 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			require.Equal(t, 2, mutations)
 			require.Equal(t, 8, parent[9])
 			require.Equal(t, 9, self[9])
+		})
+	}
+}
+
+func TestDiskCloneRejectsNegativeCapacityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		required, limit int64
+	}{
+		{"required", -1, 0},
+		{"limit", 128 * sizeConversion, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				calls++
+				return false, "unexpected " + method, 0x800
+			})
+			result, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+				RequiredBytes: tc.required, LimitBytes: tc.limit,
+			})
+			require.Nil(t, result)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Zero(t, calls)
 		})
 	}
 }

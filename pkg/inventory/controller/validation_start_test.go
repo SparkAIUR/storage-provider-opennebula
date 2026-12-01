@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -45,6 +46,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			"resume manual after claim class edit", "manual claim class edit after create",
 			"manual existing claim size differs", "manual existing claim access modes differ", "manual existing claim class differs",
 			"manual existing claim has no requested class",
+			"benchmark existing claim size differs", "benchmark existing claim access modes differ",
+			"resume benchmark with changed claim size", "resume benchmark with equivalent claim size",
 			"create acknowledgement lost", "release acknowledgement lost",
 			"finished Job removed by TTL", "finished Job removed by TTL and claim removed",
 			"successful Job without Pod", "successful Job with mismatched Pod", "attributed Pod without logs",
@@ -65,9 +68,12 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 			t.Run(workflow+"/"+scenario, func(t *testing.T) {
 				manualResume := strings.HasPrefix(scenario, "resume manual ")
 				existingManualClaimEdit := strings.HasPrefix(scenario, "manual existing claim")
+				existingBenchmarkClaimEdit := strings.HasPrefix(scenario, "benchmark existing claim")
+				benchmarkResume := strings.HasPrefix(scenario, "resume benchmark ")
 				classEditAfterCreate := scenario == "manual claim class edit after create"
 				if ((strings.HasPrefix(scenario, "manual generation") || manualResume || existingManualClaimEdit || classEditAfterCreate) && workflow != "manual") ||
-					((strings.HasPrefix(scenario, "generation rollover") || strings.HasPrefix(scenario, "parent deletion")) && workflow != "benchmark") {
+					((strings.HasPrefix(scenario, "generation rollover") || strings.HasPrefix(scenario, "parent deletion") ||
+						existingBenchmarkClaimEdit || benchmarkResume) && workflow != "benchmark") {
 					t.Skip("scenario applies to the other workflow")
 				}
 				ctx := context.Background()
@@ -129,6 +135,10 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				case "manual existing claim has no requested class":
 					ds.Spec.Validation.JobTemplate.StorageClassName = ""
 					claim.Spec.StorageClassName = nil
+				case "benchmark existing claim size differs":
+					claim.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("8Gi")
+				case "benchmark existing claim access modes differ":
+					claim.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
 				}
 				cancel := func(c ctrlclient.Client) error {
 					if workflow == "benchmark" {
@@ -267,6 +277,20 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				}
 
 				err = reconcile(s)
+				if existingBenchmarkClaimEdit {
+					if scenario == "benchmark existing claim size differs" {
+						require.ErrorContains(t, err, "storage request differs")
+					} else {
+						require.ErrorContains(t, err, "access modes differ")
+					}
+					var jobs batchv1.JobList
+					require.NoError(t, client.List(ctx, &jobs))
+					require.Empty(t, jobs.Items)
+					var retained corev1.PersistentVolumeClaim
+					require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &retained))
+					require.Equal(t, claim.UID, retained.UID)
+					return
+				}
 				if existingManualClaimEdit {
 					require.NoError(t, err)
 					require.Zero(t, creates)
@@ -782,6 +806,15 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					}
 					var heldJob batchv1.Job
 					var heldClaim corev1.PersistentVolumeClaim
+					if benchmarkResume {
+						require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &heldClaim))
+						size := "8Gi"
+						if scenario == "resume benchmark with equivalent claim size" {
+							size = "1024Mi"
+						}
+						heldClaim.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(size)
+						require.NoError(t, client.Update(ctx, &heldClaim))
+					}
 					if manualResume {
 						jobKey := ctrlclient.ObjectKey{Namespace: s.namespace, Name: inventoryv1alpha1.ValidationResourceName(validationJobPrefix, ds.Name, ds.Spec.Validation.RunNonce)}
 						require.NoError(t, client.Get(ctx, jobKey, &heldJob))
@@ -812,6 +845,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 					restarted := &Syncer{namespace: "default", ctrl: ctrl, kube: s.kube, client: client, apiReader: client}
 					err := reconcile(restarted)
 					switch scenario {
+					case "resume benchmark with changed claim size":
+						require.ErrorContains(t, err, "storage request differs")
 					case "resume manual after maintenance enabled":
 						require.ErrorContains(t, err, "inventory authority rejected datastore")
 					case "resume manual after workload edit":
@@ -853,7 +888,8 @@ func TestValidationFIOStartsOnlyAfterHeldJobAuthorization(t *testing.T) {
 				require.Len(t, jobs.Items, 1)
 				if scenario == "unchanged" || scenario == "resume held Job" ||
 					scenario == "resume after PV metadata update" || scenario == "release acknowledgement lost" ||
-					scenario == "resume manual after display edit" || scenario == "resume manual after equivalent claim edit" {
+					scenario == "resume manual after display edit" || scenario == "resume manual after equivalent claim edit" ||
+					scenario == "resume benchmark with equivalent claim size" {
 					require.Equal(t, 1, creates)
 					require.Equal(t, 1, starts)
 					require.False(t, ptr.Deref(jobs.Items[0].Spec.Suspend, true))
