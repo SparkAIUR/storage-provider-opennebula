@@ -30,9 +30,11 @@ renamed, migrated or stamped with new metadata.
 
 Listing snapshots by source returns the RC4 identity-only handle with any
 verified quota and creation time reported separately. `CreateSnapshot` uses
-the RC4 handle format when Ceph supplies the snapshot's quota and creation
-time. If Ceph omits the historical quota, the driver returns the identity-only
-handle and reports size zero, which CSI uses for unknown size. RC4 embedded a
+the RC4 handle format and records the verified creation time even if Ceph
+omits the historical quota. In that case the driver reports size zero, which
+CSI uses for unknown size. Snapshot lookup by ID uses Ceph's creation time
+when provider credentials are supplied. Handles without a timestamp require
+credentialed lookup to report creation time and readiness. RC4 embedded a
 size read from the live source after taking the snapshot. If the source grew
 between snapshot creation and that read, RC4 could record a larger size than
 the snapshot quota. An RC1 retry can therefore return a different handle after
