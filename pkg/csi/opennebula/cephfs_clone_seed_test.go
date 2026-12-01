@@ -1756,13 +1756,13 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	issued.SizeBytes = 1 << 30
 	issuedID, err := EncodeSharedVolumeSnapshotID(issued)
 	require.NoError(t, err)
-	for _, requestedID := range []string{legacy.SnapshotID, issuedID} {
+	for requestedID, wantTime := range map[string]time.Time{legacy.SnapshotID: created, issuedID: created.Add(-time.Hour)} {
 		found, _, err := provider.ListSharedSnapshots(ctx, requestedID, "", 0, "", req.Secrets)
 		require.NoError(t, err)
 		require.Len(t, found, 1)
 		require.Zero(t, found[0].SizeBytes)
 		require.Equal(t, requestedID, found[0].SnapshotID)
-		require.Equal(t, created, found[0].CreationTime)
+		require.Equal(t, wantTime, found[0].CreationTime)
 		require.True(t, found[0].ReadyToUse)
 	}
 
@@ -1779,8 +1779,11 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 		if identity.SnapshotName == "one-csi-snap-legacy" {
 			require.NotEqual(t, legacy.SnapshotID, entry.SnapshotID)
 			found, next, err := provider.ListSharedSnapshots(ctx, entry.SnapshotID, "", 0, "", nil)
-			require.ErrorContains(t, err, "requires provider credentials to verify its creation time")
-			require.Empty(t, found)
+			require.NoError(t, err)
+			require.Equal(t, []VolumeSnapshot{{
+				SnapshotID: entry.SnapshotID, SourceVolumeID: req.SourceVolumeID,
+				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: true,
+			}}, found)
 			require.Empty(t, next)
 			found, _, err = provider.ListSharedSnapshots(ctx, entry.SnapshotID, "", 0, "", req.Secrets)
 			require.NoError(t, err)
@@ -1804,23 +1807,26 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	require.False(t, model.hasSnapshot("one-csi-snap-legacy"))
 }
 
-func TestCephFSSnapshotRepliesRejectUnverifiedCreationTime(t *testing.T) {
+func TestCephFSSnapshotRepliesUseLegacyCreationTimeFallback(t *testing.T) {
 	ctx := context.Background()
 	model := newCephModel()
 	provider := cephFSCloneFixture(t, model)
 	req := cephFSCloneRequest(t, nil)
-	created, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
-	require.NoError(t, err)
+	model.snapshots["one-csi-snap-data"] = true
 	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-data --group_name csi", func(context.Context) ([]byte, error, bool) {
 		return []byte(`{"created_at":"unknown","bytes_quota":1073741824}`), nil, true
 	})
-	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
-	require.ErrorContains(t, err, "has no verified creation time")
-	require.Nil(t, retry)
+	created, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
+	require.NoError(t, err)
+	want := VolumeSnapshot{
+		SnapshotID: created.SnapshotID, SourceVolumeID: req.SourceVolumeID,
+		CreationTime: time.Unix(0, 0).UTC(), SizeBytes: 1 << 30, ReadyToUse: true,
+	}
+	require.Equal(t, want, *created)
 	for _, snapshotID := range []string{created.SnapshotID, ""} {
 		found, next, err := provider.ListSharedSnapshots(ctx, snapshotID, req.SourceVolumeID, 0, "", req.Secrets)
-		require.ErrorContains(t, err, "has no verified creation time")
-		require.Empty(t, found)
+		require.NoError(t, err)
+		require.Equal(t, []VolumeSnapshot{want}, found)
 		require.Empty(t, next)
 	}
 }

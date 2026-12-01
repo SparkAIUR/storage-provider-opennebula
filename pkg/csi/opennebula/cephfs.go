@@ -272,11 +272,10 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, err
 	}
 
-	if info.CreatedAt.IsZero() {
-		return nil, fmt.Errorf("CephFS snapshot %q has no verified creation time", snapshotName)
+	if info.CreatedAt.Unix() != 0 {
+		snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+		snapshotMetadata.SizeBytes = info.BytesQuota
 	}
-	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
-	snapshotMetadata.SizeBytes = info.BytesQuota
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -319,29 +318,26 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		var info cephFSSnapshotInfo
+		var size int64
+		createdAt := time.Unix(metadata.CreationUnix, 0).UTC()
 		if len(secrets) > 0 {
-			info, err = p.getSnapshotInfo(ctx, datastore, metadata, secrets)
+			info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
 			if errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) {
 				return nil, "", nil
 			}
 			if err != nil {
 				return nil, "", err
 			}
-		} else {
 			if metadata.CreationUnix == 0 {
-				return nil, "", fmt.Errorf("CephFS snapshot %q requires provider credentials to verify its creation time", metadata.SnapshotName)
+				createdAt = info.CreatedAt
 			}
-			info.CreatedAt = time.Unix(metadata.CreationUnix, 0).UTC()
-		}
-		if info.CreatedAt.IsZero() {
-			return nil, "", fmt.Errorf("CephFS snapshot %q has no verified creation time", metadata.SnapshotName)
+			size = info.BytesQuota
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
 			SnapshotID:     snapshotID,
 			SourceVolumeID: metadata.SourceVolumeID,
-			CreationTime:   info.CreatedAt,
-			SizeBytes:      info.BytesQuota,
+			CreationTime:   createdAt,
+			SizeBytes:      size,
 			ReadyToUse:     true,
 		})
 	case strings.TrimSpace(sourceVolumeID) != "":
@@ -370,9 +366,6 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			info, err := p.getSnapshotInfo(ctx, datastore, snapshotMetadata, secrets)
 			if err != nil {
 				return nil, "", err
-			}
-			if info.CreatedAt.IsZero() {
-				return nil, "", fmt.Errorf("CephFS snapshot %q has no verified creation time", name)
 			}
 			encodedSnapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 			if err != nil {
@@ -925,7 +918,7 @@ func parseCephTimestamp(value string) time.Time {
 		}
 	}
 
-	return time.Time{}
+	return time.Unix(0, 0).UTC()
 }
 
 func isCephAlreadyExistsError(err error, output []byte) bool {
