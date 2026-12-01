@@ -1175,7 +1175,7 @@ func metadataSnapshotKey(volumeID, nodeName string) string {
 
 func validationSummaryForCommand(status inventoryv1alpha1.OpenNebulaDatastoreStatus) string {
 	if strings.TrimSpace(status.LastValidationSummary) != "" && status.LastValidationSummary != "-" {
-		return labelFIOReadP99(status.LastValidationSummary)
+		return status.LastValidationSummary
 	}
 	if strings.TrimSpace(status.Validation.Message) != "" {
 		return status.Validation.Message
@@ -1185,20 +1185,12 @@ func validationSummaryForCommand(status inventoryv1alpha1.OpenNebulaDatastoreSta
 
 func benchmarkSummaryForCommand(status inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus) string {
 	if strings.TrimSpace(status.Summary) != "" && status.Summary != "-" {
-		return labelFIOReadP99(status.Summary)
+		return status.Summary
 	}
 	if strings.TrimSpace(status.Message) != "" {
 		return status.Message
 	}
 	return status.Phase
-}
-
-func labelFIOReadP99(summary string) string {
-	if !strings.Contains(summary, " first-job read p99:") &&
-		(strings.HasPrefix(summary, "R:") || strings.HasPrefix(summary, "Historical Succeeded (R:")) {
-		return strings.Replace(summary, " p99:", " first-job read p99:", 1)
-	}
-	return summary
 }
 
 func configMapJSONSnapshot(ctx context.Context, kubeClient kubernetes.Interface, name string) map[string]any {

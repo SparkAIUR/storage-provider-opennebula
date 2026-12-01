@@ -17,8 +17,9 @@ from upgrade_evidence import (
     IMAGE_REFERENCE, TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_rc1_candidate, rc1_binding_authority, rc1_node_account, require_rc1_node_pod,
-    CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
+    CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS, CSI_ROLLOUT_PODS,
     CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
+    rc1_rollout_pods, require_rc1_single_controller,
     RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
     require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
@@ -67,6 +68,8 @@ def validate_inventory_fio_receipt(receipt, candidate, now):
         "RC3 inventory fio quiescence evidence missing or unverified",
     )
     require_fresh_drain(receipt, now, "RC3 inventory fio quiescence evidence expired")
+    replicas = receipt.get("controllerReplicas")
+    require(type(replicas) is int and replicas == 1, "hpldb rollout receipt must declare controllerReplicas: 1")
 
 
 def inventory_fio_claims(pod_spec):
@@ -546,16 +549,19 @@ def main():
             require(all(nonempty_text(uid) for uid in pod_uids.values()) and len(set(pod_uids.values())) == len(names),
                     "CSI pod identity is unverified")
             node_uids = {name: node["metadata"]["uid"] for name, node in nodes.items()}
-            return uid, generation, node_uids, pod_uids
+            controller = get(*CSI_CONTROL_WORKLOADS["controller"])
+            _, controls = rc1_rollout_pods(get(*CSI_ROLLOUT_PODS), controller)
+            controller_identity = require_rc1_single_controller(controller, controls)
+            return (uid, generation, node_uids, pod_uids), controller_identity
 
-        cohort = read_ready_rc3_cohort()
+        cohort, controller_identity = read_ready_rc3_cohort()
         inventory_fio_quiescent(before_activation=True)
-        require(read_ready_rc3_cohort() == cohort, "RC3 node cohort changed during census")
+        current_cohort, current_controller = read_ready_rc3_cohort()
+        require(current_cohort == cohort, "RC3 node cohort changed during census")
+        require(current_controller == controller_identity, "RC3 CSI controller changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
         return
-
-    decision_selector = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)"
 
     revision_hash = candidate["nodeRevisions"][args.context]
 
@@ -729,16 +735,7 @@ def main():
             f"node pod changed during {phase}",
         )
         recheck_node_census()
-        census = get("-n", "kube-system", "get", "pods", "-l", decision_selector)
-        require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
-                "incomplete final CSI pod census")
-        nodes, controls = [], []
-        for item in census["items"]:
-            component = item["metadata"].get("labels", {}).get("app.kubernetes.io/component")
-            if component == "node":
-                nodes.append(item)
-            else:
-                controls.append(item)
+        nodes, controls = rc1_rollout_pods(get(*CSI_ROLLOUT_PODS), workloads["controller"])
         check_rollout_control_pods(workloads, revisions, replica_sets, {"items": controls}, candidate)
         current = [item for item in nodes if item["spec"].get("nodeName") == args.node]
         require(len(current) == 1 and all(current[0][key] == pod[key] for key in ("metadata", "spec", "status")),

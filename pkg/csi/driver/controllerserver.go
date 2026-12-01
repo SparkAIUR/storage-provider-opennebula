@@ -153,9 +153,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	requiredBytes := req.GetCapacityRange().GetRequiredBytes()
-	if requiredBytes == 0 {
-		requiredBytes = DefaultVolumeSizeBytes
-	}
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
@@ -334,6 +331,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	response.Volume.VolumeContext = volumeContext
 
 	if volumeAccessModel == opennebula.VolumeAccessModelSharedFS {
+		sharedSize := requiredBytes
+		if sharedSize == 0 {
+			sharedSize = DefaultVolumeSizeBytes
+		}
 		if cephFSValidationHeld {
 			return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 		}
@@ -364,7 +365,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				}
 				result, cloneErr = s.sharedFilesystemProvider.CloneSharedVolume(ctx, opennebula.SharedVolumeCloneRequest{
 					Name:           name,
-					SizeBytes:      requiredBytes,
+					SizeBytes:      sharedSize,
 					Selection:      selection,
 					Parameters:     rawParams,
 					Secrets:        req.GetSecrets(),
@@ -381,7 +382,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				}
 				result, cloneErr = s.sharedFilesystemProvider.CloneSharedVolume(ctx, opennebula.SharedVolumeCloneRequest{
 					Name:             name,
-					SizeBytes:        requiredBytes,
+					SizeBytes:        sharedSize,
 					Selection:        selection,
 					Parameters:       rawParams,
 					Secrets:          req.GetSecrets(),
@@ -446,7 +447,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 		result, sharedErr := s.sharedFilesystemProvider.CreateSharedVolume(ctx, opennebula.SharedVolumeRequest{
 			Name:       name,
-			SizeBytes:  requiredBytes,
+			SizeBytes:  sharedSize,
 			Selection:  selection,
 			Parameters: rawParams,
 			Secrets:    req.GetSecrets(),
@@ -649,7 +650,18 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return response, nil
 	}
 
-	result, err := s.volumeProvider.CreateVolume(ctx, name, requiredBytes, DefaultDriverName, immutableVolume, fsType, params, selection)
+	allocationBytes := requiredBytes
+	if allocationBytes == 0 {
+		allocationBytes = DefaultVolumeSizeBytes
+		if selection.LimitBytes > 0 && selection.LimitBytes < allocationBytes {
+			const allocationUnit = 1 << 20
+			allocationBytes = selection.LimitBytes / allocationUnit * allocationUnit
+			if allocationBytes == 0 {
+				return nil, status.Error(codes.OutOfRange, "requested limit is below the minimum disk allocation size")
+			}
+		}
+	}
+	result, err := s.volumeProvider.CreateVolume(ctx, name, allocationBytes, DefaultDriverName, immutableVolume, fsType, params, selection)
 	if err != nil {
 		switch {
 		case status.Code(err) == codes.OutOfRange:

@@ -5469,6 +5469,11 @@ func TestCreateVolumeVerifiesNativeDiskCapacity(t *testing.T) {
 		code            codes.Code
 	}{
 		{"round and retry", 1100 * 1024, 2 * mib, 2, 2, codes.OK},
+		{"limit only", 0, 512 * mib, 512, 512, codes.OK},
+		{"limit only between allocation units", 0, 2*mib - 1, 1, 1, codes.OK},
+		{"limit only below allocation unit", 0, mib - 1, 1, 0, codes.OutOfRange},
+		{"limit above fresh default", 0, 2 * 1024 * mib, 1024, 1024, codes.OK},
+		{"fresh default without bounds", 0, 0, 1024, 1024, codes.OK},
 		{"sub MiB minimum", 1, mib, 1, 1, codes.OK},
 		{"limit below rounded size", 1100 * 1024, 2*mib - 1, 2, 0, codes.OutOfRange},
 		{"rounded bytes overflow", math.MaxInt64, 0, 2, 0, codes.OutOfRange},
@@ -5519,6 +5524,39 @@ func TestCreateVolumeVerifiesNativeDiskCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateVolumeCloneWithLimitOnly(t *testing.T) {
+	const mib = 1024 * 1024
+	ctx := context.Background()
+	driver := newStickyTestDriver(t)
+	provider, wire := nodeAttachmentProvider(t)
+	wire.mu.Lock()
+	wire.allowImageClone = true
+	wire.marker = 128 * mib
+	wire.imageName = "source"
+	wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
+	wire.mu.Unlock()
+	client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
+	req := &csi.CreateVolumeRequest{
+		Name: "limit-only-clone", CapacityRange: &csi.CapacityRange{LimitBytes: 512 * mib},
+		VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("limit-only-clone", "worker").VolumeCapability},
+		Parameters:         map[string]string{storageClassParamDatastoreIDs: "100"},
+		VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"},
+		}},
+	}
+	for range 2 {
+		reply, err := client.CreateVolume(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 128*mib, reply.GetVolume().GetCapacityBytes())
+	}
+	req.CapacityRange.LimitBytes = 127 * mib
+	_, err := client.CreateVolume(ctx, req)
+	require.Equal(t, codes.OutOfRange, status.Code(err), "%v", err)
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	require.Equal(t, []string{"clone:7:100", "normalize-clone:8"}, wire.mutations)
 }
 
 func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {

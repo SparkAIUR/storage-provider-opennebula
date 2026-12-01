@@ -106,7 +106,8 @@ def rc1_evidence(candidate, bundle):
     release = copy.deepcopy(bundle["helmRelease"])
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
-    release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}}}
+    release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}},
+                       "values": {"controller": {"replicaCount": 1}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -130,6 +131,7 @@ def rc1_evidence(candidate, bundle):
         pod["metadata"].update(name="plugin-" + pod["spec"]["nodeName"], namespace="kube-system")
         pod["spec"]["serviceAccountName"] = NODE_ACCOUNT
         pod["metadata"]["labels"]["app.kubernetes.io/component"] = "node"
+        pod["metadata"]["labels"]["app.kubernetes.io/instance"] = "opennebula-csi"
         pod["spec"]["containers"] = copy.deepcopy(containers)
         pod["spec"]["containers"][0]["volumeMounts"] = [copy.deepcopy(NODE_CREDENTIAL_MOUNT)]
         pod["spec"]["volumes"] = [copy.deepcopy(NODE_CREDENTIAL_VOLUME)]
@@ -154,7 +156,9 @@ def rc1_evidence(candidate, bundle):
         workload["spec"]["template"]["metadata"] = {"labels": {"app": key}}
     controller = bundle["controller"]
     controller_revision = "opennebula-csi-controller-current"
-    controller["status"].update(currentRevision=controller_revision, updateRevision=controller_revision)
+    controller["status"].update(currentRevision=controller_revision, updateRevision=controller_revision,
+                                replicas=1, currentReplicas=1, availableReplicas=1)
+    bundle["controlPods"]["items"][0]["metadata"]["name"] = "opennebula-csi-controller-0"
     inventory = bundle["inventory"]
     revision_key = "deployment.kubernetes.io/revision"
     inventory["metadata"]["annotations"] = {revision_key: "4"}
@@ -177,6 +181,7 @@ def rc1_evidence(candidate, bundle):
     for pod, owner, component, labels in zip(bundle["controlPods"]["items"], (controller, rs), ("controller", "inventory-controller"),
                                              ({"controller-revision-hash": controller_revision}, {"pod-template-hash": "current"})):
         labels["app.kubernetes.io/component"] = component
+        labels["app.kubernetes.io/instance"] = "opennebula-csi"
         pod["metadata"].update(namespace="kube-system", labels=labels, ownerReferences=[control_owner(owner)])
     bundle["candidateSHA256"] = hashlib.sha256(
         json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
@@ -409,6 +414,47 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
             evaluate(bundle, candidate)
 
+    def test_hpldb_rc1_readback_requires_single_controller(self):
+        for scenario, message in (
+            ("two desired", "one Ready CSI controller replica"),
+            ("stale generation", "one Ready CSI controller replica"),
+            ("missing counter", "one Ready CSI controller replica"),
+            ("missing pod", "exactly one observed CSI controller Pod"),
+            ("extra unlabeled pod", "exactly one observed CSI controller Pod"),
+            ("foreign owner", "Pod identity or StatefulSet owner"),
+            ("missing pod UID", "non-empty pod UIDs"),
+            ("undeclared Helm value", "must declare controller.replicaCount"),
+        ):
+            with self.subTest(scenario=scenario):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                controller = bundle["controller"]
+                pods = bundle["controlPods"]["items"]
+                if scenario == "two desired":
+                    controller["spec"]["replicas"] = 2
+                    controller["status"].update(replicas=2, currentReplicas=2, updatedReplicas=2,
+                                                readyReplicas=2, availableReplicas=2)
+                    extra = copy.deepcopy(pods[0])
+                    extra["metadata"].update(name="opennebula-csi-controller-1", uid="controller-extra")
+                    pods.append(extra)
+                elif scenario == "stale generation":
+                    controller["metadata"]["generation"] += 1
+                elif scenario == "missing counter":
+                    del controller["status"]["availableReplicas"]
+                elif scenario == "missing pod":
+                    pods.pop(0)
+                elif scenario == "extra unlabeled pod":
+                    extra = copy.deepcopy(pods[0])
+                    extra["metadata"].update(name="opennebula-csi-controller-1", uid="controller-extra", labels={})
+                    pods.append(extra)
+                elif scenario == "foreign owner":
+                    pods[0]["metadata"]["ownerReferences"][0]["uid"] = "old-statefulset"
+                elif scenario == "missing pod UID":
+                    del pods[0]["metadata"]["uid"]
+                else:
+                    del bundle["helmRelease"]["spec"]["values"]["controller"]["replicaCount"]
+                with self.assertRaisesRegex(ValueError, message):
+                    evaluate(bundle, candidate)
+
     def test_hpldb_rejects_a_terminating_release_with_ready_history(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
@@ -518,7 +564,7 @@ class EvidenceTest(unittest.TestCase):
     def test_hpldb_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
         from io import StringIO
-        from upgrade_evidence import main
+        from upgrade_evidence import CSI_CONTROL_PODS, CSI_ROLLOUT_PODS, main
 
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         def resource(kind, key, api_version="apps/v1"):
@@ -537,7 +583,7 @@ class EvidenceTest(unittest.TestCase):
             ("-n", "kube-system", "get", "controllerrevisions"): resource("ControllerRevisionList", "revisions"),
             ("-n", "kube-system", "get", "replicasets", "-l", "app.kubernetes.io/instance=opennebula-csi"): resource("ReplicaSetList", "replicaSets"),
             ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component=node"): resource("PodList", "nodePods", "v1"),
-            ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)"): resource("PodList", "controlPods", "v1"),
+            ("-n", "kube-system", "get", "pods"): resource("PodList", "controlPods", "v1"),
             ("-n", "kube-system", "get", "helmrelease", "opennebula-csi"): resource("HelmRelease", "helmRelease", "helm.toolkit.fluxcd.io/v2"),
             ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
             ("get", "--raw", "/api/v1/nodes"): bundle["nodeCensus"],
@@ -568,6 +614,8 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual(command[-2:], ["-o", "json"])
             query = tuple(command[5:-2])
             seen.add(query)
+            if query == CSI_CONTROL_PODS:
+                return json.dumps(responses[CSI_ROLLOUT_PODS])
             if query == NODE_ACCOUNT_QUERY and account_replaced:
                 changed = copy.deepcopy(NODE_ACCOUNT_RESPONSE)
                 changed["metadata"]["uid"] = "new-node-account"
@@ -592,7 +640,9 @@ class EvidenceTest(unittest.TestCase):
                 native = collect("hpldb", candidate, native=True)
                 self.assertNotIn("cephfsNodeBindingAuthority", native)
                 self.assertNotIn("nodeCensus", native)
-                self.assertEqual(seen, set(responses) - {NODE_ACCOUNT_QUERY, ("get", "--raw", "/api/v1/nodes")})
+                self.assertEqual(seen, set(responses) - {
+                    NODE_ACCOUNT_QUERY, ("get", "--raw", "/api/v1/nodes"), CSI_ROLLOUT_PODS,
+                } | {CSI_CONTROL_PODS})
                 denied = True
                 with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
                     collect("hpldb", candidate)
@@ -1034,6 +1084,7 @@ class SupervisionTest(unittest.TestCase):
             "cluster": "hpldb", "clusterUID": candidate["clusterUIDs"]["hpldb"],
             "candidateSHA256": bundle["candidateSHA256"],
             "verifiedAt": verified_at.isoformat(),
+            "controllerReplicas": 1,
             "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
@@ -1076,6 +1127,9 @@ class SupervisionTest(unittest.TestCase):
                     ("CSI Pod missing UID", "CSI pod identity is unverified"),
                     ("CSI Pods share UID", "CSI pod identity is unverified"),
                     ("Node and Pod census order changes", ""),
+                    ("CSI controller Pod replaced during census", "RC3 CSI controller changed during census"),
+                    ("CSI controller has stale counters", "one Ready CSI controller replica"),
+                    ("unlabeled extra CSI controller Pod", "exactly one observed CSI controller Pod"),
                     ("receipt expires during final readiness", "quiescence evidence expired"),
                     ("retry", "can still run or retry"),
                     ("running pod", "can still run"), ("proven native disk running", ""),
@@ -1234,6 +1288,21 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["version", "-o", "json"]:
                                 return json.dumps({"serverVersion": {"gitVersion": "v1.36.6"}})
+                            if query == ["-n", "kube-system", "get", "statefulset", "opennebula-csi-controller", "-o", "json"]:
+                                observed = copy.deepcopy(bundle["controller"])
+                                if scenario == "CSI controller has stale counters":
+                                    observed["status"]["currentReplicas"] = 0
+                                return json.dumps(observed)
+                            if query == ["-n", "kube-system", "get", "pods", "-o", "json"]:
+                                pod = copy.deepcopy(bundle["controlPods"]["items"][0])
+                                if inventory_reads == 2 and scenario == "CSI controller Pod replaced during census":
+                                    pod["metadata"]["uid"] = "replacement-controller"
+                                controller_pods = [pod]
+                                if scenario == "unlabeled extra CSI controller Pod":
+                                    extra = copy.deepcopy(pod)
+                                    extra["metadata"].update(name="opennebula-csi-controller-1", uid="extra-controller", labels={})
+                                    controller_pods.append(extra)
+                                return json.dumps({"items": controller_pods})
                             if query == ["-n", "kube-system", "get", "ds", "opennebula-csi-node", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["daemonset"])
                                 if inventory_reads == 2:
@@ -1422,6 +1491,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hpldb/0/approved-0",
             "rolloutInputsFrozen": True,
+            "controllerReplicas": 1,
             "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
@@ -1476,6 +1546,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
                 "replacement control readiness lost during final authority read": "pod Ready condition is not True",
+                "replacement extra CSI controller Pod": "exactly one observed CSI controller Pod",
                 "replacement final peer unready": "another node unavailable",
                 "replacement final peer terminating": "another node unavailable",
                 "replacement final peer missing": "eligible pod coverage differs",
@@ -1518,6 +1589,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "manual Retain PV after chart": "may resume fio",
                 "missing inventory fio proof": "RC3 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
+                "missing controller replica declaration": "must declare controllerReplicas",
+                "extra CSI controller Pod before deletion": "exactly one observed CSI controller Pod",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
                 "valuesFrom redeployed during first CSI Pod census": "rollout inputs changed during drain validation",
@@ -1624,6 +1697,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         del approved["rc3InventoryFio"]
                     if scenario == "missing rollout freeze":
                         del approved["rolloutInputsFrozen"]
+                    if scenario == "missing controller replica declaration":
+                        del approved["controllerReplicas"]
                     if scenario == "malformed mount namespace":
                         approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
@@ -1722,7 +1797,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 return "no\n"
                             denied_at = "replacement binding read denied" if mutate.called else "predelete binding read denied"
                             return "no\n" if scenario == denied_at and "--all-namespaces" in command else "yes\n"
-                        combined = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)" in command
+                        combined = command[5:] == ["-n", "kube-system", "get", "pods", "-o", "json"]
                         if combined and scenario in ("dry run", "execute"):
                             self.assertFalse(pending_final_node_census)
                         if combined and scenario in ("drain expires during final census", "replacement proof expires during final census"):
@@ -1840,6 +1915,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             if control_unready:
                                 unready = inventory if mutate.called else controller
                                 unready["status"]["conditions"][0]["status"] = "False"
+                            if (scenario == "replacement extra CSI controller Pod" and mutate.called
+                                    or scenario == "extra CSI controller Pod before deletion"):
+                                extra = copy.deepcopy(controller)
+                                extra["metadata"].update(name="opennebula-csi-controller-1", uid="controller-extra", labels={})
+                                observed["items"].append(extra)
                             if not combined:
                                 return json.dumps(observed)
                             control_items = observed["items"]
@@ -1904,7 +1984,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             elif rollout_drift and scenario == "approved Flux values change during final hold":
                                 observed["metadata"]["generation"] += 1
                                 observed["status"]["observedGeneration"] = observed["metadata"]["generation"]
-                                observed["spec"]["values"] = {"node": {"enabled": False}}
+                                observed["spec"]["values"]["node"] = {"enabled": False}
                             elif scenario == "wrong HelmRelease":
                                 observed["metadata"]["name"] = "other"
                             elif scenario == "live chart attempted RC4":

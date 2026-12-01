@@ -34,7 +34,7 @@ func TestValidationSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 			Message: "validation completed",
 		},
 	}
-	if got := validationSummaryForCommand(status); got != "R:12k W:8k first-job read p99:4ms" {
+	if got := validationSummaryForCommand(status); got != "R:12k W:8k p99:4ms" {
 		t.Fatalf("unexpected validation summary: %q", got)
 	}
 }
@@ -42,13 +42,11 @@ func TestValidationSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 func TestBenchmarkSummaryForCommandPrefersDisplaySummary(t *testing.T) {
 	status := inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 		Phase:   inventoryv1alpha1.ValidationPhaseSucceeded,
-		Summary: "R:12k W:8k p99:4ms",
 		Message: "benchmark completed",
 	}
-	const want = "R:12k W:8k first-job read p99:4ms"
-	for _, summary := range []string{status.Summary, want} {
+	for _, summary := range []string{"R:- W:8k p99:0µs", "R:12k W:8k first-job read p99:4ms"} {
 		status.Summary = summary
-		if got := benchmarkSummaryForCommand(status); got != want {
+		if got := benchmarkSummaryForCommand(status); got != summary {
 			t.Fatalf("unexpected benchmark summary: %q", got)
 		}
 	}

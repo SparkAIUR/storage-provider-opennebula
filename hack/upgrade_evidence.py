@@ -414,6 +414,7 @@ CSI_CONTROL_PODS = (
     "-n", "kube-system", "get", "pods", "-l",
     "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)",
 )
+CSI_ROLLOUT_PODS = ("-n", "kube-system", "get", "pods")
 
 
 def require_rollout_minor(version, minor, *, public=False):
@@ -454,10 +455,84 @@ def without_template_hash(template):
     return {**template, "metadata": {**metadata, "labels": labels}}
 
 
+def rc1_controller_pod(pod, workload):
+    meta = pod["metadata"]
+    name = CSI_CONTROL_WORKLOADS["controller"][-1]
+    labels = meta.get("labels", {})
+    return (
+        re.fullmatch(re.escape(name) + r"-[0-9]+", meta.get("name") or "") is not None
+        or (labels.get("app.kubernetes.io/instance"), labels.get("app.kubernetes.io/component"))
+        == ("opennebula-csi", "controller")
+        or any(
+            ref.get("controller") is True
+            and (ref.get("uid") == workload["metadata"].get("uid")
+                 or (ref.get("kind"), ref.get("name")) == ("StatefulSet", name))
+            for ref in meta.get("ownerReferences", [])
+        )
+    )
+
+
+def rc1_rollout_pods(census, controller):
+    require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
+            "incomplete final CSI pod census")
+    nodes, controls = [], []
+    for pod in census["items"]:
+        labels = pod["metadata"].get("labels", {})
+        component = labels.get("app.kubernetes.io/component")
+        if rc1_controller_pod(pod, controller):
+            controls.append(pod)
+        elif labels.get("app.kubernetes.io/instance") == "opennebula-csi":
+            if component == "node":
+                nodes.append(pod)
+            elif component == "inventory-controller":
+                controls.append(pod)
+    return nodes, controls
+
+
+def require_rc1_single_controller(workload, pods):
+    meta, status = workload["metadata"], workload.get("status", {})
+    name, uid, generation = meta.get("name"), meta.get("uid"), meta.get("generation")
+    require(
+        (workload.get("apiVersion"), workload.get("kind"), meta.get("namespace"), name)
+        == ("apps/v1", "StatefulSet", "kube-system", CSI_CONTROL_WORKLOADS["controller"][-1])
+        and nonempty_text(uid) and not meta.get("deletionTimestamp"),
+        "hpldb CSI controller StatefulSet identity is unverified",
+    )
+    replicas = workload["spec"].get("replicas")
+    revision = status.get("updateRevision")
+    require(
+        type(replicas) is int and replicas == 1
+        and type(generation) is int and generation > 0
+        and type(status.get("observedGeneration")) is int and status["observedGeneration"] == generation
+        and all(type(status.get(field)) is int and status[field] == 1
+                for field in ("replicas", "readyReplicas", "currentReplicas", "updatedReplicas", "availableReplicas"))
+        and nonempty_text(revision) and status.get("currentRevision") == revision,
+        "hpldb requires one Ready CSI controller replica at the current StatefulSet revision",
+    )
+    controllers = [pod for pod in pods if rc1_controller_pod(pod, workload)]
+    require(len(controllers) == 1, "hpldb requires exactly one observed CSI controller Pod")
+    pod = controllers[0]
+    pod_meta = pod["metadata"]
+    pod_uid = pod_meta.get("uid")
+    require(nonempty_text(pod_uid) and pod_uid != uid and pod_meta.get("name") == name + "-0"
+            and owned_by_workload(pod, workload),
+            "hpldb CSI controller Pod identity or StatefulSet owner is unverified")
+    require(not pod_meta.get("deletionTimestamp"), "controller pod terminating")
+    require(pod_meta.get("labels", {}).get("controller-revision-hash") == revision, "old control pod revision")
+    require(pod.get("status", {}).get("phase") == "Running", "pod not Running")
+    require(pod_condition_ready(pod), "pod Ready condition is not True")
+    declared, observed = pod_containers(pod)
+    require(REQUIRED_CONTROL_CONTAINERS["controller"] <= declared.keys(), "required controller containers missing")
+    require(all(container.get("ready") is True for container in observed.values()),
+            "hpldb CSI controller Pod containers are not Ready")
+    return uid, generation, revision, pod_uid
+
+
 def check_rollout_control_pods(workloads, revisions, replica_sets, pods, candidate):
     for census in (revisions, replica_sets, pods):
         require(isinstance(census.get("items"), list) and not census.get("metadata", {}).get("continue"),
                 "incomplete control workload census")
+    require_rc1_single_controller(workloads["controller"], pods["items"])
     images = candidate["images"]
     owners = {}
     workload_uids = set()
@@ -562,6 +637,12 @@ def require_rollout_helm_release(release, candidate, *, rc1):
         f"unexpected {target} identity",
     )
     require(not metadata.get("deletionTimestamp"), f"{target} is terminating")
+    if rc1:
+        values = release.get("spec", {}).get("values", {})
+        controller = values.get("controller", {}) if isinstance(values, dict) else {}
+        replicas = controller.get("replicaCount") if isinstance(controller, dict) else None
+        require(type(replicas) is int and replicas == 1,
+                "hpldb HelmRelease must declare controller.replicaCount: 1")
     release_status = release.get("status", {})
     history = release_status.get("history")
     require(
@@ -1234,7 +1315,7 @@ def collect(context, candidate=None, *, native=False):
             "-l",
             "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component=node",
         ),
-        "controlPods": get(*CSI_CONTROL_PODS),
+        "controlPods": get(*(CSI_ROLLOUT_PODS if rc1 else CSI_CONTROL_PODS)),
         "helmRelease": get(*CSI_HELM_RELEASE),
         "kustomization": get(
             "-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"
@@ -1246,6 +1327,10 @@ def collect(context, candidate=None, *, native=False):
     if rc1:
         require_rollout_minor(bundle["kubernetesVersion"], TARGETS[context][1])
         require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
+        census = bundle["controlPods"]
+        _, controls = rc1_rollout_pods(census, bundle["controller"])
+        require_rc1_single_controller(bundle["controller"], controls)
+        bundle["controlPods"] = {**census, "items": controls}
         ds = bundle["daemonset"]
         revision = candidate["nodeRevisions"][context]
         matches = [r for r in bundle["revisions"]["items"]
