@@ -1433,6 +1433,92 @@ func TestCreateVolumeHoldsCephFSWhenClaimIncarnationIsLost(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
+	const uid = "20e586e1-da88-448a-a6ed-1c855822bc75"
+	for _, operation := range []string{"create", "clone", "restore", "create rejected"} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/replaced=%t", operation, replaced), func(t *testing.T) {
+				ctx := context.Background()
+				provider := &MockOpenNebulaVolumeProviderTestify{}
+				shared := &MockSharedFilesystemProviderTestify{}
+				cs := getTestControllerServerWithAllowedTypes(provider, shared, "cephfs")
+				cs.driver.featureGates.CephFSClones = true
+				cs.driver.featureGates.CephFSSnapshots = true
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "shared-claim", UID: uid,
+				}}
+				kube := fake.NewSimpleClientset(claim)
+				cs.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
+				ds := opennebula.Datastore{ID: 100, Backend: "cephfs", Type: "cephfs"}
+				provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{ds}, nil).Once()
+				req := &csi.CreateVolumeRequest{
+					Name: "pvc-" + uid,
+					Parameters: map[string]string{
+						storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name,
+					},
+					VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("shared-claim", "node").VolumeCapability},
+				}
+				method := "CreateSharedVolume"
+				reasons := []string{eventReasonDatastoreFallback, eventReasonDatastoreSelected}
+				result := &opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:fixture", Datastore: ds, FallbackUsed: true}
+				var providerErr error
+				wantCode := codes.OK
+				switch operation {
+				case "clone":
+					req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "cephfs:source"},
+					}}
+				case "restore":
+					req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+						Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "cephfs-snapshot:fixture"},
+					}}
+				case "create rejected":
+					_, providerErr = opennebula.DecodeSharedVolumeSnapshotID("cephfs-snapshot:invalid")
+					require.True(t, opennebula.IsDatastoreConfigError(providerErr))
+					result, wantCode = nil, codes.InvalidArgument
+					reasons = []string{eventReasonDatastoreRejected}
+				}
+				if req.VolumeContentSource != nil {
+					method = "CloneSharedVolume"
+					reasons = append([]string{eventReasonCloneCreated}, reasons...)
+				}
+				if replaced {
+					reasons = nil
+					if wantCode == codes.OK {
+						wantCode = codes.Unavailable
+					}
+				}
+				shared.On(method, mock.Anything, mock.Anything).Return(result, providerErr).Once().Run(func(mock.Arguments) {
+					if replaced {
+						pvcs := kube.CoreV1().PersistentVolumeClaims(claim.Namespace)
+						require.NoError(t, pvcs.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+						replacement := claim.DeepCopy()
+						replacement.UID = "replacement-claim"
+						_, err := pvcs.Create(ctx, replacement, metav1.CreateOptions{})
+						require.NoError(t, err)
+					}
+				})
+				response, err := cs.CreateVolume(ctx, req)
+				require.Equal(t, wantCode, status.Code(err), "%v", err)
+				if wantCode != codes.OK {
+					require.Nil(t, response)
+				}
+				var actual []string
+				for _, action := range kube.Actions() {
+					if action.Matches("create", "events") {
+						event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+						require.EqualValues(t, uid, event.InvolvedObject.UID)
+						actual = append(actual, event.Reason)
+					}
+				}
+				require.Equal(t, reasons, actual)
+				provider.AssertExpectations(t)
+				shared.AssertExpectations(t)
+			})
+		}
+	}
+}
+
 func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}

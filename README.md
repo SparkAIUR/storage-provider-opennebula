@@ -478,7 +478,7 @@ When `topologyAccessibility=true`:
 - the plugin advertises CSI `VOLUME_ACCESSIBILITY_CONSTRAINTS`
 - the node plugin reads the Kubernetes Node label `topology.opennebula.sparkaiur.io/system-ds`
 - `NodeGetInfo` and selected-node provisioning use the same live Node topology lookup
-- `CreateVolume` returns `accessible_topology` from the selected datastore's effective compatible system datastores
+- Disk `CreateVolume` responses advertise the selected datastore's effective compatible system datastores in `accessible_topology`. CephFS create, clone, and snapshot restore responses omit `accessible_topology` because placement is node-agnostic.
 - disk provisioning honors CSI Requisite as a placement constraint. A verified selected node narrows that constraint. Without a selected node, CSI Preferred orders eligible datastores and allows fallback to the remaining eligible datastores
 
 Operational requirements:
@@ -618,7 +618,7 @@ The chart renders the gates from [values.yaml](helm/opennebula-csi/values.yaml) 
 - `cephfsPersistentRecovery` controls node-local CephFS session persistence, startup recovery scans, and async stale-mount repair attempts
 - `cephfsKernelMounts` allows StorageClasses to request `cephfsMounter=kernel`
 - `localRWOAutoProtection` enables protect-only inferred maintenance for local RWO volumes when the last-good node is `NotReady`, `unschedulable`, or actively draining
-- `topologyAccessibility` enables node topology lookup and `accessible_topology` responses
+- `topologyAccessibility` enables node topology lookup and disk `accessible_topology` responses
 
 ## Helm installation
 

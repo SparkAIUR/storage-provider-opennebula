@@ -799,11 +799,14 @@ func TestPreflightImageIdentity(t *testing.T) {
 		{name: "identical explicit reference", override: map[string]any{"repository": repository, "tag": tag}, wantImage: repository + ":" + tag},
 		{name: "pinned mirror", controllerDigest: digest, override: map[string]any{"repository": mirror, "digest": digest}, wantImage: mirror + "@" + digest},
 		{name: "different digest", controllerDigest: digest, override: map[string]any{"repository": repository, "digest": otherDigest}, reject: true},
+		{name: "matching digest only", controllerDigest: digest, override: map[string]any{"digest": digest}, wantImage: repository + "@" + digest},
+		{name: "different digest only", controllerDigest: digest, override: map[string]any{"digest": otherDigest}, reject: true},
 		{name: "different tag only", override: map[string]any{"tag": "other"}, reject: true},
 		{name: "same tag different repository", override: map[string]any{"repository": mirror}, reject: true},
 		{name: "unpinned mirror", controllerDigest: digest, override: map[string]any{"repository": mirror}, reject: true},
 		{name: "invalid matching digests", controllerDigest: uppercaseDigest, override: map[string]any{"repository": mirror, "digest": uppercaseDigest}, reject: true},
 		{name: "advisory override", override: map[string]any{"repository": mirror}, advisory: true, wantImage: mirror + ":" + tag},
+		{name: "advisory digest only", controllerDigest: digest, override: map[string]any{"digest": otherDigest}, advisory: true, wantImage: repository + "@" + otherDigest},
 		{name: "disabled override", override: map[string]any{"repository": mirror}, disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -842,6 +845,21 @@ func TestPreflightImageIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileImageDigestOnlyOverride(t *testing.T) {
+	const repository = "registry.example/csi"
+	digest := "sha256:" + strings.Repeat("b", 64)
+	rendered, err := renderUpgradeChart(t, map[string]any{
+		"image":                 map[string]any{"repository": repository, "digest": "sha256:" + strings.Repeat("a", 64)},
+		"storageClassReconcile": map[string]any{"enabled": true, "image": map[string]any{"digest": digest}},
+		"storageClasses":        []any{map[string]any{"name": "fixture", "parameters": map[string]any{"datastoreIDs": "100"}}},
+	})
+	require.NoError(t, err)
+	var job batchv1.Job
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/storageclass-reconcile-job.yaml"]), &job))
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	require.Equal(t, repository+"@"+digest, job.Spec.Template.Spec.Containers[0].Image)
 }
 
 func TestMandatoryPreflightFailsUnresolvedStorageClassDatastores(t *testing.T) {

@@ -19,6 +19,7 @@ import (
 var errNodeSystemDatastoreConflict = errors.New("node system datastore label conflicts with verified OpenNebula topology")
 var errUnsatisfiableCSIRequisite = errors.New("no CSI requisite topology term can be satisfied by OpenNebula")
 var errSelectedClaimIncarnation = errors.New("volume request does not match the selected claim incarnation")
+var errCephFSProvisioningClaimUnavailable = status.Error(codes.Unavailable, "CephFS provisioning claim incarnation could not be verified; retry provisioning")
 
 type selectedNodeTopology struct {
 	claimUID, nodeName, nodeUID string
@@ -119,30 +120,29 @@ func provisioningPVCUID(volumeName string, params map[string]string) (string, er
 	return expectedUID, nil
 }
 
-func (s *ControllerServer) sharedProvisioningClaimCheck(ctx context.Context, volumeName string, params map[string]string) (func(context.Context) error, error) {
+func (s *ControllerServer) sharedProvisioningClaimCheck(ctx context.Context, volumeName string, params map[string]string) (func(context.Context) error, string, error) {
 	namespace, name := strings.TrimSpace(params[paramPVCNamespace]), strings.TrimSpace(params[paramPVCName])
 	if namespace == "" && name == "" {
-		return nil, nil
+		return nil, "", nil
 	}
-	invalid := status.Error(codes.Unavailable, "CephFS provisioning claim incarnation could not be verified")
 	if namespace == "" || name == "" {
-		return nil, invalid
+		return nil, "", errCephFSProvisioningClaimUnavailable
 	}
 	uid, err := provisioningPVCUID(volumeName, params)
 	if err != nil {
-		return nil, invalid
+		return nil, "", errCephFSProvisioningClaimUnavailable
 	}
 	pvc, err := s.driver.kubeRuntime.readProvisioningPVC(ctx, namespace, name, uid)
 	if err != nil || pvc.UID == "" {
-		return nil, invalid
+		return nil, "", errCephFSProvisioningClaimUnavailable
 	}
 	uid = string(pvc.UID)
 	return func(ctx context.Context) error {
 		if _, err := s.driver.kubeRuntime.readProvisioningPVC(ctx, namespace, name, uid); err != nil {
-			return invalid
+			return errCephFSProvisioningClaimUnavailable
 		}
 		return nil
-	}, nil
+	}, uid, nil
 }
 
 func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {

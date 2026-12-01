@@ -537,7 +537,7 @@ Create chart name and version as used by the chart label.
 
 {{- define "opennebula-csi.preflightImage" -}}
 {{- $image := .Values.preflight.image -}}
-{{- if or $image.repository $image.tag -}}
+{{- if or $image.repository $image.tag $image.digest -}}
 {{- include "opennebula-csi.image" (dict "repository" (default .Values.image.repository $image.repository) "tag" (default .Values.image.tag $image.tag) "digest" (default "" $image.digest)) -}}
 {{- else -}}
 {{- include "opennebula-csi.image" .Values.image -}}
@@ -545,7 +545,7 @@ Create chart name and version as used by the chart label.
 {{- end -}}
 {{- define "opennebula-csi.reconcileImage" -}}
 {{- $image := .Values.storageClassReconcile.image -}}
-{{- if or $image.repository $image.tag -}}
+{{- if or $image.repository $image.tag $image.digest -}}
 {{- include "opennebula-csi.image" (dict "repository" (default .Values.image.repository $image.repository) "tag" (default .Values.image.tag $image.tag) "digest" (default "" $image.digest)) -}}
 {{- else -}}
 {{- include "opennebula-csi.image" .Values.image -}}

@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -165,8 +166,11 @@ func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
 		SubvolumeName: "fixture-subvolume", SnapshotName: "fixture-snapshot",
 	})
 	require.NoError(t, err)
-	for _, operation := range []string{"resolve", "disk create", "disk clone", "shared create", "shared clone", "shared restore", "invalid shared source"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, scenario := range []string{
+		"resolve", "disk create", "disk clone", "shared create", "shared clone", "shared restore", "invalid shared source",
+		"shared create claim loss", "shared clone claim loss", "shared restore claim loss",
+	} {
+		t.Run(scenario, func(t *testing.T) {
 			block := &MockOpenNebulaVolumeProviderTestify{}
 			shared := &MockSharedFilesystemProviderTestify{}
 			server := getTestControllerServerWithAllowedTypes(block, shared, "local,cephfs")
@@ -180,6 +184,12 @@ func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
 			backend := "local"
 			wantCode := codes.Unavailable
 			wantMessage := "provider storage evidence conflicts; retry after provider reconciliation"
+			operation, claimLost := strings.CutSuffix(scenario, " claim loss")
+			providerErr := conflict
+			if claimLost {
+				providerErr = fmt.Errorf("%w; temporary seed fixture-reserved on source %s retained in datastore 100", errCephFSProvisioningClaimUnavailable, private)
+				wantMessage = "CephFS provisioning claim incarnation could not be verified; retry provisioning"
+			}
 			switch operation {
 			case "resolve":
 				block.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore(nil), conflict).Once()
@@ -192,14 +202,14 @@ func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
 				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: private}}}
 			case "shared create":
 				backend = "cephfs"
-				shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), conflict).Once()
+				shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), providerErr).Once()
 			case "shared clone":
 				backend = "cephfs"
-				shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), conflict).Once()
+				shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return((*opennebula.SharedVolumeCreateResult)(nil), providerErr).Once()
 				req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: private}}}
 			case "shared restore":
 				backend = "cephfs"
-				restoreErr := fmt.Errorf("cannot inspect shared snapshot %q: %w", snapshot, conflict)
+				restoreErr := fmt.Errorf("cannot inspect shared snapshot %q: %w", snapshot, providerErr)
 				shared.On("CloneSharedVolume", mock.Anything, mock.MatchedBy(func(req opennebula.SharedVolumeCloneRequest) bool {
 					return req.SourceSnapshotID == snapshot
 				})).Return((*opennebula.SharedVolumeCreateResult)(nil), restoreErr).Once()

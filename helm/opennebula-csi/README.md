@@ -511,7 +511,7 @@ With the Kubernetes runtime enabled, the driver reads system datastore topology 
 | `featureGates.cephfsKernelMounts` | Allow CephFS StorageClasses to request `cephfsMounter=kernel`. Host kernel CephFS client support is still required. | `false` | No |
 | `featureGates.localRWOStaleMountRecovery` | Enable local RWO stale mount detection and recovery from persisted node-side disk sessions. Active-pod recovery also requires `driver.localRWOStaleMountRecovery.activePodRecovery=true`. | `false` | No |
 | `featureGates.localRWOAutoProtection` | Enable protect-only inferred maintenance for local RWO volumes. When the last-good node is `NotReady`, `unschedulable`, or actively draining, cross-node publish is blocked and the webhook forces required affinity. This does not publish maintenance-ready keys or create/release maintenance holds. | `false` | No |
-| `featureGates.topologyAccessibility` | Enable topology capability advertisement and `accessible_topology` handling. | `true` | No |
+| `featureGates.topologyAccessibility` | Enable topology capability advertisement and disk `accessible_topology` handling. CephFS create, clone, and snapshot restore responses omit `accessible_topology`. | `true` | No |
 
 The default node ServiceAccount has no permission to list PersistentVolumes. An explicit PV list denial still permits a healthy static CephFS session with a single PV identity when kubelet paths and local mount ownership prove the operation. A second PV alias and recovery that would remount or rebind a target require live PV and PVC binding verification. The separately authorized hplzdev recovery overlay supplies those reads.
 
@@ -681,7 +681,7 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.failReleaseOnError` | Add Helm hook annotations so failed preflight blocks the release. | `true` | No |
 | `preflight.image.repository` | Override image repository for the preflight Job. Empty falls back to `image.repository`. | `""` | No |
 | `preflight.image.tag` | Override image tag for the preflight Job. Empty falls back to `image.tag`. | `""` | No |
-| `preflight.image.digest` | Digest for an explicitly overridden repository or tag. Without either override, the hook uses the main `image` configuration, including its digest. | unset | No |
+| `preflight.image.digest` | Override the preflight image digest. A digest-only override inherits `image.repository`. With all preflight image overrides unset, the hook inherits the main image. | unset | No |
 | `preflight.datastores` | Datastore identifiers checked by preflight. | `[]` | No |
 | `preflight.localImmediateBindingPolicy` | Policy for local-backed StorageClasses using `Immediate` binding during preflight. Supported values: `warn`, `fail`. | `"warn"` | No |
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |
@@ -765,7 +765,7 @@ For reconcile Job and input ConfigMap naming and retention, see the [failed-hook
 | `storageClassReconcile.adoptUnannotated` | Adopt exact-match legacy StorageClasses with absent CSI ownership and hash annotations and absent or matching Helm ownership. | `true` | No |
 | `storageClassReconcile.image.repository` | Override image repository for the reconcile hook. Empty falls back to `image.repository`. | `""` | No |
 | `storageClassReconcile.image.tag` | Override image tag for the reconcile hook. Empty falls back to `image.tag`. | `""` | No |
-| `storageClassReconcile.image.digest` | Digest for an explicitly overridden repository or tag. Without either override, the hook uses the main `image` configuration, including its digest. | unset | No |
+| `storageClassReconcile.image.digest` | Override the reconcile hook image digest. A digest-only override inherits `image.repository`. With all reconcile image overrides unset, the hook inherits the main image. | unset | No |
 
 Common `storageClasses[].parameters` used by this driver:
 

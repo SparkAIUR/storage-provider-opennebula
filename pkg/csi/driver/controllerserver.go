@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -116,6 +117,14 @@ func provisioningConflictStatus(err error) error {
 		return status.Error(codes.AlreadyExists, "the existing image does not match the requested clone")
 	}
 	return status.Error(codes.Internal, "could not verify provider storage evidence")
+}
+
+func cephFSProvisioningUnavailable(err error) error {
+	klog.ErrorS(err, "CephFS provisioning authority could not be verified", "method", "CreateVolume")
+	if errors.Is(err, errCephFSProvisioningClaimUnavailable) {
+		return errCephFSProvisioningClaimUnavailable
+	}
+	return status.Error(codes.Unavailable, "CephFS provisioning authority could not be verified; retry provisioning")
 }
 
 func validationClaimStatus(err error) error {
@@ -324,9 +333,15 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
 		}
 		backend = "cephfs"
-		selection.RecheckProvisioningClaim, err = s.sharedProvisioningClaimCheck(ctx, name, rawParams)
+		checkClaim, claimUID, err := s.sharedProvisioningClaimCheck(ctx, name, rawParams)
 		if err != nil {
 			return nil, err
+		}
+		selection.RecheckProvisioningClaim = checkClaim
+		eventParams := rawParams
+		if claimUID != "" {
+			eventParams = maps.Clone(rawParams)
+			eventParams[paramPVCUID] = claimUID
 		}
 
 		if contentSource != nil {
@@ -373,7 +388,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if cloneErr != nil {
 				switch {
 				case status.Code(cloneErr) == codes.Unavailable:
-					return nil, cloneErr
+					return nil, cephFSProvisioningUnavailable(cloneErr)
 				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, provisioningConflictStatus(cloneErr)
@@ -399,11 +414,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			response.Volume.CapacityBytes = result.CapacityBytes
 			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
-			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
+			s.recordPVCEventFromParams(ctx, eventParams, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
 			if result.FallbackUsed {
-				s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+				s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 			}
-			s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+			s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 				Backend:                     result.Metadata.Backend,
 				DatastoreID:                 result.Datastore.ID,
@@ -432,17 +447,17 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		if sharedErr != nil {
 			switch {
 			case status.Code(sharedErr) == codes.Unavailable:
-				return nil, sharedErr
+				return nil, cephFSProvisioningUnavailable(sharedErr)
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, provisioningConflictStatus(sharedErr)
 			case opennebula.IsDatastoreTopologyError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
-				s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, sharedErr.Error())
+				s.recordPVCWarningFromParams(ctx, eventParams, eventReasonDatastoreRejected, sharedErr.Error())
 				return nil, status.Error(codes.ResourceExhausted, sharedErr.Error())
 			case opennebula.IsDatastoreConfigError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-				s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, sharedErr.Error())
+				s.recordPVCWarningFromParams(ctx, eventParams, eventReasonDatastoreRejected, sharedErr.Error())
 				return nil, status.Error(codes.InvalidArgument, sharedErr.Error())
 			case opennebula.IsDatastoreCapacityError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
@@ -460,9 +475,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 		s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 		if result.FallbackUsed {
-			s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+			s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 		}
-		s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+		s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 		s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 			Backend:                     result.Metadata.Backend,
 			DatastoreID:                 result.Datastore.ID,
