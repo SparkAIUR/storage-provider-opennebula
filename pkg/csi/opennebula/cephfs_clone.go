@@ -362,6 +362,41 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		var outcome cephFSCloneOutcome
 		var acknowledged bool
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
+		if !exists && seed != nil {
+			plan.seed = seed
+			admit := func() error {
+				selection := req.Selection
+				if selection.Authorize != nil && datastore.ID != seed.datastore.ID {
+					selection.Authorize = func(ctx context.Context, destinationIDs ...int) error {
+						return req.Selection.Authorize(ctx, append(destinationIDs, seed.datastore.ID)...)
+					}
+				}
+				return p.authorizeCephFSProvisioning(ctx, selection, datastore, seed.datastore)
+			}
+			if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
+				finishAttempt()
+				return nil, release, err
+			}
+		}
+		verifyRestoreSource := seed == nil && (!exists || snapshot.CreationUnix != 0)
+		checkSourceQuota := !exists && req.Selection.LimitBytes > 0
+		if verifyRestoreSource || checkSourceQuota {
+			info, err := p.readSnapshotForMutation(ctx, sourceDatastore, snapshot, req.Secrets)
+			if err != nil {
+				finishAttempt()
+				return nil, release, fmt.Errorf("%w: cannot verify CephFS clone source snapshot: %w", ErrConflictingAttachmentEvidence, err)
+			}
+			if checkSourceQuota {
+				if info.BytesQuota <= 0 {
+					finishAttempt()
+					return nil, release, fmt.Errorf("%w: CephFS clone source snapshot has no verified finite quota", ErrConflictingAttachmentEvidence)
+				}
+				if err := checkCephFSProvisionedCapacity(max(info.BytesQuota, req.SizeBytes), req.Selection, false); err != nil {
+					finishAttempt()
+					return nil, release, err
+				}
+			}
+		}
 		if exists {
 			if verifyErr := verify(status); verifyErr != nil {
 				finishAttempt()
@@ -373,37 +408,6 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				plan.seed = seed
 			}
 		} else {
-			if seed != nil {
-				plan.seed = seed
-				admit := func() error {
-					selection := req.Selection
-					if selection.Authorize != nil && datastore.ID != seed.datastore.ID {
-						selection.Authorize = func(ctx context.Context, destinationIDs ...int) error {
-							return req.Selection.Authorize(ctx, append(destinationIDs, seed.datastore.ID)...)
-						}
-					}
-					return p.authorizeCephFSProvisioning(ctx, selection, datastore, seed.datastore)
-				}
-				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
-					finishAttempt()
-					return nil, release, err
-				}
-			}
-			if req.Selection.LimitBytes > 0 {
-				info, err := p.getSnapshotInfo(ctx, sourceDatastore, snapshot, req.Secrets)
-				if err != nil {
-					finishAttempt()
-					return nil, release, fmt.Errorf("%w: cannot verify CephFS clone source snapshot quota: %v", ErrConflictingAttachmentEvidence, err)
-				}
-				if info.BytesQuota <= 0 {
-					finishAttempt()
-					return nil, release, fmt.Errorf("%w: CephFS clone source snapshot has no verified finite quota", ErrConflictingAttachmentEvidence)
-				}
-				if err := checkCephFSProvisionedCapacity(max(info.BytesQuota, req.SizeBytes), req.Selection, false); err != nil {
-					finishAttempt()
-					return nil, release, err
-				}
-			}
 			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 				finishAttempt()
 				return nil, release, err

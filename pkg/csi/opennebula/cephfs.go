@@ -276,7 +276,6 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, fmt.Errorf("CephFS snapshot %q has no verified creation time", snapshotName)
 	}
 	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
-	snapshotMetadata.SizeBytes = info.BytesQuota
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -295,6 +294,14 @@ func (p *CephFSVolumeProvider) DeleteSharedSnapshot(ctx context.Context, snapsho
 	metadata, datastore, err := p.validateSharedSnapshot(ctx, snapshotID)
 	if err != nil {
 		return err
+	}
+	if metadata.CreationUnix != 0 {
+		if _, err := p.readSnapshotForMutation(ctx, datastore, metadata, secrets); err != nil {
+			if isCephSnapshotHandleAbsent(err) {
+				return nil
+			}
+			return err
+		}
 	}
 
 	args := []string{"fs", "subvolume", "snapshot", "rm", metadata.FSName, metadata.SubvolumeName, metadata.SnapshotName}
@@ -322,14 +329,11 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		var info cephFSSnapshotInfo
 		if len(secrets) > 0 {
 			info, err = p.getSnapshotInfo(ctx, datastore, metadata, secrets)
-			if errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) {
+			if isCephSnapshotHandleAbsent(err) {
 				return nil, "", nil
 			}
 			if err != nil {
 				return nil, "", err
-			}
-			if metadata.CreationUnix != 0 && !info.CreatedAt.IsZero() && info.CreatedAt.Unix() != metadata.CreationUnix {
-				return nil, "", nil
 			}
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
@@ -649,7 +653,23 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 		return cephFSSnapshotInfo{}, fmt.Errorf("failed to parse CephFS snapshot info: %w", err)
 	}
 
-	return cephFSSnapshotInfo{CreatedAt: parseCephTimestamp(raw.CreatedAt), BytesQuota: max(0, parseCephQuota(raw.BytesQuota))}, nil
+	createdAt := parseCephTimestamp(raw.CreatedAt)
+	if metadata.CreationUnix != 0 && !createdAt.IsZero() && createdAt.Unix() != metadata.CreationUnix {
+		return cephFSSnapshotInfo{}, errCephSnapshotIncarnationMismatch
+	}
+	return cephFSSnapshotInfo{CreatedAt: createdAt, BytesQuota: max(0, parseCephQuota(raw.BytesQuota))}, nil
+}
+
+func (p *CephFSVolumeProvider) readSnapshotForMutation(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {
+	info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
+	if err == nil && metadata.CreationUnix != 0 && info.CreatedAt.IsZero() {
+		return cephFSSnapshotInfo{}, fmt.Errorf("CephFS snapshot %q has no verified creation time", metadata.SnapshotName)
+	}
+	return info, err
+}
+
+func isCephSnapshotHandleAbsent(err error) bool {
+	return errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) || errors.Is(err, errCephSnapshotIncarnationMismatch)
 }
 
 func (p *CephFSVolumeProvider) listSnapshotNames(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) ([]string, error) {
@@ -937,8 +957,9 @@ func isCephAlreadyExistsError(err error, output []byte) bool {
 }
 
 var (
-	errCephSnapshotNotFound  = errors.New("CephFS snapshot not found")
-	errCephSubvolumeNotFound = errors.New("CephFS subvolume not found")
+	errCephSnapshotNotFound            = errors.New("CephFS snapshot not found")
+	errCephSubvolumeNotFound           = errors.New("CephFS subvolume not found")
+	errCephSnapshotIncarnationMismatch = errors.New("CephFS snapshot creation time differs from the handle")
 )
 
 func cephCommandAbsence(args []string, output string, err error) error {

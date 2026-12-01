@@ -31,22 +31,29 @@ renamed, migrated or stamped with new metadata.
 Listing snapshots by source returns the RC4 identity-only handle with any
 verified quota and creation time reported separately. `CreateSnapshot` requires
 a valid Ceph creation time before returning a handle. If Ceph cannot verify the
-time on retry, the request returns an error. The handle records the verified
-time even if Ceph omits the historical quota, in which case the driver reports
-size zero. Snapshot listings use Ceph's full creation timestamp when available,
-including fractional seconds. For a timestamped handle, lookup by ID returns an
+time on retry, the request returns an error. RC1 create handles record the
+verified creation time and snapshot identity. Quota is reported separately as
+size, with zero representing unknown quota. Snapshot listings use Ceph's full
+creation timestamp when available, including fractional seconds. For a
+timestamped handle, lookup by ID returns an
 empty result if Ceph reports a different creation time at Unix-second precision.
 Without a Ceph timestamp, lookup by ID can fall back to the handle's timestamp.
 Listings use the Unix epoch as a legacy compatibility placeholder
 when neither source provides a time. Identity-only handles remain usable for
 lookup without credentials.
 
+Deletion and restore verify the current creation time when the handle carries
+one. If Ceph reports a different Unix second, deletion treats the old snapshot
+as absent and restore fails. An unavailable timestamp blocks these operations
+on timestamped handles. Identity-only handles use the snapshot name.
+
 RC4 embedded a size read from the live source after taking the snapshot. If
 the source grew before that read, RC4 could record a size larger than the
-snapshot quota. An RC1 retry can therefore return a different handle after
-a lost RC4 reply, even when Ceph still reports the snapshot quota. Recovering
-the exact earlier handle requires a retained copy of it. Previously issued
-handles remain usable for lookup, restore and deletion.
+snapshot quota. An RC1 retry can return a different handle after a lost RC4
+reply. Recovering the exact earlier handle requires a retained copy of it,
+even when Ceph still reports the snapshot quota. Previously issued handles,
+including RC4 handles that carry a quota, remain usable for lookup, restore and
+deletion of the same snapshot.
 
 The reserved namespace is private to the clone lifecycle: a CSI snapshot
 handle naming a `one-csi-seed-*` snapshot is refused for restore, deletion and
