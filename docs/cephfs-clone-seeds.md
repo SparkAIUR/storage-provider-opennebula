@@ -34,18 +34,26 @@ a valid Ceph creation time before returning a handle. If Ceph cannot verify the
 time on retry, the request returns an error. RC1 create handles record the
 verified creation time and snapshot identity. Quota is reported separately as
 size, with zero representing unknown quota. Snapshot listings use Ceph's full
-creation timestamp when available, including fractional seconds. For a
-timestamped handle, lookup by ID returns an
-empty result if Ceph reports a different creation time at Unix-second precision.
-Without a Ceph timestamp, lookup by ID can fall back to the handle's timestamp.
-Listings use the Unix epoch as a legacy compatibility placeholder
-when neither source provides a time. Identity-only handles remain usable for
-lookup without credentials.
+creation timestamp when available. New RC1 create handles carry fractional
+seconds when Ceph provides them. Lookup by ID compares creation times at the
+precision available from both Ceph and the handle. A mismatch returns an empty
+result. Without a Ceph timestamp, lookup can use the handle's timestamp.
+Legacy identity-only handles and RC4 handles containing Go's zero-time value
+remain usable without credentials. Listings use the Unix epoch as a
+compatibility placeholder when neither source provides a time.
 
-Deletion and restore verify the current creation time when the handle carries
-one. If Ceph reports a different Unix second, deletion treats the old snapshot
-as absent and restore fails. An unavailable timestamp blocks these operations
-on timestamped handles. Identity-only handles use the snapshot name.
+Deletion and restore apply the same timestamp comparison before acting on a
+timestamped handle. A mismatch makes deletion treat the old snapshot as absent
+and stops restore. An unavailable timestamp blocks these operations on
+timestamped handles. Identity-only handles use the snapshot name. An unbounded
+restore from an identity-only handle needs no snapshot info read. A capacity
+limit still requires a verified snapshot quota before dispatch.
+
+Same-second replacements remain ambiguous when either timestamp has only
+second precision. Ceph delete and clone address snapshots by name and a
+replacement outside the driver can occur between readback and either command.
+[Ceph snapshot info](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/fs/operations/versions/subvolume_v1.py#L743-L763)
+[Ceph volume commands](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/module.py)
 
 RC4 embedded a size read from the live source after taking the snapshot. If
 the source grew before that read, RC4 could record a size larger than the

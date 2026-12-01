@@ -13,6 +13,7 @@ const (
 	snapshotIDPrefix            = "image-snapshot:"
 	sharedSnapshotIDPrefix      = "cephfs-snapshot:"
 	sharedSnapshotBackendCephFS = "cephfs"
+	rc4SnapshotZeroTimeUnix     = -62135596800
 )
 
 type VolumeSnapshot struct {
@@ -24,15 +25,20 @@ type VolumeSnapshot struct {
 }
 
 type SharedVolumeSnapshotMetadata struct {
-	DatastoreID    int    `json:"datastoreID"`
-	Backend        string `json:"backend"`
-	FSName         string `json:"fsName"`
-	SubvolumeGroup string `json:"subvolumeGroup,omitempty"`
-	SubvolumeName  string `json:"subvolumeName"`
-	SnapshotName   string `json:"snapshotName"`
-	SourceVolumeID string `json:"sourceVolumeID"`
-	CreationUnix   int64  `json:"creationUnix,omitempty"`
-	SizeBytes      int64  `json:"sizeBytes,omitempty"`
+	DatastoreID        int    `json:"datastoreID"`
+	Backend            string `json:"backend"`
+	FSName             string `json:"fsName"`
+	SubvolumeGroup     string `json:"subvolumeGroup,omitempty"`
+	SubvolumeName      string `json:"subvolumeName"`
+	SnapshotName       string `json:"snapshotName"`
+	SourceVolumeID     string `json:"sourceVolumeID"`
+	CreationUnix       int64  `json:"creationUnix,omitempty"`
+	CreationNanosecond *int   `json:"creationNanosecond,omitempty"`
+	SizeBytes          int64  `json:"sizeBytes,omitempty"`
+}
+
+func (metadata SharedVolumeSnapshotMetadata) hasCreationTime() bool {
+	return metadata.CreationUnix != 0 || metadata.CreationNanosecond != nil
 }
 
 func EncodeVolumeSnapshotID(imageID, snapshotID int) string {
@@ -98,6 +104,12 @@ func DecodeSharedVolumeSnapshotID(value string) (SharedVolumeSnapshotMetadata, e
 	}
 	if metadata.DatastoreID <= 0 || metadata.FSName == "" || metadata.SubvolumeName == "" || metadata.SnapshotName == "" {
 		return SharedVolumeSnapshotMetadata{}, &datastoreConfigError{message: fmt.Sprintf("shared filesystem snapshot ID %q is missing required metadata", value)}
+	}
+	if nano := metadata.CreationNanosecond; nano != nil && (*nano < 0 || *nano >= int(time.Second) || metadata.CreationUnix == rc4SnapshotZeroTimeUnix) {
+		return SharedVolumeSnapshotMetadata{}, &datastoreConfigError{message: "shared filesystem snapshot ID has invalid creation time metadata"}
+	}
+	if metadata.CreationUnix == rc4SnapshotZeroTimeUnix {
+		metadata.CreationUnix = 0
 	}
 
 	return metadata, nil

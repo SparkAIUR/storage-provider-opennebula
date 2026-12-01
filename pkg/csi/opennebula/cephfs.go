@@ -276,6 +276,10 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, fmt.Errorf("CephFS snapshot %q has no verified creation time", snapshotName)
 	}
 	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+	if info.HasFractionalTime {
+		nanosecond := info.CreatedAt.Nanosecond()
+		snapshotMetadata.CreationNanosecond = &nanosecond
+	}
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -295,7 +299,7 @@ func (p *CephFSVolumeProvider) DeleteSharedSnapshot(ctx context.Context, snapsho
 	if err != nil {
 		return err
 	}
-	if metadata.CreationUnix != 0 {
+	if metadata.hasCreationTime() {
 		if _, err := p.readSnapshotForMutation(ctx, datastore, metadata, secrets); err != nil {
 			if isCephSnapshotHandleAbsent(err) {
 				return nil
@@ -339,7 +343,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		snapshots = append(snapshots, VolumeSnapshot{
 			SnapshotID:     snapshotID,
 			SourceVolumeID: metadata.SourceVolumeID,
-			CreationTime:   info.listCreationTime(metadata.CreationUnix),
+			CreationTime:   info.listCreationTime(metadata),
 			SizeBytes:      info.BytesQuota,
 			ReadyToUse:     true,
 		})
@@ -377,7 +381,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			snapshots = append(snapshots, VolumeSnapshot{
 				SnapshotID:     encodedSnapshotID,
 				SourceVolumeID: sourceVolumeID,
-				CreationTime:   info.listCreationTime(0),
+				CreationTime:   info.listCreationTime(snapshotMetadata),
 				SizeBytes:      info.BytesQuota,
 				ReadyToUse:     true,
 			})
@@ -654,15 +658,21 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 	}
 
 	createdAt := parseCephTimestamp(raw.CreatedAt)
-	if metadata.CreationUnix != 0 && !createdAt.IsZero() && createdAt.Unix() != metadata.CreationUnix {
-		return cephFSSnapshotInfo{}, errCephSnapshotIncarnationMismatch
+	fractional := !createdAt.IsZero() && strings.ContainsAny(raw.CreatedAt, ".,")
+	if metadata.hasCreationTime() && !createdAt.IsZero() {
+		if createdAt.Unix() != metadata.CreationUnix ||
+			(fractional && metadata.CreationNanosecond != nil && createdAt.Nanosecond() != *metadata.CreationNanosecond) {
+			return cephFSSnapshotInfo{}, errCephSnapshotIncarnationMismatch
+		}
 	}
-	return cephFSSnapshotInfo{CreatedAt: createdAt, BytesQuota: max(0, parseCephQuota(raw.BytesQuota))}, nil
+	return cephFSSnapshotInfo{
+		CreatedAt: createdAt, HasFractionalTime: fractional, BytesQuota: max(0, parseCephQuota(raw.BytesQuota)),
+	}, nil
 }
 
 func (p *CephFSVolumeProvider) readSnapshotForMutation(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {
 	info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
-	if err == nil && metadata.CreationUnix != 0 && info.CreatedAt.IsZero() {
+	if err == nil && metadata.hasCreationTime() && info.CreatedAt.IsZero() {
 		return cephFSSnapshotInfo{}, fmt.Errorf("CephFS snapshot %q has no verified creation time", metadata.SnapshotName)
 	}
 	return info, err
@@ -890,8 +900,9 @@ func parseCephQuota(raw json.RawMessage) int64 {
 }
 
 type cephFSSnapshotInfo struct {
-	CreatedAt  time.Time
-	BytesQuota int64
+	CreatedAt         time.Time
+	HasFractionalTime bool
+	BytesQuota        int64
 }
 
 type cephFSCloneStatus struct {
@@ -940,11 +951,15 @@ func parseCephTimestamp(value string) time.Time {
 	return time.Time{}
 }
 
-func (info cephFSSnapshotInfo) listCreationTime(handleUnix int64) time.Time {
-	if info.CreatedAt.IsZero() {
-		return time.Unix(handleUnix, 0).UTC()
+func (info cephFSSnapshotInfo) listCreationTime(metadata SharedVolumeSnapshotMetadata) time.Time {
+	if !info.CreatedAt.IsZero() && (info.HasFractionalTime || metadata.CreationNanosecond == nil) {
+		return info.CreatedAt
 	}
-	return info.CreatedAt
+	var nanosecond int64
+	if metadata.CreationNanosecond != nil {
+		nanosecond = int64(*metadata.CreationNanosecond)
+	}
+	return time.Unix(metadata.CreationUnix, nanosecond).UTC()
 }
 
 func isCephAlreadyExistsError(err error, output []byte) bool {

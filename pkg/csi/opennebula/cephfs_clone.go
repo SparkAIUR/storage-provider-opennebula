@@ -378,7 +378,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				return nil, release, err
 			}
 		}
-		verifyRestoreSource := seed == nil && (!exists || snapshot.CreationUnix != 0)
+		verifyRestoreSource := seed == nil && snapshot.hasCreationTime()
 		checkSourceQuota := !exists && req.Selection.LimitBytes > 0
 		if verifyRestoreSource || checkSourceQuota {
 			info, err := p.readSnapshotForMutation(ctx, sourceDatastore, snapshot, req.Secrets)
