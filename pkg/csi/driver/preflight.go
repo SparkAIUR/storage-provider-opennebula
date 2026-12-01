@@ -673,7 +673,7 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 		}
 		if len(entry.datastores) == 0 {
 			unresolved = append(unresolved, name)
-		} else if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
+		} else if opennebula.ValidateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			mixed = append(mixed, name)
 		} else if storageClassRequestsSharedFilesystem(entry.class.Parameters) && !anyCandidateBackend(entry.datastores, "cephfs") {
 			incompatibleSharedFilesystem = append(incompatibleSharedFilesystem, name)
@@ -792,7 +792,7 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 		if entry.disjointTopology {
 			summary.Warnings = append(summary.Warnings, "storage class topology does not match verified system datastores")
 		}
-		if validateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
+		if opennebula.ValidateNoMixedSharedFilesystemCandidates(entry.datastores) != nil {
 			summary.Warnings = append(summary.Warnings, "storage class mixes CephFS and disk datastores; use separate StorageClasses per backend")
 		}
 		if backend == "local" && volumeBindingMode(storageClass) != storagev1.VolumeBindingWaitForFirstConsumer {

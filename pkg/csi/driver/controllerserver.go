@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -160,6 +159,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
+	eventClaimUID, _ := provisioningPVCUID(name, rawParams)
+	emitProvisioningEvent := func(eventType, reason, message string) {
+		if eventClaimUID != "" {
+			s.driver.kubeRuntime.emitPVCEvent(ctx, rawParams[paramPVCNamespace], rawParams[paramPVCName],
+				eventType, reason, message, types.UID(eventClaimUID))
+		}
+	}
 	claim, err := s.driver.kubeRuntime.readProvisioningValidationClaim(ctx, rawParams)
 	if err != nil {
 		return nil, validationClaimStatus(err)
@@ -167,6 +173,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	claimAuthority, err := s.driver.kubeRuntime.validationClaimDatastore(ctx, name, rawParams, claim)
 	if err != nil {
 		return nil, validationClaimStatus(err)
+	}
+	if claimAuthority != nil {
+		eventClaimUID = claimAuthority.claimUID
 	}
 	if claimAuthority != nil && req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "validation claims do not support volume content sources")
@@ -178,7 +187,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	selection, err := s.driver.datastoreSelectionConfig(rawParams, claimAuthority != nil)
 	if err != nil {
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-		s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
+		emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, err.Error())
 		klog.V(0).ErrorS(err, "Invalid datastore configuration", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -210,12 +219,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		if opennebula.IsDatastoreTopologyError(err) {
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
-			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
+			emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, err.Error())
 			klog.V(0).ErrorS(err, "No datastore candidates match selected topology", "method", "CreateVolume", "params", rawParams)
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		}
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-		s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
+		emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, err.Error())
 		klog.V(0).ErrorS(err, "Invalid datastore candidates", "method", "CreateVolume", "params", rawParams)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -338,10 +347,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			return nil, err
 		}
 		selection.RecheckProvisioningClaim = checkClaim
-		eventParams := rawParams
 		if claimUID != "" {
-			eventParams = maps.Clone(rawParams)
-			eventParams[paramPVCUID] = claimUID
+			eventClaimUID = claimUID
 		}
 
 		if contentSource != nil {
@@ -414,11 +421,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			response.Volume.CapacityBytes = result.CapacityBytes
 			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
-			s.recordPVCEventFromParams(ctx, eventParams, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
+			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
 			if result.FallbackUsed {
-				s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+				emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 			}
-			s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 				Backend:                     result.Metadata.Backend,
 				DatastoreID:                 result.Datastore.ID,
@@ -453,11 +460,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				return nil, provisioningConflictStatus(sharedErr)
 			case opennebula.IsDatastoreTopologyError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
-				s.recordPVCWarningFromParams(ctx, eventParams, eventReasonDatastoreRejected, sharedErr.Error())
+				emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, sharedErr.Error())
 				return nil, status.Error(codes.ResourceExhausted, sharedErr.Error())
 			case opennebula.IsDatastoreConfigError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-				s.recordPVCWarningFromParams(ctx, eventParams, eventReasonDatastoreRejected, sharedErr.Error())
+				emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, sharedErr.Error())
 				return nil, status.Error(codes.InvalidArgument, sharedErr.Error())
 			case opennebula.IsDatastoreCapacityError(sharedErr):
 				s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
@@ -475,9 +482,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 		s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 		if result.FallbackUsed {
-			s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 		}
-		s.recordPVCEventFromParams(ctx, eventParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+		emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 		s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 			Backend:                     result.Metadata.Backend,
 			DatastoreID:                 result.Datastore.ID,
@@ -554,11 +561,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if result.CloneSourceImageID == nil || *result.CloneSourceImageID < 0 {
 				return nil, status.Error(codes.Unavailable, "clone response has no verified source image identity")
 			}
-			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
+			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
 			if result.FallbackUsed {
-				s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+				emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 			}
-			s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 				Backend:                     result.Datastore.Backend,
 				DatastoreID:                 result.Datastore.ID,
@@ -659,11 +666,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			return nil, provisioningConflictStatus(err)
 		case opennebula.IsDatastoreTopologyError(err):
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
-			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
+			emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, err.Error())
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		case opennebula.IsDatastoreConfigError(err):
 			s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
-			s.recordPVCWarningFromParams(ctx, rawParams, eventReasonDatastoreRejected, err.Error())
+			emitProvisioningEvent(corev1.EventTypeWarning, eventReasonDatastoreRejected, err.Error())
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		case opennebula.IsDatastoreCapacityError(err):
 			s.driver.metrics.RecordOperation("create_volume", backend, "resource_exhausted", time.Since(started))
@@ -677,9 +684,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.Internal, "failed to create volume")
 	}
 	if result.FallbackUsed {
-		s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
+		emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
 	}
-	s.recordPVCEventFromParams(ctx, rawParams, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
+	emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
 	s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
 		Backend:                     result.Datastore.Backend,
 		DatastoreID:                 result.Datastore.ID,

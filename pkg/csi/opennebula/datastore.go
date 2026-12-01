@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -215,7 +216,6 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 
 	resolved := make([]Datastore, 0, len(selection.Identifiers))
 	seen := make(map[int]struct{}, len(selection.Identifiers))
-	topologyFiltered := make([]int, 0)
 	var topologyConflict error
 	for _, identifier := range selection.Identifiers {
 		candidate, err := lookup(identifier)
@@ -244,12 +244,22 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 		if _, ok := seen[normalized.ID]; ok {
 			continue
 		}
-		if !DatastoreSatisfiesRequiredSystemDatastores(normalized, selection.RequiredSystemDatastores) {
-			topologyFiltered = append(topologyFiltered, normalized.ID)
-			continue
-		}
 		seen[normalized.ID] = struct{}{}
 		resolved = append(resolved, normalized)
+	}
+
+	var topologyFiltered []int
+	if len(selection.RequiredSystemDatastores) != 0 {
+		if err := ValidateNoMixedSharedFilesystemCandidates(resolved); err != nil {
+			return nil, err
+		}
+		resolved = slices.DeleteFunc(resolved, func(candidate Datastore) bool {
+			if DatastoreSatisfiesRequiredSystemDatastores(candidate, selection.RequiredSystemDatastores) {
+				return false
+			}
+			topologyFiltered = append(topologyFiltered, candidate.ID)
+			return true
+		})
 	}
 
 	if len(resolved) == 0 {
@@ -263,6 +273,21 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	}
 
 	return resolved, nil
+}
+
+func ValidateNoMixedSharedFilesystemCandidates(candidates []Datastore) error {
+	hasCephFS, hasDisk := false, false
+	for _, candidate := range candidates {
+		if strings.EqualFold(candidate.Backend, datastoreTypeCephFS) || strings.EqualFold(candidate.Type, datastoreTypeCephFS) {
+			hasCephFS = true
+		} else {
+			hasDisk = true
+		}
+	}
+	if hasCephFS && hasDisk {
+		return &datastoreConfigError{message: "storage class mixes CephFS and disk datastores; use separate StorageClasses for cephfs and image-backed datastores"}
+	}
+	return nil
 }
 
 func provisioningDatastore(candidate datastoreSchema.Datastore, identifier string, allowedTypes map[string]struct{}, strict bool) (Datastore, error) {

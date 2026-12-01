@@ -953,6 +953,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
 				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
 			}
+			if skipLookup {
+				params[paramPVCUID] = string(claim.UID)
+			}
 			switch tc.name {
 			case "benchmark default datastore alias", "manual default datastore alias", "reuse benchmark default datastore alias":
 				params[storageClassParamDatastoreIDs] = "default"
@@ -1091,6 +1094,7 @@ func TestCreateVolumeRechecksOrdinaryDiskTopologyAfterEvent(t *testing.T) {
 				}},
 				Parameters: map[string]string{
 					paramPVName: "pvc-fixture-claim", paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace,
+					paramPVCUID:                   string(claim.UID),
 					storageClassParamDatastoreIDs: "100",
 				},
 			}
@@ -1433,6 +1437,71 @@ func TestCreateVolumeHoldsCephFSWhenClaimIncarnationIsLost(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeRejectionEventsStayWithRequestClaim(t *testing.T) {
+	const uid = "20e586e1-da88-448a-a6ed-1c855822bc75"
+	for _, stage := range []string{"configuration", "candidate resolution", "disk allocation"} {
+		for _, identity := range []string{"canonical", "explicit", "replaced", "unverified", "conflicting"} {
+			t.Run(stage+"/"+identity, func(t *testing.T) {
+				ctx := context.Background()
+				provider := &MockOpenNebulaVolumeProviderTestify{}
+				cs := getTestControllerServer(provider)
+				cs.driver.featureGates.TopologyAccessibility = false
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "application", UID: uid,
+				}}
+				params := map[string]string{
+					storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name,
+				}
+				name := "pvc-" + uid
+				switch identity {
+				case "explicit":
+					name, params[paramPVCUID] = "custom-volume", uid
+				case "replaced":
+					claim.UID = "replacement-claim"
+				case "unverified":
+					name = "custom-volume"
+				case "conflicting":
+					params[paramPVCUID] = "replacement-claim"
+					claim.UID = "replacement-claim"
+				}
+				kube := fake.NewSimpleClientset(claim)
+				cs.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
+				rejected := opennebula.NewDatastoreConfigError("fixture datastore rejected")
+				switch stage {
+				case "configuration":
+					params[storageClassParamDatastoreIDs] = ","
+				case "candidate resolution":
+					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore(nil), rejected).Once()
+				case "disk allocation":
+					ds := opennebula.Datastore{ID: 100, Backend: "local", Type: "local"}
+					provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{ds}, nil).Once()
+					provider.On("VolumeExists", mock.Anything, name).Return(-1, -1, nil).Once()
+					provider.On("CreateVolume", mock.Anything, name, mock.Anything, mock.Anything, false, "xfs", mock.Anything, mock.Anything).
+						Return((*opennebula.VolumeCreateResult)(nil), rejected).Once()
+				}
+				res, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
+					Name: name, Parameters: params,
+					VolumeCapabilities: []*csi.VolumeCapability{newPublishReq(name, "node").VolumeCapability},
+				})
+				require.Nil(t, res)
+				require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+				events, err := kube.CoreV1().Events(claim.Namespace).List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				if identity == "canonical" || identity == "explicit" {
+					require.Len(t, events.Items, 1)
+					event := events.Items[0]
+					require.EqualValues(t, uid, event.InvolvedObject.UID)
+					require.Equal(t, eventReasonDatastoreRejected, event.Reason)
+					require.Equal(t, corev1.EventTypeWarning, event.Type)
+				} else {
+					require.Empty(t, events.Items)
+				}
+				provider.AssertExpectations(t)
+			})
+		}
+	}
+}
+
 func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
 	const uid = "20e586e1-da88-448a-a6ed-1c855822bc75"
 	for _, operation := range []string{"create", "clone", "restore", "create rejected"} {
@@ -1670,6 +1739,67 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 	assert.Equal(t, "cephfs:rwo", resp.GetVolume().GetVolumeId())
 	mockProvider.AssertExpectations(t)
 	sharedProvider.AssertExpectations(t)
+}
+
+func TestCreateVolumeRejectsMixedBackendsBeforeTopologyFiltering(t *testing.T) {
+	const sharedDatastore = `<DATASTORE><ID>300</ID><NAME>shared</NAME><TYPE>2</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>shared</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB><TEMPLATE><TYPE>FILE_DS</TYPE><SPARKAI_CSI_SHARE_BACKEND>cephfs</SPARKAI_CSI_SHARE_BACKEND><SPARKAI_CSI_CEPHFS_FS_NAME>fixture</SPARKAI_CSI_CEPHFS_FS_NAME><SPARKAI_CSI_CEPHFS_ROOT_PATH>/kubernetes</SPARKAI_CSI_CEPHFS_ROOT_PATH><SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP>csi</SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP><CEPH_HOST>fixture.invalid</CEPH_HOST></TEMPLATE></DATASTORE>`
+	for _, operation := range []string{"create", "clone", "restore"} {
+		for _, topology := range []string{"incompatible", "ambiguous"} {
+			t.Run(operation+"/"+topology, func(t *testing.T) {
+				provider, wire := nodeAttachmentProvider(t)
+				required := "999"
+				if topology == "ambiguous" {
+					required = "200"
+				}
+				wire.mu.Lock()
+				wire.alterDatastorePool = func(body string) string {
+					body = strings.Replace(body, "</DATASTORE>", "<TEMPLATE><COMPATIBLE_SYS_DS>200</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE>", 1)
+					add := sharedDatastore
+					if topology == "ambiguous" {
+						add += `<DATASTORE><ID>200</ID><NAME>duplicate-system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>`
+					}
+					return strings.Replace(body, "</DATASTORE_POOL>", add+"</DATASTORE_POOL>", 1)
+				}
+				wire.mu.Unlock()
+				shared := &MockSharedFilesystemProviderTestify{}
+				cs := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, shared, "local,cephfs")
+				cs.volumeProvider = provider
+				cs.driver.featureGates.TopologyAccessibility = true
+				cs.driver.featureGates.CephFSClones = true
+				cs.driver.featureGates.CephFSSnapshots = true
+				req := &csi.CreateVolumeRequest{
+					Name: "mixed", Parameters: map[string]string{storageClassParamDatastoreIDs: "100,300"},
+					VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("mixed", "node").VolumeCapability},
+					AccessibilityRequirements: &csi.TopologyRequirement{Requisite: []*csi.Topology{
+						topologyForSystemDatastore(required),
+					}},
+				}
+				result := &opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:fixture"}
+				if operation == "create" {
+					shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return(result, nil).Maybe()
+				} else {
+					shared.On("CloneSharedVolume", mock.Anything, mock.Anything).Return(result, nil).Maybe()
+					if operation == "clone" {
+						req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+							Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "cephfs:source"},
+						}}
+					} else {
+						req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+							Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "cephfs-snapshot:fixture"},
+						}}
+					}
+				}
+				res, err := cs.CreateVolume(context.Background(), req)
+				require.Nil(t, res)
+				require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+				require.ErrorContains(t, err, "mixes CephFS and disk datastores")
+				require.Empty(t, shared.Calls)
+				wire.mu.Lock()
+				defer wire.mu.Unlock()
+				require.Empty(t, wire.mutations)
+			})
+		}
+	}
 }
 
 func TestCreateVolumeRejectsMixedCephFSAndDiskDatastores(t *testing.T) {

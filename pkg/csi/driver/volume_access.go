@@ -13,7 +13,7 @@ func resolveVolumeAccessModel(capability *csi.VolumeCapability, allowedBackends 
 		return "", fmt.Errorf("missing access mode")
 	}
 
-	if err := validateNoMixedSharedFilesystemCandidates(candidates); err != nil {
+	if err := opennebula.ValidateNoMixedSharedFilesystemCandidates(candidates); err != nil {
 		return "", err
 	}
 
@@ -93,25 +93,6 @@ func storageClassRequestsSharedFilesystem(params map[string]string) bool {
 		return true
 	}
 	return false
-}
-
-func validateNoMixedSharedFilesystemCandidates(candidates []opennebula.Datastore) error {
-	if len(candidates) == 0 {
-		return nil
-	}
-	hasCephFS := false
-	hasOther := false
-	for _, candidate := range candidates {
-		if strings.EqualFold(candidate.Backend, "cephfs") || strings.EqualFold(candidate.Type, "cephfs") {
-			hasCephFS = true
-		} else {
-			hasOther = true
-		}
-	}
-	if hasCephFS && hasOther {
-		return fmt.Errorf("storage class mixes CephFS and disk datastores; use separate StorageClasses for cephfs and image-backed datastores")
-	}
-	return nil
 }
 
 func anyCandidateBackend(candidates []opennebula.Datastore, backend string) bool {
