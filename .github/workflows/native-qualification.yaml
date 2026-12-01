@@ -32,6 +32,9 @@ jobs:
           rules=json.load(open('environment.json'))['protection_rules']
           assert any(r['type']=='required_reviewers' and r.get('reviewers') for r in rules), 'Configure required reviewers before publication/qualification'
           PYCODE
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.13.8"
       - name: Validate reviewed public projection
         run: |
           stage="$(mktemp -d)"
@@ -58,8 +61,7 @@ jobs:
               sys.exit("malformed qualification dispatch inputs")
           PYCODE
           python3 hack/upgrade_evidence.py qualify --public --approval-file "$stage/reviewed-hashes.json" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
-          test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceCommit"])' "$stage/candidate.json")" = "$GITHUB_SHA"
-          test "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sourceTree"])' "$stage/candidate.json")" = "$(git rev-parse HEAD^{tree})"
+          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --evidence "$stage/candidate.json" --source-commit "$GITHUB_SHA"
           mkdir qualification
           mv "$stage/candidate.json" "$stage/native-projection.json" qualification/
       - uses: actions/upload-artifact@v4

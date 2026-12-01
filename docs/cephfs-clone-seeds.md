@@ -59,8 +59,11 @@ destination the provider:
    with `ErrCloneConflict` and a logged diagnostic.
 3. Otherwise, for a volume clone, checks whether the reserved seed already
    exists, checks source and destination authority at the seed-create boundary,
-   creates the seed, then rechecks destination authority before dispatch.
-   A restore rechecks destination authority after the target read and dispatches.
+   creates the seed. For a new clone or restore with a CSI capacity limit,
+   Ceph must report a finite quota on the exact source snapshot, and both
+   that quota and the requested target size must fit the limit. The driver
+   rechecks destination authority after these reads and before dispatch.
+   [CephFS snapshot information](https://docs.ceph.com/en/latest/cephfs/fs-volumes/#fetching-a-snapshot-s-information)
 4. Rechecks the claim, backing datastores and completed target before quota
    growth. A retry grows an undersized target only when Ceph still reports
    the exact expected source and snapshot for that target. The driver reads

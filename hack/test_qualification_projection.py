@@ -1430,8 +1430,14 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         compat.ReleaseCompatibilityTest.setUp(self)
         self.checkout = self.root / "checkout"
         shutil.copytree(HACK, self.checkout / "hack", ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        self.chart = self.checkout / "helm/opennebula-csi/Chart.yaml"
+        self.chart.parent.mkdir(parents=True)
+        self.chart.write_text(yaml.safe_dump({
+            "apiVersion": "v2", "name": "opennebula-csi",
+            "version": "0.6.0-rc.1.one.7.4.2", "appVersion": "v0.6.0-rc.1.one.7.4.2",
+        }))
         git(self.checkout, "init", "-q")
-        git(self.checkout, "add", "hack")
+        git(self.checkout, "add", "hack", "helm")
         git(self.checkout, "commit", "-qm", "fixture")
         self.sha = git(self.checkout, "rev-parse", "HEAD")
         tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
@@ -1444,7 +1450,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
             cwd=self.checkout,
-            env=dict(os.environ, GITHUB_SHA=self.sha, **env),
+            env=dict(os.environ, GITHUB_SHA=self.sha, UV_OFFLINE="1", UV_PYTHON=sys.executable, **env),
             text=True,
             capture_output=True,
         )
@@ -1592,12 +1598,17 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             payload["inputs"]["restricted_evidence_sha256"], payload["inputs"]["projection_sha256"],
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        data, download = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
         result = self.promotion_download({
             name: (workspace / "public" / name).read_bytes()
             for name in ("candidate.json", "native-projection.json")
         })
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_promotion_stops_before_login(
+            "stable publication is on hold for the OpenNebula 7.4.2 RC1 candidate",
+        )
+
+    def assert_promotion_stops_before_login(self, message):
+        data, download = workflow_step("promote-csi.yaml", "promote", "Download trusted qualification artifact")
         steps = data["jobs"]["promote"]["steps"]
         reached_login = False
         for step in steps[steps.index(download) + 1:]:
@@ -1610,7 +1621,40 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
                     break
         self.assertFalse(reached_login)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("stable publication is on hold for the OpenNebula 7.4.2 RC1 candidate", result.stderr)
+        self.assertIn(message, result.stderr)
+
+    def test_workflows_require_committed_version_and_app_version(self):
+        valid = yaml.safe_load(self.chart.read_text())
+        mismatch = "committed chart metadata differs from the qualified candidate"
+        for field, bad_value in (
+            ("version", "0.6.0-rc.1.one.7.4.3"),
+            ("appVersion", "v0.6.0-rc.1.one.7.4.3"),
+        ):
+            with self.subTest(field=field):
+                self.chart.write_text(yaml.safe_dump({**valid, field: bad_value}))
+                git(self.checkout, "add", "helm")
+                git(self.checkout, "commit", "-qm", "mismatched chart identity")
+                self.sha = git(self.checkout, "rev-parse", "HEAD")
+                self.build_restricted(self.sha, git(self.checkout, "rev-parse", "HEAD^{tree}"))
+                public = self.root / field
+                approval = self.project_files(public)
+                candidate = (public / "candidate.json").read_bytes()
+                projection = (public / "native-projection.json").read_bytes()
+
+                self.chart.write_text(yaml.safe_dump(valid))
+                record = self.qualification_step(
+                    candidate.decode(), projection.decode(),
+                    approval["restricted_evidence_sha256"], approval["projection_sha256"],
+                )
+                self.assertNotEqual(record.returncode, 0)
+                self.assertIn(mismatch, record.stderr)
+                self.assertFalse((self.checkout / "qualification").exists())
+
+                download = self.promotion_download({
+                    "candidate.json": candidate, "native-projection.json": projection,
+                })
+                self.assertEqual(download.returncode, 0, download.stderr)
+                self.assert_promotion_stops_before_login(mismatch)
 
     def test_promotion_requires_exact_artifact_and_publishes_only_the_summary(self):
         result = self.qualification_step(

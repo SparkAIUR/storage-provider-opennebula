@@ -84,13 +84,6 @@ type LocalRWOProtectionDecision struct {
 	Warnings                    []string
 }
 
-func localRWOProtectionDecisionForDriver(ctx context.Context, driver *Driver, volumeID, requestedNode string) (LocalRWOProtectionDecision, error) {
-	if driver == nil {
-		return LocalRWOProtectionDecision{}, nil
-	}
-	return (&ControllerServer{driver: driver}).localRWOProtectionDecision(ctx, volumeID, requestedNode)
-}
-
 func (s *ControllerServer) localRWOProtectionDecision(ctx context.Context, volumeID, requestedNode string) (LocalRWOProtectionDecision, error) {
 	return s.localRWOProtectionProjection(ctx, volumeID, requestedNode, nil, true, false)
 }

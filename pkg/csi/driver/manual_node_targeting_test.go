@@ -92,7 +92,7 @@ func TestSystemDatastoreZeroSurvivesPlacement(t *testing.T) {
 
 func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 	ctx := context.Background()
-	pv, pvc := newLocalPVAndPVC("volume-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationDatastoreID: "111"})
+	pv, pvc := newBoundWebhookPVAndPVC("volume-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationDatastoreID: "111"})
 	node := newReadyNode("conflicting-node", true)
 	node.Labels = map[string]string{
 		topologySystemDSLabel:                              "104",

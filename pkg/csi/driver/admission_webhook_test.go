@@ -35,8 +35,21 @@ func newWebhookTestDriver(objects ...runtime.Object) *Driver {
 	return driver
 }
 
+func localRWOProtectionDecisionForDriver(ctx context.Context, driver *Driver, volumeID, requestedNode string) (LocalRWOProtectionDecision, error) {
+	if driver == nil {
+		return LocalRWOProtectionDecision{}, nil
+	}
+	return (&ControllerServer{driver: driver}).localRWOProtectionDecision(ctx, volumeID, requestedNode)
+}
+
+func newBoundWebhookPVAndPVC(handle string, modes []corev1.PersistentVolumeAccessMode, annotations map[string]string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim) {
+	pv, pvc := newLocalPVAndPVC(handle, modes, annotations)
+	pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
+	return pv, pvc
+}
+
 func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	node := newReadyNode("node-a", true)
@@ -70,7 +83,7 @@ func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-cordoned-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-cordoned-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
@@ -120,7 +133,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForNotReadyNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-not-ready-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-not-ready-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	node := newReadyNode("node-a", false)
@@ -146,7 +159,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForNotReadyNode(t *
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForUntoleratedTaint(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-tainted-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-tainted-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	node := newReadyNode("node-a", true)
@@ -176,7 +189,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForUntoleratedTaint
 }
 
 func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{corev1.LabelHostname: "host-a"}}}
@@ -208,7 +221,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testin
 }
 
 func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pvc.Spec.VolumeName = pv.Name
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{corev1.LabelHostname: "host-a"}}}
 	driver := newWebhookTestDriver(pv, pvc, node)
@@ -252,8 +265,8 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingNodesDuringMaintenance(t *testing.T) {
-	pv1, pvc1 := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
-	pv2, pvc2 := newLocalPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv1, pvc1 := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv2, pvc2 := newBoundWebhookPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv1.Annotations[annotationLastAttachedNode] = "node-a"
 	pv2.Annotations[annotationLastAttachedNode] = "node-b"
 	pvc1.Spec.VolumeName = pv1.Name
@@ -280,8 +293,8 @@ func TestLastNodePreferenceWebhookRejectsConflictingNodesDuringMaintenance(t *te
 }
 
 func TestLastNodePreferenceWebhookSkipsConflictingPVCs(t *testing.T) {
-	pv1, pvc1 := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
-	pv2, pvc2 := newLocalPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv1, pvc1 := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv2, pvc2 := newBoundWebhookPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv1.Annotations[annotationLastAttachedNode] = "node-a"
 	pv2.Annotations[annotationLastAttachedNode] = "node-b"
 	pvc1.Spec.VolumeName = pv1.Name
@@ -305,7 +318,7 @@ func TestLastNodePreferenceWebhookSkipsConflictingPVCs(t *testing.T) {
 }
 
 func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	node := newReadyNode("node-a", true)
@@ -341,7 +354,7 @@ func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
 }
 
 func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-required", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-required", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pvc.Spec.VolumeName = pv.Name
@@ -402,7 +415,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-conflict", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pvc.Spec.VolumeName = pv.Name
@@ -468,7 +481,7 @@ func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *test
 }
 
 func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreferenceDisabled(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-preferred", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-preferred", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pvc.Spec.VolumeName = pv.Name
@@ -522,7 +535,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 }
 
 func TestLastNodePreferenceWebhookSkipsMissingHistoricalLastAttachedNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-missing-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-missing-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-missing"
 	pvc.Spec.VolumeName = pv.Name
 	driver := newWebhookTestDriver(pv, pvc)
@@ -546,7 +559,7 @@ func TestLastNodePreferenceWebhookSkipsMissingHistoricalLastAttachedNode(t *test
 }
 
 func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-tombstoned-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-tombstoned-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
@@ -602,7 +615,7 @@ func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *t
 }
 
 func TestLastNodePreferenceWebhookSkipsMissingExplicitPreferredNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-missing-preferred", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-missing-preferred", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pvc.Spec.VolumeName = pv.Name
 	pvc.Annotations[annotationPreferredNode] = "node-missing"
 	driver := newWebhookTestDriver(pv, pvc)
@@ -626,7 +639,7 @@ func TestLastNodePreferenceWebhookSkipsMissingExplicitPreferredNode(t *testing.T
 }
 
 func TestLastNodePreferenceWebhookRejectsMissingExplicitRequiredNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-missing-required", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-missing-required", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pvc.Spec.VolumeName = pv.Name
 	pvc.Annotations[annotationRequiredNode] = "node-missing"
 	driver := newWebhookTestDriver(pv, pvc)
@@ -650,7 +663,7 @@ func TestLastNodePreferenceWebhookRejectsMissingExplicitRequiredNode(t *testing.
 }
 
 func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-expired", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	pv, pvc := newBoundWebhookPVAndPVC("vol-expired", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
 	pvc.Annotations[annotationRequiredNode] = "node-b"
@@ -686,7 +699,7 @@ func hostLabel(suffix string) string {
 }
 
 func TestLastNodePreferenceWebhookInjectsRequiredSystemDatastoreAffinity(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
 	pvc.Spec.VolumeName = pv.Name
@@ -729,11 +742,75 @@ func TestLastNodePreferenceWebhookInjectsRequiredSystemDatastoreAffinity(t *test
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
 }
 
+func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*corev1.PersistentVolume, *corev1.PersistentVolumeClaim)
+	}{
+		{"bound", nil},
+		{"pending claim", func(_ *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) {
+			pvc.Status.Phase = corev1.ClaimPending
+		}},
+		{"released volume", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Status.Phase = corev1.VolumeReleased
+		}},
+		{"different claim namespace", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.ClaimRef.Namespace = "other"
+		}},
+		{"different claim name", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) { pv.Spec.ClaimRef.Name = "other" }},
+		{"replaced claim UID", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) { pv.Spec.ClaimRef.UID = "old-claim" }},
+		{"missing claim UID", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) { pv.Spec.ClaimRef.UID = "" }},
+		{"deleting claim", func(_ *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) {
+			pvc.DeletionTimestamp = ptr.To(metav1.Now())
+		}},
+		{"deleting volume", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.DeletionTimestamp = ptr.To(metav1.Now())
+		}},
+		{"foreign malformed placement", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.ClaimRef.UID = "other-claim"
+			pv.Spec.CSI.VolumeAttributes[annotationDatastoreID] = "private-invalid-datastore"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pv, pvc := newBoundWebhookPVAndPVC("volume-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+			delete(pv.Annotations, annotationDatastoreID)
+			pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "111"}
+			pv.Annotations[annotationLastAttachedNode] = "node-a"
+			if test.change != nil {
+				test.change(pv, pvc)
+			}
+			node := newReadyNode("node-a", true)
+			node.Labels = map[string]string{corev1.LabelHostname: "host-a", topologySystemDSLabel: "104"}
+			driver := newWebhookTestDriver(pv, pvc, node)
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104))
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}},
+				}}},
+			}
+			patch, warnings, err := NewLastNodePreferenceWebhook(driver).buildPatch(context.Background(), pod)
+			require.NoError(t, err)
+			require.Empty(t, warnings)
+			if test.change != nil {
+				require.Empty(t, patch)
+				return
+			}
+			annotations := map[string]any{}
+			for _, operation := range patch {
+				annotations[operation.Path] = operation.Value
+			}
+			require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
+			require.Equal(t, "node-a", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+		})
+	}
+}
+
 func TestLastNodePreferenceWebhookIntersectsSystemDatastoreAffinity(t *testing.T) {
-	pv1, pvc1 := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv1, pvc1 := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
-	pv2, pvc2 := newLocalPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv2, pvc2 := newBoundWebhookPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "124",
 	})
 	pvc1.Spec.VolumeName = pv1.Name
@@ -784,10 +861,10 @@ func TestLastNodePreferenceWebhookIntersectsSystemDatastoreAffinity(t *testing.T
 }
 
 func TestLastNodePreferenceWebhookRejectsDisjointSystemDatastoreAffinity(t *testing.T) {
-	pv1, pvc1 := newLocalPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv1, pvc1 := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
-	pv2, pvc2 := newLocalPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+	pv2, pvc2 := newBoundWebhookPVAndPVC("vol-2", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "124",
 	})
 	pvc1.Spec.VolumeName = pv1.Name

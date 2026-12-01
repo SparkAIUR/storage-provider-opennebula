@@ -249,23 +249,17 @@ func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, po
 		if volume.PersistentVolumeClaim == nil {
 			continue
 		}
-		pvc, err := w.driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, volume.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
+		pv, pvc, err := w.boundPodVolume(ctx, pod.Namespace, volume.PersistentVolumeClaim.ClaimName)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipping PVC %s: %v", volume.PersistentVolumeClaim.ClaimName, err))
+			warnings = append(warnings, err.Error())
 			continue
 		}
-		if strings.TrimSpace(pvc.Spec.VolumeName) == "" {
+		if pv == nil {
 			continue
 		}
-		pv, err := w.driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipping PV %s: %v", pvc.Spec.VolumeName, err))
-			continue
-		}
-		if pv.Spec.CSI == nil || strings.TrimSpace(pv.Spec.CSI.Driver) != DefaultDriverName {
-			continue
-		}
-		protection, err := localRWOProtectionDecisionForDriver(ctx, w.driver, pv.Spec.CSI.VolumeHandle, "")
+		controller := &ControllerServer{driver: w.driver}
+		binding := volumeRuntimeContextForClaim(pv, pvc)
+		protection, err := controller.localRWOProtectionProjection(ctx, pv.Spec.CSI.VolumeHandle, "", binding, true, false)
 		if err != nil {
 			return decision, warnings, err
 		}
@@ -348,21 +342,12 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 		if volume.PersistentVolumeClaim == nil {
 			continue
 		}
-		pvcName := strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName)
-		if pvcName == "" {
-			continue
-		}
-		pvc, err := w.driver.kubeRuntime.client.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx, pvcName, metav1.GetOptions{})
+		pv, _, err := w.boundPodVolume(ctx, pod.Namespace, volume.PersistentVolumeClaim.ClaimName)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipping PVC %s for system datastore affinity: %v", pvcName, err))
+			warnings = append(warnings, err.Error())
 			continue
 		}
-		if strings.TrimSpace(pvc.Spec.VolumeName) == "" {
-			continue
-		}
-		pv, err := w.driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipping PV %s for system datastore affinity: %v", pvc.Spec.VolumeName, err))
+		if pv == nil {
 			continue
 		}
 		values, reason, err := w.compatibleSystemDatastoresForPV(ctx, pv)
@@ -395,13 +380,36 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 	return values, warnings, nil
 }
 
+func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespace, claimName string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, error) {
+	claimName = strings.TrimSpace(claimName)
+	if claimName == "" {
+		return nil, nil, nil
+	}
+	core := w.driver.kubeRuntime.client.CoreV1()
+	pvc, err := core.PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("skipping PVC %s: %w", claimName, err)
+	}
+	if pvc.Namespace != namespace || pvc.Name != claimName || pvc.UID == "" ||
+		pvc.Status.Phase != corev1.ClaimBound || pvc.DeletionTimestamp != nil || pvc.Spec.VolumeName == "" {
+		return nil, nil, nil
+	}
+	pv, err := core.PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("skipping PV %s: %w", pvc.Spec.VolumeName, err)
+	}
+	if pv.Name != pvc.Spec.VolumeName || pv.UID == "" || pv.Status.Phase != corev1.VolumeBound ||
+		pv.DeletionTimestamp != nil || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != DefaultDriverName {
+		return nil, nil, nil
+	}
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name || ref.UID != pvc.UID {
+		return nil, nil, nil
+	}
+	return pv, pvc, nil
+}
+
 func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.Context, pv *corev1.PersistentVolume) ([]string, string, error) {
-	if pv == nil || pv.Spec.CSI == nil {
-		return nil, "", nil
-	}
-	if strings.TrimSpace(pv.Spec.CSI.Driver) != DefaultDriverName {
-		return nil, "", nil
-	}
 	if opennebula.IsSharedFilesystemVolumeID(pv.Spec.CSI.VolumeHandle) || strings.EqualFold(strings.TrimSpace(pv.Annotations[annotationBackend]), "cephfs") {
 		return nil, "shared filesystem volumes are node-agnostic", nil
 	}

@@ -804,6 +804,17 @@ func (r *KubeRuntime) ResolveVolumeRuntimeContext(ctx context.Context, volumeHan
 }
 
 func (r *KubeRuntime) volumeRuntimeContext(ctx context.Context, pv *corev1.PersistentVolume) *VolumeRuntimeContext {
+	var pvc *corev1.PersistentVolumeClaim
+	if ref := pv.Spec.ClaimRef; ref != nil {
+		claim, err := r.client.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err == nil {
+			pvc = claim
+		}
+	}
+	return volumeRuntimeContextForClaim(pv, pvc)
+}
+
+func volumeRuntimeContextForClaim(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) *VolumeRuntimeContext {
 	runtimeCtx := &VolumeRuntimeContext{
 		PVName:        pv.Name,
 		pvUID:         pv.UID,
@@ -826,11 +837,10 @@ func (r *KubeRuntime) volumeRuntimeContext(ctx context.Context, pv *corev1.Persi
 	if pv.Spec.ClaimRef != nil {
 		runtimeCtx.PVCNamespace = pv.Spec.ClaimRef.Namespace
 		runtimeCtx.PVCName = pv.Spec.ClaimRef.Name
-		pvc, pvcErr := r.client.CoreV1().PersistentVolumeClaims(runtimeCtx.PVCNamespace).Get(ctx, runtimeCtx.PVCName, metav1.GetOptions{})
-		if pvcErr == nil && pv.Spec.ClaimRef.UID != "" && pvc.UID != pv.Spec.ClaimRef.UID {
+		if pvc != nil && pv.Spec.ClaimRef.UID != "" && pvc.UID != pv.Spec.ClaimRef.UID {
 			runtimeCtx.PVCNamespace = ""
 			runtimeCtx.PVCName = ""
-		} else if pvcErr == nil {
+		} else if pvc != nil {
 			runtimeCtx.PVCUID = pv.Spec.ClaimRef.UID
 			runtimeCtx.pvcPhase, runtimeCtx.pvcDeleting = pvc.Status.Phase, pvc.DeletionTimestamp != nil
 			runtimeCtx.verifiedClaimBinding = runtimeCtx.PVCUID != "" && pvc.Spec.VolumeName == pv.Name

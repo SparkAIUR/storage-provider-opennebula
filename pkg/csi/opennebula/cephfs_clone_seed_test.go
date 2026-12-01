@@ -109,7 +109,7 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 		if !m.snapshots[args[8]] {
 			return []byte("Error ENOENT: snapshot does not exist"), errCephENOENT
 		}
-		return []byte(`{"created_at":"2026-11-23 00:00:00.000000"}`), nil
+		return []byte(`{"created_at":"2026-11-23 00:00:00.000000","bytes_quota":1073741824}`), nil
 	case strings.HasPrefix(command, "fs subvolume snapshot create cephfs-prod src "):
 		// Ceph treats creating an existing snapshot as a successful no-op.
 		m.snapshots[args[6]] = true
@@ -972,6 +972,65 @@ func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 					require.Nil(t, result)
 				}
 				require.Empty(t, model.mentioning("fs subvolume resize"))
+			})
+		}
+	}
+}
+
+func TestCephFSCloneChecksSnapshotQuotaBeforeDispatch(t *testing.T) {
+	for _, operation := range []string{"clone", "restore"} {
+		for _, test := range []struct {
+			name, snapshotInfo string
+			limit              int64
+			code               codes.Code
+		}{
+			{"oversized", `{"bytes_quota":1073741824}`, 768 << 20, codes.OutOfRange},
+			{"missing", `{"size":268435456}`, 1 << 30, codes.Unavailable},
+			{"unlimited", `{"bytes_quota":"infinite"}`, 1 << 30, codes.Unavailable},
+			{"invalid", `{"bytes_quota":9223372036854775808}`, 1 << 30, codes.Unavailable},
+			{"equal to limit", `{"bytes_quota":"1073741824"}`, 1 << 30, codes.OK},
+			{"no limit", `{}`, 0, codes.OK},
+		} {
+			t.Run(operation+"/"+test.name, func(t *testing.T) {
+				model := newCephModel()
+				provider := cephFSCloneFixture(t, model)
+				req := cephFSCloneRequest(t, nil)
+				req.SizeBytes, req.Selection.RequiredBytes, req.Selection.LimitBytes = 512<<20, 512<<20, test.limit
+				source := reservedSeed
+				if operation == "restore" {
+					source = "user-snap"
+					snapshot, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+						DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+						SubvolumeName: "src", SnapshotName: source, SourceVolumeID: req.SourceVolumeID,
+					})
+					require.NoError(t, err)
+					req.SourceVolumeID, req.SourceSnapshotID = "", snapshot
+					model.snapshots[source] = true
+				}
+				info := "--format json fs subvolume snapshot info cephfs-prod src " + source + " --group_name csi"
+				model.hook(info, func(context.Context) ([]byte, error, bool) {
+					if model.hasSnapshot(source) {
+						return []byte(test.snapshotInfo), nil, true
+					}
+					return nil, nil, false
+				})
+				model.subvolumes["src"] = 256 << 20
+				result, err := provider.CloneSharedVolume(context.Background(), req)
+				if test.code == codes.OK {
+					require.NoError(t, err)
+					require.EqualValues(t, 1<<30, result.CapacityBytes)
+					require.Len(t, model.mentioning("fs subvolume snapshot clone "), 1)
+				} else {
+					require.Nil(t, result)
+					if test.code == codes.Unavailable {
+						require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+					} else {
+						require.Equal(t, test.code, status.Code(err))
+					}
+					require.Nil(t, model.target)
+					require.Empty(t, model.mentioning("fs subvolume snapshot clone "))
+				}
+				require.Equal(t, operation == "restore", model.hasSnapshot(source))
 			})
 		}
 	}

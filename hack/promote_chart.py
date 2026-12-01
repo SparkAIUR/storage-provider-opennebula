@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 import yaml
+from check_committed_chart import require_chart_identity
 from evidence_input import EvidenceError, require, strict_json_loads
 from release_version import parse_candidate_chart_version
 from upgrade_evidence import PACKAGED_SIDECARS, validate_receipt
@@ -92,11 +93,7 @@ def main():
             )
             files.extractall(tmp, filter="data")
         chart = yaml.safe_load((frozen / "Chart.yaml").read_text())
-        require(
-            chart["version"] == candidate["chartVersion"]
-            and chart["appVersion"] == "v" + candidate["chartVersion"],
-            "committed chart metadata differs from the qualified candidate",
-        )
+        require_chart_identity(chart, candidate["chartVersion"])
         values = yaml.safe_load((frozen / "values.yaml").read_text())
         values["snapshotter"]["image"] = ""
         repo, digest = driver_pin.split("@")

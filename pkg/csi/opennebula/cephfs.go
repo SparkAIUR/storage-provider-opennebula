@@ -668,13 +668,14 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 	}
 
 	var raw struct {
-		CreatedAt string `json:"created_at"`
+		CreatedAt  string          `json:"created_at"`
+		BytesQuota json.RawMessage `json:"bytes_quota"`
 	}
 	if err := json.Unmarshal(output, &raw); err != nil {
 		return cephFSSnapshotInfo{}, fmt.Errorf("failed to parse CephFS snapshot info: %w", err)
 	}
 
-	return cephFSSnapshotInfo{CreatedAt: parseCephTimestamp(raw.CreatedAt)}, nil
+	return cephFSSnapshotInfo{CreatedAt: parseCephTimestamp(raw.CreatedAt), BytesQuota: parseCephQuota(raw.BytesQuota)}, nil
 }
 
 func (p *CephFSVolumeProvider) listSnapshotNames(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) ([]string, error) {
@@ -870,24 +871,30 @@ func (i *cephFSSubvolumeInfo) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	quota := string(raw.BytesQuota)
-	if strings.HasPrefix(quota, `"`) {
-		if err := json.Unmarshal(raw.BytesQuota, &quota); err != nil {
-			return err
-		}
-	}
-	i.BytesQuota = 0
-	if parsed, err := strconv.ParseInt(strings.TrimSpace(quota), 10, 64); err == nil {
-		i.BytesQuota = parsed
-	}
+	i.BytesQuota = parseCephQuota(raw.BytesQuota)
 	i.BytesUsed = raw.BytesUsed
 	i.Path = raw.Path
 	i.CreatedRaw = raw.CreatedRaw
 	return nil
 }
 
+func parseCephQuota(raw json.RawMessage) int64 {
+	quota := string(raw)
+	if strings.HasPrefix(quota, `"`) {
+		if err := json.Unmarshal(raw, &quota); err != nil {
+			return 0
+		}
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(quota), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return parsed
+}
+
 type cephFSSnapshotInfo struct {
-	CreatedAt time.Time
+	CreatedAt  time.Time
+	BytesQuota int64
 }
 
 type cephFSCloneStatus struct {
