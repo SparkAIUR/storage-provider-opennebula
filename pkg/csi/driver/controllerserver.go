@@ -330,7 +330,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	response.Volume.VolumeContext = volumeContext
 
-	reportPlacement := func(volumeID, backend string, datastore opennebula.Datastore, fallback bool, attempts []int, cloneMessage string) {
+	reportPlacement := func(volumeID, backend string, datastore opennebula.Datastore, fallback bool, attempts []int, policy, cloneMessage string) {
 		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
 		s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
 		if eventClaimUID == "" {
@@ -341,9 +341,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		}
 		s.driver.kubeRuntime.annotateProvisionedPVAsync(ctx, rawParams[paramPVName], s.driver.name, volumeID, claim, PlacementReport{
 			Backend:                     backend,
-			DatastoreID:                 datastore.ID,
+			DatastoreID:                 &datastore.ID,
 			DatastoreName:               datastore.Name,
-			SelectionPolicy:             string(selection.Policy),
+			SelectionPolicy:             policy,
 			FallbackUsed:                fallback,
 			CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
 		})
@@ -359,7 +359,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if fallback {
 				emit(eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", datastore.ID, attempts))
 			}
-			emit(eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", datastore.Backend, datastore.ID, datastore.Name, selection.Policy))
+			message := fmt.Sprintf("verified %s datastore %d (%s)", datastore.Backend, datastore.ID, datastore.Name)
+			if policy != "" {
+				message = fmt.Sprintf("selected %s datastore %d (%s) with policy %s", datastore.Backend, datastore.ID, datastore.Name, policy)
+			}
+			emit(eventReasonDatastoreSelected, message)
 		}()
 	}
 
@@ -459,7 +463,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if err := selection.CheckProvisioningClaim(ctx); err != nil {
 				return nil, err
 			}
-			reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs,
+			reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, string(selection.Policy),
 				fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 			return response, nil
@@ -505,7 +509,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		if err := selection.CheckProvisioningClaim(ctx); err != nil {
 			return nil, err
 		}
-		reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, "")
+		reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, string(selection.Policy), "")
 		klog.V(1).InfoS("Shared filesystem volume created successfully",
 			"method", "CreateVolume", "volumeName", name, "requiredBytes", requiredBytes,
 			"policy", selection.Policy, "datastores", selection.Identifiers,
@@ -578,7 +582,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
 			}
 			s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
-			reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs,
+			reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, string(selection.Policy),
 				fmt.Sprintf("cloned source volume %s into datastore %d", sourceID, datastore.ID))
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
@@ -640,6 +644,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(volumeID)
 		}
 		s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
+		reportPlacement(name, datastore.Backend, datastore, false, nil, "", "")
 		return response, nil
 	}
 
@@ -706,7 +711,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ImageID)
 	}
 	s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
-	reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, "")
+	reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, string(selection.Policy), "")
 	klog.V(1).InfoS("Volume created successfully",
 		"method", "CreateVolume", "volumeName", name, "requiredBytes",
 		requiredBytes, "defaultDriverName", DefaultDriverName, "immutableVolume", immutableVolume,
@@ -3219,7 +3224,7 @@ func (s *ControllerServer) startMaintenanceDetachHold(ctx context.Context, req *
 	s.driver.metrics.RecordMaintenance("hold", "started")
 	s.recordPVCEventFromRuntimeContext(ctx, runtimeCtx, eventReasonMaintenanceModePrepared, fmt.Sprintf("maintenance mode is holding local RWO volume %s on node %s without detaching", req.VolumeId, req.NodeId))
 	if history.PendingPublishMove == nil {
-		s.annotateRestartOptimization(ctx, runtimeCtx, req.NodeId, graceSeconds)
+		s.annotateRestartOptimization(runtimeCtx, req.VolumeId, req.NodeId, graceSeconds)
 	}
 	return true, &csi.ControllerUnpublishVolumeResponse{}, nil
 }
@@ -3317,7 +3322,7 @@ func (s *ControllerServer) startDetachGrace(ctx context.Context, runtimeCtx *Vol
 	s.driver.metrics.RecordStickyDetach("started", state.Reason)
 	s.recordPVCEventFromRuntimeContext(ctx, runtimeCtx, eventReasonDetachGraceStarted, fmt.Sprintf("delaying detach for volume %s on node %s for %ds to allow same-node restart reuse", state.VolumeID, state.NodeID, state.GraceSeconds))
 	if annotate {
-		s.annotateRestartOptimization(ctx, runtimeCtx, state.NodeID, state.GraceSeconds)
+		s.annotateRestartOptimization(runtimeCtx, state.VolumeID, state.NodeID, state.GraceSeconds)
 	}
 	return nil
 }
@@ -3625,32 +3630,15 @@ func (s *ControllerServer) clearStickyReuseState(ctx context.Context, volumeID, 
 	s.recordPVCEventFromStickyState(ctx, state, eventReasonDetachGraceReused, fmt.Sprintf("reused existing local attachment on node %s for volume %s", nodeID, volumeID))
 }
 
-func (s *ControllerServer) annotateRestartOptimization(ctx context.Context, runtimeCtx *VolumeRuntimeContext, nodeID string, graceSeconds int) {
+func (s *ControllerServer) annotateRestartOptimization(runtimeCtx *VolumeRuntimeContext, volume, nodeID string, graceSeconds int) {
 	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil || runtimeCtx == nil {
 		return
 	}
-	s.driver.kubeRuntime.AnnotatePVAsync(ctx, runtimeCtx.PVName, PlacementReport{
-		Backend:             runtimeCtx.Backend,
-		DatastoreID:         runtimeCtx.DatastoreID,
-		DatastoreName:       runtimeCtx.PVAnnotations[annotationDatastoreName],
-		SelectionPolicy:     runtimeCtx.PVAnnotations[annotationSelectionPolicy],
-		LastAttachedNode:    nodeID,
-		RestartOptimization: runtimeCtx.RestartMode,
-		DetachGraceSeconds:  graceSeconds,
-	})
+	s.driver.kubeRuntime.annotatePublishedPVAsync(runtimeCtx, s.driver.name, volume, nodeID, graceSeconds)
 }
 
 func (s *ControllerServer) finishPublishMetadata(req *csi.ControllerPublishVolumeRequest, binding *VolumeRuntimeContext) {
-	report := PlacementReport{
-		Backend:             binding.Backend,
-		DatastoreID:         binding.DatastoreID,
-		DatastoreName:       binding.PVAnnotations[annotationDatastoreName],
-		SelectionPolicy:     binding.PVAnnotations[annotationSelectionPolicy],
-		LastAttachedNode:    req.NodeId,
-		RestartOptimization: binding.RestartMode,
-		DetachGraceSeconds:  s.effectiveDetachGraceSeconds(binding),
-	}
-	s.driver.kubeRuntime.annotatePublishedPVAsync(binding, s.driver.name, req.VolumeId, report)
+	s.driver.kubeRuntime.annotatePublishedPVAsync(binding, s.driver.name, req.VolumeId, req.NodeId, s.effectiveDetachGraceSeconds(binding))
 }
 
 func (s *ControllerServer) recordPVCEventFromRuntimeContext(ctx context.Context, runtimeCtx *VolumeRuntimeContext, reason, message string) {

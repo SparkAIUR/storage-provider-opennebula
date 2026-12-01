@@ -283,7 +283,7 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 
 type PlacementReport struct {
 	Backend                     string `json:"backend"`
-	DatastoreID                 int    `json:"datastoreID"`
+	DatastoreID                 *int   `json:"datastoreID,omitempty"`
 	DatastoreName               string `json:"datastoreName"`
 	SelectionPolicy             string `json:"selectionPolicy"`
 	FallbackUsed                bool   `json:"fallbackUsed"`
@@ -424,24 +424,8 @@ func (r *KubeRuntime) EmitWarningEventOnPVC(ctx context.Context, namespace, name
 	r.emitPVCEvent(ctx, namespace, name, corev1.EventTypeWarning, reason, message, expectedUID...)
 }
 
-func (r *KubeRuntime) AnnotatePVAsync(ctx context.Context, pvName string, report PlacementReport) {
-	r.annotatePVAsync(ctx, pvName, report, nil)
-}
-
 func (r *KubeRuntime) annotateProvisionedPVAsync(ctx context.Context, pvName, driver, volume string, claim corev1.ObjectReference, report PlacementReport) {
-	if claim.UID == "" || claim.Namespace == "" || claim.Name == "" {
-		return
-	}
-	r.annotatePVAsync(ctx, pvName, report, func(pv *corev1.PersistentVolume) bool {
-		ref := pv.Spec.ClaimRef
-		return pv.UID != "" && pv.ResourceVersion != "" && pv.DeletionTimestamp == nil &&
-			ref != nil && ref.UID == claim.UID && ref.Namespace == claim.Namespace && ref.Name == claim.Name &&
-			pv.Spec.CSI != nil && pv.Spec.CSI.Driver == driver && pv.Spec.CSI.VolumeHandle == volume
-	})
-}
-
-func (r *KubeRuntime) annotatePVAsync(ctx context.Context, pvName string, report PlacementReport, owns func(*corev1.PersistentVolume) bool) {
-	if r == nil || !r.enabled || pvName == "" {
+	if r == nil || !r.enabled || pvName == "" || claim.UID == "" || claim.Namespace == "" || claim.Name == "" {
 		return
 	}
 
@@ -454,14 +438,16 @@ func (r *KubeRuntime) annotatePVAsync(ctx context.Context, pvName string, report
 			if err != nil {
 				return false, nil
 			}
-			var observed *corev1.PersistentVolume
-			if owns != nil {
-				if !owns(pv) {
-					return pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.UID != "", nil
-				}
-				observed = pv
+			ref := pv.Spec.ClaimRef
+			if ref == nil || ref.UID == "" {
+				return false, nil
 			}
-			payload, err := buildPVAnnotationPatch(report, observed)
+			if pv.UID == "" || pv.ResourceVersion == "" || pv.DeletionTimestamp != nil ||
+				ref.UID != claim.UID || ref.Namespace != claim.Namespace || ref.Name != claim.Name ||
+				pv.Spec.CSI == nil || pv.Spec.CSI.Driver != driver || pv.Spec.CSI.VolumeHandle != volume {
+				return true, nil
+			}
+			payload, err := buildPVAnnotationPatch(report, pv)
 			if err != nil {
 				return false, err
 			}
@@ -474,11 +460,11 @@ func (r *KubeRuntime) annotatePVAsync(ctx context.Context, pvName string, report
 	}()
 }
 
-func (r *KubeRuntime) annotatePublishedPVAsync(binding *VolumeRuntimeContext, driver, volume string, report PlacementReport) {
+func (r *KubeRuntime) annotatePublishedPVAsync(binding *VolumeRuntimeContext, driver, volume, node string, graceSeconds int) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := r.annotatePublishedPV(ctx, binding, driver, volume, report); err != nil {
+		if err := r.annotatePublishedPV(ctx, binding, driver, volume, node, graceSeconds); err != nil {
 			if binding.PVAnnotations[annotationPublishMoveReceipt] != "" || binding.PVAnnotations[annotationAllowCrossNodeUntil] != "" {
 				klog.V(2).InfoS("Failed to annotate published PV", "pvName", binding.PVName)
 				return
@@ -488,7 +474,7 @@ func (r *KubeRuntime) annotatePublishedPVAsync(binding *VolumeRuntimeContext, dr
 	}()
 }
 
-func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRuntimeContext, driver, volume string, report PlacementReport) error {
+func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRuntimeContext, driver, volume, node string, graceSeconds int) error {
 	if binding.pvUID == "" || binding.pvDeleting {
 		return nil
 	}
@@ -505,7 +491,15 @@ func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRu
 			return err
 		}
 	}
-	updates, err := placementAnnotations(report)
+	updates, err := placementAnnotations(PlacementReport{
+		Backend:             binding.Backend,
+		DatastoreID:         annotatedPlacementDatastoreID(pv.Annotations),
+		DatastoreName:       pv.Annotations[annotationDatastoreName],
+		SelectionPolicy:     pv.Annotations[annotationSelectionPolicy],
+		LastAttachedNode:    node,
+		RestartOptimization: binding.RestartMode,
+		DetachGraceSeconds:  graceSeconds,
+	})
 	if err != nil {
 		return err
 	}
@@ -825,10 +819,8 @@ func (r *KubeRuntime) volumeRuntimeContext(ctx context.Context, pv *corev1.Persi
 			runtimeCtx.DetachGraceHint = parsed
 		}
 	}
-	if rawDatastoreID := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDatastoreID]); rawDatastoreID != "" {
-		if parsed, convErr := strconv.Atoi(rawDatastoreID); convErr == nil {
-			runtimeCtx.DatastoreID = parsed
-		}
+	if datastoreID := annotatedPlacementDatastoreID(runtimeCtx.PVAnnotations); datastoreID != nil {
+		runtimeCtx.DatastoreID = *datastoreID
 	}
 
 	if pv.Spec.ClaimRef != nil {
@@ -1095,6 +1087,14 @@ func (r *KubeRuntime) emitNamespacedEvent(ctx context.Context, namespace, name s
 	}
 }
 
+func annotatedPlacementDatastoreID(annotations map[string]string) *int {
+	id, err := strconv.Atoi(strings.TrimSpace(annotations[annotationDatastoreID]))
+	if err != nil || id < 0 {
+		return nil
+	}
+	return &id
+}
+
 func placementAnnotations(report PlacementReport) (map[string]string, error) {
 	summary, err := json.Marshal(report)
 	if err != nil {
@@ -1103,10 +1103,16 @@ func placementAnnotations(report PlacementReport) (map[string]string, error) {
 
 	annotations := map[string]string{
 		annotationBackend:          report.Backend,
-		annotationDatastoreID:      fmt.Sprintf("%d", report.DatastoreID),
-		annotationDatastoreName:    report.DatastoreName,
-		annotationSelectionPolicy:  report.SelectionPolicy,
 		annotationPlacementSummary: string(summary),
+	}
+	if report.DatastoreID != nil {
+		annotations[annotationDatastoreID] = strconv.Itoa(*report.DatastoreID)
+	}
+	if report.DatastoreName != "" {
+		annotations[annotationDatastoreName] = report.DatastoreName
+	}
+	if report.SelectionPolicy != "" {
+		annotations[annotationSelectionPolicy] = report.SelectionPolicy
 	}
 	if strings.TrimSpace(report.LastAttachedNode) != "" {
 		annotations[annotationLastAttachedNode] = strings.TrimSpace(report.LastAttachedNode)
@@ -1126,12 +1132,9 @@ func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentV
 	if err != nil {
 		return nil, err
 	}
-	metadata := map[string]any{"annotations": annotations}
-	if observed != nil {
-		metadata["uid"] = observed.UID
-		metadata["resourceVersion"] = observed.ResourceVersion
-	}
-	return json.Marshal(map[string]any{"metadata": metadata})
+	return json.Marshal(map[string]any{"metadata": map[string]any{
+		"annotations": annotations, "uid": observed.UID, "resourceVersion": observed.ResourceVersion,
+	}})
 }
 
 func namespaceFromServiceAccount() string {

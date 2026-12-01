@@ -2476,21 +2476,22 @@ func validationMetricsDisplay(status inventoryv1alpha1.OpenNebulaDatastoreStatus
 		}
 		return historicalValidationDisplay(validation.Phase, metrics)
 	}
-	current := fioMetricsDisplay(validation.Result, "first-job read p99")
-	if status.LastValidationSummary == current {
-		return current
-	}
-	return fioMetricsDisplay(validation.Result, "p99")
+	return recordedFIOMetricsDisplay(validation.Result, status.LastValidationSummary)
 }
 
 func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus) string {
 	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded {
 		return "-"
 	}
-	if status.Summary != "" {
-		return status.Summary
+	return recordedFIOMetricsDisplay(status.Result, status.Summary)
+}
+
+func recordedFIOMetricsDisplay(result inventoryv1alpha1.ValidationResult, summary string) string {
+	current := fioMetricsDisplay(result, "first-job read p99")
+	if summary == current {
+		return current
 	}
-	return fioMetricsDisplay(status.Result, "p99")
+	return fioMetricsDisplay(result, "p99")
 }
 
 func fioMetricsDisplay(result inventoryv1alpha1.ValidationResult, latencyLabel string) string {

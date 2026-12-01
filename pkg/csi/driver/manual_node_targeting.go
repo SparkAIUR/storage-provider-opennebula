@@ -206,10 +206,8 @@ func volumeRuntimeContextFromPVAndPVC(pv *corev1.PersistentVolume, pvc *corev1.P
 		AccessModes:   append([]corev1.PersistentVolumeAccessMode(nil), pv.Spec.AccessModes...),
 	}
 	runtimeCtx.Backend = strings.TrimSpace(runtimeCtx.PVAnnotations[annotationBackend])
-	if rawDatastoreID := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDatastoreID]); rawDatastoreID != "" {
-		if parsed, err := strconv.Atoi(rawDatastoreID); err == nil {
-			runtimeCtx.DatastoreID = parsed
-		}
+	if datastoreID := annotatedPlacementDatastoreID(runtimeCtx.PVAnnotations); datastoreID != nil {
+		runtimeCtx.DatastoreID = *datastoreID
 	}
 	runtimeCtx.RestartMode = strings.TrimSpace(runtimeCtx.PVAnnotations[annotationRestartOpt])
 	if rawGrace := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDetachGrace]); rawGrace != "" {

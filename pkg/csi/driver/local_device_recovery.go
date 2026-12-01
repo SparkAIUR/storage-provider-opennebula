@@ -784,7 +784,7 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 		}
 		s.clearHotplugGuardState(queueCtx, node)
 		s.clearStickyReuseState(queueCtx, volumeID, node, "disk")
-		s.annotateRestartOptimization(queueCtx, runtimeCtx, node, s.effectiveDetachGraceSeconds(runtimeCtx))
+		s.annotateRestartOptimization(runtimeCtx, volumeID, node, s.effectiveDetachGraceSeconds(runtimeCtx))
 		klog.V(1).InfoS("Local device recovery reattached volume",
 			"volumeID", volumeID, "node", node, "target", target)
 		return nil

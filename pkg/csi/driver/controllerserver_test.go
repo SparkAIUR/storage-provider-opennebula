@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"k8s.io/utils/ptr"
 	"time"
@@ -1043,8 +1044,8 @@ func (*unavailableValidationAuthority) AuthorizeDatastores(context.Context, ...i
 }
 
 func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
-	for _, operation := range []string{"create", "clone"} {
-		for _, observation := range []string{"topology changed", "foreign PV", "verified PV"} {
+	for _, operation := range []string{"create", "clone", "reuse"} {
+		for _, observation := range []string{"topology changed", "foreign claim", "foreign driver", "foreign handle", "verified PV"} {
 			t.Run(operation+"/"+observation, func(t *testing.T) {
 				ctx := context.Background()
 				provider := &MockOpenNebulaVolumeProviderTestify{}
@@ -1066,14 +1067,25 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 						},
 					},
 				}
-				if observation == "foreign PV" {
+				switch observation {
+				case "foreign claim":
 					pv.Spec.ClaimRef.UID = "replacement-claim"
+				case "foreign driver":
+					pv.Spec.CSI.Driver = "other.csi.example"
+				case "foreign handle":
+					pv.Spec.CSI.VolumeHandle = "other-volume"
 				}
 				kube := fake.NewSimpleClientset(claim, node, pv)
 				controller.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
 				datastore := opennebula.Datastore{ID: 100, Name: "local-disk", Type: "local", Backend: "local", Category: "IMAGE", CompatibleSystemDatastores: []int{200}}
-				provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
-					Return([]opennebula.Datastore{datastore}, nil).Twice()
+				initialResolution := provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+					Return([]opennebula.Datastore{datastore}, nil).Once()
+				expectedDatastore := &datastore
+				if operation == "reuse" {
+					expectedDatastore = nil
+				} else {
+					initialResolution.Twice()
+				}
 				result := &opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize}
 				req := &csi.CreateVolumeRequest{
 					Name: "pvc-fixture-claim", CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
@@ -1087,18 +1099,21 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 						storageClassParamDatastoreIDs: "100",
 					},
 				}
-				if operation == "clone" {
+				switch operation {
+				case "clone":
 					result.CloneSourceImageID = ptr.To(6)
 					req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
 						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source-volume"},
 					}}
 					provider.On("CloneVolume", mock.Anything, req.Name, "source-volume", mock.Anything).Return(result, nil).Once()
-				} else {
+				case "reuse":
+					provider.On("VolumeExists", mock.Anything, req.Name).Return(7, volumeSize, nil).Once()
+				case "create":
 					provider.On("VolumeExists", mock.Anything, req.Name).Return(-1, -1, nil).Once()
 					provider.On("CreateVolume", mock.Anything, req.Name, mock.Anything, mock.Anything, false, "", mock.Anything, mock.Anything).
 						Return(result, nil).Once()
 				}
-				provider.On("InspectDiskForResponse", mock.Anything, req.Name, 7, &datastore, result.CloneSourceImageID, mock.Anything).
+				provider.On("InspectDiskForResponse", mock.Anything, req.Name, 7, expectedDatastore, result.CloneSourceImageID, mock.Anything).
 					Return(datastore, int64(volumeSize), nil).Once().Run(func(mock.Arguments) {
 					if observation == "topology changed" {
 						updated := node.DeepCopy()
@@ -1106,37 +1121,44 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 						require.NoError(t, kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), updated, ""))
 					}
 				})
-				response, err := reviewControllerClient(t, controller).CreateVolume(ctx, req)
-				if observation == "topology changed" {
-					require.Equal(t, codes.Unavailable, status.Code(err))
-					require.ErrorContains(t, err, "selected claim or node topology changed")
-					require.Nil(t, response)
-					for _, action := range kube.Actions() {
-						require.False(t, action.Matches("create", "events") || action.Matches("patch", "persistentvolumes"))
+				synctest.Test(t, func(t *testing.T) {
+					response, err := controller.CreateVolume(ctx, req)
+					if observation == "topology changed" {
+						require.Equal(t, codes.Unavailable, status.Code(err))
+						require.ErrorContains(t, err, "selected claim or node topology changed")
+						require.Nil(t, response)
+					} else {
+						require.NoError(t, err)
+						require.Equal(t, req.Name, response.GetVolume().GetVolumeId())
+						require.Equal(t, "100", response.GetVolume().GetVolumeContext()[annotationDatastoreID])
 					}
+				})
+				var selected, patches int
+				for _, action := range kube.Actions() {
+					if action.Matches("create", "events") {
+						event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+						require.Equal(t, claim.UID, event.InvolvedObject.UID)
+						if event.Reason == eventReasonDatastoreSelected {
+							selected++
+						}
+					}
+					if action.Matches("patch", "persistentvolumes") {
+						patches++
+					}
+				}
+				current, err := kube.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				if observation == "verified PV" {
+					require.Equal(t, 1, patches)
+					require.Equal(t, "100", current.Annotations[annotationDatastoreID])
 				} else {
-					require.NoError(t, err)
-					require.Equal(t, req.Name, response.GetVolume().GetVolumeId())
-					require.Eventually(t, func() bool {
-						var selected, pvObserved bool
-						for _, action := range kube.Actions() {
-							if action.Matches("create", "events") {
-								event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
-								selected = selected || event.Reason == eventReasonDatastoreSelected && event.InvolvedObject.UID == claim.UID
-							}
-							pvObserved = pvObserved || action.Matches("get", "persistentvolumes")
-						}
-						if observation == "foreign PV" {
-							return selected && pvObserved
-						}
-						current, err := kube.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
-						return selected && err == nil && current.Annotations[annotationDatastoreID] == "100"
-					}, time.Second, time.Millisecond)
-					if observation == "foreign PV" {
-						for _, action := range kube.Actions() {
-							require.False(t, action.Matches("patch", "persistentvolumes"))
-						}
-					}
+					require.Zero(t, patches)
+					require.Equal(t, pv.Annotations, current.Annotations)
+				}
+				if observation == "topology changed" {
+					require.Zero(t, selected)
+				} else {
+					require.Equal(t, 1, selected)
 				}
 				provider.AssertExpectations(t)
 			})
@@ -3309,30 +3331,48 @@ func TestControllerUnpublishVolumeIncludesDetachFailureDetailInInternalError(t *
 }
 
 func TestControllerUnpublishVolumeStartsStickyDetachGraceForOptedInLocalPVC(t *testing.T) {
-	pv, pvc := newLocalPVAndPVC("vol-sticky", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
-		annotationRestartOpt:  restartOptimizationAnnotationValue,
-		annotationDetachGrace: "120",
-	})
-	driver := newStickyTestDriver(t, pv, pvc)
-	mockProvider := new(MockOpenNebulaVolumeProviderTestify)
-	mockProvider.On("VolumeExists", mock.Anything, "vol-sticky").Return(1, 1, nil)
-	mockProvider.On("NodeExists", mock.Anything, "node-1").Return(41, nil)
-	mockProvider.On("GetVolumeInNode", mock.Anything, 1, 41).Return("vdb", nil).Twice()
+	for _, datastore := range []string{"", "0", "111"} {
+		t.Run("datastore="+datastore, func(t *testing.T) {
+			pv, pvc := newLocalPVAndPVC("vol-sticky", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
+				annotationRestartOpt:  restartOptimizationAnnotationValue,
+				annotationDetachGrace: "120",
+			})
+			pv.ResourceVersion = "1"
+			if datastore == "" {
+				delete(pv.Annotations, annotationDatastoreID)
+			} else {
+				pv.Annotations[annotationDatastoreID] = datastore
+			}
+			driver := newStickyTestDriver(t, pv, pvc)
+			mockProvider := new(MockOpenNebulaVolumeProviderTestify)
+			mockProvider.On("VolumeExists", mock.Anything, "vol-sticky").Return(1, 1, nil)
+			mockProvider.On("NodeExists", mock.Anything, "node-1").Return(41, nil)
+			mockProvider.On("GetVolumeInNode", mock.Anything, 1, 41).Return("vdb", nil).Twice()
 
-	cs := getTestControllerServerWithDriver(mockProvider, &MockSharedFilesystemProviderTestify{}, driver)
-	resp, err := cs.ControllerUnpublishVolume(context.Background(), &csi.ControllerUnpublishVolumeRequest{
-		VolumeId: "vol-sticky",
-		NodeId:   "node-1",
-	})
-	require.NoError(t, err)
-	require.NotNil(t, resp)
+			cs := getTestControllerServerWithDriver(mockProvider, &MockSharedFilesystemProviderTestify{}, driver)
+			synctest.Test(t, func(t *testing.T) {
+				resp, err := cs.ControllerUnpublishVolume(context.Background(), &csi.ControllerUnpublishVolumeRequest{
+					VolumeId: "vol-sticky",
+					NodeId:   "node-1",
+				})
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+			})
+			current, err := driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(context.Background(), pv.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, "node-1", current.Annotations[annotationLastAttachedNode])
+			got, present := current.Annotations[annotationDatastoreID]
+			require.Equal(t, datastore != "", present)
+			require.Equal(t, datastore, got)
 
-	state, ok := driver.stickyAttachments.Get("vol-sticky")
-	require.True(t, ok)
-	assert.Equal(t, "node-1", state.NodeID)
-	assert.Equal(t, 120, state.GraceSeconds)
-	mockProvider.AssertNotCalled(t, "DetachVolume", mock.Anything, "vol-sticky", "node-1")
-	mockProvider.AssertExpectations(t)
+			state, ok := driver.stickyAttachments.Get("vol-sticky")
+			require.True(t, ok)
+			assert.Equal(t, "node-1", state.NodeID)
+			assert.Equal(t, 120, state.GraceSeconds)
+			mockProvider.AssertNotCalled(t, "DetachVolume", mock.Anything, "vol-sticky", "node-1")
+			mockProvider.AssertExpectations(t)
+		})
+	}
 }
 
 func TestControllerUnpublishVolumeStartsMaintenanceHold(t *testing.T) {

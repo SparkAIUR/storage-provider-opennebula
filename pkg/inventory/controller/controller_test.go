@@ -434,10 +434,14 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 	}
 	for _, scenario := range []struct {
 		summary string
+		want    string
 		p99     *int64
 	}{
-		{"R:- W:8k p99:0µs", int64PtrTest(0)},
-		{"R:- W:8k first-job read p99:-", nil},
+		{"R:- W:8k p99:0µs", "R:- W:8k p99:0µs", int64PtrTest(0)},
+		{"R:- W:8k first-job read p99:-", "R:- W:8k first-job read p99:-", nil},
+		{"-", "R:- W:8k p99:4ms", int64PtrTest(4000)},
+		{"R:- W:8k first-job read p99:0µs", "R:- W:8k p99:4ms", int64PtrTest(4000)},
+		{"arbitrary summary", "R:- W:8k p99:4ms", int64PtrTest(4000)},
 	} {
 		result := inventoryv1alpha1.ValidationResult{WriteIops: int64PtrTest(8000), LatencyP99Micros: scenario.p99}
 		item.Status.Validation.Result = result
@@ -445,11 +449,11 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 		benchmark.Status.Result = result
 		benchmark.Status.Summary = scenario.summary
 		manual := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, nil)
-		require.Equal(t, scenario.summary, manual.MetricsDisplay)
-		require.Equal(t, scenario.summary, manual.LastValidationSummary)
+		require.Equal(t, scenario.want, manual.MetricsDisplay)
+		require.Equal(t, scenario.want, manual.LastValidationSummary)
 		withBenchmark := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, benchmark)
-		require.Equal(t, scenario.summary, withBenchmark.MetricsDisplay)
-		require.Equal(t, scenario.summary, meta.FindStatusCondition(withBenchmark.Conditions, "RecentBenchmarkSucceeded").Message)
+		require.Equal(t, scenario.want, withBenchmark.MetricsDisplay)
+		require.Equal(t, scenario.want, meta.FindStatusCondition(withBenchmark.Conditions, "RecentBenchmarkSucceeded").Message)
 	}
 
 }

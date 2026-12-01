@@ -5874,6 +5874,24 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 				accessible := retried.GetVolume().GetAccessibleTopology()
 				require.Len(t, accessible, 1)
 				require.Equal(t, topology200, accessible[0].GetSegments())
+				if tc.change == "image disabled before response verification" {
+					require.Equal(t, "100", retried.GetVolume().GetVolumeContext()[annotationDatastoreID])
+					pvs := driver.kubeRuntime.client.CoreV1().PersistentVolumes()
+					_, err := pvs.Create(ctx, &corev1.PersistentVolume{
+						ObjectMeta: metav1.ObjectMeta{Name: name, UID: "provisioned-pv", ResourceVersion: "1"},
+						Spec: corev1.PersistentVolumeSpec{
+							ClaimRef: &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
+							PersistentVolumeSource: corev1.PersistentVolumeSource{
+								CSI: &corev1.CSIPersistentVolumeSource{Driver: driver.name, VolumeHandle: name, VolumeAttributes: retried.GetVolume().GetVolumeContext()},
+							},
+						},
+					}, metav1.CreateOptions{})
+					require.NoError(t, err)
+					require.Eventually(t, func() bool {
+						pv, err := pvs.Get(ctx, name, metav1.GetOptions{})
+						return err == nil && pv.Annotations[annotationDatastoreID] == "100"
+					}, 3*time.Second, 5*time.Millisecond)
+				}
 			}
 			if tc.path == "clone fresh target" {
 				id, size, err := provider.VolumeExists(ctx, name)
@@ -10357,12 +10375,20 @@ func TestControllerPublishRefreshesProtectionAndTarget(t *testing.T) {
 }
 
 func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
-	for _, mode := range []string{"renewed-grant", "replaced-pv", "unchanged"} {
+	for _, mode := range []string{"renewed-grant", "replaced-pv", "unchanged", "datastore missing", "datastore zero"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const volume = "volume-test"
 			pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
 			pv.ResourceVersion = "1"
+			switch mode {
+			case "datastore missing":
+				delete(pv.Annotations, annotationDatastoreID)
+				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "100"}
+			case "datastore zero":
+				pv.Annotations[annotationDatastoreID] = "0"
+				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "0"}
+			}
 			pv.Annotations[annotationAllowCrossNodeUntil] = "2099-01-01T00:00:00Z"
 			node := newReadyNode("node-old", true)
 			driver := newStickyTestDriver(t, pv, pvc, node)
@@ -10370,7 +10396,7 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			attempted := make(chan struct{})
 			kube.PrependReactor("patch", "persistentvolumes", func(action ktesting.Action) (bool, kruntime.Object, error) {
 				defer close(attempted)
-				if mode != "unchanged" {
+				if mode == "renewed-grant" || mode == "replaced-pv" {
 					changedPV := pv.DeepCopy()
 					changedPV.ResourceVersion = "2"
 					if mode == "renewed-grant" {
@@ -10403,9 +10429,20 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			case "replaced-pv":
 				require.Equal(t, types.UID("different-pv-uid"), current.UID)
 				require.Empty(t, current.Annotations[annotationLastAttachedNode])
-			case "unchanged":
+			default:
 				require.Equal(t, node.Name, current.Annotations[annotationLastAttachedNode])
 				require.Equal(t, "2099-01-01T00:00:00Z", current.Annotations[annotationAllowCrossNodeUntil])
+				var summary map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
+				switch mode {
+				case "datastore missing":
+					require.NotContains(t, current.Annotations, annotationDatastoreID)
+					require.NotContains(t, summary, "datastoreID")
+				case "datastore zero":
+					require.Equal(t, "0", current.Annotations[annotationDatastoreID])
+					require.JSONEq(t, "0", string(summary["datastoreID"]))
+				}
+
 			}
 		})
 	}
