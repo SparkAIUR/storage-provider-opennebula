@@ -10381,6 +10381,8 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			const volume = "volume-test"
 			pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
 			pv.ResourceVersion = "1"
+			pv.Annotations[annotationSelectionPolicy] = "ordered"
+			pv.Annotations[annotationPlacementSummary] = `{"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true}`
 			switch mode {
 			case "datastore missing":
 				delete(pv.Annotations, annotationDatastoreID)
@@ -10434,6 +10436,10 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 				require.Equal(t, "2099-01-01T00:00:00Z", current.Annotations[annotationAllowCrossNodeUntil])
 				var summary map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
+				require.Equal(t, "ordered", current.Annotations[annotationSelectionPolicy])
+				require.JSONEq(t, `"least-used"`, string(summary["selectionPolicy"]))
+				require.JSONEq(t, "true", string(summary["fallbackUsed"]))
+				require.JSONEq(t, "true", string(summary["compatibilityAwareSelection"]))
 				switch mode {
 				case "datastore missing":
 					require.NotContains(t, current.Annotations, annotationDatastoreID)

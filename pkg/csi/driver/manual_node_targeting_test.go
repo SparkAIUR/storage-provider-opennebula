@@ -105,9 +105,18 @@ func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: node.Name}})
 	driver.nodeID = node.Name
 	driver.featureGates.TopologyAccessibility = true
-	info, err := (&NodeServer{Driver: driver}).NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	nodeServer := &NodeServer{Driver: driver}
+	info, err := nodeServer.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.ErrorContains(t, err, "conflicts with verified OpenNebula topology")
+	require.Nil(t, info)
+
+	driver.featureGates.TopologyAccessibility = false
+	info, err = nodeServer.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
 	require.NoError(t, err)
 	require.Nil(t, info.GetAccessibleTopology())
+	driver.featureGates.TopologyAccessibility = true
+
 	require.ErrorContains(t, driver.kubeRuntime.ValidateManualNodeTarget(ctx, &VolumeRuntimeContext{Backend: "local", DatastoreID: 111}, node.Name, "target"), "conflicts with verified OpenNebula topology")
 	controller := &ControllerServer{driver: driver}
 	_, err = controller.applyCreateVolumeTopology(ctx, opennebula.DatastoreSelectionConfig{}, "fixture", map[string]string{
@@ -130,6 +139,11 @@ func TestConflictingProviderTopologyIsUnavailableForPlacement(t *testing.T) {
 	allowed, _ := podAllowsNodeTarget(pod, node)
 	require.False(t, allowed)
 	delete(node.Labels, inventoryv1alpha1.NodeSystemDatastoreConflictLabel)
+	_, err = driver.kubeRuntime.client.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	info, err = nodeServer.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"topology.opennebula.sparkaiur.io/system-ds": "104"}, info.GetAccessibleTopology().GetSegments())
 	allowed, _ = podAllowsNodeTarget(pod, node)
 	require.True(t, allowed)
 }

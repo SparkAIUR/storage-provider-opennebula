@@ -282,12 +282,12 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 }
 
 type PlacementReport struct {
-	Backend                     string `json:"backend"`
+	Backend                     string `json:"backend,omitempty"`
 	DatastoreID                 *int   `json:"datastoreID,omitempty"`
-	DatastoreName               string `json:"datastoreName"`
-	SelectionPolicy             string `json:"selectionPolicy"`
-	FallbackUsed                bool   `json:"fallbackUsed"`
-	CompatibilityAwareSelection bool   `json:"compatibilityAwareSelection"`
+	DatastoreName               string `json:"datastoreName,omitempty"`
+	SelectionPolicy             string `json:"selectionPolicy,omitempty"`
+	FallbackUsed                *bool  `json:"fallbackUsed,omitempty"`
+	CompatibilityAwareSelection *bool  `json:"compatibilityAwareSelection,omitempty"`
 	LastAttachedNode            string `json:"lastAttachedNode,omitempty"`
 	RestartOptimization         string `json:"restartOptimization,omitempty"`
 	DetachGraceSeconds          int    `json:"detachGraceSeconds,omitempty"`
@@ -492,14 +492,10 @@ func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRu
 		}
 	}
 	updates, err := placementAnnotations(PlacementReport{
-		Backend:             binding.Backend,
-		DatastoreID:         annotatedPlacementDatastoreID(pv.Annotations),
-		DatastoreName:       pv.Annotations[annotationDatastoreName],
-		SelectionPolicy:     pv.Annotations[annotationSelectionPolicy],
 		LastAttachedNode:    node,
 		RestartOptimization: binding.RestartMode,
 		DetachGraceSeconds:  graceSeconds,
-	})
+	}, pv.Annotations)
 	if err != nil {
 		return err
 	}
@@ -1095,15 +1091,32 @@ func annotatedPlacementDatastoreID(annotations map[string]string) *int {
 	return &id
 }
 
-func placementAnnotations(report PlacementReport) (map[string]string, error) {
-	summary, err := json.Marshal(report)
+func placementAnnotations(report PlacementReport, observed map[string]string) (map[string]string, error) {
+	fields := make(map[string]json.RawMessage)
+	if recorded := observed[annotationPlacementSummary]; recorded != "" {
+		if err := json.Unmarshal([]byte(recorded), &fields); err != nil {
+			return nil, fmt.Errorf("failed to read placement summary: %w", err)
+		}
+	}
+	update, err := json.Marshal(report)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal placement update: %w", err)
+	}
+	if err := json.Unmarshal(update, &fields); err != nil {
+		return nil, fmt.Errorf("failed to merge placement summary: %w", err)
+	}
+	if _, recorded := fields["datastoreID"]; !recorded {
+		if id := annotatedPlacementDatastoreID(observed); id != nil {
+			fields["datastoreID"] = json.RawMessage(strconv.Itoa(*id))
+		}
+	}
+	summary, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal placement summary: %w", err)
 	}
-
-	annotations := map[string]string{
-		annotationBackend:          report.Backend,
-		annotationPlacementSummary: string(summary),
+	annotations := map[string]string{annotationPlacementSummary: string(summary)}
+	if report.Backend != "" {
+		annotations[annotationBackend] = report.Backend
 	}
 	if report.DatastoreID != nil {
 		annotations[annotationDatastoreID] = strconv.Itoa(*report.DatastoreID)
@@ -1128,7 +1141,7 @@ func placementAnnotations(report PlacementReport) (map[string]string, error) {
 }
 
 func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentVolume) ([]byte, error) {
-	annotations, err := placementAnnotations(report)
+	annotations, err := placementAnnotations(report, observed.Annotations)
 	if err != nil {
 		return nil, err
 	}

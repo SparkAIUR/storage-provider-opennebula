@@ -180,7 +180,10 @@ func (d *Driver) nodeAccessibleTopology(ctx context.Context) (*csi.Topology, err
 		if err != nil {
 			return nil, err
 		}
-		value, _ = liveNodeSystemDatastore(node)
+		value, err = liveNodeSystemDatastore(node)
+		if errors.Is(err, errNodeSystemDatastoreConflict) {
+			return nil, err
+		}
 	} else {
 		value, _ = d.PluginConfig.GetString(config.NodeTopologySystemDSVar)
 	}

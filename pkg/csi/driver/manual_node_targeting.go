@@ -338,11 +338,11 @@ func (r *KubeRuntime) NodeSystemDatastore(ctx context.Context, nodeName string) 
 }
 
 func liveNodeSystemDatastore(node *corev1.Node) (string, error) {
-	if !node.DeletionTimestamp.IsZero() {
-		return "", fmt.Errorf("node %s is terminating", node.Name)
-	}
 	if _, conflict := node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel]; conflict {
 		return "", fmt.Errorf("node %s: %w", node.Name, errNodeSystemDatastoreConflict)
+	}
+	if !node.DeletionTimestamp.IsZero() {
+		return "", fmt.Errorf("node %s is terminating", node.Name)
 	}
 	if value := node.Labels[topologySystemDSLabel]; value != "" {
 		if _, ok := opennebula.ParseSystemDatastoreTopologyID(value); !ok {

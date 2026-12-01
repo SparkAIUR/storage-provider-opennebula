@@ -1067,6 +1067,11 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 						},
 					},
 				}
+				pv.Annotations = map[string]string{
+					annotationSelectionPolicy:  "least-used",
+					annotationLastAttachedNode: "previous-node",
+					annotationPlacementSummary: `{"datastoreID":100,"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true,"lastAttachedNode":"previous-node"}`,
+				}
 				switch observation {
 				case "foreign claim":
 					pv.Spec.ClaimRef.UID = "replacement-claim"
@@ -1151,14 +1156,40 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 				if observation == "verified PV" {
 					require.Equal(t, 1, patches)
 					require.Equal(t, "100", current.Annotations[annotationDatastoreID])
+					var summary map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
+					require.JSONEq(t, `"previous-node"`, string(summary["lastAttachedNode"]))
+					if operation == "reuse" {
+						require.Equal(t, "least-used", current.Annotations[annotationSelectionPolicy])
+						require.JSONEq(t, `"least-used"`, string(summary["selectionPolicy"]))
+						require.JSONEq(t, "true", string(summary["fallbackUsed"]))
+						require.JSONEq(t, "true", string(summary["compatibilityAwareSelection"]))
+					} else {
+						require.JSONEq(t, "false", string(summary["fallbackUsed"]))
+					}
 				} else {
 					require.Zero(t, patches)
 					require.Equal(t, pv.Annotations, current.Annotations)
 				}
-				if observation == "topology changed" {
-					require.Zero(t, selected)
-				} else {
+				wantSelection := observation != "topology changed" && operation != "reuse"
+				if wantSelection {
 					require.Equal(t, 1, selected)
+				} else {
+					require.Zero(t, selected)
+				}
+				metrics, err := controller.driver.metrics.registry.Gather()
+				require.NoError(t, err)
+				var selectionMetrics int
+				for _, metric := range metrics {
+					switch metric.GetName() {
+					case "opennebula_csi_datastore_selection_total", "opennebula_csi_datastore_free_bytes", "opennebula_csi_datastore_total_bytes":
+						selectionMetrics++
+					}
+				}
+				if wantSelection {
+					require.Equal(t, 3, selectionMetrics)
+				} else {
+					require.Zero(t, selectionMetrics)
 				}
 				provider.AssertExpectations(t)
 			})
@@ -3338,6 +3369,7 @@ func TestControllerUnpublishVolumeStartsStickyDetachGraceForOptedInLocalPVC(t *t
 				annotationDetachGrace: "120",
 			})
 			pv.ResourceVersion = "1"
+			pv.Annotations[annotationPlacementSummary] = `{"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true}`
 			if datastore == "" {
 				delete(pv.Annotations, annotationDatastoreID)
 			} else {
@@ -3364,6 +3396,12 @@ func TestControllerUnpublishVolumeStartsStickyDetachGraceForOptedInLocalPVC(t *t
 			got, present := current.Annotations[annotationDatastoreID]
 			require.Equal(t, datastore != "", present)
 			require.Equal(t, datastore, got)
+			var summary map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
+			require.JSONEq(t, `"least-used"`, string(summary["selectionPolicy"]))
+			require.JSONEq(t, "true", string(summary["fallbackUsed"]))
+			require.JSONEq(t, "true", string(summary["compatibilityAwareSelection"]))
+			require.JSONEq(t, `"node-1"`, string(summary["lastAttachedNode"]))
 
 			state, ok := driver.stickyAttachments.Get("vol-sticky")
 			require.True(t, ok)
