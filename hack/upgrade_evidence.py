@@ -673,37 +673,79 @@ def require_rc1_preflight(spec, candidate):
             ids.add(value)
         return ids
 
-    approved = datastore_ids(candidate.get("hpldbPreflightDatastores"))
-    require(approved and datastore_ids(preflight.get("datastores")) == approved,
-            "hpldb preflight must cover the exact reviewed bridge datastore scope")
+    audited = datastore_ids(candidate.get("hpldbPreflightDatastores"))
+    require(audited and datastore_ids(preflight.get("datastores")) == audited,
+            "hpldb preflight must cover the exact reviewed audit datastore scope")
+
+    driver = values["driver"]
+    policy = driver.get("cephBridgeIdentities")
+    require(isinstance(policy, dict) and type(policy.get("version")) is int and policy["version"] == 1
+            and isinstance(policy.get("datastores"), list),
+            "hpldb preflight requires the reviewed inline Ceph bridge policy")
+    entries = policy["datastores"]
+    require(all(isinstance(entry, dict) and type(entry.get("datastoreID")) is int for entry in entries),
+            "hpldb preflight requires explicit bridge datastore IDs")
+    bridge_ids = datastore_ids([entry["datastoreID"] for entry in entries])
+    require(bridge_ids and bridge_ids <= audited,
+            "hpldb preflight must audit every explicitly bound bridge datastore")
+    require(candidate.get("hpldbBridgePolicySHA256") == hashlib.sha256(canonical_json(policy).encode()).hexdigest(),
+            "hpldb preflight bridge policy differs from private review")
 
 
-def require_rollout_helm_release(release, candidate, *, rc1):
-    metadata = release.get("metadata", {})
+def require_rollout_release_identity(release, *, rc1):
     target = "hpldb HelmRelease" if rc1 else "rollout HelmRelease"
+    metadata = release.get("metadata", {}) if isinstance(release, dict) else {}
     require(
-        release.get("kind") == "HelmRelease"
+        isinstance(release, dict) and release.get("kind") == "HelmRelease" and isinstance(metadata, dict)
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
         f"unexpected {target} identity",
     )
     require(not metadata.get("deletionTimestamp"), f"{target} is terminating")
+
+
+def require_rc1_desired_release(release, candidate):
+    require_rollout_release_identity(release, rc1=True)
+    spec = release.get("spec")
+    require(isinstance(spec, dict), "hpldb HelmRelease spec is missing")
+    chart = spec.get("chart", {})
+    chart_spec = chart.get("spec", {}) if isinstance(chart, dict) else {}
+    require(isinstance(chart_spec, dict) and chart_spec.get("chart") == "opennebula-csi"
+            and chart_spec.get("version") == RC1_CHART_VERSION, "Flux chart version differs or chart name is unverified")
+    require(spec.get("valuesFrom") in (None, []), "hpldb HelmRelease must use inline Helm values")
+    values = spec.get("values")
+    require(isinstance(values, dict), "hpldb HelmRelease must use inline Helm values")
+    controller = values.get("controller", {})
+    replicas = controller.get("replicaCount") if isinstance(controller, dict) else None
+    require(type(replicas) is int and replicas == 1,
+            "hpldb HelmRelease must declare controller.replicaCount: 1")
+    node = values.get("node", {})
+    gates = values.get("featureGates", {})
+    require(isinstance(node, dict) and node.get("requireTopology") is True
+            and isinstance(gates, dict) and gates.get("topologyAccessibility") is True,
+            "hpldb HelmRelease must declare node.requireTopology and featureGates.topologyAccessibility")
+    driver = values.get("driver", {})
+    preference = driver.get("lastNodePreference", {}) if isinstance(driver, dict) else {}
+    webhook = preference.get("webhook", {}) if isinstance(preference, dict) else {}
+    require(isinstance(webhook, dict) and webhook.get("enabled") is False,
+            "hpldb HelmRelease must declare driver.lastNodePreference.webhook.enabled: false")
+    for env in (driver.get("env"), controller.get("extraEnv"), node.get("extraEnv")):
+        require(env is None or (isinstance(env, list) and all(
+            isinstance(entry, dict) and entry.get("name") not in (
+                "ONE_CSI_CEPH_BRIDGE_IDENTITIES", "ONE_CSI_FEATURE_GATES", "ONE_CSI_NODE_REQUIRE_TOPOLOGY",
+            ) for entry in env
+        )), "hpldb HelmRelease must use the chart settings for bridge policy and topology")
+    require_rc1_preflight(spec, candidate)
+
+
+def require_rollout_helm_release(release, candidate, *, rc1):
     if rc1:
-        require_rc1_preflight(release.get("spec", {}), candidate)
-        values = release.get("spec", {}).get("values", {})
-        controller = values.get("controller", {}) if isinstance(values, dict) else {}
-        replicas = controller.get("replicaCount") if isinstance(controller, dict) else None
-        require(type(replicas) is int and replicas == 1,
-                "hpldb HelmRelease must declare controller.replicaCount: 1")
-        node = values.get("node", {})
-        gates = values.get("featureGates", {})
-        require(isinstance(node, dict) and node.get("requireTopology") is True
-                and isinstance(gates, dict) and gates.get("topologyAccessibility") is True,
-                "hpldb HelmRelease must declare node.requireTopology and featureGates.topologyAccessibility")
-        driver = values.get("driver", {})
-        preference = driver.get("lastNodePreference", {}) if isinstance(driver, dict) else {}
-        webhook = preference.get("webhook", {}) if isinstance(preference, dict) else {}
-        require(isinstance(webhook, dict) and webhook.get("enabled") is False,
-                "hpldb HelmRelease must declare driver.lastNodePreference.webhook.enabled: false")
+        require_rc1_desired_release(release, candidate)
+        desired_exact = RC1_CHART_VERSION
+    else:
+        require_rollout_release_identity(release, rc1=False)
+        chart = release.get("spec", {}).get("chart", {}).get("spec", {})
+        desired_exact = exact_rollout_chart_pin(chart.get("version"))
+    metadata = release["metadata"]
     release_status = release.get("status", {})
     history = release_status.get("history")
     require(
@@ -722,14 +764,11 @@ def require_rollout_helm_release(release, candidate, *, rc1):
         "deployed Helm chart is unverified",
     )
     version = deployed[0]["chartVersion"]
-    chart = release.get("spec", {}).get("chart", {}).get("spec", {})
-    desired = chart.get("version")
-    desired_exact = exact_rollout_chart_pin(desired)
     if not rc1:
         require_legacy_rollout_version(version, desired_exact)
     require(
         version == candidate.get("chartVersion")
-        and (version == desired == RC1_CHART_VERSION if rc1 else desired_exact in (None, version)),
+        and desired_exact in (None, version),
         "Flux chart version differs",
     )
     require(

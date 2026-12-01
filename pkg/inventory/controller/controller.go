@@ -539,7 +539,7 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 		}
 		label := labels[topologySystemDSLabel]
 		_, conflict := labels[conflictKey]
-		if err == nil && !conflict {
+		if _, valid := opennebula.ParseSystemDatastoreTopologyID(label); err == nil && !conflict && valid {
 			nextStatus.Storage.TopologySystemDatastore = label
 		}
 		condition := newCondition("TopologyResolved", boolCondition(nextStatus.Storage.TopologySystemDatastore != ""),

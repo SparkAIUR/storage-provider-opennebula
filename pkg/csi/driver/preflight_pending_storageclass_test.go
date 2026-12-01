@@ -439,6 +439,48 @@ current-context: fixture
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
+	t.Run("bridge proof applies only to Ceph RBD", func(t *testing.T) {
+		extraRows.Store(`<DATASTORE><ID>300</ID><NAME>shared</NAME><TYPE>FILE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><TEMPLATE>
+<SPARKAI_CSI_SHARE_BACKEND>cephfs</SPARKAI_CSI_SHARE_BACKEND><SPARKAI_CSI_CEPHFS_FS_NAME>fixture</SPARKAI_CSI_CEPHFS_FS_NAME>
+<SPARKAI_CSI_CEPHFS_ROOT_PATH>/fixture</SPARKAI_CSI_CEPHFS_ROOT_PATH><SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP>csi</SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP>
+<CEPH_HOST>` + provider.Listener.Addr().String() + `</CEPH_HOST></TEMPLATE></DATASTORE>`)
+		t.Cleanup(func() { extraRows.Store("") })
+		for _, ds := range []struct{ id, backend string }{{"100", "local"}, {"300", "cephfs"}} {
+			for _, tc := range []struct {
+				name             string
+				mandatory, bound bool
+				outcome, message string
+			}{
+				{"mandatory without binding", true, false, "pass", "datastore provisioning feasibility verified"},
+				{"mandatory with binding", true, true, "fail", "configured Ceph bridge binding requires a Ceph RBD datastore"},
+				{"advisory with binding", false, true, "pass", "datastore provisioning feasibility verified"},
+			} {
+				t.Run(ds.backend+"/"+tc.name, func(t *testing.T) {
+					cfg := config.LoadConfiguration()
+					cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, provider.URL)
+					cfg.OverrideVal(config.OpenNebulaCredentialsVar, "fixture:fixture")
+					cfg.OverrideVal(config.AllowedDatastoreTypesVar, ds.backend)
+					binding := ""
+					if tc.bound {
+						binding = fmt.Sprintf(`{"version":1,"datastores":[{"datastoreID":%s,"configFingerprint":"sha256:%s","endpoints":[{"endpoint":"192.0.2.10","hostID":7,"hostName":"bridge.example.invalid"}]}]}`, ds.id, strings.Repeat("a", 64))
+					}
+					cfg.OverrideVal(config.CephBridgeIdentitiesVar, binding)
+					exec := &testingexec.FakeExec{LookPathFunc: func(path string) (string, error) { return path, nil }}
+					report := NewPreflightRunner(cfg, exec, PreflightOptions{
+						Datastores: []string{ds.id}, RequirePendingStorageClasses: tc.mandatory,
+						PendingStorageClasses: []storagev1.StorageClass{}, PendingStorageClassesConfigured: tc.mandatory,
+					}).Run(context.Background())
+					require.Equal(t, tc.outcome == "pass", report.Passed, "%+v", report.Results)
+					require.Contains(t, report.Results, PreflightCheckResult{
+						Check: "datastore_" + ds.id + "_feasibility", Outcome: tc.outcome, Message: tc.message,
+					})
+					for _, result := range report.Results {
+						require.NotContains(t, result.Check, "_bridge_fingerprint")
+					}
+				})
+			}
+		}
+	})
 	const invalidPolicy = "ordred-fixture"
 	const defaultRow = `<DATASTORE><ID>%d</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><STATE>0</STATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TOTAL_MB>1024</TOTAL_MB><FREE_MB>512</FREE_MB><TEMPLATE/></DATASTORE>`
 	ambiguousDefault := fmt.Sprintf(defaultRow, 400) + fmt.Sprintf(defaultRow, 401)

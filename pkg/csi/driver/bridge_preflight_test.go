@@ -67,6 +67,10 @@ func TestBridgeIdentityPreflightUsesIndependentBinding(t *testing.T) {
 					require.Equal(t, wantOutcome, result.Outcome, result.Message)
 					if wantOutcome == "fail" {
 						require.Contains(t, result.Message, "unsupported Ceph bridge endpoint")
+					} else if result.Check == "datastore_42_feasibility" {
+						require.Equal(t, "bridge identities and current registered-host eligibility verified", result.Message)
+					} else {
+						require.Contains(t, result.Message, hash)
 					}
 					checked++
 				}

@@ -772,11 +772,13 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 		current  *string
 		status   metav1.ConditionStatus
 		reason   string
+		label    string
 		resolved string
 	}{
-		{"added conflict", nil, ptr.To("false"), metav1.ConditionFalse, "TopologyConflictRetained", ""},
-		{"changed conflict value", ptr.To("true"), ptr.To(""), metav1.ConditionFalse, "TopologyConflictRetained", ""},
-		{"removed conflict", ptr.To("true"), nil, metav1.ConditionTrue, "TopologyEvaluated", "106"},
+		{"added conflict", nil, ptr.To("false"), metav1.ConditionFalse, "TopologyConflictRetained", "106", ""},
+		{"changed conflict value", ptr.To("true"), ptr.To(""), metav1.ConditionFalse, "TopologyConflictRetained", "106", ""},
+		{"removed conflict", ptr.To("true"), nil, metav1.ConditionTrue, "TopologyEvaluated", "106", "106"},
+		{"removed conflict with malformed label", ptr.To("true"), nil, metav1.ConditionFalse, "TopologyEvaluated", "0106", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -795,7 +797,7 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 				provider.beforeDatastoreRead = nil
 				current := listed.DeepCopy()
 				current.Annotations = nil
-				current.Labels = map[string]string{topologySystemDSLabel: "106"}
+				current.Labels = map[string]string{topologySystemDSLabel: tc.label}
 				if tc.current != nil {
 					current.Labels[conflictKey] = *tc.current
 				}
@@ -807,7 +809,7 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 			var observed inventoryv1alpha1.OpenNebulaNode
 			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &observed))
 			require.Nil(t, observed.Status.OpenNebula.SystemDatastoreID)
-			require.Equal(t, "106", observed.Status.Kubernetes.Labels[topologySystemDSLabel])
+			require.Equal(t, tc.label, observed.Status.Kubernetes.Labels[topologySystemDSLabel])
 			if tc.current == nil {
 				require.NotContains(t, observed.Status.Kubernetes.Labels, conflictKey)
 			} else {
@@ -818,6 +820,36 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 			condition := conditionsByType(observed.Status.Conditions)["TopologyResolved"]
 			require.Equal(t, tc.status, condition.Status)
 			require.Equal(t, tc.reason, condition.Reason)
+		})
+	}
+}
+
+func TestNodeSyncValidatesListedTopologyWhenVMLookupFails(t *testing.T) {
+	for _, tc := range []struct {
+		label, resolved string
+		status          metav1.ConditionStatus
+	}{
+		{"0104", "", metav1.ConditionFalse},
+		{"0", "0", metav1.ConditionTrue},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			provider.vmInfoPrefix = "<ID>12</ID>"
+			nodes := syncer.kube.CoreV1().Nodes()
+			node, err := nodes.Get(ctx, "node-test", metav1.GetOptions{})
+			require.NoError(t, err)
+			node.Labels = map[string]string{topologySystemDSLabel: tc.label}
+			_, err = nodes.Update(ctx, node, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			require.NoError(t, syncer.syncNodes(ctx))
+			var observed inventoryv1alpha1.OpenNebulaNode
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &observed))
+			require.Equal(t, "VMNotReady", observed.Status.DisplayState)
+			require.Equal(t, tc.label, observed.Status.Kubernetes.Labels[topologySystemDSLabel])
+			require.Equal(t, tc.resolved, observed.Status.Storage.TopologySystemDatastore)
+			require.Equal(t, tc.status, conditionsByType(observed.Status.Conditions)["TopologyResolved"].Status)
 		})
 	}
 }

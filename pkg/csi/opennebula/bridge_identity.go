@@ -17,6 +17,12 @@ import (
 type CephBridgeIdentities struct {
 	datastores map[int]bridgeDatastoreIdentity
 }
+
+func (policy CephBridgeIdentities) HasDatastoreBinding(id int) bool {
+	_, bound := policy.datastores[id]
+	return bound
+}
+
 type bridgeDatastoreIdentity struct {
 	fingerprint string
 	endpoints   map[string]bridgeHostIdentity

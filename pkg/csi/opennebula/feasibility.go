@@ -7,6 +7,10 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 )
 
+func (ds Datastore) RequiresCephBridge() bool {
+	return ds.Backend == "ceph-rbd" || ds.Type == "ceph"
+}
+
 // ProvisioningFeasible is observation-only; it never changes host or datastore state.
 func ProvisioningFeasible(ctx context.Context, ctrl *goca.Controller, ds Datastore, identities CephBridgeIdentities) error {
 	if err := ctx.Err(); err != nil {
@@ -15,7 +19,7 @@ func ProvisioningFeasible(ctx context.Context, ctrl *goca.Controller, ds Datasto
 	if !ds.Enabled {
 		return fmt.Errorf("datastore %d is disabled in OpenNebula", ds.ID)
 	}
-	if ds.Backend != "ceph-rbd" && ds.Type != "ceph" {
+	if !ds.RequiresCephBridge() {
 		return nil
 	}
 	if ds.Ceph == nil {

@@ -94,7 +94,15 @@ def rc1_evidence(candidate, bundle):
     candidate["nodeRevisions"]["hpldb"] = "ds-new"
     candidate["quarantineExceptions"]["hpldb"] = []
     candidate["chartVersion"] = "0.6.0-rc.1.one.7.4.2"
-    candidate["hpldbPreflightDatastores"] = [21, 42]
+    audited_ids = [21, 42, 63, 84, 105, 126]
+    candidate["hpldbPreflightDatastores"] = audited_ids
+    bridge_policy = {"version": 1, "datastores": [{
+        "datastoreID": 42, "configFingerprint": "sha256:" + "f" * 64,
+        "endpoints": [{"endpoint": "192.0.2.10", "hostID": 7, "hostName": "bridge.example.invalid"}],
+    }]}
+    candidate["hpldbBridgePolicySHA256"] = hashlib.sha256(
+        json.dumps(bridge_policy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     node_pins = {
         "opennebula-csi": "registry/driver@sha256:" + "a" * 64,
         "csi-node-driver-registrar": "registry/registrar@sha256:" + "e" * 64,
@@ -110,13 +118,14 @@ def rc1_evidence(candidate, bundle):
     release = copy.deepcopy(bundle["helmRelease"])
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
-    release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}},
+    release["spec"] = {"chart": {"spec": {"chart": "opennebula-csi", "version": candidate["chartVersion"]}},
                        "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
                                   "featureGates": {"topologyAccessibility": True},
-                                  "driver": {"lastNodePreference": {"webhook": {"enabled": False}}},
+                                  "driver": {"lastNodePreference": {"webhook": {"enabled": False}},
+                                             "cephBridgeIdentities": bridge_policy},
                                   "image": {"repository": "registry/driver", "digest": "sha256:" + "a" * 64},
                                   "preflight": {"enabled": True, "failReleaseOnError": True,
-                                                "datastores": ["21", "42"]}}}
+                                                "datastores": list(map(str, audited_ids))}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -456,10 +465,19 @@ class EvidenceTest(unittest.TestCase):
             ("preflight", {"failReleaseOnError": False}, "explicitly enable blocking preflight"),
             ("preflight", {"image": {"tag": "mutable"}}, "reviewed candidate image digest"),
             ("preflight", {"image": {"digest": "sha256:" + "b" * 64}}, "reviewed candidate image digest"),
-            ("preflight", {"datastores": []}, "exact reviewed bridge datastore scope"),
-            ("preflight", {"datastores": [21]}, "exact reviewed bridge datastore scope"),
-            ("preflight", {"datastores": [21, 42, 42]}, "exact reviewed bridge datastore scope"),
-            ("preflight", {"datastores": [21, 42, 64]}, "exact reviewed bridge datastore scope"),
+            ("preflight", {"datastores": []}, "exact reviewed audit datastore scope"),
+            ("preflight", {"datastores": [42]}, "exact reviewed audit datastore scope"),
+            ("preflight", {"datastores": [21, 42, 63, 84, 105, 126, 42]}, "exact reviewed audit datastore scope"),
+            ("preflight", {"datastores": [21, 42, 63, 84, 105, 126, 64]}, "exact reviewed audit datastore scope"),
+            ("driver", {"cephBridgeIdentities": {}}, "requires the reviewed inline Ceph bridge policy"),
+            ("driver", {"cephBridgeIdentities": {"version": 1, "datastores": []}},
+             "must audit every explicitly bound bridge datastore"),
+            ("driver", {"cephBridgeIdentities": {"version": 1, "datastores": [{"datastoreID": 64}]}},
+             "must audit every explicitly bound bridge datastore"),
+            ("driver", {"cephBridgeIdentities": {"version": 1, "datastores": [{"datastoreID": 42}]}},
+             "bridge policy differs from private review"),
+            ("driver", {"env": [{"name": "ONE_CSI_CEPH_BRIDGE_IDENTITIES", "value": ""}]},
+             "use the chart settings for bridge policy and topology"),
         ):
             with self.subTest(field=field, override=override):
                 candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -474,7 +492,15 @@ class EvidenceTest(unittest.TestCase):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         spec = bundle["helmRelease"]["spec"]
         spec["values"]["preflight"]["image"] = {"repository": "mirror/driver", "digest": "sha256:" + "a" * 64}
+        spec["valuesFrom"] = []
         self.assertTrue(evaluate(bundle, candidate))
+
+    def test_hpldb_readback_rejects_external_helm_values(self):
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        bundle["helmRelease"]["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "fixture",
+                                                       "targetPath": "preflight.enabled"}]
+        with self.assertRaisesRegex(ValueError, "must use inline Helm values"):
+            evaluate(bundle, candidate)
 
     def test_hpldb_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -1179,13 +1205,31 @@ class SupervisionTest(unittest.TestCase):
                     main()
                 read.assert_not_called()
             argv += ["--planned-release", str(planned)]
-            invalid_plan = copy.deepcopy(bundle["helmRelease"])
-            del invalid_plan["spec"]["values"]["preflight"]
-            planned.write_text(json.dumps(invalid_plan))
-            with patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output") as read:
-                with self.assertRaisesRegex(ValueError, "explicitly enable blocking preflight"):
-                    main()
-                read.assert_not_called()
+            for path, value, error in (
+                (("kind",), "ConfigMap", "unexpected hpldb HelmRelease identity"),
+                (("metadata", "name"), "other", "unexpected hpldb HelmRelease identity"),
+                (("metadata", "namespace"), "other", "unexpected hpldb HelmRelease identity"),
+                (("spec", "chart", "spec", "chart"), "other", "chart name is unverified"),
+                (("spec", "chart", "spec", "version"), "0.6.0-rc.4", "Flux chart version differs"),
+                (("spec", "valuesFrom"), [{"kind": "ConfigMap", "name": "fixture",
+                                            "targetPath": "preflight.enabled"}], "must use inline Helm values"),
+                (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
+                (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
+                (("spec", "values", "driver", "lastNodePreference", "webhook", "enabled"),
+                 True, "must declare driver.lastNodePreference.webhook.enabled"),
+                (("spec", "values", "preflight"), None, "explicitly enable blocking preflight"),
+            ):
+                with self.subTest(path=path):
+                    invalid_plan = copy.deepcopy(bundle["helmRelease"])
+                    target = invalid_plan
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = value
+                    planned.write_text(json.dumps(invalid_plan))
+                    with patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output") as read:
+                        with self.assertRaisesRegex(ValueError, error):
+                            main()
+                        read.assert_not_called()
             planned.write_text(json.dumps(bundle["helmRelease"]))
             for name, claim, labels in (
                 ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
@@ -1541,7 +1585,6 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
 """
 
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
-        bundle["helmRelease"]["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
         ds = bundle["daemonset"]
         ds["metadata"]["resourceVersion"] = "1"
         current = bundle["revisions"]["items"][0]
@@ -1621,7 +1664,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement started terminating during authority read": "node pod changed during replacement",
                 "replacement revision drifts during hold read": "candidate revision not owned",
                 "replacement chart drifts during hold read": "Flux chart version differs",
-                "replacement valuesFrom redeployed": "rollout inputs changed during replacement",
+                "replacement release config redeployed": "rollout inputs changed during replacement",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
                 "replacement control readiness lost during final authority read": "pod Ready condition is not True",
@@ -1670,9 +1713,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "extra CSI controller Pod before deletion": "exactly one observed CSI controller Pod",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
-                "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
-                "valuesFrom redeployed during first CSI Pod census": "rollout inputs changed during drain validation",
-                "valuesFrom redeployed during inventory census": "rollout inputs changed during drain validation",
+                "approved release config redeployed": "rollout inputs changed during drain validation",
+                "release config redeployed during first CSI Pod census": "rollout inputs changed during drain validation",
+                "release config redeployed during inventory census": "rollout inputs changed during drain validation",
                 "approved Helm revision changed": "rollout inputs changed during drain validation",
                 "peer unready during final hold read": "another node unavailable",
                 "peer unready during inventory census": "another node unavailable",
@@ -1906,7 +1949,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if command[5:] == ["get", "pvc", "-A", "-o", "json"]:
                             if scenario == "peer unready during inventory census":
                                 peer_drift = True
-                            if scenario == "valuesFrom redeployed during inventory census":
+                            if scenario == "release config redeployed during inventory census":
                                 redeployed = True
                             claims = [{
                                 "metadata": {"namespace": "inventory", "name": claim_name,
@@ -2045,8 +2088,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
                             observed = copy.deepcopy(bundle["helmRelease"])
-                            if scenario in ("valuesFrom redeployed during first CSI Pod census",
-                                            "valuesFrom redeployed during inventory census"):
+                            if scenario in ("release config redeployed during first CSI Pod census",
+                                            "release config redeployed during inventory census"):
                                 if redeployed:
                                     status = observed["status"]
                                     status["history"][0]["version"] = 5
@@ -2070,11 +2113,11 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             elif scenario == "live chart generation unobserved":
                                 observed["metadata"]["generation"] += 1
                             elif authority_reads[phase] == 2 and scenario in (
-                                f"{phase} valuesFrom redeployed", "approved Helm revision changed",
+                                f"{phase} release config redeployed", "approved Helm revision changed",
                             ):
                                 status = observed["status"]
                                 status["history"][0]["version"] = 5
-                                if scenario.endswith("valuesFrom redeployed"):
+                                if scenario.endswith("release config redeployed"):
                                     status["lastAttemptedConfigDigest"] = "sha256:" + "b" * 64
                                     status["history"][0]["configDigest"] = "sha256:" + "b" * 64
                             generation = observed["status"]["observedGeneration"]
@@ -2204,7 +2247,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             last_pod_observation = observed
                             return json.dumps({"apiVersion": "v1", "kind": "Pod", **observed})
                         self.assertIn("pods", command)
-                        if not combined and scenario == "valuesFrom redeployed during first CSI Pod census":
+                        if not combined and scenario == "release config redeployed during first CSI Pod census":
                             redeployed = True
                         census = copy.deepcopy(replacement if mutate.called else old)
                         if combined:

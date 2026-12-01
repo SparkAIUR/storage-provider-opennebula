@@ -195,8 +195,16 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		names := make([]string, 0, len(resolvedDatastores))
 		for _, ds := range resolvedDatastores {
 			names = append(names, fmt.Sprintf("%d(%s:%s)", ds.ID, ds.Category, ds.Backend))
-			if ds.Ceph != nil {
-				fingerprint, fingerprintErr := opennebula.CephBridgeConfigFingerprint(ds)
+			check := fmt.Sprintf("datastore_%d_feasibility", ds.ID)
+			requiresBridge := ds.RequiresCephBridge()
+			if r.Options.RequirePendingStorageClasses && bridgeIdentities.HasDatastoreBinding(ds.ID) && !requiresBridge {
+				appendResult(check, "fail", "configured Ceph bridge binding requires a Ceph RBD datastore")
+				continue
+			}
+			fingerprint := ""
+			if requiresBridge && ds.Ceph != nil {
+				var fingerprintErr error
+				fingerprint, fingerprintErr = opennebula.CephBridgeConfigFingerprint(ds)
 				if fingerprintErr != nil {
 					appendResult(fmt.Sprintf("datastore_%d_bridge_fingerprint", ds.ID), "fail", fingerprintErr.Error())
 				} else {
@@ -204,9 +212,11 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 				}
 			}
 			if err := opennebula.ProvisioningFeasible(ctx, ctrl, ds, bridgeIdentities); err != nil {
-				appendResult(fmt.Sprintf("datastore_%d_feasibility", ds.ID), "fail", err.Error())
+				appendResult(check, "fail", err.Error())
+			} else if fingerprint != "" {
+				appendResult(check, "pass", "bridge identities and current registered-host eligibility verified")
 			} else {
-				appendResult(fmt.Sprintf("datastore_%d_feasibility", ds.ID), "pass", "bridge identities and current registered-host eligibility verified")
+				appendResult(check, "pass", "datastore provisioning feasibility verified")
 			}
 		}
 		appendResult("datastore_resolution", "pass", fmt.Sprintf("validated datastores: %s", strings.Join(names, ", ")))
