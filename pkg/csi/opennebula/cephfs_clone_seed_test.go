@@ -760,6 +760,62 @@ func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
 	require.True(t, model.hasSnapshot(reservedSeed))
 }
 
+func TestCephFSCloneHoldDuringFinalStatusBlocksResize(t *testing.T) {
+	const quotaRead = "--format json fs subvolume info cephfs-prod one-csi-pvc-clone --group_name csi"
+	for _, operation := range []string{"clone", "restore"} {
+		for _, target := range []string{"fresh", "existing", "EEXIST"} {
+			t.Run(operation+"/"+target, func(t *testing.T) {
+				model := newCephModel()
+				denied := errors.New("datastore 300 entered maintenance during clone status")
+				held := false
+				req := cephFSCloneRequest(t, func(context.Context, int) error {
+					if held {
+						return denied
+					}
+					return nil
+				})
+				req.SizeBytes, req.Selection.RequiredBytes = 2<<30, 2<<30
+
+				source, dispatch := reservedSeed, cloneStart
+				if operation == "restore" {
+					source = "user-snap"
+					snapshot, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+						DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+						SubvolumeName: "src", SnapshotName: source, SourceVolumeID: req.SourceVolumeID,
+					})
+					require.NoError(t, err)
+					req.SourceVolumeID, req.SourceSnapshotID = "", snapshot
+					dispatch = strings.Replace(cloneStart, reservedSeed, source, 1)
+				}
+				model.snapshots[source] = true
+				bound := &cephTarget{states: []string{"complete"}, source: source, terminalSource: true}
+				switch target {
+				case "existing":
+					model.target = bound
+				case "EEXIST":
+					model.hook(dispatch, func(context.Context) ([]byte, error, bool) {
+						model.target = bound
+						return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
+					})
+				}
+				model.hook(cloneState, func(context.Context) ([]byte, error, bool) {
+					if model.count(quotaRead) > 0 {
+						held = true
+					}
+					return nil, nil, false
+				})
+
+				provider := cephFSCloneFixture(t, model)
+				result, err := provider.CloneSharedVolume(context.Background(), req)
+				require.True(t, held)
+				require.ErrorIs(t, err, denied)
+				require.Nil(t, result)
+				require.Empty(t, model.mentioning("fs subvolume resize"))
+			})
+		}
+	}
+}
+
 func TestCephFSCreateRejectsMixedBackendsAfterDefaultMoves(t *testing.T) {
 	model := newCephModel()
 	model.poolReply = func(read int, rows string) string {

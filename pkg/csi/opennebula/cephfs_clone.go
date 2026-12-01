@@ -436,9 +436,6 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			if reportedSnapshot != "" && reportedSnapshot != expectedSnapshot {
 				return nil, release, fmt.Errorf("%w: CephFS clone reported a different snapshot than the acknowledged dispatch", ErrConflictingAttachmentEvidence)
 			}
-			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
-				return nil, release, err
-			}
 			current, err := p.getCloneStatus(ctx, datastore, metadata, req.Secrets)
 			if err != nil {
 				return nil, release, fmt.Errorf("%w: cannot recheck CephFS clone target before growth: %v", ErrConflictingAttachmentEvidence, err)
@@ -450,7 +447,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				return nil, release, fmt.Errorf("%w: CephFS clone state or lineage changed before growth", ErrConflictingAttachmentEvidence)
 			}
 			if !reused || current.Source != nil {
-				if err := req.Selection.CheckProvisioningClaim(ctx); err != nil {
+				if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 					return nil, release, err
 				}
 				if err := p.resizeDynamicSubvolume(ctx, datastore, metadata, growthBytes, req.Secrets); err != nil {
