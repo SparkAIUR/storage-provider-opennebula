@@ -273,14 +273,9 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, err
 	}
 
-	subvolumeInfo, subvolumeErr := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
-	if subvolumeErr != nil {
-		subvolumeInfo = cephFSSubvolumeInfo{}
-	}
-
-	size := subvolumeInfo.BytesQuota
-	if size == 0 {
-		size = subvolumeInfo.BytesUsed
+	size := info.BytesQuota
+	if size <= 0 {
+		size = p.legacySnapshotSize(ctx, datastore, metadata, secrets)
 	}
 	snapshotMetadata.CreationUnix = info.CreatedAt.UTC().Unix()
 	snapshotMetadata.SizeBytes = size
@@ -332,25 +327,26 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		}
 		size := metadata.SizeBytes
 		createdAt := time.Unix(metadata.CreationUnix, 0).UTC()
-		if metadata.CreationUnix == 0 && len(secrets) > 0 {
+		if len(secrets) > 0 {
 			info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
-			if err != nil {
-				return nil, "", err
+			if metadata.CreationUnix == 0 {
+				if err != nil {
+					return nil, "", err
+				}
+				createdAt = info.CreatedAt
 			}
-			createdAt = info.CreatedAt
-		}
-		if size == 0 && len(secrets) > 0 {
-			subvolumeInfo, _ := p.getSubvolumeInfo(ctx, datastore, SharedVolumeMetadata{
-				DatastoreID:    metadata.DatastoreID,
-				Mode:           SharedVolumeModeDynamic,
-				FSName:         metadata.FSName,
-				SubvolumeGroup: metadata.SubvolumeGroup,
-				SubvolumeName:  metadata.SubvolumeName,
-				Backend:        metadata.Backend,
-			}, secrets)
-			size = subvolumeInfo.BytesQuota
+			if err == nil && info.BytesQuota > 0 {
+				size = info.BytesQuota
+			}
 			if size == 0 {
-				size = subvolumeInfo.BytesUsed
+				size = p.legacySnapshotSize(ctx, datastore, SharedVolumeMetadata{
+					DatastoreID:    metadata.DatastoreID,
+					Mode:           SharedVolumeModeDynamic,
+					FSName:         metadata.FSName,
+					SubvolumeGroup: metadata.SubvolumeGroup,
+					SubvolumeName:  metadata.SubvolumeName,
+					Backend:        metadata.Backend,
+				}, secrets)
 			}
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
@@ -373,11 +369,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		subvolumeInfo, _ := p.getSubvolumeInfo(ctx, datastore, volumeMetadata, secrets)
-		size := subvolumeInfo.BytesQuota
-		if size == 0 {
-			size = subvolumeInfo.BytesUsed
-		}
+		var legacySize *int64
 		for _, name := range names {
 			snapshotMetadata := SharedVolumeSnapshotMetadata{
 				DatastoreID:    volumeMetadata.DatastoreID,
@@ -391,6 +383,17 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			info, err := p.getSnapshotInfo(ctx, datastore, snapshotMetadata, secrets)
 			if err != nil {
 				return nil, "", err
+			}
+			size := info.BytesQuota
+			if size > 0 {
+				snapshotMetadata.CreationUnix = info.CreatedAt.UTC().Unix()
+				snapshotMetadata.SizeBytes = size
+			} else {
+				if legacySize == nil {
+					fallback := p.legacySnapshotSize(ctx, datastore, volumeMetadata, secrets)
+					legacySize = &fallback
+				}
+				size = *legacySize
 			}
 			encodedSnapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 			if err != nil {
@@ -428,6 +431,17 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 	}
 
 	return append([]VolumeSnapshot(nil), snapshots[start:end]...), nextToken, nil
+}
+
+func (p *CephFSVolumeProvider) legacySnapshotSize(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) int64 {
+	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
+	if err != nil {
+		return 0
+	}
+	if info.BytesQuota != 0 {
+		return info.BytesQuota
+	}
+	return info.BytesUsed
 }
 
 func (p *CephFSVolumeProvider) ValidateSharedVolume(ctx context.Context, volumeID string) (*SharedVolumeMetadata, error) {

@@ -1493,6 +1493,86 @@ func TestCephFSCloneClientTimeoutKeepsSeed(t *testing.T) {
 	require.True(t, model.hasSnapshot(reservedSeed))
 }
 
+func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
+	ctx := context.Background()
+	model := newCephModel()
+	provider := cephFSCloneFixture(t, model)
+	req := cephFSCloneRequest(t, nil)
+	model.subvolumes["src"] = 1 << 30
+	initial, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
+	require.NoError(t, err)
+	require.EqualValues(t, 1<<30, initial.SizeBytes)
+
+	model.subvolumes["src"] = 2 << 30
+	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
+	require.NoError(t, err)
+	require.EqualValues(t, 1<<30, retry.SizeBytes)
+	require.Equal(t, initial.SnapshotID, retry.SnapshotID)
+	require.Empty(t, model.mentioning(" fs subvolume info "))
+
+	for _, snapshotID := range []string{initial.SnapshotID, ""} {
+		snapshots, _, err := provider.ListSharedSnapshots(ctx, snapshotID, req.SourceVolumeID, 0, "", req.Secrets)
+		require.NoError(t, err)
+		require.Len(t, snapshots, 1)
+		require.EqualValues(t, 1<<30, snapshots[0].SizeBytes)
+		require.Equal(t, initial.SnapshotID, snapshots[0].SnapshotID)
+	}
+	require.Empty(t, model.mentioning(" fs subvolume info "))
+
+	legacy, err := DecodeSharedVolumeSnapshotID(initial.SnapshotID)
+	require.NoError(t, err)
+	legacy.SizeBytes = 2 << 30
+	legacyID, err := EncodeSharedVolumeSnapshotID(legacy)
+	require.NoError(t, err)
+	snapshots, _, err := provider.ListSharedSnapshots(ctx, legacyID, "", 0, "", req.Secrets)
+	require.NoError(t, err)
+	require.Len(t, snapshots, 1)
+	require.Equal(t, legacyID, snapshots[0].SnapshotID)
+	require.EqualValues(t, 1<<30, snapshots[0].SizeBytes)
+	snapshots, _, err = provider.ListSharedSnapshots(ctx, legacyID, "", 0, "", nil)
+	require.NoError(t, err)
+	require.Len(t, snapshots, 1)
+	require.Equal(t, legacyID, snapshots[0].SnapshotID)
+	require.EqualValues(t, 2<<30, snapshots[0].SizeBytes)
+}
+
+func TestCephFSSnapshotListingUsesEachQuotaAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	model := newCephModel()
+	provider := cephFSCloneFixture(t, model)
+	req := cephFSCloneRequest(t, nil)
+	model.subvolumes["src"] = 2 << 30
+	model.snapshots["one-csi-snap-large"] = true
+	model.snapshots["one-csi-snap-small"] = true
+	model.snapshots["one-csi-snap-legacy"] = true
+	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-small --group_name csi", func(context.Context) ([]byte, error, bool) {
+		return []byte(`{"created_at":"2026-11-23 00:00:00.000000","bytes_quota":536870912}`), nil, true
+	})
+	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-legacy --group_name csi", func(context.Context) ([]byte, error, bool) {
+		return []byte(`{"created_at":"2026-11-23 00:00:00.000000"}`), nil, true
+	})
+	legacy, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "legacy", req.Secrets)
+	require.NoError(t, err)
+	require.EqualValues(t, 2<<30, legacy.SizeBytes)
+
+	snapshots, _, err := provider.ListSharedSnapshots(ctx, "", req.SourceVolumeID, 0, "", req.Secrets)
+	require.NoError(t, err)
+	capacities := map[string]int64{}
+	for _, entry := range snapshots {
+		identity, err := DecodeSharedVolumeSnapshotID(entry.SnapshotID)
+		require.NoError(t, err)
+		capacities[identity.SnapshotName] = entry.SizeBytes
+		if identity.SnapshotName == "one-csi-snap-legacy" {
+			require.Zero(t, identity.SizeBytes)
+		}
+	}
+	require.Equal(t, map[string]int64{
+		"one-csi-snap-large":  1 << 30,
+		"one-csi-snap-small":  1 << 29,
+		"one-csi-snap-legacy": 2 << 30,
+	}, capacities)
+}
+
 func TestCephFSSnapshotListingOmitsReservedSeeds(t *testing.T) {
 	model := newCephModel()
 	model.snapshots[reservedSeed] = true

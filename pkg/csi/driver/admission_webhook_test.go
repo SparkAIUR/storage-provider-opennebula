@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -802,6 +803,116 @@ func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
 			}
 			require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
 			require.Equal(t, "node-a", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+		})
+	}
+}
+
+func TestLastNodePreferenceWebhookUsesOneBindingAcrossProjections(t *testing.T) {
+	modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	pv, pvc := newBoundWebhookPVAndPVC("volume-before", modes, map[string]string{annotationDatastoreID: "111"})
+	newPV, newPVC := newBoundWebhookPVAndPVC("volume-after", modes, map[string]string{annotationDatastoreID: "112"})
+	newPVC.Name = pvc.Name
+	newPV.Spec.ClaimRef.Name = pvc.Name
+	pv.Annotations[annotationLastAttachedNode] = "node-before"
+	newPV.Annotations[annotationLastAttachedNode] = "node-after"
+	before, after := newReadyNode("node-before", true), newReadyNode("node-after", true)
+	before.Labels = map[string]string{corev1.LabelHostname: "host-before", topologySystemDSLabel: "104"}
+	after.Labels = map[string]string{corev1.LabelHostname: "host-after", topologySystemDSLabel: "105"}
+	driver := newWebhookTestDriver(pv, pvc, newPV, before, after)
+	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104), topologyRecord("ds-112", 112, 112, 105))
+	client := driver.kubeRuntime.client.(*fake.Clientset)
+	claimReads := 0
+	client.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		claimReads++
+		if claimReads == 1 {
+			return true, pvc.DeepCopy(), nil
+		}
+		return true, newPVC.DeepCopy(), nil
+	})
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace}}
+	for _, name := range []string{"data", "same-claim"} {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
+		}})
+	}
+
+	patch, warnings, err := NewLastNodePreferenceWebhook(driver).buildPatch(context.Background(), pod)
+	require.NoError(t, err)
+	require.Empty(t, warnings)
+	require.Equal(t, 1, claimReads)
+	annotations := map[string]any{}
+	pvReads := 0
+	for _, action := range client.Actions() {
+		if action.Matches("get", "persistentvolumes") {
+			pvReads++
+		}
+	}
+	for _, operation := range patch {
+		annotations[operation.Path] = operation.Value
+	}
+	require.Equal(t, 1, pvReads)
+	require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
+	require.Equal(t, "node-before", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+}
+
+func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeDatastore, selectedRegion string
+		allowed                             bool
+	}{
+		{"in the intersection", "105", "east", true},
+		{"outside the intersection", "104", "east", false},
+		{"excluded by the pod selector", "105", "west", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			first, claim1 := newBoundWebhookPVAndPVC("volume-1", modes, map[string]string{annotationDatastoreID: "111"})
+			second, claim2 := newBoundWebhookPVAndPVC("volume-2", modes, map[string]string{annotationDatastoreID: "112"})
+			first.Annotations[annotationLastAttachedNode] = "node-a"
+			node := newReadyNode("node-a", true)
+			node.Labels = map[string]string{corev1.LabelHostname: "host-a", topologySystemDSLabel: tc.nodeDatastore, "region": "east"}
+			driver := newWebhookTestDriver(first, claim1, second, claim2, node)
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104, 105), topologyRecord("ds-112", 112, 112, 105))
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: claim1.Namespace},
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"region": tc.selectedRegion},
+					Volumes: []corev1.Volume{
+						{Name: "data-one", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim1.Name}}},
+						{Name: "data-two", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim2.Name}}},
+					},
+					Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{},
+							{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"}}}},
+						}},
+					}},
+				},
+			}
+
+			patch, warnings, err := NewLastNodePreferenceWebhook(driver).buildPatch(context.Background(), pod)
+			require.Empty(t, warnings)
+			if !tc.allowed {
+				require.ErrorContains(t, err, "scheduling constraints exclude required node")
+				require.Empty(t, patch)
+				return
+			}
+			require.NoError(t, err)
+			var terms []corev1.NodeSelectorTerm
+			for _, operation := range patch {
+				if operation.Path == "/spec/affinity" {
+					terms = operation.Value.(corev1.Affinity).NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+				}
+			}
+			require.Len(t, terms, 2)
+			require.Empty(t, terms[0].MatchExpressions)
+			require.Contains(t, terms[1].MatchExpressions, corev1.NodeSelectorRequirement{
+				Key: topologySystemDSLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"105"},
+			})
+			require.Contains(t, terms[1].MatchExpressions, corev1.NodeSelectorRequirement{
+				Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"host-a"},
+			})
 		})
 	}
 }

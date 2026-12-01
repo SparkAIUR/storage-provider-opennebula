@@ -3036,6 +3036,29 @@ func TestDeleteSnapshotDeletesSharedFilesystemSnapshotWhenEnabled(t *testing.T) 
 	sharedProvider.AssertExpectations(t)
 }
 
+func TestListSnapshotsForwardsCephFSCredentials(t *testing.T) {
+	for _, snapshotID := range []string{"cephfs-snapshot:test", ""} {
+		t.Run(snapshotID, func(t *testing.T) {
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			shared := &MockSharedFilesystemProviderTestify{}
+			server := getTestControllerServerWithAllowedTypes(provider, shared, "local,cephfs")
+			server.driver.featureGates.CephFSSnapshots = true
+			secrets := map[string]string{"adminID": "fixture", "adminKey": "fixture-key"}
+			shared.On("ListSharedSnapshots", mock.Anything, snapshotID, "cephfs:source", int32(1), "", secrets).
+				Return([]opennebula.VolumeSnapshot{{
+					SnapshotID: "cephfs-snapshot:test", SourceVolumeID: "cephfs:source", SizeBytes: 1 << 30, ReadyToUse: true,
+				}}, "", nil).Once()
+			response, err := server.ListSnapshots(context.Background(), &csi.ListSnapshotsRequest{
+				SnapshotId: snapshotID, SourceVolumeId: "cephfs:source", MaxEntries: 1, Secrets: secrets,
+			})
+			require.NoError(t, err)
+			require.Len(t, response.Entries, 1)
+			require.EqualValues(t, 1<<30, response.Entries[0].Snapshot.SizeBytes)
+			shared.AssertExpectations(t)
+		})
+	}
+}
+
 func TestListSnapshots(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	cs := getTestControllerServer(mockProvider)

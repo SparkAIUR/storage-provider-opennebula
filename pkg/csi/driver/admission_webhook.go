@@ -39,6 +39,11 @@ type podNodePlacementDecision struct {
 	PlacementDecision string
 }
 
+type podVolumeBinding struct {
+	pv  *corev1.PersistentVolume
+	pvc *corev1.PersistentVolumeClaim
+}
+
 func NewLastNodePreferenceWebhook(driver *Driver) *LastNodePreferenceWebhook {
 	return &LastNodePreferenceWebhook{driver: driver}
 }
@@ -131,8 +136,9 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		return &affinity
 	}
 
-	systemDatastores, systemWarnings, err := w.resolveCompatibleSystemDatastores(ctx, pod)
-	warnings := append([]string{}, systemWarnings...)
+	bindings, warnings := w.boundPodVolumes(ctx, pod)
+	systemDatastores, systemWarnings, err := w.resolveCompatibleSystemDatastores(ctx, pod, bindings)
+	warnings = append(warnings, systemWarnings...)
 	if err != nil {
 		w.driver.metrics.RecordLastNodePreference("error", "system_ds_conflict")
 		return nil, warnings, err
@@ -152,7 +158,7 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		affinityChanged = true
 	}
 
-	placement, placementWarnings, err := w.resolvePlacementNode(ctx, pod)
+	placement, placementWarnings, err := w.resolvePlacementNode(ctx, bindings)
 	warnings = append(warnings, placementWarnings...)
 	if err != nil {
 		w.driver.metrics.RecordLastNodePreference("error", "resolution_failed")
@@ -179,15 +185,17 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		if hostname == "" {
 			hostname = placement.TargetNode
 		}
-		if allowed, reason := podAllowsNodeTarget(pod, node); !allowed {
-			w.driver.metrics.RecordLastNodePreference("error", "pod_constraint_conflict")
-			return nil, warnings, fmt.Errorf("pod %s/%s already has scheduling constraints that exclude required node %s: %s", pod.Namespace, pod.Name, placement.TargetNode, reason)
-		}
 		applyRequiredNodeSelector(ensureAffinity(), corev1.NodeSelectorRequirement{
 			Key:      corev1.LabelHostname,
 			Operator: corev1.NodeSelectorOpIn,
 			Values:   []string{hostname},
 		})
+		projectedPod := *pod
+		projectedPod.Spec.Affinity = &affinity
+		if allowed, reason := podAllowsNodeTarget(&projectedPod, node); !allowed {
+			w.driver.metrics.RecordLastNodePreference("error", "pod_constraint_conflict")
+			return nil, warnings, fmt.Errorf("pod %s/%s scheduling constraints exclude required node %s: %s", pod.Namespace, pod.Name, placement.TargetNode, reason)
+		}
 		annotations[annotationRequiredNodeInjected] = placement.TargetNode
 		annotations[annotationPlacementSource] = firstNonEmpty(placement.Source, protectionSourceExplicitRequiredNode)
 		annotations[annotationPlacementDecision] = placementDecisionRequired
@@ -240,25 +248,15 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 	return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
 }
 
-func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, pod *corev1.Pod) (podNodePlacementDecision, []string, error) {
+func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, bindings []podVolumeBinding) (podNodePlacementDecision, []string, error) {
 	decision := podNodePlacementDecision{Reason: "no_eligible_volume", PlacementDecision: placementDecisionNone}
 	requiredDecisions := map[string]podNodePlacementDecision{}
 	preferredDecisions := map[string]podNodePlacementDecision{}
 	warnings := []string{}
-	for _, volume := range pod.Spec.Volumes {
-		if volume.PersistentVolumeClaim == nil {
-			continue
-		}
-		pv, pvc, err := w.boundPodVolume(ctx, pod.Namespace, volume.PersistentVolumeClaim.ClaimName)
-		if err != nil {
-			warnings = append(warnings, err.Error())
-			continue
-		}
-		if pv == nil {
-			continue
-		}
-		controller := &ControllerServer{driver: w.driver}
-		binding := volumeRuntimeContextForClaim(pv, pvc)
+	controller := &ControllerServer{driver: w.driver}
+	for _, volume := range bindings {
+		pv := volume.pv
+		binding := volumeRuntimeContextForClaim(pv, volume.pvc)
 		protection, err := controller.localRWOProtectionProjection(ctx, pv.Spec.CSI.VolumeHandle, "", binding, true, false)
 		if err != nil {
 			return decision, warnings, err
@@ -327,10 +325,7 @@ func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, po
 	return decision, warnings, nil
 }
 
-func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx context.Context, pod *corev1.Pod) ([]string, []string, error) {
-	if w == nil || w.driver == nil || w.driver.kubeRuntime == nil || pod == nil {
-		return nil, nil, nil
-	}
+func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx context.Context, pod *corev1.Pod, bindings []podVolumeBinding) ([]string, []string, error) {
 	if w.driver.kubeRuntime.inventoryClient == nil {
 		return nil, nil, nil
 	}
@@ -338,18 +333,8 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 	var intersection map[string]struct{}
 	seenVolume := false
 
-	for _, volume := range pod.Spec.Volumes {
-		if volume.PersistentVolumeClaim == nil {
-			continue
-		}
-		pv, _, err := w.boundPodVolume(ctx, pod.Namespace, volume.PersistentVolumeClaim.ClaimName)
-		if err != nil {
-			warnings = append(warnings, err.Error())
-			continue
-		}
-		if pv == nil {
-			continue
-		}
+	for _, volume := range bindings {
+		pv := volume.pv
 		values, reason, err := w.compatibleSystemDatastoresForPV(ctx, pv)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("skipping PV %s for system datastore affinity: %v", pv.Name, err))
@@ -380,11 +365,30 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 	return values, warnings, nil
 }
 
-func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespace, claimName string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, error) {
-	claimName = strings.TrimSpace(claimName)
-	if claimName == "" {
-		return nil, nil, nil
+func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *corev1.Pod) ([]podVolumeBinding, []string) {
+	var bindings []podVolumeBinding
+	var warnings []string
+	seen := make(map[string]struct{}, len(pod.Spec.Volumes))
+	for _, volume := range pod.Spec.Volumes {
+		if volume.PersistentVolumeClaim == nil {
+			continue
+		}
+		claimName := strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName)
+		if _, exists := seen[claimName]; claimName == "" || exists {
+			continue
+		}
+		seen[claimName] = struct{}{}
+		pv, pvc, err := w.boundPodVolume(ctx, pod.Namespace, claimName)
+		if err != nil {
+			warnings = append(warnings, err.Error())
+		} else if pv != nil {
+			bindings = append(bindings, podVolumeBinding{pv: pv, pvc: pvc})
+		}
 	}
+	return bindings, warnings
+}
+
+func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespace, claimName string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, error) {
 	core := w.driver.kubeRuntime.client.CoreV1()
 	pvc, err := core.PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
 	if err != nil {
@@ -486,7 +490,7 @@ func podAllowsNodeTarget(pod *corev1.Pod, node *corev1.Node) (bool, string) {
 		return false, "pod or node is missing"
 	}
 	for key, value := range pod.Spec.NodeSelector {
-		if strings.TrimSpace(node.Labels[key]) != value {
+		if label, present := node.Labels[key]; !present || label != value {
 			return false, fmt.Sprintf("nodeSelector %s=%s excludes node %s", key, value, node.Name)
 		}
 	}
@@ -494,19 +498,16 @@ func podAllowsNodeTarget(pod *corev1.Pod, node *corev1.Node) (bool, string) {
 		return true, ""
 	}
 	required := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if len(required.NodeSelectorTerms) == 0 {
-		return true, ""
-	}
 	for _, term := range required.NodeSelectorTerms {
 		if nodeSelectorTermMatchesNode(term, node) {
 			return true, ""
 		}
 	}
-	return false, "existing required node affinity excludes the target node"
+	return false, "required node affinity excludes the target node"
 }
 
 func nodeSelectorTermMatchesNode(term corev1.NodeSelectorTerm, node *corev1.Node) bool {
-	if node == nil {
+	if node == nil || (len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0) {
 		return false
 	}
 	for _, expr := range term.MatchExpressions {
@@ -642,7 +643,7 @@ func applyRequiredNodeSelector(affinity *corev1.Affinity, requirement corev1.Nod
 		affinity.NodeAffinity = &corev1.NodeAffinity{}
 	}
 	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if required == nil || len(required.NodeSelectorTerms) == 0 {
+	if required == nil {
 		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
 			NodeSelectorTerms: []corev1.NodeSelectorTerm{{
 				MatchExpressions: []corev1.NodeSelectorRequirement{requirement},
@@ -651,11 +652,14 @@ func applyRequiredNodeSelector(affinity *corev1.Affinity, requirement corev1.Nod
 		return
 	}
 	for i := range required.NodeSelectorTerms {
-		if !nodeSelectorTermHasRequirement(required.NodeSelectorTerms[i], requirement) {
-			required.NodeSelectorTerms[i].MatchExpressions = append(required.NodeSelectorTerms[i].MatchExpressions, requirement)
+		term := &required.NodeSelectorTerms[i]
+		if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+			continue
+		}
+		if !nodeSelectorTermHasRequirement(*term, requirement) {
+			term.MatchExpressions = append(term.MatchExpressions, requirement)
 		}
 	}
-	affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = required
 }
 
 func nodeSelectorTermHasRequirement(term corev1.NodeSelectorTerm, requirement corev1.NodeSelectorRequirement) bool {

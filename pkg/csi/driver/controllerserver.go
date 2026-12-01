@@ -957,7 +957,7 @@ func (s *ControllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnaps
 			return nil, status.Error(codes.Unimplemented, "CephFS snapshots are disabled by feature gate")
 		}
 
-		snapshots, nextToken, err := s.sharedFilesystemProvider.ListSharedSnapshots(ctx, req.GetSnapshotId(), req.GetSourceVolumeId(), req.GetMaxEntries(), req.GetStartingToken(), nil)
+		snapshots, nextToken, err := s.sharedFilesystemProvider.ListSharedSnapshots(ctx, req.GetSnapshotId(), req.GetSourceVolumeId(), req.GetMaxEntries(), req.GetStartingToken(), req.GetSecrets())
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
