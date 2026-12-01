@@ -1,7 +1,6 @@
 """The promoted package takes its files and appVersion from the qualified commit."""
 
 import copy
-import datetime as dt
 import json
 import shutil
 import subprocess
@@ -226,7 +225,6 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
         readback = self.receipt["clusters"]["hpldb"]["readback"]
         candidate_path = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"
-        readback_path = self.restricted / "readback.json"
         projected_candidate = self.root / "candidate.json"
         projected_receipt = self.root / "projection.json"
         package_output = self.root / "package"
@@ -237,9 +235,7 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             with self.subTest(image_id=image_id):
                 readback["quarantineExceptions"] = [{"volume": "fixture", "imageID": image_id}]
                 self.write_restricted(self.candidate, self.receipt)
-                current = dict(readback, capturedAt=dt.datetime.now(dt.timezone.utc).isoformat())
-                readback_path.write_text(json.dumps(current))
-                rollout = self.cli("check", *candidate_args, "--evidence", str(readback_path))
+                rollout = self.check_ordinary_readback(self.candidate, readback)
                 self.assertEqual(rollout.returncode, 0, rollout.stderr)
                 self.assertIs(json.loads(rollout.stdout)["ready"], True)
 

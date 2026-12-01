@@ -80,9 +80,9 @@ func (p *PersistentDiskVolumeProvider) writeImageIdentity(ctx context.Context, i
 			return nil, err
 		}
 	}
-	required := []string{"ID", "NAME", "DATASTORE_ID"}
+	required := []string{"ID", "NAME", "DATASTORE_ID", "SIZE"}
 	if capacity > 0 {
-		required = append(required, "STATE", "SIZE")
+		required = append(required, "STATE")
 		if err := tpl.AddPair(requestedSizeTag, strconv.FormatInt(capacity, 10)); err != nil {
 			return nil, err
 		}

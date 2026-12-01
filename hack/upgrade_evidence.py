@@ -18,8 +18,8 @@ from evidence_input import EvidenceError, canonical_json, require, strict_json_l
 from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
-ROLLOUT_TARGETS = {**TARGETS, "hplzdev": (3, "1.36")}
-HPLZDEV_CHART_VERSION = "0.6.0-rc.1.one.7.4.2"
+RC1_ROLLOUT_CONTEXT = "hpldb"
+RC1_CHART_VERSION = "0.6.0-rc.1.one.7.4.2"
 NATIVE_GATES = (
     "createDelete",
     "attachDetach",
@@ -130,7 +130,7 @@ def rollout_node_images(ds, revision, expected_revision, images):
     ds_meta = ds["metadata"]
     revision_meta = revision["metadata"]
     require(ds_meta.get("namespace") == "kube-system" and ds_meta.get("name") == "opennebula-csi-node"
-            and nonempty_text(ds_meta.get("uid")), "hplzdev node DaemonSet identity is unverified")
+            and nonempty_text(ds_meta.get("uid")), "hpldb node DaemonSet identity is unverified")
     require(
         revision_meta.get("namespace") == ds_meta["namespace"]
         and revision_meta["name"] == ds_meta["name"] + "-" + expected_revision
@@ -157,11 +157,11 @@ def rollout_node_images(ds, revision, expected_revision, images):
     return pins
 
 
-HPLZDEV_NODE_ENV = {
+RC1_NODE_ENV = {
     "ONE_CSI_CEPHFS_STRICT_NODE_BINDING": "true",
     "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE": "kube-system",
 }
-HPLZDEV_BINDING_READS = (
+RC1_BINDING_READS = (
     ("get", "persistentvolumes", False),
     ("list", "persistentvolumes", False),
     ("get", "persistentvolumeclaims", True),
@@ -181,36 +181,36 @@ def credential_mounts(driver):
 def require_node_automount(spec, account_setting):
     pod_setting = spec.get("automountServiceAccountToken")
     require(all(setting is None or type(setting) is bool for setting in (pod_setting, account_setting)),
-            "hplzdev node ServiceAccount automount policy is unverified")
+            "hpldb node ServiceAccount automount policy is unverified")
     effective = account_setting if pod_setting is None else pod_setting
-    require(effective is not False, "hplzdev node ServiceAccount token automount is disabled")
+    require(effective is not False, "hpldb node ServiceAccount token automount is disabled")
 
 
-def hplzdev_node_account(spec):
+def rc1_node_account(spec):
     driver = containers_by_name(spec["containers"]).get("opennebula-csi")
-    require(driver is not None, "hplzdev node driver container is missing")
+    require(driver is not None, "hpldb node driver container is missing")
     env = driver.get("env", [])
     require(not driver.get("envFrom") and not any(
         entry.get("name") in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT") for entry in env
-    ), "hplzdev node driver overrides in-cluster Kubernetes settings")
+    ), "hpldb node driver overrides in-cluster Kubernetes settings")
     require(not any(
         entry.get("name") in ("HTTPS_PROXY", "https_proxy")
         and (entry.get("value", "") != "" or entry.get("valueFrom") is not None)
         for entry in env
-    ), "hplzdev node driver Kubernetes HTTPS proxy routing is unverified")
-    for name, value in HPLZDEV_NODE_ENV.items():
+    ), "hpldb node driver Kubernetes HTTPS proxy routing is unverified")
+    for name, value in RC1_NODE_ENV.items():
         entries = [entry for entry in env if entry.get("name") == name]
-        require(entries == [{"name": name, "value": value}], f"hplzdev node driver requires literal {name}={value}")
+        require(entries == [{"name": name, "value": value}], f"hpldb node driver requires literal {name}={value}")
     account = spec.get("serviceAccountName")
     require(nonempty_text(account) and spec.get("serviceAccount", account) == account,
-            "hplzdev node ServiceAccount is unverified")
+            "hpldb node ServiceAccount is unverified")
     return account
 
 
-def require_hplzdev_node_pod(pod, account, account_automount):
+def require_rc1_node_pod(pod, account, account_automount):
     spec = pod["spec"]
     require(pod["metadata"].get("namespace") == "kube-system"
-            and hplzdev_node_account(spec) == account,
+            and rc1_node_account(spec) == account,
             "replacement node ServiceAccount or namespace differs")
     require_node_automount(spec, account_automount)
     driver = containers_by_name(spec["containers"])["opennebula-csi"]
@@ -218,63 +218,108 @@ def require_hplzdev_node_pod(pod, account, account_automount):
     require(len(mounts) == 1 and mounts[0].get("mountPath") == KUBE_API_CREDENTIAL_PATH
             and mounts[0].get("readOnly") is True
             and not mounts[0].get("subPath") and not mounts[0].get("subPathExpr"),
-            "hplzdev node driver Kubernetes credential mount is unverified")
+            "hpldb node driver Kubernetes credential mount is unverified")
     volumes = [volume for volume in spec.get("volumes", []) if volume.get("name") == mounts[0].get("name")]
     require(len(volumes) == 1 and set(volumes[0]) == {"name", "projected"},
-            "hplzdev node driver credential volume is not projected")
+            "hpldb node driver credential volume is not projected")
     projected = volumes[0]["projected"]
     sources = projected.get("sources", [])
     mode = projected.get("defaultMode", 0o644)
     require(len(sources) == 3 and all(len(source) == 1 for source in sources)
             and type(mode) is int and 0 <= mode <= 0o777 and mode & 0o400,
-            "hplzdev node driver credential projection is incomplete")
+            "hpldb node driver credential projection is incomplete")
     token, ca, namespace = (next((source[key] for source in sources if key in source), {}) for key in (
         "serviceAccountToken", "configMap", "downwardAPI",
     ))
     expiry = token.get("expirationSeconds", 3600)
     require(token.get("path") == "token" and token.get("audience", "") == ""
             and type(expiry) is int and expiry >= 600,
-            "hplzdev node driver Kubernetes token projection is unverified")
+            "hpldb node driver Kubernetes token projection is unverified")
     require(ca.get("name") == "kube-root-ca.crt" and ca.get("optional", False) is False
             and ca.get("items") == [{"key": "ca.crt", "path": "ca.crt"}],
-            "hplzdev node driver Kubernetes CA projection is unverified")
+            "hpldb node driver Kubernetes CA projection is unverified")
     require(namespace.get("items") == [{
         "path": "namespace", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"},
-    }], "hplzdev node driver Kubernetes namespace projection is unverified")
+    }], "hpldb node driver Kubernetes namespace projection is unverified")
 
 
-def require_hplzdev_node_template(ds, account_automount):
+def require_rc1_node_template(ds, account_automount):
     spec = ds["spec"]["template"]["spec"]
     require_node_automount(spec, account_automount)
     driver = containers_by_name(spec["containers"])["opennebula-csi"]
-    require(not credential_mounts(driver), "hplzdev node template masks the Kubernetes credential mount")
+    require(not credential_mounts(driver), "hpldb node template masks the Kubernetes credential mount")
 
 
-def hplzdev_node_names(bundle):
+def rc1_node_names(bundle):
     names = [pod["spec"].get("nodeName") for pod in bundle["nodePods"]["items"]]
-    require(len(names) == ROLLOUT_TARGETS["hplzdev"][0]
+    require(len(names) == TARGETS[RC1_ROLLOUT_CONTEXT][0]
             and all(nonempty_text(name) for name in names) and len(set(names)) == len(names),
             "eligible node coverage differs")
     return names
 
 
-def hplzdev_authority_reads(node_names):
-    yield from HPLZDEV_BINDING_READS
+def node_ready(node):
+    return any(
+        c.get("type") == "Ready" and c.get("status") == "True"
+        for c in node.get("status", {}).get("conditions", [])
+    )
+
+
+def read_rc1_node_census(kc):
+    try:
+        return strict_json_loads(kc("get", "--raw", "/api/v1/nodes"))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise EvidenceError("cannot read Node census") from None
+
+
+def require_rc1_ready_nodes(census, names, *, selected=None):
+    require(len(names) == TARGETS[RC1_ROLLOUT_CONTEXT][0]
+            and all(nonempty_text(name) for name in names), "eligible pod coverage differs")
+    require(isinstance(census, dict) and census.get("kind") == "NodeList"
+            and isinstance(census.get("items"), list), "incomplete Node census")
+    metadata = census.get("metadata", {})
+    require(nonempty_text(metadata.get("resourceVersion")) and not metadata.get("continue"),
+            "incomplete Node census")
+    nodes = {}
+    for node in census["items"]:
+        name = node.get("metadata", {}).get("name")
+        if name in names:
+            require(name not in nodes, f"duplicate Node {name} in census")
+            nodes[name] = node
+    seen = set()
+    if selected is not None:
+        require(selected in nodes, "cannot verify approved node in Node census")
+        seen.add(nodes[selected]["metadata"].get("uid"))
+    for name in sorted(names):
+        if name == selected:
+            continue
+        require(name in nodes, f"cannot verify peer Node {name} in Node census")
+        node = nodes[name]
+        uid = node["metadata"].get("uid")
+        require(nonempty_text(uid) and uid not in seen, f"peer Node {name} identity is unverified")
+        require_not_terminating(node, f"peer Node {name}")
+        require(node_ready(node), f"peer Node {name} is not Ready")
+        seen.add(uid)
+    return nodes
+
+
+def rc1_authority_reads(node_names):
+    yield from RC1_BINDING_READS
     for name in sorted(node_names):
         yield "get", f"nodes/{name}", False
 
 
-def hplzdev_binding_authority(kc, get, ds, revision, account, node_names):
+def rc1_binding_authority(kc, get, ds, revision, account, node_names):
     def read_account():
         obj = get("-n", "kube-system", "get", "serviceaccount", account)
         meta = obj["metadata"]
         require(obj.get("kind") == "ServiceAccount" and meta.get("name") == account
                 and meta.get("namespace") == "kube-system" and nonempty_text(meta.get("uid"))
-                and not meta.get("deletionTimestamp"), "hplzdev node ServiceAccount identity is unverified")
+                and not meta.get("deletionTimestamp"), "hpldb node ServiceAccount identity is unverified")
         return meta["uid"], obj.get("automountServiceAccountToken")
 
     uid, automount = read_account()
-    require_hplzdev_node_template(ds, automount)
+    require_rc1_node_template(ds, automount)
     subject = (
         f"--as=system:serviceaccount:kube-system:{account}",
         "--as-group=system:serviceaccounts",
@@ -282,16 +327,16 @@ def hplzdev_binding_authority(kc, get, ds, revision, account, node_names):
         "--as-group=system:authenticated",
     )
     reads = {}
-    for verb, resource, all_namespaces in hplzdev_authority_reads(node_names):
+    for verb, resource, all_namespaces in rc1_authority_reads(node_names):
         key = f"{verb} {resource}"
         try:
             answer = kc("auth", "can-i", verb, resource, *subject,
                         *(("--all-namespaces",) if all_namespaces else ())).strip()
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            raise EvidenceError(f"hplzdev node ServiceAccount cannot verify {key}") from None
-        require(answer == "yes", f"hplzdev node ServiceAccount denied {key}")
+            raise EvidenceError(f"hpldb node ServiceAccount cannot verify {key}") from None
+        require(answer == "yes", f"hpldb node ServiceAccount denied {key}")
         reads[key] = True
-    require(read_account() == (uid, automount), "hplzdev node ServiceAccount changed during binding authority check")
+    require(read_account() == (uid, automount), "hpldb node ServiceAccount changed during binding authority check")
     return {
         "daemonSetUID": ds["metadata"]["uid"], "generation": ds["metadata"]["generation"],
         "revision": revision, "serviceAccount": account, "serviceAccountUID": uid,
@@ -299,7 +344,7 @@ def hplzdev_binding_authority(kc, get, ds, revision, account, node_names):
     }
 
 
-def require_hplzdev_binding_readback(bundle, ds, revision, account, node_names):
+def require_rc1_binding_readback(bundle, ds, revision, account, node_names):
     proof = bundle.get("cephfsNodeBindingAuthority")
     require(isinstance(proof, dict)
             and proof.get("daemonSetUID") == ds["metadata"]["uid"]
@@ -307,15 +352,15 @@ def require_hplzdev_binding_readback(bundle, ds, revision, account, node_names):
             and proof["generation"] == ds["metadata"]["generation"]
             and proof.get("revision") == revision and proof.get("serviceAccount") == account
             and nonempty_text(proof.get("serviceAccountUID")),
-            "hplzdev CephFS binding authority does not match the node revision")
+            "hpldb CephFS binding authority does not match the node revision")
     reads = proof.get("reads")
-    expected = {f"{verb} {resource}" for verb, resource, _ in hplzdev_authority_reads(node_names)}
+    expected = {f"{verb} {resource}" for verb, resource, _ in rc1_authority_reads(node_names)}
     require(isinstance(reads, dict) and reads.keys() == expected
             and all(value is True for value in reads.values()),
-            "hplzdev node ServiceAccount binding reads are unverified")
-    require("serviceAccountAutomount" in proof, "hplzdev node ServiceAccount automount evidence is missing")
+            "hpldb node ServiceAccount binding reads are unverified")
+    require("serviceAccountAutomount" in proof, "hpldb node ServiceAccount automount evidence is missing")
     automount = proof["serviceAccountAutomount"]
-    require_hplzdev_node_template(ds, automount)
+    require_rc1_node_template(ds, automount)
     return automount
 
 
@@ -336,14 +381,16 @@ def recorded_quarantine(candidate, cluster):
     return inventories[cluster]
 
 
-def validate_hplzdev_candidate(candidate):
+def validate_rc1_candidate(candidate):
     for field in ("sourceCommit", "sourceTree"):
         value = candidate.get(field)
         require(isinstance(value, str) and SHA.fullmatch(value), f"invalid candidate {field}")
     require(
-        candidate.get("chartVersion") == HPLZDEV_CHART_VERSION,
-        f"invalid candidate chartVersion for hplzdev, expected {HPLZDEV_CHART_VERSION}",
+        candidate.get("chartVersion") == RC1_CHART_VERSION,
+        f"invalid candidate chartVersion for hpldb, expected {RC1_CHART_VERSION}",
     )
+    require(nonempty_text(candidate.get("clusterUIDs", {}).get(RC1_ROLLOUT_CONTEXT)),
+            "invalid candidate hpldb cluster UID")
     images = candidate.get("images")
     required = REQUIRED_NODE_CONTAINERS.union(*REQUIRED_CONTROL_CONTAINERS.values())
     require(isinstance(images, dict), "candidate image pins are required")
@@ -351,7 +398,7 @@ def validate_hplzdev_candidate(candidate):
         pin = images.get(name)
         require(isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin), f"invalid candidate image pin for {name}")
     require_shared_driver_image(images)
-    return recorded_quarantine(candidate, "hplzdev")
+    return recorded_quarantine(candidate, RC1_ROLLOUT_CONTEXT)
 
 
 CSI_HELM_RELEASE = ("-n", "kube-system", "get", "helmrelease", "opennebula-csi")
@@ -501,9 +548,14 @@ def exact_rollout_chart_pin(desired):
     return None
 
 
-def require_rollout_helm_release(release, candidate, *, lab):
+def require_legacy_rollout_version(*versions):
+    require(RC1_CHART_VERSION not in versions,
+            "live OpenNebula 7.4.2 RC1 requires the exact supervised hpldb rollout")
+
+
+def require_rollout_helm_release(release, candidate, *, rc1):
     metadata = release.get("metadata", {})
-    target = "hplzdev HelmRelease" if lab else "rollout HelmRelease"
+    target = "hpldb HelmRelease" if rc1 else "rollout HelmRelease"
     require(
         release.get("kind") == "HelmRelease"
         and (metadata.get("namespace"), metadata.get("name")) == ("kube-system", "opennebula-csi"),
@@ -531,16 +583,11 @@ def require_rollout_helm_release(release, candidate, *, lab):
     chart = release.get("spec", {}).get("chart", {}).get("spec", {})
     desired = chart.get("version")
     desired_exact = exact_rollout_chart_pin(desired)
-    require(
-        lab or (
-            version != HPLZDEV_CHART_VERSION
-            and desired_exact != HPLZDEV_CHART_VERSION
-        ),
-        "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
-    )
+    if not rc1:
+        require_legacy_rollout_version(version, desired_exact)
     require(
         version == candidate.get("chartVersion")
-        and (version == desired == HPLZDEV_CHART_VERSION if lab else desired_exact in (None, version)),
+        and (version == desired == RC1_CHART_VERSION if rc1 else desired_exact in (None, version)),
         "Flux chart version differs",
     )
     require(
@@ -631,10 +678,7 @@ def require_legacy_resolved_chart(release, deployed_version, get):
     )
     chart_status = chart["status"]
     revision = chart_status.get("artifact", {}).get("revision")
-    require(
-        revision != HPLZDEV_CHART_VERSION,
-        "live OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
-    )
+    require_legacy_rollout_version(revision)
     require(revision == deployed_version, "current Flux-resolved chart differs from deployed Helm history")
     repository = get("-n", namespace, "get", "helmrepositories.source.toolkit.fluxcd.io", source_name)
     repository_revision = repository.get("status", {}).get("artifact", {}).get("revision")
@@ -649,17 +693,18 @@ def require_legacy_resolved_chart(release, deployed_version, get):
 
 
 def require_rc1_rollout_scope(candidate, cluster):
+    rc1 = candidate.get("chartVersion") == RC1_CHART_VERSION
     require(
-        cluster == "hplzdev" or candidate.get("chartVersion") != HPLZDEV_CHART_VERSION,
-        "OpenNebula 7.4.2 RC1 supervised rollout requires hplzdev",
+        not rc1 or cluster == RC1_ROLLOUT_CONTEXT,
+        "OpenNebula 7.4.2 RC1 supervised rollout requires hpldb",
     )
+    return rc1
 
 
 def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, restricted=False):
     """Consume serialized public API responses; absence or contradictory evidence fails closed."""
     cluster = bundle["cluster"]
-    if not (stable or public or restricted):
-        require_rc1_rollout_scope(candidate, cluster)
+    rc1 = not (stable or public or restricted) and require_rc1_rollout_scope(candidate, cluster)
     stamp = dt.datetime.fromisoformat(bundle["capturedAt"])
     require(
         stamp.tzinfo and stamp <= dt.datetime.now(dt.timezone.utc),
@@ -675,20 +720,18 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         == hashlib.sha256(canonical_json(candidate).encode()).hexdigest(),
         "readback candidate binding differs",
     )
-    targets = TARGETS if stable else ROLLOUT_TARGETS
-    require(cluster in targets, "unknown target for this evidence")
-    count, minor = targets[cluster]
-    lab = cluster == "hplzdev"
+    require(cluster in TARGETS, "unknown target for this evidence")
+    count, minor = TARGETS[cluster]
     version = bundle["kubernetesVersion"]
-    if stable or lab:
+    if stable or rc1:
         require_rollout_minor(version, minor, public=public)
     else:
         require(version.lstrip("v").startswith(minor + "."), "unexpected Kubernetes minor")
     require(
         bundle["clusterUID"] == candidate["clusterUIDs"][cluster], "cluster UID differs"
     )
-    expected_quarantine = validate_hplzdev_candidate(candidate) if lab else None
-    if not lab:
+    expected_quarantine = validate_rc1_candidate(candidate) if rc1 else None
+    if not rc1:
         require(SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit")
     images = candidate["images"]
     resolved_aliases(images, candidate.get("resolvedImageDigests", {}))
@@ -730,13 +773,15 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         ),
         "revision not owned by daemonset",
     )
-    if lab:
+    if rc1:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
-        node_account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        node_automount = require_hplzdev_binding_readback(bundle, ds, expected_revision, node_account, hplzdev_node_names(bundle))
+        node_account = rc1_node_account(ds["spec"]["template"]["spec"])
+        names = rc1_node_names(bundle)
+        require_rc1_ready_nodes(bundle.get("nodeCensus"), names)
+        node_automount = require_rc1_binding_readback(bundle, ds, expected_revision, node_account, names)
     else:
         require_not_terminating(revision, "node ControllerRevision")
-    strict_pods = stable or lab
+    strict_pods = stable or rc1
     if strict_pods:
         uids = [
             pod.get("metadata", {}).get("uid")
@@ -766,12 +811,12 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         actual_images = check_pod(pod, images, candidate.get("resolvedImageDigests", {}), stable=strict_pods)
         if stable:
             require(REQUIRED_NODE_CONTAINERS <= actual_images.keys(), "required node containers missing from pod")
-        if lab:
+        if rc1:
             require(actual_images == node_pins, "node pod template differs")
-            require_hplzdev_node_pod(pod, node_account, node_automount)
+            require_rc1_node_pod(pod, node_account, node_automount)
         nodes.add(pod["spec"]["nodeName"])
     require(len(nodes) == count, "eligible node coverage differs")
-    if lab:
+    if rc1:
         check_rollout_control_pods({key: bundle[key] for key in CSI_CONTROL_WORKLOADS},
                                    bundle["revisions"], bundle["replicaSets"], bundle["controlPods"], candidate)
     else:
@@ -844,9 +889,17 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         ready(bundle["helmRelease"]) and ready(bundle["kustomization"]),
         "Flux objects not Ready at current generation",
     )
-    if lab:
-        require_rollout_helm_release(bundle["helmRelease"], candidate, lab=True)
+    if rc1:
+        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
     else:
+        if not (stable or public or restricted):
+            release = bundle["helmRelease"]
+            desired = release.get("spec", {}).get("chart", {}).get("spec", {}).get("version")
+            require_legacy_rollout_version(
+                exact_rollout_chart_pin(desired),
+                *(entry.get("chartVersion") for entry in release["status"].get("history", [])
+                  if entry.get("status") == "deployed"),
+            )
         require(
             bundle["helmRelease"]["status"].get("lastAttemptedRevision")
             == candidate["chartVersion"],
@@ -856,8 +909,8 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         bundle["registrationVerified"] is True and bundle["readWriteVerified"] is True,
         "registration/read-write receipts missing",
     )
-    if restricted or lab:
-        if restricted and not lab:
+    if restricted or rc1:
+        if restricted and not rc1:
             expected_quarantine = recorded_quarantine(candidate, cluster)
         observed_inventory = bundle.get("quarantineExceptions")
         require(isinstance(observed_inventory, list), "recorded quarantine inventories are required")
@@ -1137,10 +1190,11 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     return True
 
 
-def collect(context, candidate=None):
-    require(context in ROLLOUT_TARGETS, "unknown target")
-    if candidate is not None:
-        require_rc1_rollout_scope(candidate, context)
+def collect(context, candidate=None, *, native=False):
+    require(context in TARGETS, "unknown target")
+    rc1 = not native and candidate is not None and require_rc1_rollout_scope(candidate, context)
+    if rc1:
+        validate_rc1_candidate(candidate)
 
     def kc(*args):
         return subprocess.check_output(
@@ -1152,7 +1206,7 @@ def collect(context, candidate=None):
         return strict_json_loads(kc(*args, "-o", "json"))
 
     ns = get("get", "namespace", "kube-system")
-    if context == "hplzdev":
+    if rc1:
         uid = ns["metadata"]["uid"]
         require(
             candidate and nonempty_text(uid) and uid == candidate["clusterUIDs"].get(context),
@@ -1189,18 +1243,24 @@ def collect(context, candidate=None):
         "readWriteVerified": False,
         "quarantineExceptions": None,
     }
-    if context == "hplzdev":
+    if rc1:
+        require_rollout_minor(bundle["kubernetesVersion"], TARGETS[context][1])
+        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
         ds = bundle["daemonset"]
         revision = candidate["nodeRevisions"][context]
         matches = [r for r in bundle["revisions"]["items"]
                    if r["metadata"]["name"] == ds["metadata"]["name"] + "-" + revision]
-        require(len(matches) == 1, "hplzdev node ControllerRevision is unverified")
+        require(len(matches) == 1, "hpldb node ControllerRevision is unverified")
         rollout_node_images(ds, matches[0], revision, candidate["images"])
-        account = hplzdev_node_account(ds["spec"]["template"]["spec"])
-        proof = hplzdev_binding_authority(kc, get, ds, revision, account, hplzdev_node_names(bundle))
+        account = rc1_node_account(ds["spec"]["template"]["spec"])
+        names = rc1_node_names(bundle)
+        proof = rc1_binding_authority(kc, get, ds, revision, account, names)
         for pod in bundle["nodePods"]["items"]:
-            require_hplzdev_node_pod(pod, account, proof["serviceAccountAutomount"])
+            require_rc1_node_pod(pod, account, proof["serviceAccountAutomount"])
         bundle["cephfsNodeBindingAuthority"] = proof
+        census = read_rc1_node_census(kc)
+        require_rc1_ready_nodes(census, names)
+        bundle["nodeCensus"] = census
     return bundle
 
 
@@ -1231,8 +1291,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
-    c.add_argument("--context", choices=ROLLOUT_TARGETS, required=True)
+    c.add_argument("--context", choices=TARGETS, required=True)
     c.add_argument("--candidate", type=Path, required=True)
+    c.add_argument("--native", action="store_true", help="collect private readback for native qualification")
     for command in ("check", "qualify", "project", "summary"):
         c = sub.add_parser(command)
         c.add_argument("--candidate", type=Path, required=True)
@@ -1255,7 +1316,7 @@ def main():
     if args.command == "collect":
         print(
             json.dumps(
-                collect(args.context, strict_json_loads(args.candidate.read_bytes())), indent=2
+                collect(args.context, strict_json_loads(args.candidate.read_bytes()), native=args.native), indent=2
             )
         )
         return

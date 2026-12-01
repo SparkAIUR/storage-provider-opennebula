@@ -50,6 +50,54 @@ func TestCreateVolumeCloneSentinelStatuses(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeCloneWaitsForSourceExpansion(t *testing.T) {
+	provider := &MockOpenNebulaVolumeProviderTestify{}
+	server := getTestControllerServer(provider)
+	ctx := context.Background()
+	expandStarted, allowExpansion := make(chan struct{}), make(chan struct{})
+	cloneResolved, cloneStarted := make(chan struct{}), make(chan struct{})
+	provider.On("ExpandVolume", mock.Anything, "source", int64(256*1024*1024), mock.Anything).
+		Return(int64(256*1024*1024), nil).Once().Run(func(mock.Arguments) {
+		close(expandStarted)
+		<-allowExpansion
+	})
+	provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+		Return([]opennebula.Datastore{{ID: 100, Type: "local", Backend: "local"}}, nil).Once().
+		Run(func(mock.Arguments) { close(cloneResolved) })
+	provider.On("CloneVolume", mock.Anything, "child", "source", mock.Anything).
+		Return((*opennebula.VolumeCreateResult)(nil), opennebula.ErrCloneCapacity).Once().
+		Run(func(mock.Arguments) { close(cloneStarted) })
+
+	expandResult, cloneResult := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := server.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId: "source", CapacityRange: &csi.CapacityRange{RequiredBytes: 256 * 1024 * 1024},
+		})
+		expandResult <- err
+	}()
+	<-expandStarted
+	go func() {
+		_, err := server.CreateVolume(ctx, &csi.CreateVolumeRequest{
+			Name: "child", VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("child", "node").VolumeCapability},
+			Parameters: map[string]string{storageClassParamDatastoreIDs: "100"},
+			VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+				Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source"},
+			}},
+		})
+		cloneResult <- err
+	}()
+	<-cloneResolved
+	select {
+	case <-cloneStarted:
+		t.Error("clone reached the provider while its source was expanding")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowExpansion)
+	require.NoError(t, <-expandResult)
+	require.Equal(t, codes.OutOfRange, status.Code(<-cloneResult))
+	provider.AssertExpectations(t)
+}
+
 func TestCreateVolumeProviderConflictsHavePublicMessages(t *testing.T) {
 	const private = "/private/cephfs/source-handle"
 	conflict := fmt.Errorf("datastore 100 secret provider detail %s: %w", private, opennebula.ErrConflictingAttachmentEvidence)

@@ -486,6 +486,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		case *csi.VolumeContentSource_Volume:
 			selection.RequiredBytes = requiredBytes
 			sourceID := source.Volume.GetVolumeId()
+			release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(sourceID))
+			defer release()
 			pin, err := s.validationImagePinForHandle(ctx, sourceID)
 			if err != nil {
 				return nil, err

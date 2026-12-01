@@ -492,12 +492,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	} else if !errors.Is(lookupErr, ErrVolumeNotFound) {
 		return nil, lookupErr
 	}
-	sourceSizeBytes, err := nativeCloneCapacity(sourceImage)
+	sourceSizeBytes, err := cloneSourceCapacity(sourceImage, selection)
 	if err != nil {
-		return nil, fmt.Errorf("%w: source image %d has no valid native capacity", err, sourceVolumeID)
-	}
-	if selection.RequiredBytes > sourceSizeBytes || (selection.LimitBytes > 0 && sourceSizeBytes > selection.LimitBytes) {
-		return nil, fmt.Errorf("%w: source capacity %d is outside requested clone range", ErrCloneCapacity, sourceSizeBytes)
+		return nil, err
 	}
 	attemptedDatastores := make([]int, 0, len(candidates))
 	insufficientCapacity := make([]string, 0)
@@ -527,8 +524,30 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		// Source normalization can take provider round trips; recheck
 		// destination authority at the dispatch boundary.
-		if err := check(ctx, datastore.ID); err != nil {
+		currentDatastore, err := p.authorizeDiskMutation(ctx, datastore, selection, datastore.ID)
+		if err != nil {
 			return nil, err
+		}
+		currentSource, err := p.readBoundVolumeImage(ctx, sourceVolume, sourceVolumeID, "SIZE", ownerTag, imageSelfTag)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyCloneOwner(currentSource); err != nil {
+			return nil, err
+		}
+		self, err := imageIdentityNumber(currentSource, imageSelfTag)
+		if err != nil || self != sourceVolumeID || *currentSource.DatastoreID != *sourceImage.DatastoreID {
+			return nil, fmt.Errorf("%w: clone source identity changed before dispatch", ErrConflictingAttachmentEvidence)
+		}
+		sourceImage = currentSource
+		sourceSizeBytes, err = cloneSourceCapacity(sourceImage, selection)
+		if err != nil {
+			return nil, err
+		}
+		if currentDatastore.FreeBytes < sourceSizeBytes {
+			recordDatastoreProvisioningResult(datastore.ID, false)
+			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
+			continue
 		}
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
@@ -3259,20 +3278,26 @@ func (p *PersistentDiskVolumeProvider) readyDiskDatastore(ctx context.Context, e
 
 func (p *PersistentDiskVolumeProvider) diskMutationAuthorizer(expected Datastore, selection DatastoreSelectionConfig) func(context.Context, int) error {
 	return func(ctx context.Context, id int) error {
-		if _, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores); err != nil {
-			return err
-		}
-		if selection.Authorize != nil {
-			ids := []int{expected.ID}
-			if id != expected.ID {
-				ids = append(ids, id)
-			}
-			if err := selection.Authorize(ctx, ids...); err != nil {
-				return err
-			}
-		}
-		return selection.CheckSelectedTopology(ctx)
+		_, err := p.authorizeDiskMutation(ctx, expected, selection, id)
+		return err
 	}
+}
+
+func (p *PersistentDiskVolumeProvider) authorizeDiskMutation(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig, id int) (Datastore, error) {
+	current, err := ReadProvisionedDiskDatastore(ctx, expected, selection, p.resolveProvisioningDatastores)
+	if err != nil {
+		return Datastore{}, err
+	}
+	if selection.Authorize != nil {
+		ids := []int{expected.ID}
+		if id != expected.ID {
+			ids = append(ids, id)
+		}
+		if err := selection.Authorize(ctx, ids...); err != nil {
+			return Datastore{}, err
+		}
+	}
+	return current, selection.CheckSelectedTopology(ctx)
 }
 
 func attachmentDatastoreFromPool(datastores []datastoreAuthorityXML, datastoreID int) (Datastore, error) {
@@ -3340,6 +3365,17 @@ func validatedCloneCapacity(target *img.Image, sourceID int, selection Datastore
 	}
 	if size < selection.RequiredBytes {
 		return 0, ErrCloneCapacity
+	}
+	return size, nil
+}
+
+func cloneSourceCapacity(source *img.Image, selection DatastoreSelectionConfig) (int64, error) {
+	size, err := nativeCloneCapacity(source)
+	if err != nil {
+		return 0, fmt.Errorf("%w: source image %d has no valid native capacity", err, source.ID)
+	}
+	if size < selection.RequiredBytes || (selection.LimitBytes > 0 && size > selection.LimitBytes) {
+		return 0, fmt.Errorf("%w: source capacity %d is outside requested clone range", ErrCloneCapacity, size)
 	}
 	return size, nil
 }

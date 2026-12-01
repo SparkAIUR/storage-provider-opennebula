@@ -156,6 +156,18 @@ class RestrictedFixture:
             text=True,
         )
 
+    def check_ordinary_readback(self, candidate, bundle):
+        candidate = dict(candidate, chartVersion="0.6.0-rc.4")
+        candidate_path = self.restricted / "ordinary-candidate.json"
+        candidate_path.write_text(json.dumps(candidate))
+        observation = copy.deepcopy(bundle)
+        observation["capturedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        observation["candidateSHA256"] = canonical_sha256(candidate)
+        observation["helmRelease"]["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
+        readback = self.restricted / "readback.json"
+        readback.write_text(json.dumps(observation))
+        return self.cli("check", "--candidate", str(candidate_path), "--evidence", str(readback))
+
     def project_files(self, out):
         out.mkdir(exist_ok=True)
         result = self.project_command(out / "candidate.json", out / "native-projection.json")
@@ -814,11 +826,8 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                 items.pop()
 
     def assert_ordinary_pod_checks(self, bundle, error=None):
-        readback = self.restricted / "readback.json"
-        captured_at = dt.datetime.now(dt.timezone.utc).isoformat()
-        readback.write_text(json.dumps(dict(bundle, capturedAt=captured_at)))
         candidate = str(self.restricted / "candidate.json")
-        ordinary = self.cli("check", "--candidate", candidate, "--evidence", str(readback))
+        ordinary = self.check_ordinary_readback(self.restricted_candidate, bundle)
         native = self.cli(
             "qualify", "--candidate", candidate,
             "--evidence", str(self.restricted / "native.json"),
@@ -1224,7 +1233,6 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
 
         candidate_path = self.restricted / "candidate.json"
         receipt_path = self.restricted / "native.json"
-        readback_path = self.restricted / "readback.json"
         for updated in (0, None, 2):
             with self.subTest(updated=updated):
                 for status in (inventory["status"], projected_inventory["status"]):
@@ -1233,8 +1241,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
                     else:
                         status["updatedReplicas"] = updated
                 self.write_restricted(self.restricted_candidate, restricted)
-                readback_path.write_text(json.dumps(dict(bundle, capturedAt=dt.datetime.now(dt.timezone.utc).isoformat())))
-                ordinary = self.cli("check", "--candidate", str(candidate_path), "--evidence", str(readback_path))
+                ordinary = self.check_ordinary_readback(self.restricted_candidate, bundle)
                 self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
                 self.assertIs(json.loads(ordinary.stdout)["ready"], True)
                 native = self.cli("qualify", "--candidate", str(candidate_path), "--evidence", str(receipt_path))

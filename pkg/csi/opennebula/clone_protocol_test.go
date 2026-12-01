@@ -239,6 +239,72 @@ func TestFreshCloneRejectsUnverifiedNativeSourceSize(t *testing.T) {
 	}
 }
 
+func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
+	for _, scenario := range []string{"growth during normalization", "shrink during datastore read", "free space drops", "growth before fallback"} {
+		t.Run(scenario, func(t *testing.T) {
+			var args []fixtureParam
+			var attempted []int
+			size, reads := 128, 0
+			normalized := scenario != "growth during normalization"
+			image := func() string {
+				self := ""
+				if normalized {
+					self = "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
+				}
+				return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, size, self)
+			}
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.imagepool.info":
+					return true, "<IMAGE_POOL>" + image() + "</IMAGE_POOL>", 0
+				case "one.image.info":
+					require.Equal(t, 7, args[1].number())
+					return true, image(), 0
+				case "one.image.update":
+					require.False(t, normalized)
+					normalized, size = true, 256
+					return true, "7", 0
+				case "one.datastorepool.info":
+					reads++
+					if reads == 2 && scenario == "shrink during datastore read" {
+						size = 64
+					}
+					destination := fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary")
+					if reads >= 2 && scenario == "free space drops" {
+						destination = strings.Replace(destination, "<FREE_MB>10000</FREE_MB>", "<FREE_MB>64</FREE_MB>", 1)
+					}
+					return true, "<DATASTORE_POOL>" + destination + fmt.Sprintf(admissionLocalDatastoreXML, 101, "fallback") + "</DATASTORE_POOL>", 0
+				case "one.image.clone":
+					attempted = append(attempted, args[3].number())
+					size = 256
+					return false, "not enough free space", 0x800
+				default:
+					t.Errorf("unexpected operation %s", method)
+					return false, "unexpected operation", 0x800
+				}
+			}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+			selection := DatastoreSelectionConfig{
+				Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, Policy: DatastoreSelectionPolicyOrdered,
+				RequiredBytes: 128 * 1024 * 1024, LimitBytes: 128 * 1024 * 1024,
+			}
+			if scenario == "growth before fallback" {
+				selection.Identifiers = append(selection.Identifiers, "101")
+			}
+			_, err := p.CloneVolume(context.Background(), "child", "source", selection)
+			if scenario == "free space drops" {
+				require.True(t, IsDatastoreCapacityError(err), "%v", err)
+			} else {
+				require.ErrorIs(t, err, ErrCloneCapacity)
+			}
+			if scenario == "growth before fallback" {
+				require.Equal(t, []int{100}, attempted)
+			} else {
+				require.Empty(t, attempted)
+			}
+		})
+	}
+}
+
 func TestCloneProvenanceRejectsNameOnlyWithoutMutation(t *testing.T) {
 	mutations := 0
 	p := lifecycleFixture(t, func(string) (bool, string, int) { mutations++; return false, "unexpected", 0x800 })

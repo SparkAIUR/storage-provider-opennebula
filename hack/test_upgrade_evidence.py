@@ -73,12 +73,23 @@ def node_get_query(name):
             "--as-group=system:authenticated")
 
 
-def hplzdev_evidence(candidate, bundle):
+def ready_node_census():
+    return {
+        "apiVersion": "v1", "kind": "NodeList", "metadata": {"resourceVersion": "40"},
+        "items": [
+            {"metadata": {"name": name, "uid": f"node-{name}"}, "spec": {},
+             "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+            for name in ("0", "1", "2")
+        ],
+    }
+
+
+def rc1_evidence(candidate, bundle):
     candidate = copy.deepcopy(candidate)
     bundle = copy.deepcopy(bundle)
-    candidate["clusterUIDs"]["hplzdev"] = "fixture-lab-uid"
-    candidate["nodeRevisions"]["hplzdev"] = "ds-new"
-    candidate["quarantineExceptions"]["hplzdev"] = []
+    candidate["clusterUIDs"]["hpldb"] = "fixture-lab-uid"
+    candidate["nodeRevisions"]["hpldb"] = "ds-new"
+    candidate["quarantineExceptions"]["hpldb"] = []
     candidate["chartVersion"] = "0.6.0-rc.1.one.7.4.2"
     node_pins = {
         "opennebula-csi": "registry/driver@sha256:" + "a" * 64,
@@ -90,7 +101,8 @@ def hplzdev_evidence(candidate, bundle):
     for name, digest in (("csi-provisioner", "b"), ("csi-attacher", "c"), ("csi-resizer", "d")):
         candidate["images"][name] = f"registry/{name}@sha256:" + digest * 64
     set_control_pod_images(bundle, candidate["images"])
-    bundle.update(cluster="hplzdev", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
+    bundle.update(cluster="hpldb", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
+    bundle["nodeCensus"] = ready_node_census()
     release = copy.deepcopy(bundle["helmRelease"])
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
@@ -322,11 +334,12 @@ class EvidenceTest(unittest.TestCase):
     def test_exact_candidate_accepted(self):
         self.assertTrue(evaluate(self.bundle, self.candidate)["ready"])
 
-    def test_rc1_operational_cli_is_limited_to_hplzdev(self):
+    def test_rc1_operational_cli_is_limited_to_hpldb(self):
         from upgrade_evidence import main
 
-        candidate, _ = hplzdev_evidence(self.candidate, self.bundle)
+        candidate, _ = rc1_evidence(self.candidate, self.bundle)
         bundle = copy.deepcopy(self.bundle)
+        bundle.update(cluster="hplsvc", clusterUID=candidate["clusterUIDs"]["hplsvc"])
         bundle["helmRelease"]["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
         bundle["candidateSHA256"] = hashlib.sha256(
             json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
@@ -338,14 +351,14 @@ class EvidenceTest(unittest.TestCase):
             evidence_path.write_text(json.dumps(bundle))
             for args in (
                 ["check", "--evidence", str(evidence_path)],
-                *(["collect", "--context", context] for context in ("hpldb", "hplsvc", "bravo")),
+                *(["collect", "--context", context] for context in ("hplsvc", "bravo")),
             ):
                 with (
                     self.subTest(args=args),
                     patch("sys.argv", ["upgrade_evidence.py", *args, "--candidate", str(candidate_path)]),
                     patch("upgrade_evidence.subprocess.check_output") as live_read,
                 ):
-                    with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hplzdev"):
+                    with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hpldb"):
                         main()
                     live_read.assert_not_called()
 
@@ -357,52 +370,73 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Flux objects not Ready at current generation"):
                     evaluate(bundle, self.candidate)
 
-    def test_hplzdev_rejects_other_prereleases_even_with_matching_readback(self):
+    def test_hpldb_rejects_other_prereleases_even_with_matching_readback(self):
         for version in ("0.6.0-rc.4", "0.6.0-rc.1.one.7.4.3"):
             with self.subTest(version=version):
-                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 candidate["chartVersion"] = version
                 bundle["helmRelease"]["status"]["lastAttemptedRevision"] = version
                 bundle["candidateSHA256"] = hashlib.sha256(
                     json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest()
-                with self.assertRaisesRegex(ValueError, "invalid candidate chartVersion for hplzdev"):
+                with self.assertRaisesRegex(ValueError, "requires the exact supervised hpldb rollout"):
                     evaluate(bundle, candidate)
 
-    def test_hplzdev_rejects_an_unauthorized_flux_revision(self):
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+    def test_hpldb_rc1_readback_requires_a_complete_ready_node_census(self):
+        for scenario, message in (
+            ("missing", "incomplete Node census"),
+            ("partial", "incomplete Node census"),
+            ("wrong node", "cannot verify peer Node 2"),
+            ("NotReady", "peer Node 2 is not Ready"),
+        ):
+            with self.subTest(scenario=scenario):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                census = bundle["nodeCensus"]
+                if scenario == "missing":
+                    del bundle["nodeCensus"]
+                elif scenario == "partial":
+                    census["metadata"]["continue"] = "another-page"
+                elif scenario == "wrong node":
+                    census["items"][2]["metadata"]["name"] = "other"
+                else:
+                    census["items"][2]["status"]["conditions"][0]["status"] = "False"
+                with self.assertRaisesRegex(ValueError, message):
+                    evaluate(bundle, candidate)
+
+    def test_hpldb_rejects_an_unauthorized_flux_revision(self):
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
         with self.assertRaisesRegex(ValueError, "Flux chart version differs"):
             evaluate(bundle, candidate)
 
-    def test_hplzdev_rejects_a_terminating_release_with_ready_history(self):
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+    def test_hpldb_rejects_a_terminating_release_with_ready_history(self):
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
         with self.assertRaisesRegex(ValueError, "Flux objects not Ready at current generation"):
             evaluate(bundle, candidate)
 
-    def test_hplzdev_readback_rejects_terminating_node_rollout_objects(self):
+    def test_hpldb_readback_rejects_terminating_node_rollout_objects(self):
         for name in ("node DaemonSet", "node ControllerRevision"):
             with self.subTest(name=name):
-                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 resource = bundle["daemonset"] if name == "node DaemonSet" else bundle["revisions"]["items"][0]
                 resource["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                 with self.assertRaisesRegex(ValueError, f"{name} is terminating"):
                     evaluate(bundle, candidate)
 
-    def test_hplzdev_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+    def test_hpldb_readback_rejects_a_newer_failed_attempt_with_the_same_values(self):
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         self.assertTrue(evaluate(bundle, candidate)["ready"])
         history = bundle["helmRelease"]["status"]["history"]
         history.insert(0, dict(history[0], status="failed", version=5))
         with self.assertRaisesRegex(ValueError, "latest Helm history entry is not the deployed revision"):
             evaluate(bundle, candidate)
 
-    def test_hplzdev_readback_requires_exact_binding_policy(self):
+    def test_hpldb_readback_requires_exact_binding_policy(self):
         for scenario in ("missing proof", "wrong revision", "denied read", "denied node", "wrong node scope",
                          "missing pod env", "wrong pod account", "duplicate env"):
             with self.subTest(scenario=scenario):
-                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 proof = bundle["cephfsNodeBindingAuthority"]
                 pod = bundle["nodePods"]["items"][0]
                 if scenario == "missing proof":
@@ -425,7 +459,7 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "binding authority|binding reads|ServiceAccount|literal ONE_CSI"):
                     evaluate(bundle, candidate)
 
-    def test_hplzdev_readback_checks_node_credentials(self):
+    def test_hpldb_readback_checks_node_credentials(self):
         for scenario, message in (
             ("disabled on account", "automount is disabled"),
             ("disabled on template", "automount is disabled"),
@@ -437,7 +471,7 @@ class EvidenceTest(unittest.TestCase):
             ("explicit pod override", None),
         ):
             with self.subTest(scenario=scenario):
-                candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 template = bundle["daemonset"]["spec"]["template"]
                 pods = bundle["nodePods"]["items"]
                 pod = pods[0]["spec"]
@@ -467,12 +501,12 @@ class EvidenceTest(unittest.TestCase):
                 else:
                     self.assertTrue(evaluate(bundle, candidate)["ready"])
 
-    def test_hplzdev_readback_rejects_unverified_https_proxy_routing(self):
+    def test_hpldb_readback_rejects_unverified_https_proxy_routing(self):
         for name in ("HTTPS_PROXY", "https_proxy"):
             for source in ({"value": ""}, {"value": "http://proxy.invalid:3128"},
                            {"valueFrom": {"configMapKeyRef": {"name": "routing", "key": "proxy"}}}):
                 with self.subTest(name=name, source=source):
-                    candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+                    candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                     env = bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]
                     env.extend([{"name": name, **source}, {"name": "NO_PROXY", "value": "kubernetes.default.svc"}])
                     if source == {"value": ""}:
@@ -481,12 +515,12 @@ class EvidenceTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "Kubernetes HTTPS proxy routing is unverified"):
                             evaluate(bundle, candidate)
 
-    def test_hplzdev_ordinary_evidence_binds_live_cluster_and_revision(self):
+    def test_hpldb_ordinary_evidence_binds_live_cluster_and_revision(self):
         from contextlib import redirect_stdout
         from io import StringIO
         from upgrade_evidence import main
 
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         def resource(kind, key, api_version="apps/v1"):
             return {"apiVersion": api_version, "kind": kind, **bundle[key]}
 
@@ -506,6 +540,7 @@ class EvidenceTest(unittest.TestCase):
             ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)"): resource("PodList", "controlPods", "v1"),
             ("-n", "kube-system", "get", "helmrelease", "opennebula-csi"): resource("HelmRelease", "helmRelease", "helm.toolkit.fluxcd.io/v2"),
             ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
+            ("get", "--raw", "/api/v1/nodes"): bundle["nodeCensus"],
         }
         seen = set()
         denied = False
@@ -516,7 +551,7 @@ class EvidenceTest(unittest.TestCase):
 
         def output(command, **kwargs):
             nonlocal account_replaced
-            self.assertEqual(command[:5], ["rtk", "proxy", "kc", "hplzdev", "--request-timeout=15s"])
+            self.assertEqual(command[:5], ["rtk", "proxy", "kc", "hpldb", "--request-timeout=15s"])
             if command[5:7] == ["auth", "can-i"]:
                 query = tuple(command[5:])
                 self.assertIn(query, queries)
@@ -526,6 +561,10 @@ class EvidenceTest(unittest.TestCase):
                     if denied_node:
                         return "no\n"
                 return "no\n" if denied and "--all-namespaces" in query else "yes\n"
+            if tuple(command[5:]) == ("get", "--raw", "/api/v1/nodes"):
+                query = tuple(command[5:])
+                seen.add(query)
+                return json.dumps(responses[query])
             self.assertEqual(command[-2:], ["-o", "json"])
             query = tuple(command[5:-2])
             seen.add(query)
@@ -538,7 +577,7 @@ class EvidenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             candidate_path = Path(tmp) / "candidate.json"
             candidate_path.write_text(json.dumps(candidate))
-            argv = ["upgrade_evidence.py", "collect", "--context", "hplzdev", "--candidate", str(candidate_path)]
+            argv = ["upgrade_evidence.py", "collect", "--context", "hpldb", "--candidate", str(candidate_path)]
             with (
                 patch("sys.argv", argv),
                 patch("upgrade_evidence.subprocess.check_output", side_effect=output),
@@ -548,32 +587,38 @@ class EvidenceTest(unittest.TestCase):
                 observed = json.loads(stdout.getvalue())
                 self.assertEqual(seen, set(responses) | queries)
                 self.assertEqual(observed["cephfsNodeBindingAuthority"], bundle["cephfsNodeBindingAuthority"])
+                self.assertEqual(observed["nodeCensus"], bundle["nodeCensus"])
+                seen.clear()
+                native = collect("hpldb", candidate, native=True)
+                self.assertNotIn("cephfsNodeBindingAuthority", native)
+                self.assertNotIn("nodeCensus", native)
+                self.assertEqual(seen, set(responses) - {NODE_ACCOUNT_QUERY, ("get", "--raw", "/api/v1/nodes")})
                 denied = True
                 with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
-                    collect("hplzdev", candidate)
+                    collect("hpldb", candidate)
                 denied = False
                 denied_node = True
                 with self.assertRaisesRegex(ValueError, "denied get nodes/2"):
-                    collect("hplzdev", candidate)
+                    collect("hpldb", candidate)
                 denied_node = False
                 changed_account = True
                 with self.assertRaisesRegex(ValueError, "ServiceAccount changed during binding authority check"):
-                    collect("hplzdev", candidate)
+                    collect("hpldb", candidate)
                 changed_account = account_replaced = False
                 env = bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]
                 env.append({"name": "https_proxy", "value": "http://proxy.invalid:3128"})
                 with self.assertRaisesRegex(ValueError, "Kubernetes HTTPS proxy routing is unverified"):
-                    collect("hplzdev", candidate)
+                    collect("hpldb", candidate)
                 env.pop()
                 self.assertEqual(observed["clusterUID"], "fixture-lab-uid")
                 self.assertEqual(observed["candidateSHA256"], bundle["candidateSHA256"])
                 self.assertFalse(observed["readWriteVerified"])
                 self.assertFalse(observed["registrationVerified"])
                 self.assertIsNone(observed["quarantineExceptions"])
-                candidate["clusterUIDs"]["hplzdev"] = "wrong-uid"
+                candidate["clusterUIDs"]["hpldb"] = "wrong-uid"
                 with self.assertRaisesRegex(ValueError, "wrong live cluster"):
-                    collect("hplzdev", candidate)
-                candidate["clusterUIDs"]["hplzdev"] = "fixture-lab-uid"
+                    collect("hpldb", candidate)
+                candidate["clusterUIDs"]["hpldb"] = "fixture-lab-uid"
 
         def bind(observation, frozen):
             observation["candidateSHA256"] = hashlib.sha256(
@@ -582,7 +627,7 @@ class EvidenceTest(unittest.TestCase):
 
         observed.update(registrationVerified=True, readWriteVerified=True)
         unrecorded = copy.deepcopy(candidate)
-        unrecorded["quarantineExceptions"]["hplzdev"] = None
+        unrecorded["quarantineExceptions"]["hpldb"] = None
         bind(observed, unrecorded)
         with self.assertRaisesRegex(ValueError, "recorded quarantine inventories are required"):
             evaluate(observed, unrecorded)
@@ -590,7 +635,7 @@ class EvidenceTest(unittest.TestCase):
         observed["quarantineExceptions"] = []
         bind(observed, candidate)
         typed_candidate = copy.deepcopy(candidate)
-        typed_candidate["quarantineExceptions"]["hplzdev"] = [{"value": True}]
+        typed_candidate["quarantineExceptions"]["hpldb"] = [{"value": True}]
         different = copy.deepcopy(observed)
         different["quarantineExceptions"] = [{"value": 1}]
         bind(different, typed_candidate)
@@ -607,7 +652,7 @@ class EvidenceTest(unittest.TestCase):
 
         self.assertEqual(evaluate(observed, candidate)["nodes"], ["0", "1", "2"])
         with self.assertRaisesRegex(ValueError, "unknown target"):
-            evaluate(observed, candidate, stable=True)
+            evaluate(dict(observed, cluster="hplzdev"), candidate, stable=True)
         stale = copy.deepcopy(observed)
         stale["revisions"]["items"][0]["data"]["spec"]["template"]["spec"]["containers"].pop()
         with self.assertRaisesRegex(ValueError, "current daemonset template"):
@@ -949,9 +994,9 @@ class SupervisionTest(unittest.TestCase):
             ))
             rc1 = "0.6.0-rc.1.one.7.4.2"
             for live_pin, deployed_versions, resolved_version, chart_drift, message in (
-                ("0.6.0-rc.4", [rc1], rc1, "", "requires hplzdev"),
-                (rc1, ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
-                (f">={rc1} <={rc1}", ["0.6.0-rc.4"], rc1, "", "requires hplzdev"),
+                ("0.6.0-rc.4", [rc1], rc1, "", "requires the exact supervised hpldb rollout"),
+                (rc1, ["0.6.0-rc.4"], rc1, "", "requires the exact supervised hpldb rollout"),
+                (f">={rc1} <={rc1}", ["0.6.0-rc.4"], rc1, "", "requires the exact supervised hpldb rollout"),
                 ("0.6.0-rc.3", ["0.6.0-rc.4"], "0.6.0-rc.3", "", "Flux chart version differs"),
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "release generation", "current Flux HelmRelease generation"),
                 ("0.6.0-rc.4", ["0.6.0-rc.4"], rc1, "attempted RC1", "attempted chart revision differs"),
@@ -977,39 +1022,39 @@ class SupervisionTest(unittest.TestCase):
                         mutate.assert_not_called()
                         self.assertEqual(out.getvalue(), "")
 
-    def test_pre_activation_rejects_rc4_fio_attempts_and_unknown_owners(self):
+    def test_pre_activation_rejects_rc3_fio_attempts_and_unknown_owners(self):
         import io
         from types import SimpleNamespace
         from contextlib import redirect_stdout
         from supervise_rollout import main
 
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         verified_at = dt.datetime.now(dt.timezone.utc)
         receipt = {
-            "cluster": "hplzdev", "clusterUID": candidate["clusterUIDs"]["hplzdev"],
+            "cluster": "hpldb", "clusterUID": candidate["clusterUIDs"]["hpldb"],
             "candidateSHA256": bundle["candidateSHA256"],
             "verifiedAt": verified_at.isoformat(),
-            "rc4InventoryFio": {
+            "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
             },
         }
         release = copy.deepcopy(bundle["helmRelease"])
-        release["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+        release["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.3"
         release["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
-        release["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
-        release["status"]["lastAttemptedRevision"] = "0.6.0-rc.4"
+        release["status"]["history"][0]["chartVersion"] = "0.6.0-rc.3"
+        release["status"]["lastAttemptedRevision"] = "0.6.0-rc.3"
         inventory = {
             "apiVersion": "apps/v1", "kind": "Deployment",
             "metadata": {"name": "opennebula-csi-inventory", "namespace": "kube-system",
-                         "uid": "rc4-inventory", "generation": 4, "resourceVersion": "800"},
+                         "uid": "rc3-inventory", "generation": 4, "resourceVersion": "800"},
             "spec": {"replicas": 0}, "status": {"observedGeneration": 4},
         }
         with tempfile.TemporaryDirectory() as tmp:
             c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
             c.write_text(json.dumps(candidate))
             r.write_text(json.dumps(receipt))
-            argv = ["supervise_rollout.py", "--context", "hplzdev", "--check-inventory-fio",
+            argv = ["supervise_rollout.py", "--context", "hpldb", "--check-inventory-fio",
                     "--candidate", str(c), "--drain", str(r)]
             for name, claim, labels in (
                 ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
@@ -1019,6 +1064,8 @@ class SupervisionTest(unittest.TestCase):
             ):
                 for scenario, error in (
                     ("complete", ""), ("suspended", "can still run or retry" if not labels else ""),
+                    ("RC4 deployed", "Flux chart version differs"),
+                    ("unready Node", "peer Node 2 is not Ready"),
                     ("retry", "can still run or retry"),
                     ("running pod", "can still run"), ("proven native disk running", ""),
                     ("foreign owner", "cannot attribute"),
@@ -1026,14 +1073,14 @@ class SupervisionTest(unittest.TestCase):
                     ("unfrozen inventory deployment", "controller is not stopped"),
                     ("controller restarted after Jobs read", "hold changed during census"),
                     ("inventory Pod appears during reclaim census", "controller Pod can still start"),
-                    ("Helm deployment changed during census", "RC4 Helm deployment changed during census"),
+                    ("Helm deployment changed during census", "RC3 Helm deployment changed during census"),
                     ("HelmRelease starts terminating", "HelmRelease is terminating"),
                     ("HelmChart starts terminating", "current Flux HelmChart does not verify"),
                     ("HelmRepository starts terminating", "current Flux HelmChart source artifact is unverified"),
                     ("legacy sources remain ready", ""),
-                    ("HelmRelease is replaced", "RC4 Helm deployment changed during census"),
-                    ("HelmRelease generation changes", "RC4 Helm deployment changed during census"),
-                    ("HelmRelease spec changes", "RC4 Helm deployment changed during census"),
+                    ("HelmRelease is replaced", "RC3 Helm deployment changed during census"),
+                    ("HelmRelease generation changes", "RC3 Helm deployment changed during census"),
+                    ("HelmRelease spec changes", "RC3 Helm deployment changed during census"),
                     ("receipt expired during census", "quiescence evidence expired"),
                     ("released PV missing claim", "unresolved CephFS reclaim custody"),
                     ("terminating validation PV", "unresolved CephFS reclaim custody"),
@@ -1045,7 +1092,7 @@ class SupervisionTest(unittest.TestCase):
                     ("bound unknown policy", "unresolved CephFS reclaim custody"),
                     ("bound Retain", "may resume fio" if not labels else ""),
                     ("ownerless bound Retain", "may resume fio" if not labels else ""),
-                    ("ownerless unverified backing", "may resume fio" if not labels else ""),
+                    ("ownerless unverified backing", "may resume fio" if not labels else "unresolved CephFS reclaim custody"),
                     ("bound native disk", ""),
                     ("legacy claim without Job", "unresolved CephFS reclaim custody"),
                     ("ordinary similarly named CephFS PV", ""),
@@ -1174,8 +1221,22 @@ class SupervisionTest(unittest.TestCase):
                             query = command[5:]
                             if query == ["get", "ns", "kube-system", "-o", "json"]:
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
+                            if query == ["version", "-o", "json"]:
+                                return json.dumps({"serverVersion": {"gitVersion": "v1.36.6"}})
+                            if query == ["-n", "kube-system", "get", "ds", "opennebula-csi-node", "-o", "json"]:
+                                return json.dumps(bundle["daemonset"])
+                            if query == ["-n", "kube-system", "get", "pods", "-l",
+                                         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi", "-o", "json"]:
+                                return json.dumps(bundle["nodePods"])
+                            if query == ["get", "--raw", "/api/v1/nodes"]:
+                                census = ready_node_census()
+                                if scenario == "unready Node":
+                                    census["items"][2]["status"]["conditions"][0]["status"] = "False"
+                                return json.dumps(census)
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(release)
+                                if scenario == "RC4 deployed":
+                                    observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                                 if legacy_chart:
                                     observed["spec"]["chart"]["spec"].update(
                                         chart="opennebula-csi", version=">=0.6.0-rc.1 <0.6.0", sourceRef=source_ref)
@@ -1205,7 +1266,7 @@ class SupervisionTest(unittest.TestCase):
                                     "kind": "HelmChart", "metadata": metadata,
                                     "spec": {"chart": "opennebula-csi", "version": ">=0.6.0-rc.1 <0.6.0", "sourceRef": source_ref},
                                     "status": {"observedGeneration": 1, "conditions": [{"type": "Ready", "status": "True"}],
-                                               "artifact": {"revision": "0.6.0-rc.4"}, "observedSourceArtifactRevision": "sha256:fixture"},
+                                               "artifact": {"revision": "0.6.0-rc.3"}, "observedSourceArtifactRevision": "sha256:fixture"},
                                 })
                             if query == ["-n", "kube-system", "get", "helmrepositories.source.toolkit.fluxcd.io",
                                          "fixture-source", "-o", "json"]:
@@ -1264,10 +1325,10 @@ class SupervisionTest(unittest.TestCase):
                                 self.assertEqual(out.getvalue(), "")
                             else:
                                 main()
-                                self.assertEqual(json.loads(out.getvalue()), {"rc4InventoryFioQuiescent": True, "executed": False})
+                                self.assertEqual(json.loads(out.getvalue()), {"rc3InventoryFioQuiescent": True, "executed": False})
                             mutate.assert_not_called()
 
-    def test_hplzdev_replaces_only_the_approved_pod_at_the_current_revision(self):
+    def test_hpldb_replaces_only_the_approved_pod_at_the_current_revision(self):
         import io
         from contextlib import redirect_stderr, redirect_stdout
         from types import SimpleNamespace
@@ -1286,7 +1347,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                   "status": {"phase": "Running"}}))
 """
 
-        candidate, bundle = hplzdev_evidence(self.candidate, self.bundle)
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
         bundle["helmRelease"]["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
         ds = bundle["daemonset"]
         ds["metadata"]["resourceVersion"] = "1"
@@ -1308,16 +1369,16 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
         }
         receipt = {
             "kind": "OpenNebulaFuseDrain/v1",
-            "cluster": "hplzdev",
+            "cluster": "hpldb",
             "clusterUID": "fixture-lab-uid",
             "node": "0",
             "nodeUID": "node-0",
             "nodePodUID": "approved-0",
             "candidateSHA256": bundle["candidateSHA256"],
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "operatorApproval": "replace hplzdev/0/approved-0",
+            "operatorApproval": "replace hpldb/0/approved-0",
             "rolloutInputsFrozen": True,
-            "rc4InventoryFio": {
+            "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
             },
@@ -1332,7 +1393,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
         with tempfile.TemporaryDirectory() as tmp:
             c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
             c.write_text(json.dumps(candidate))
-            argv = ["supervise_rollout.py", "--context", "hplzdev", "--node", "0", "--candidate", str(c), "--drain", str(r)]
+            argv = ["supervise_rollout.py", "--context", "hpldb", "--node", "0", "--candidate", str(c), "--drain", str(r)]
             post_delete_errors = {
                 "replacement proxy from ConfigMap": "Kubernetes HTTPS proxy routing is unverified",
                 "replacement credential mount missing": "credential mount is unverified",
@@ -1340,7 +1401,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement binding read denied": "denied get persistentvolumeclaims",
                 "replacement node access denied": "denied get nodes/0",
                 "replacement proof expires during final census": "mount/process evidence expired",
-                "slow replacement": "RC4 inventory fio quiescence evidence expired",
+                "slow replacement": "RC3 inventory fio quiescence evidence expired",
                 "manual Retain PV appears after delete": "may resume fio",
                 "replacement daemonset changes during final hold": "does not match current daemonset template",
                 "replacement unready during final hold read": "node pod changed during replacement",
@@ -1354,7 +1415,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "strategy changed": "wrong live update strategy",
                 "revision owner changed": "candidate revision not owned",
                 "daemonset replaced": "daemonset changed during replacement",
-                "replacement counters lag until evidence expires": "RC4 inventory fio quiescence evidence expired",
+                "replacement counters lag until evidence expires": "RC3 inventory fio quiescence evidence expired",
                 "replacement became unready": "another node unavailable",
                 "replacement started terminating": "another node unavailable",
                 "replacement UID changed": "node pod changed during final read",
@@ -1392,7 +1453,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "live chart generation unobserved": "current Flux HelmRelease generation",
                 "same-version preflight failed": "current Flux HelmRelease attempt failed",
                 "same-version attempt stalled": "current Flux HelmRelease attempt failed",
-                "wrong HelmRelease": "unexpected hplzdev HelmRelease identity",
+                "wrong HelmRelease": "unexpected hpldb HelmRelease identity",
                 "wrong server minor": "unexpected Kubernetes minor",
                 "controller pin drift": "controller workload image pin differs for csi-provisioner",
                 "inventory pin drift": "inventory workload image pin differs for inventory-controller",
@@ -1411,7 +1472,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "drain expires during final census": "mount/process evidence expired",
                 "bound legacy Delete PV after chart": "unresolved CephFS reclaim custody",
                 "manual Retain PV after chart": "may resume fio",
-                "missing inventory fio proof": "RC4 inventory fio quiescence evidence missing",
+                "missing inventory fio proof": "RC3 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
@@ -1467,10 +1528,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             bad_candidates = {
                 "mixed driver pins": "must share the exact CSI driver image",
                 "null quarantine baseline": "recorded quarantine inventories are required",
-                "missing chart version": "invalid candidate chartVersion",
-                "stable chart version": "invalid candidate chartVersion",
-                "RC4 chart": "invalid candidate chartVersion for hplzdev",
-                "different provider patch": "invalid candidate chartVersion for hplzdev",
+                "missing chart version": "requires the exact RC1 candidate",
+                "stable chart version": "requires the exact RC1 candidate",
+                "RC4 chart": "requires the exact RC1 candidate",
+                "different provider patch": "requires the exact RC1 candidate",
                 "invalid source commit": "invalid candidate sourceCommit",
                 "missing source tree": "invalid candidate sourceTree",
                 "missing resizer pin": "invalid candidate image pin for csi-resizer",
@@ -1492,7 +1553,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     if scenario == "mixed driver pins":
                         frozen["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
                     if scenario == "null quarantine baseline":
-                        frozen["quarantineExceptions"]["hplzdev"] = None
+                        frozen["quarantineExceptions"]["hpldb"] = None
                     if scenario == "missing chart version":
                         del frozen["chartVersion"]
                     if scenario == "stable chart version":
@@ -1514,9 +1575,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     ).hexdigest()
                     c.write_text(json.dumps(frozen))
                     if scenario == "wrong approval":
-                        approved["operatorApproval"] = "replace hplzdev/0/another-pod"
+                        approved["operatorApproval"] = "replace hpldb/0/another-pod"
                     if scenario == "missing inventory fio proof":
-                        del approved["rc4InventoryFio"]
+                        del approved["rc3InventoryFio"]
                     if scenario == "missing rollout freeze":
                         del approved["rolloutInputsFrozen"]
                     if scenario == "malformed mount namespace":
@@ -1593,7 +1654,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         nonlocal node_reads, template_drift, revision_drift, node_drift, last_pod_read, pod_drift, consumer_reads, peer_drift
                         nonlocal rollout_drift, hold_released, final_hold_phase, control_unready, last_pod_observation, redeployed
                         nonlocal pending_final_node_census, rotating_ready_peer
-                        self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hplzdev"])
+                        self.assertEqual(command[:4], ["rtk", "proxy", "kc", "hpldb"])
                         if mutate.called:
                             records = stderr.getvalue().splitlines()
                             self.assertEqual(len(records), 1)
@@ -2000,7 +2061,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             mutate.assert_called_once()
                             record = json.loads(stderr.getvalue().splitlines()[0])
                             self.assertEqual(record["kind"], "OpenNebulaFuseDeletion/v1")
-                            self.assertEqual(record["cluster"], "hplzdev")
+                            self.assertEqual(record["cluster"], "hpldb")
                             self.assertEqual(record["clusterUID"], "fixture-lab-uid")
                             self.assertEqual(record["candidateSHA256"], approved["candidateSHA256"])
                             self.assertEqual(record["drainSHA256"], hashlib.sha256(
@@ -2024,8 +2085,9 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
 
                         if scenario in bad_candidates or scenario in live_evidence_errors:
                             errors = bad_candidates | live_evidence_errors
-                            for execute in (False, True):
-                                with patch("sys.argv", argv + (["--execute"] if execute else [])):
+                            modes = (["--check-inventory-fio"],) if errors[scenario] == "requires the exact RC1 candidate" else ([], ["--execute"])
+                            for mode in modes:
+                                with patch("sys.argv", argv + mode):
                                     with self.assertRaisesRegex(ValueError, errors[scenario]):
                                         main()
                             mutate.assert_not_called()
@@ -2095,15 +2157,17 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 sleeper.assert_called_once_with(5)
 
 
-    def test_opennebula_742_rc1_is_refused_outside_hplzdev(self):
+    def test_opennebula_742_rc1_is_refused_outside_hpldb(self):
         from supervise_rollout import main
         from upgrade_evidence import TARGETS
 
-        candidate, _ = hplzdev_evidence(self.candidate, self.bundle)
+        candidate, _ = rc1_evidence(self.candidate, self.bundle)
         with tempfile.TemporaryDirectory() as directory:
             c = Path(directory) / "candidate.json"
             c.write_text(json.dumps(candidate))
             for context in TARGETS:
+                if context == "hpldb":
+                    continue
                 for execute in ([], ["--execute"]):
                     with (
                         self.subTest(context=context, execute=bool(execute)),
@@ -2114,7 +2178,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         patch("supervise_rollout.subprocess.check_output") as read,
                         patch("supervise_rollout.subprocess.run") as mutate,
                     ):
-                        with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hplzdev"):
+                        with self.assertRaisesRegex(ValueError, "7.4.2 RC1 supervised rollout requires hpldb"):
                             main()
                         read.assert_not_called()
                         mutate.assert_not_called()

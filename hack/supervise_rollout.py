@@ -14,11 +14,12 @@ import time
 from pathlib import Path
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from upgrade_evidence import (
-    IMAGE_REFERENCE, ROLLOUT_TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
+    IMAGE_REFERENCE, TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
     pod_containers, resolved_aliases, rollout_node_images,
-    validate_hplzdev_candidate, hplzdev_binding_authority, hplzdev_node_account, require_hplzdev_node_pod,
+    validate_rc1_candidate, rc1_binding_authority, rc1_node_account, require_rc1_node_pod,
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS,
     CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
+    RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
     require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
 
@@ -51,11 +52,11 @@ def require_fresh_drain(receipt, now, message):
 
 
 def validate_inventory_fio_receipt(receipt, candidate, now):
-    proof = receipt.get("rc4InventoryFio")
+    proof = receipt.get("rc3InventoryFio")
     digest = evidence_digest(candidate)
     require(
-        receipt.get("cluster") == "hplzdev"
-        and receipt.get("clusterUID") == candidate["clusterUIDs"]["hplzdev"]
+        receipt.get("cluster") == RC1_ROLLOUT_CONTEXT
+        and receipt.get("clusterUID") == candidate["clusterUIDs"][RC1_ROLLOUT_CONTEXT]
         and receipt.get("candidateSHA256") == digest
         and isinstance(proof, dict)
         and all(proof.get(field) is True for field in (
@@ -63,9 +64,9 @@ def validate_inventory_fio_receipt(receipt, candidate, now):
         ))
         and isinstance(proof.get("evidenceSHA256"), str)
         and SHA256_HEX.fullmatch(proof["evidenceSHA256"]),
-        "RC4 inventory fio quiescence evidence missing or unverified",
+        "RC3 inventory fio quiescence evidence missing or unverified",
     )
-    require_fresh_drain(receipt, now, "RC4 inventory fio quiescence evidence expired")
+    require_fresh_drain(receipt, now, "RC3 inventory fio quiescence evidence expired")
 
 
 def inventory_fio_claims(pod_spec):
@@ -128,7 +129,7 @@ def require_inventory_fio_quiescent(jobs, pods, volumes, claims):
             and job.get("apiVersion") == "batch/v1" and job.get("kind") == "Job"
             and claims == {INVENTORY_FIO_JOBS[prefix] + name[len(prefix):]}
             and any(c.get("name") == "fio" for c in template["containers"]),
-            "cannot attribute a possible RC4 inventory fio Job",
+            "cannot attribute a possible RC3 inventory fio Job",
         )
         status = job.get("status", {})
         conditions = {c.get("type") for c in status.get("conditions", []) if c.get("status") == "True"}
@@ -158,14 +159,14 @@ def require_inventory_fio_quiescent(jobs, pods, volumes, claims):
         )
         if not possibly_inventory:
             continue
-        require(len(owners) == 1, "cannot attribute a possible RC4 inventory fio Pod")
+        require(len(owners) == 1, "cannot attribute a possible RC3 inventory fio Pod")
         owner = owners[0]
         match = known.get((namespace, owner.get("name")))
         require(
             nonempty_text(meta.get("uid")) and match is not None
             and owner.get("apiVersion") == "batch/v1" and owner.get("kind") == "Job"
             and (owner.get("uid"), claims) == match[:2],
-            "cannot attribute a possible RC4 inventory fio Pod",
+            "cannot attribute a possible RC3 inventory fio Pod",
         )
         if not meta.get("deletionTimestamp") and pod.get("status", {}).get("phase") in ("Succeeded", "Failed"):
             continue
@@ -223,16 +224,15 @@ def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
             key in fio_claims and (key[1] or "").startswith(INVENTORY_FIO_JOBS[MANUAL_FIO_JOB])
         )
         require(not manual or inventory_fio_uses_bound_disk(claim, volume, *key),
-                f"possible RC4 manual validation PV {meta['name']} has unresolved CephFS reclaim custody or may resume fio. "
+                f"possible RC3 manual validation PV {meta['name']} has unresolved CephFS reclaim custody or may resume fio. "
                 "Preserve the PV and claim and resolve custody under separate authority before activation")
-        if not cephfs:
-            continue
         plausible = (
             validation_claim(key, cm if exact else {})
             or (kind is not None and (not exact or cm.get("deletionTimestamp")))
         )
-        require(not plausible or (stable and spec.get("persistentVolumeReclaimPolicy") == "Retain"),
-                f"possible RC4 validation PV {meta['name']} has unresolved CephFS reclaim custody. "
+        require(not plausible or inventory_fio_uses_bound_disk(claim, volume, *key)
+                or (cephfs and stable and spec.get("persistentVolumeReclaimPolicy") == "Retain"),
+                f"possible RC3 validation PV {meta['name']} has unresolved CephFS reclaim custody. "
                 "Preserve the PV and backing and resolve custody under separate authority before activation")
 
     for key, claim in by_name.items():
@@ -241,7 +241,7 @@ def require_inventory_reclaim_resolved(volumes, claims, fio_claims):
             continue
         if spec.get("volumeMode") == "Block" and not spec.get("volumeName"):
             continue
-        require(False, f"possible RC4 validation PVC {key[0]}/{key[1]} can provision unresolved CephFS reclaim. "
+        require(False, f"possible RC3 validation PVC {key[0]}/{key[1]} can provision unresolved CephFS reclaim. "
                 "Resolve custody under separate authority before activation")
 
 
@@ -255,7 +255,7 @@ def require_legacy_inventory_stopped(workload, pods):
         and type(spec.get("replicas")) is int and spec["replicas"] == 0
         and all(type(status.get(key, 0)) is int and status.get(key, 0) == 0
                 for key in ("replicas", "readyReplicas", "availableReplicas", "terminatingReplicas")),
-        "RC4 inventory controller is not stopped",
+        "RC3 inventory controller is not stopped",
     )
     require(
         not any(
@@ -266,14 +266,14 @@ def require_legacy_inventory_stopped(workload, pods):
                  or pod["metadata"].get("deletionTimestamp"))
             for pod in pods
         ),
-        "an RC4 inventory controller Pod can still start fio",
+        "an RC3 inventory controller Pod can still start fio",
     )
     return meta["uid"], meta["generation"], meta["resourceVersion"]
 
 
 
 def validate_drain(receipt, candidate, context, node, uid, now):
-    lab = context == "hplzdev"
+    rc1 = require_rc1_rollout_scope(candidate, context)
     require(receipt["kind"] == "OpenNebulaFuseDrain/v1", "wrong drain receipt")
     require(
         receipt["cluster"] == context
@@ -303,7 +303,7 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         )
         command, digest, ids = (evidence[field] for field in ("command", "outputSHA256", "namespaceIDs"))
         require(command and digest and ids, "mount/process inspection missing")
-        if lab:
+        if rc1:
             require(
                 nonempty_text(command)
                 and isinstance(digest, str) and SHA256_HEX.fullmatch(digest)
@@ -315,10 +315,10 @@ def validate_drain(receipt, candidate, context, node, uid, now):
         "kernel mounts/VM attachments not preserved",
     )
     require(
-        isinstance(receipt["consumerPods"], list) if lab else receipt["consumerPods"] is not None,
+        isinstance(receipt["consumerPods"], list) if rc1 else receipt["consumerPods"] is not None,
         "named FUSE consumer inventory missing",
     )
-    if lab:
+    if rc1:
         validate_inventory_fio_receipt(receipt, candidate, now)
         require(receipt.get("rolloutInputsFrozen") is True, "operator rollout input freeze confirmation missing")
         for consumer in receipt["consumerPods"]:
@@ -352,21 +352,14 @@ def pod_ready(pod):
     )
 
 
-def node_ready(node):
-    return any(
-        c.get("type") == "Ready" and c.get("status") == "True"
-        for c in node.get("status", {}).get("conditions", [])
-    )
-
-
-def validate_approved_node(node, receipt, *, lab):
+def validate_approved_node(node, receipt, *, rc1):
     require(
-        (not lab or nonempty_text(node["metadata"]["uid"]))
+        (not rc1 or nonempty_text(node["metadata"]["uid"]))
         and node["metadata"]["uid"] == receipt["nodeUID"]
         and node["metadata"]["name"] == receipt["node"],
         "node UID differs",
     )
-    if lab:
+    if rc1:
         require(not node["metadata"].get("deletionTimestamp"), "approved node is terminating")
     require(
         node["spec"].get("unschedulable") is True, "node must be cordoned before drain"
@@ -381,32 +374,32 @@ def pod_owned_by(pod, uid):
     )
 
 
-def validate_original_pod(pod, receipt, revision, *, lab):
+def validate_original_pod(pod, receipt, revision, *, rc1):
     require(
-        (not lab or nonempty_text(pod["metadata"]["uid"]))
+        (not rc1 or nonempty_text(pod["metadata"]["uid"]))
         and pod["metadata"]["uid"] == receipt["nodePodUID"]
         and pod["spec"]["nodeName"] == receipt["node"],
         "node pod changed",
     )
     old_revision = pod["metadata"]["labels"].get("controller-revision-hash")
-    if lab:
+    if rc1:
         require(nonempty_text(old_revision), "old node revision missing")
     require(old_revision != revision, "node already upgraded")
 
 
-def daemonset_peer_counts_ready(ds, context):
-    count = ROLLOUT_TARGETS[context][0]
+def daemonset_peer_counts_ready(ds, context, *, rc1=False):
+    count = TARGETS[context][0]
     return (
         all(ds["status"].get(k) == count for k in ("desiredNumberScheduled", "numberReady", "numberAvailable"))
-        and (context != "hplzdev" or ds["status"].get("numberMisscheduled", 0) == ds["status"].get("numberUnavailable", 0) == 0)
+        and (not rc1 or ds["status"].get("numberMisscheduled", 0) == ds["status"].get("numberUnavailable", 0) == 0)
     )
 
 
-def validate_peer_readiness(ds, pods, context, *, check_counts=True):
+def validate_peer_readiness(ds, pods, context, *, check_counts=True, rc1=False):
     require_not_terminating(ds, "node DaemonSet")
-    count = ROLLOUT_TARGETS[context][0]
+    count = TARGETS[context][0]
     if check_counts:
-        require(daemonset_peer_counts_ready(ds, context), "another node unavailable")
+        require(daemonset_peer_counts_ready(ds, context, rc1=rc1), "another node unavailable")
     require(
         len(pods) == count and len({p["spec"]["nodeName"] for p in pods}) == count,
         "eligible pod coverage differs",
@@ -419,8 +412,8 @@ def validate_peer_readiness(ds, pods, context, *, check_counts=True):
 
 
 def validate_live(ds, pods, node, receipt, candidate, context):
-    lab = context == "hplzdev"
-    validate_approved_node(node, receipt, lab=lab)
+    rc1 = require_rc1_rollout_scope(candidate, context)
+    validate_approved_node(node, receipt, rc1=rc1)
     require(
         ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy"
     )
@@ -428,7 +421,7 @@ def validate_live(ds, pods, node, receipt, candidate, context):
         ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
         "stale daemonset",
     )
-    validate_peer_readiness(ds, pods, context)
+    validate_peer_readiness(ds, pods, context, rc1=rc1)
     containers = containers_by_name(ds["spec"]["template"]["spec"]["containers"])
     for name, container in containers.items():
         require(
@@ -439,7 +432,7 @@ def validate_live(ds, pods, node, receipt, candidate, context):
     matching = [p for p in pods if p["spec"]["nodeName"] == node["metadata"]["name"]]
     require(len(matching) == 1, "node pod ambiguous")
     pod = matching[0]
-    validate_original_pod(pod, receipt, candidate["nodeRevisions"][context], lab=lab)
+    validate_original_pod(pod, receipt, candidate["nodeRevisions"][context], rc1=rc1)
     return pod
 
 
@@ -465,7 +458,7 @@ def replacement_ready(pods, old_uid, ds_uid, node, revision, candidate, node_pin
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--context", choices=ROLLOUT_TARGETS, required=True)
+    p.add_argument("--context", choices=TARGETS, required=True)
     p.add_argument("--node")
     p.add_argument("--check-inventory-fio", action="store_true")
     p.add_argument("--candidate", type=Path, required=True)
@@ -473,14 +466,14 @@ def main():
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
     if args.check_inventory_fio:
-        require(args.context == "hplzdev" and not args.execute, "inventory fio check is read-only and hplzdev-only")
+        require(args.context == RC1_ROLLOUT_CONTEXT and not args.execute, "inventory fio check is read-only and hpldb-only")
     else:
         require(nonempty_text(args.node), "--node is required for node supervision")
     candidate = strict_json_loads(args.candidate.read_bytes())
-    lab = args.context == "hplzdev"
-    require_rc1_rollout_scope(candidate, args.context)
-    if lab:
-        validate_hplzdev_candidate(candidate)
+    rc1 = require_rc1_rollout_scope(candidate, args.context)
+    require(not args.check_inventory_fio or rc1, "inventory fio check requires the exact RC1 candidate")
+    if rc1:
+        validate_rc1_candidate(candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
     receipt = strict_json_loads(args.drain.read_bytes())
     def kc(*words):
@@ -495,7 +488,7 @@ def main():
 
     ns = get("get", "ns", "kube-system")
     require(
-        (not lab or nonempty_text(ns["metadata"]["uid"]))
+        (not rc1 or nonempty_text(ns["metadata"]["uid"]))
         and ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
         "wrong live cluster",
     )
@@ -505,18 +498,18 @@ def main():
                 f"incomplete inventory fio {resource} census")
         return response["items"]
 
-    def rc4_deployment():
+    def rc3_deployment():
         release = get(*CSI_HELM_RELEASE)
-        deployment = require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.4"}, lab=False)
+        deployment = require_rollout_helm_release(release, {"chartVersion": "0.6.0-rc.3"}, rc1=False)
         uid = release["metadata"].get("uid")
-        require(nonempty_text(uid), "RC4 HelmRelease UID is unverified")
+        require(nonempty_text(uid), "RC3 HelmRelease UID is unverified")
         require_legacy_resolved_chart(release, deployment[0], get)
         return uid, release["metadata"]["generation"], release["spec"], deployment
 
     def inventory_fio_quiescent(*, before_activation=False):
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         if before_activation:
-            deployment = rc4_deployment()
+            deployment = rc3_deployment()
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
         jobs, pods = complete_census("jobs"), complete_census("pods")
@@ -526,18 +519,28 @@ def main():
         if before_activation:
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
             require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
-                    "RC4 inventory controller hold changed during census")
-            require(rc4_deployment() == deployment, "RC4 Helm deployment changed during census")
+                    "RC3 inventory controller hold changed during census")
+            require(rc3_deployment() == deployment, "RC3 Helm deployment changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
-
-    if args.check_inventory_fio:
-        inventory_fio_quiescent(before_activation=True)
-        print(json.dumps({"rc4InventoryFioQuiescent": True, "executed": False}))
-        return
 
     selector = (
         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi"
     )
+
+    if args.check_inventory_fio:
+        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
+        ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
+        require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
+        require(nonempty_text(ds["metadata"].get("uid"))
+                and ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
+                "stale daemonset")
+        pods = get("-n", "kube-system", "get", "pods", "-l", selector)
+        require(not pods.get("metadata", {}).get("continue"), "incomplete CSI pod census")
+        validate_peer_readiness(ds, pods["items"], args.context, rc1=True)
+        require_rc1_ready_nodes(read_rc1_node_census(kc), rc1_node_names({"nodePods": pods}))
+        inventory_fio_quiescent(before_activation=True)
+        print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
+        return
 
     decision_selector = "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (node,controller,inventory-controller)"
 
@@ -546,7 +549,7 @@ def main():
     def daemonset_evidence():
         ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
         pins = None
-        if lab:
+        if rc1:
             require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
             require(nonempty_text(revision_hash), "candidate revision missing")
             revision = get(
@@ -554,52 +557,22 @@ def main():
                 ds["metadata"]["name"] + "-" + revision_hash,
             )
             pins = rollout_node_images(ds, revision, revision_hash, candidate["images"])
-            hplzdev_node_account(ds["spec"]["template"]["spec"])
+            rc1_node_account(ds["spec"]["template"]["spec"])
         return ds, pins
 
     def read_node_census(names):
-        require(args.node in names and len(names) == ROLLOUT_TARGETS[args.context][0]
-                and all(nonempty_text(name) for name in names), "eligible pod coverage differs")
-        try:
-            census = strict_json_loads(kc("get", "--raw", "/api/v1/nodes"))
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            raise EvidenceError("cannot read Node census") from None
-        metadata = census.get("metadata", {})
-        require(census.get("kind") == "NodeList" and isinstance(census.get("items"), list)
-                and nonempty_text(metadata.get("resourceVersion")) and not metadata.get("continue"),
-                "incomplete Node census")
-        nodes = {}
-        for node in census["items"]:
-            name = node.get("metadata", {}).get("name")
-            if name in names:
-                require(name not in nodes, f"duplicate Node {name} in census")
-                nodes[name] = node
-        require(args.node in nodes, "cannot verify approved node in Node census")
-        identities = {}
-        seen = {receipt["nodeUID"]}
-        for name in sorted(names):
-            if name == args.node:
-                continue
-            require(name in nodes, f"cannot verify peer Node {name} in Node census")
-            node = nodes[name]
-            uid = node["metadata"].get("uid")
-            require(nonempty_text(uid) and uid not in seen, f"peer Node {name} identity is unverified")
-            require_not_terminating(node, f"peer Node {name}")
-            require(node_ready(node), f"peer Node {name} is not Ready")
-            seen.add(uid)
-            identities[name] = uid
-        approved = nodes[args.node]
-        identities[args.node] = approved["metadata"].get("uid")
-        return approved, identities
+        require(args.node in names, "eligible pod coverage differs")
+        nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, selected=args.node)
+        return nodes[args.node], {name: node["metadata"].get("uid") for name, node in nodes.items()}
 
     def recheck_node_census():
         node, identities = read_node_census(admitted_nodes.keys())
-        validate_approved_node(node, receipt, lab=True)
+        validate_approved_node(node, receipt, rc1=True)
         require(identities == admitted_nodes, "peer Node identities changed during supervision")
 
     def live_pod(ds):
         pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-        if lab:
+        if rc1:
             node, identities = read_node_census({pod["spec"]["nodeName"] for pod in pods})
         else:
             node, identities = get("get", "node", args.node), None
@@ -621,7 +594,7 @@ def main():
         for key, workload in workloads.items():
             control_workload_images(workload, key, candidate["images"])
         release = get(*CSI_HELM_RELEASE)
-        deployment = require_rollout_helm_release(release, candidate, lab=True)
+        deployment = require_rollout_helm_release(release, candidate, rc1=True)
         observed_ds, pins = lab_daemonset_authority(expected_ds, phase)
         inputs = [*workloads.values(), release, observed_ds]
         authority = []
@@ -702,7 +675,7 @@ def main():
         require(consumer_holds() == holds, "FUSE consumer controller hold changed")
 
     def peer_census(ds, approved_pod, census, *, check_counts=True):
-        validate_peer_readiness(ds, census, args.context, check_counts=check_counts)
+        validate_peer_readiness(ds, census, args.context, check_counts=check_counts, rc1=True)
         require(
             any(
                 peer["metadata"]["uid"] == approved_pod["metadata"]["uid"]
@@ -732,10 +705,10 @@ def main():
             verify_consumer_holds()
         revisions, replica_sets = get(*CSI_REVISIONS), get(*CSI_CONTROL_REPLICA_SETS)
         observed_ds, pins, workloads = lab_authority(expected_ds, phase)
-        account = hplzdev_node_account(observed_ds["spec"]["template"]["spec"])
-        proof = hplzdev_binding_authority(kc, get, observed_ds, revision_hash, account, (args.node,))
+        account = rc1_node_account(observed_ds["spec"]["template"]["spec"])
+        proof = rc1_binding_authority(kc, get, observed_ds, revision_hash, account, (args.node,))
         if not before_delete:
-            require_hplzdev_node_pod(before, account, proof["serviceAccountAutomount"])
+            require_rc1_node_pod(before, account, proof["serviceAccountAutomount"])
         pod = read_same_pod(before)
         version = pod["metadata"].get("resourceVersion")
         require(
@@ -770,8 +743,8 @@ def main():
         return current[0], observed_ds, pins, final_peers
 
     ds, node_pins = daemonset_evidence()
-    if lab:
-        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
+    if rc1:
+        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
         frozen_authority, ds, _, _ = read_lab_authority(ds, "initial read")
     pod, admitted_nodes = live_pod(ds)
     validate_drain(
@@ -782,7 +755,7 @@ def main():
         pod["metadata"]["uid"],
         dt.datetime.now(dt.timezone.utc),
     )
-    holds = consumer_holds() if lab else {}
+    holds = consumer_holds() if rc1 else {}
     validate_consumers_absent()
     # Recheck both external authority and original evidence expiry after all consumer awaits.
     current_ds, _ = daemonset_evidence()
@@ -793,11 +766,11 @@ def main():
         == ds["metadata"]["resourceVersion"],
         "daemonset changed during drain validation",
     )
-    if lab:
+    if rc1:
         require(current_nodes == admitted_nodes, "peer Node identities changed during supervision")
-        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], ROLLOUT_TARGETS[args.context][1])
+        require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
         pod, _, _, predelete_peers = decision_pod(current_pod, ds, "drain validation")
-        validate_original_pod(pod, receipt, revision_hash, lab=True)
+        validate_original_pod(pod, receipt, revision_hash, rc1=True)
         require(
             pod["metadata"]["labels"]["controller-revision-hash"]
             == current_pod["metadata"]["labels"]["controller-revision-hash"],
@@ -806,10 +779,10 @@ def main():
     else:
         validate_consumers_absent()
         release = get(*CSI_HELM_RELEASE)
-        version, _, _ = require_rollout_helm_release(release, candidate, lab=False)
+        version, _, _ = require_rollout_helm_release(release, candidate, rc1=False)
         require_legacy_resolved_chart(release, version, get)
         pod = read_same_pod(current_pod)
-        validate_original_pod(pod, receipt, revision_hash, lab=False)
+        validate_original_pod(pod, receipt, revision_hash, rc1=False)
         require(pod_ready(pod) and pod_owned_by(pod, current_ds["metadata"]["uid"]), "approved pod is not Ready or is unowned")
     authorized_at = dt.datetime.now(dt.timezone.utc)
     validate_drain(
@@ -826,7 +799,7 @@ def main():
         "preconditions": {"uid": receipt["nodePodUID"]},
         "gracePeriodSeconds": 30,
     }
-    if lab:
+    if rc1:
         options["preconditions"]["resourceVersion"] = pod["metadata"]["resourceVersion"]
     action = {
         "node": args.node,
@@ -850,11 +823,11 @@ def main():
             ],
             input=json.dumps(options),
             text=True,
-            stdout=subprocess.PIPE if lab else None,
+            stdout=subprocess.PIPE if rc1 else None,
             check=True,
             timeout=20,
         )
-        if lab:
+        if rc1:
             deletion = {
                 "kind": "OpenNebulaFuseDeletion/v1", "cluster": args.context,
                 "clusterUID": receipt["clusterUID"], "candidateSHA256": receipt["candidateSHA256"],
@@ -870,8 +843,8 @@ def main():
         try:
             while True:
                 pods = get("-n", "kube-system", "get", "pods", "-l", selector)["items"]
-                if lab:
-                    require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "RC4 inventory fio quiescence evidence expired")
+                if rc1:
+                    require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "RC3 inventory fio quiescence evidence expired")
                     verify_consumer_holds()
                     _, node_pins = lab_daemonset_authority(ds, "replacement")
                     recheck_node_census()
@@ -887,7 +860,7 @@ def main():
                     )
                 except ValueError:
                     replacement = None
-                if lab and replacement is not None:
+                if rc1 and replacement is not None:
                     observed, approved_ds, node_pins, _ = decision_pod(
                         replacement, ds, "replacement", predelete_peers=predelete_peers
                     )
@@ -898,7 +871,7 @@ def main():
                         revision_hash, candidate, node_pins,
                     )
                     require_fresh_drain(receipt, dt.datetime.now(dt.timezone.utc), "mount/process evidence expired")
-                    if not daemonset_peer_counts_ready(approved_ds, args.context):
+                    if not daemonset_peer_counts_ready(approved_ds, args.context, rc1=True):
                         replacement = None
                 if replacement is not None:
                     action["replacementUID"] = replacement["metadata"]["uid"]
