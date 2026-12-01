@@ -1752,7 +1752,6 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []VolumeSnapshot{*legacy}, found)
 
-	issued.CreationUnix = created.Add(-time.Hour).Unix()
 	issued.SizeBytes = 1 << 30
 	issuedID, err := EncodeSharedVolumeSnapshotID(issued)
 	require.NoError(t, err)
@@ -1862,6 +1861,20 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 		}}, found)
 		require.Empty(t, next)
 	}
+
+	snapshotInfo = `{"created_at":"2026-11-23 00:00:01.654321","bytes_quota":2147483648}`
+	found, next, err := provider.ListSharedSnapshots(ctx, created.SnapshotID, "", 0, "", req.Secrets)
+	require.NoError(t, err)
+	require.Empty(t, found)
+	require.Empty(t, next)
+	found, next, err = provider.ListSharedSnapshots(ctx, identityID, "", 0, "", req.Secrets)
+	require.NoError(t, err)
+	require.Equal(t, []VolumeSnapshot{{
+		SnapshotID: identityID, SourceVolumeID: req.SourceVolumeID,
+		CreationTime: time.Date(2026, 11, 23, 0, 0, 1, 654321000, time.UTC),
+		SizeBytes:    2 << 30, ReadyToUse: true,
+	}}, found)
+	require.Empty(t, next)
 }
 
 func TestCephFSCredentialedSnapshotLookupRequiresCephReadback(t *testing.T) {

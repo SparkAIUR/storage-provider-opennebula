@@ -328,6 +328,9 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			if err != nil {
 				return nil, "", err
 			}
+			if metadata.CreationUnix != 0 && !info.CreatedAt.IsZero() && info.CreatedAt.Unix() != metadata.CreationUnix {
+				return nil, "", nil
+			}
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
 			SnapshotID:     snapshotID,

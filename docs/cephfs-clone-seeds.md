@@ -34,8 +34,10 @@ a valid Ceph creation time before returning a handle. If Ceph cannot verify the
 time on retry, the request returns an error. The handle records the verified
 time even if Ceph omits the historical quota, in which case the driver reports
 size zero. Snapshot listings use Ceph's full creation timestamp when available,
-including fractional seconds. Lookup by ID can fall back to the handle's
-timestamp. Listings use the Unix epoch as a legacy compatibility placeholder
+including fractional seconds. For a timestamped handle, lookup by ID returns an
+empty result if Ceph reports a different creation time at Unix-second precision.
+Without a Ceph timestamp, lookup by ID can fall back to the handle's timestamp.
+Listings use the Unix epoch as a legacy compatibility placeholder
 when neither source provides a time. Identity-only handles remain usable for
 lookup without credentials.
 
