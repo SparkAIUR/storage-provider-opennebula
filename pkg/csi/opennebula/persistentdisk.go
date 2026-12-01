@@ -3373,6 +3373,13 @@ func cloneSourceCapacity(source *img.Image, selection DatastoreSelectionConfig) 
 	if err != nil {
 		return 0, fmt.Errorf("%w: source image %d has no valid native capacity", err, source.ID)
 	}
+	recorded, err := effectiveImageSize(source)
+	if err != nil {
+		return 0, err
+	}
+	if recorded > size {
+		return 0, fmt.Errorf("%w: source image %d has native capacity %d bytes below its verified capacity marker of %d bytes", ErrCloneCapacity, source.ID, size, recorded)
+	}
 	if size < selection.RequiredBytes || (selection.LimitBytes > 0 && size > selection.LimitBytes) {
 		return 0, fmt.Errorf("%w: source capacity %d is outside requested clone range", ErrCloneCapacity, size)
 	}

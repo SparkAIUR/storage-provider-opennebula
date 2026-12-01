@@ -530,20 +530,27 @@ def main():
     if args.check_inventory_fio:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
 
-        def verify_rc3_node_readiness():
+        def read_ready_rc3_cohort():
             ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
             require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
-            require(nonempty_text(ds["metadata"].get("uid"))
-                    and ds["status"].get("observedGeneration") == ds["metadata"]["generation"],
+            uid, generation = ds["metadata"].get("uid"), ds["metadata"].get("generation")
+            require(nonempty_text(uid) and type(generation) is int
+                    and ds["status"].get("observedGeneration") == generation,
                     "stale daemonset")
             pods = get("-n", "kube-system", "get", "pods", "-l", selector)
             require(not pods.get("metadata", {}).get("continue"), "incomplete CSI pod census")
             validate_peer_readiness(ds, pods["items"], args.context, rc1=True)
-            require_rc1_ready_nodes(read_rc1_node_census(kc), rc1_node_names({"nodePods": pods}))
+            names = rc1_node_names({"nodePods": pods})
+            nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names)
+            pod_uids = {pod["spec"]["nodeName"]: pod["metadata"].get("uid") for pod in pods["items"]}
+            require(all(nonempty_text(uid) for uid in pod_uids.values()) and len(set(pod_uids.values())) == len(names),
+                    "CSI pod identity is unverified")
+            node_uids = {name: node["metadata"]["uid"] for name, node in nodes.items()}
+            return uid, generation, node_uids, pod_uids
 
-        verify_rc3_node_readiness()
+        cohort = read_ready_rc3_cohort()
         inventory_fio_quiescent(before_activation=True)
-        verify_rc3_node_readiness()
+        require(read_ready_rc3_cohort() == cohort, "RC3 node cohort changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
         return

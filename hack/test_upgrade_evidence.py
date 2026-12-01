@@ -1069,6 +1069,13 @@ class SupervisionTest(unittest.TestCase):
                     ("Node becomes unready during census", "peer Node 2 is not Ready"),
                     ("DaemonSet becomes unready during census", "another node unavailable"),
                     ("CSI Pod becomes unready during census", "another node unavailable"),
+                    ("Node replaced during census", "RC3 node cohort changed during census"),
+                    ("CSI Pod replaced during census", "RC3 node cohort changed during census"),
+                    ("DaemonSet replaced during census", "RC3 node cohort changed during census"),
+                    ("DaemonSet generation changes during census", "RC3 node cohort changed during census"),
+                    ("CSI Pod missing UID", "CSI pod identity is unverified"),
+                    ("CSI Pods share UID", "CSI pod identity is unverified"),
+                    ("Node and Pod census order changes", ""),
                     ("receipt expires during final readiness", "quiescence evidence expired"),
                     ("retry", "can still run or retry"),
                     ("running pod", "can still run"), ("proven native disk running", ""),
@@ -1229,14 +1236,33 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"serverVersion": {"gitVersion": "v1.36.6"}})
                             if query == ["-n", "kube-system", "get", "ds", "opennebula-csi-node", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["daemonset"])
-                                if inventory_reads == 2 and scenario == "DaemonSet becomes unready during census":
-                                    observed["status"]["numberReady"] = 2
+                                if inventory_reads == 2:
+                                    if scenario == "DaemonSet becomes unready during census":
+                                        observed["status"]["numberReady"] = 2
+                                    elif scenario == "DaemonSet replaced during census":
+                                        observed["metadata"]["uid"] = "replacement-daemonset"
+                                    elif scenario == "DaemonSet generation changes during census":
+                                        observed["metadata"]["generation"] += 1
+                                        observed["status"]["observedGeneration"] = observed["metadata"]["generation"]
                                 return json.dumps(observed)
                             if query == ["-n", "kube-system", "get", "pods", "-l",
                                          "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["nodePods"])
-                                if inventory_reads == 2 and scenario == "CSI Pod becomes unready during census":
-                                    observed["items"][2]["status"]["containerStatuses"][0]["ready"] = False
+                                if inventory_reads == 2:
+                                    items = observed["items"]
+                                    if scenario == "CSI Pod becomes unready during census":
+                                        items[2]["status"]["containerStatuses"][0]["ready"] = False
+                                    elif scenario == "CSI Pod replaced during census":
+                                        items[2]["metadata"]["uid"] = "replacement-pod"
+                                    elif scenario == "DaemonSet replaced during census":
+                                        for pod in items:
+                                            pod["metadata"]["ownerReferences"][0]["uid"] = "replacement-daemonset"
+                                    elif scenario == "CSI Pod missing UID":
+                                        del items[2]["metadata"]["uid"]
+                                    elif scenario == "CSI Pods share UID":
+                                        items[2]["metadata"]["uid"] = items[1]["metadata"]["uid"]
+                                    elif scenario == "Node and Pod census order changes":
+                                        items.reverse()
                                 return json.dumps(observed)
                             if query == ["get", "--raw", "/api/v1/nodes"]:
                                 census = ready_node_census()
@@ -1246,6 +1272,10 @@ class SupervisionTest(unittest.TestCase):
                                     census["items"][2]["status"]["conditions"][0]["status"] = "False"
                                 if inventory_reads == 2 and scenario == "receipt expires during final readiness":
                                     now = verified_at + dt.timedelta(seconds=301)
+                                if inventory_reads == 2 and scenario == "Node replaced during census":
+                                    census["items"][2]["metadata"]["uid"] = "replacement-node"
+                                if inventory_reads == 2 and scenario == "Node and Pod census order changes":
+                                    census["items"].reverse()
                                 return json.dumps(census)
                             if query == ["-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"]:
                                 observed = copy.deepcopy(release)

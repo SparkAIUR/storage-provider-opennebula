@@ -46,7 +46,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			self := map[int]int{7: 7}
 			sizes := map[int]int{7: 128}
 			parent := map[int]int{}
-			markers := map[int]int64{7: 268435456}
+			markers := map[int]int64{7: 134217728}
 			var updates []int
 			names := map[int]string{7: "source"}
 			var args []fixtureParam
@@ -148,6 +148,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 				require.EqualValues(t, 134217728, result.CapacityBytes)
 			}
 			require.Equal(t, 1, mutations)
+			markers[7] = 268435456
 			sizes[7] = tc.grownSourceSize
 			restarted := *p
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
@@ -240,18 +241,26 @@ func TestFreshCloneRejectsUnverifiedNativeSourceSize(t *testing.T) {
 }
 
 func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
-	for _, scenario := range []string{"growth during normalization", "shrink during datastore read", "free space drops", "growth before fallback"} {
+	for _, scenario := range []string{
+		"growth during normalization", "shrink during datastore read", "free space drops", "growth before fallback",
+		"unconverged growth at admission", "unconverged growth at dispatch", "unconverged growth before fallback",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			var args []fixtureParam
 			var attempted []int
 			size, reads := 128, 0
+			unconverged := scenario == "unconverged growth at admission"
 			normalized := scenario != "growth during normalization"
 			image := func() string {
 				self := ""
 				if normalized {
 					self = "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
 				}
-				return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, size, self)
+				marker := ""
+				if unconverged {
+					marker = "<CSI_REQUESTED_SIZE_BYTES>268435456</CSI_REQUESTED_SIZE_BYTES>"
+				}
+				return fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s%s</TEMPLATE></IMAGE>`, size, self, marker)
 			}
 			p := lifecycleFixture(t, func(method string) (bool, string, int) {
 				switch method {
@@ -269,6 +278,9 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 					if reads == 2 && scenario == "shrink during datastore read" {
 						size = 64
 					}
+					if reads == 2 && scenario == "unconverged growth at dispatch" {
+						unconverged = true
+					}
 					destination := fmt.Sprintf(admissionLocalDatastoreXML, 100, "primary")
 					if reads >= 2 && scenario == "free space drops" {
 						destination = strings.Replace(destination, "<FREE_MB>10000</FREE_MB>", "<FREE_MB>64</FREE_MB>", 1)
@@ -276,7 +288,11 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 					return true, "<DATASTORE_POOL>" + destination + fmt.Sprintf(admissionLocalDatastoreXML, 101, "fallback") + "</DATASTORE_POOL>", 0
 				case "one.image.clone":
 					attempted = append(attempted, args[3].number())
-					size = 256
+					if scenario == "unconverged growth before fallback" {
+						unconverged = true
+					} else {
+						size = 256
+					}
 					return false, "not enough free space", 0x800
 				default:
 					t.Errorf("unexpected operation %s", method)
@@ -287,7 +303,7 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 				Identifiers: []string{"100"}, AllowedTypes: []string{"local"}, Policy: DatastoreSelectionPolicyOrdered,
 				RequiredBytes: 128 * 1024 * 1024, LimitBytes: 128 * 1024 * 1024,
 			}
-			if scenario == "growth before fallback" {
+			if strings.HasSuffix(scenario, "before fallback") {
 				selection.Identifiers = append(selection.Identifiers, "101")
 			}
 			_, err := p.CloneVolume(context.Background(), "child", "source", selection)
@@ -296,7 +312,10 @@ func TestFreshCloneRechecksCapacityAtDispatch(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, ErrCloneCapacity)
 			}
-			if scenario == "growth before fallback" {
+			if strings.HasPrefix(scenario, "unconverged growth") {
+				require.ErrorContains(t, err, "native capacity 134217728 bytes below its verified capacity marker of 268435456 bytes")
+			}
+			if strings.HasSuffix(scenario, "before fallback") {
 				require.Equal(t, []int{100}, attempted)
 			} else {
 				require.Empty(t, attempted)
