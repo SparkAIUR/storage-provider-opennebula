@@ -1692,7 +1692,7 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	require.Equal(t, rc1CreateID, retry.SnapshotID)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
-	for snapshotID, expectedID := range map[string]string{rc1CreateID: rc1CreateID, rc4CreateID: rc4CreateID, rc4ListID: rc4ListID, "": rc4ListID} {
+	for snapshotID, expectedID := range map[string]string{rc1CreateID: rc1CreateID, rc4CreateID: rc4CreateID, rc4ListID: rc4ListID, "": rc1CreateID} {
 		snapshots, _, err := provider.ListSharedSnapshots(ctx, snapshotID, req.SourceVolumeID, 0, "", req.Secrets)
 		require.NoError(t, err)
 		require.Len(t, snapshots, 1)
@@ -1703,6 +1703,9 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	require.Len(t, model.mentioning("snapshot create"), 1)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
+	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-data --group_name csi", func(context.Context) ([]byte, error, bool) {
+		return []byte(`{"created_at":"2026-11-23 00:00:00","bytes_quota":1073741824}`), nil, true
+	})
 	snapshots, _, err := provider.ListSharedSnapshots(ctx, rc4ExpandedSourceID, "", 0, "", req.Secrets)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
@@ -1827,18 +1830,19 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	for _, entry := range snapshots {
 		identity, err := DecodeSharedVolumeSnapshotID(entry.SnapshotID)
 		require.NoError(t, err)
-		require.Zero(t, identity.CreationUnix)
-		require.Nil(t, identity.CreationNanosecond)
+		require.Equal(t, created.Unix(), identity.CreationUnix)
+		require.NotNil(t, identity.CreationNanosecond)
+		require.Zero(t, *identity.CreationNanosecond)
 		require.Zero(t, identity.SizeBytes)
 		require.Equal(t, created, entry.CreationTime)
 		capacities[identity.SnapshotName] = entry.SizeBytes
 		if identity.SnapshotName == "one-csi-snap-legacy" {
-			require.NotEqual(t, legacy.SnapshotID, entry.SnapshotID)
+			require.Equal(t, legacy.SnapshotID, entry.SnapshotID)
 			found, next, err := provider.ListSharedSnapshots(ctx, entry.SnapshotID, "", 0, "", nil)
 			require.NoError(t, err)
 			require.Equal(t, []VolumeSnapshot{{
 				SnapshotID: entry.SnapshotID, SourceVolumeID: req.SourceVolumeID,
-				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: true,
+				CreationTime: created, ReadyToUse: true,
 			}}, found)
 			require.Empty(t, next)
 			found, _, err = provider.ListSharedSnapshots(ctx, entry.SnapshotID, "", 0, "", req.Secrets)
@@ -1890,10 +1894,8 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 
 	listed, _, err := provider.ListSharedSnapshots(ctx, "", req.SourceVolumeID, 0, "", req.Secrets)
 	require.NoError(t, err)
-	require.Len(t, listed, 1)
-	require.Equal(t, createdAt, listed[0].CreationTime)
-	identityID := listed[0].SnapshotID
-	require.NotEqual(t, created.SnapshotID, identityID)
+	require.Equal(t, []VolumeSnapshot{*created}, listed)
+	const identityID = rc4HandlePrefix + "n0"
 	for _, snapshotID := range []string{created.SnapshotID, identityID} {
 		found, _, err := provider.ListSharedSnapshots(ctx, snapshotID, "", 0, "", req.Secrets)
 		require.NoError(t, err)
@@ -1902,10 +1904,30 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 		require.Equal(t, createdAt, found[0].CreationTime)
 	}
 
-	snapshotInfo = `{"created_at":"2026-11-23 00:00:00","bytes_quota":1073741824}`
-	found, _, err := provider.ListSharedSnapshots(ctx, created.SnapshotID, "", 0, "", req.Secrets)
-	require.NoError(t, err)
-	require.Equal(t, []VolumeSnapshot{*created}, found)
+	restore := req
+	restore.SourceVolumeID, restore.SourceSnapshotID = "", created.SnapshotID
+	for _, providerTime := range []string{"2026-11-23 00:00:00", "unknown"} {
+		t.Run(providerTime, func(t *testing.T) {
+			snapshotInfo = fmt.Sprintf(`{"created_at":%q,"bytes_quota":2147483648}`, providerTime)
+			found, _, err := provider.ListSharedSnapshots(ctx, created.SnapshotID, "", 0, "", req.Secrets)
+			require.ErrorContains(t, err, "has no verified fractional creation time")
+			require.Empty(t, found)
+			require.ErrorContains(t, provider.DeleteSharedSnapshot(ctx, created.SnapshotID, req.Secrets), "has no verified fractional creation time")
+			for _, target := range []*cephTarget{nil, {states: []string{"complete"}, source: "one-csi-snap-data", terminalSource: true}} {
+				model.target = target
+				for _, limit := range []int64{0, 3 << 30} {
+					restore.Selection.LimitBytes = limit
+					result, err := provider.CloneSharedVolume(ctx, restore)
+					require.ErrorContains(t, err, "has no verified fractional creation time")
+					require.Nil(t, result)
+				}
+			}
+			model.target = nil
+			require.True(t, model.hasSnapshot("one-csi-snap-data"))
+			require.Empty(t, model.mentioning("fs subvolume snapshot rm"))
+			require.Empty(t, model.mentioning("fs subvolume snapshot clone"))
+		})
+	}
 
 	snapshotInfo = `{"created_at":"unknown","bytes_quota":1073741824}`
 	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
@@ -1916,7 +1938,6 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 		requested, expected string
 		time                time.Time
 	}{
-		{created.SnapshotID, created.SnapshotID, createdAt},
 		{identityID, identityID, time.Unix(0, 0).UTC()},
 		{"", identityID, time.Unix(0, 0).UTC()},
 	} {
@@ -1928,13 +1949,6 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 		}}, found)
 		require.Empty(t, next)
 	}
-	require.ErrorContains(t, provider.DeleteSharedSnapshot(ctx, created.SnapshotID, req.Secrets), "has no verified creation time")
-	restore := req
-	restore.SourceVolumeID, restore.SourceSnapshotID = "", created.SnapshotID
-	result, err := provider.CloneSharedVolume(ctx, restore)
-	require.ErrorContains(t, err, "has no verified creation time")
-	require.Nil(t, result)
-
 	snapshotInfo = `{"created_at":"2026-11-23 00:00:00.654321","bytes_quota":2147483648}`
 	found, next, err := provider.ListSharedSnapshots(ctx, created.SnapshotID, "", 0, "", req.Secrets)
 	require.NoError(t, err)
@@ -1956,7 +1970,7 @@ func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 		require.Nil(t, result)
 	}
 	model.target = &cephTarget{states: []string{"complete"}, source: "one-csi-snap-data", terminalSource: true}
-	result, err = provider.CloneSharedVolume(ctx, restore)
+	result, err := provider.CloneSharedVolume(ctx, restore)
 	require.ErrorIs(t, err, errCephSnapshotIncarnationMismatch)
 	require.Nil(t, result)
 	require.True(t, model.hasSnapshot("one-csi-snap-data"))

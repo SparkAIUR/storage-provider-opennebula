@@ -28,30 +28,32 @@ Nothing else changes on disk. Existing volume handles, snapshot handles, user
 snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
-Listing snapshots by source returns the RC4 identity-only handle with any
-verified quota and creation time reported separately. `CreateSnapshot` requires
-a valid Ceph creation time before returning a handle. If Ceph cannot verify the
-time on retry, the request returns an error. RC1 create handles record the
-verified creation time and snapshot identity. Quota is reported separately as
-size, with zero representing unknown quota. Snapshot listings use Ceph's full
-creation timestamp when available. New RC1 create handles carry fractional
-seconds when Ceph provides them. Lookup by ID compares creation times at the
-precision available from both Ceph and the handle. A mismatch returns an empty
-result. Without a Ceph timestamp, lookup can use the handle's timestamp.
-Legacy identity-only handles and RC4 handles containing Go's zero-time value
-remain usable without credentials. Listings use the Unix epoch as a
-compatibility placeholder when neither source provides a time.
+`CreateSnapshot` and listing by source encode verified Ceph creation time in
+the handle, including fractional seconds when Ceph provides them. Create
+requires a valid creation time. Listing by source can return a name-only handle
+when Ceph supplies no valid timestamp. Quota is reported separately as size,
+with zero representing unknown quota.
+
+Credentialed lookup by ID requires fractional readback for a fractional handle.
+Missing or whole-second readback returns a verification error. A verified
+timestamp mismatch returns an empty result. Handles carrying only whole seconds
+retain the whole-second comparison and can supply the response time when Ceph
+has none. Lookup without credentials reports the handle's time and unknown
+quota. Legacy name-only handles and RC4 handles containing Go's zero-time value
+use the Unix epoch as a compatibility placeholder when no time is available.
 
 Deletion and restore apply the same timestamp comparison before acting on a
-timestamped handle. A mismatch makes deletion treat the old snapshot as absent
-and stops restore. An unavailable timestamp blocks these operations on
-timestamped handles. Identity-only handles use the snapshot name. An unbounded
+timestamped handle. A verified mismatch makes deletion treat the old snapshot as
+absent and stops restore. A verification error blocks either operation.
+Identity-only handles use the snapshot name. An unbounded
 restore from an identity-only handle needs no snapshot info read. A capacity
 limit still requires a verified snapshot quota before dispatch.
 
-Same-second replacements remain ambiguous when either timestamp has only
-second precision. Ceph delete and clone address snapshots by name and a
-replacement outside the driver can occur between readback and either command.
+Same-second replacements remain ambiguous for handles carrying only whole
+seconds. A create retry addresses the snapshot by name and cannot reconstruct
+an unrecorded earlier handle if Ceph later loses timestamp precision. Ceph
+delete and clone also address snapshots by name. A replacement outside the
+driver can occur between readback and either command.
 [Ceph snapshot info](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/fs/operations/versions/subvolume_v1.py#L743-L763)
 [Ceph volume commands](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/module.py)
 
