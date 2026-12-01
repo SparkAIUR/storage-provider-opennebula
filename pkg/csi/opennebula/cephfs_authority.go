@@ -47,3 +47,10 @@ func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authori
 	}
 	return ctx.Err()
 }
+
+func (p *CephFSVolumeProvider) authorizeCephFSProvisioning(ctx context.Context, selection DatastoreSelectionConfig, target Datastore, related ...Datastore) error {
+	if err := p.authorizeCephFSWrite(ctx, selection.Authorize, target, related...); err != nil {
+		return err
+	}
+	return selection.CheckProvisioningClaim(ctx)
+}

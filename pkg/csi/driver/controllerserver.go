@@ -324,6 +324,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
 		}
 		backend = "cephfs"
+		selection.RecheckProvisioningClaim, err = s.sharedProvisioningClaimCheck(ctx, name, rawParams)
+		if err != nil {
+			return nil, err
+		}
 
 		if contentSource != nil {
 			var (
@@ -368,6 +372,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 			if cloneErr != nil {
 				switch {
+				case status.Code(cloneErr) == codes.Unavailable:
+					return nil, cloneErr
 				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, provisioningConflictStatus(cloneErr)
@@ -391,10 +397,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 			response.Volume.VolumeId = result.VolumeID
 			response.Volume.CapacityBytes = result.CapacityBytes
-			if s.driver.featureGates.TopologyAccessibility {
-				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(result.Datastore)
-			}
-			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 			s.recordPVCEventFromParams(ctx, rawParams, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
@@ -413,6 +415,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			setVolumeContextPlacement(response.Volume, result.Metadata.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			response.Volume.ContentSource = contentSource
+			if err := selection.CheckProvisioningClaim(ctx); err != nil {
+				return nil, err
+			}
+			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 			return response, nil
 		}
 
@@ -425,6 +431,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		})
 		if sharedErr != nil {
 			switch {
+			case status.Code(sharedErr) == codes.Unavailable:
+				return nil, sharedErr
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, provisioningConflictStatus(sharedErr)
@@ -449,10 +457,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 		response.Volume.VolumeId = result.VolumeID
 		response.Volume.CapacityBytes = result.CapacityBytes
-		if s.driver.featureGates.TopologyAccessibility {
-			response.Volume.AccessibleTopology = accessibleTopologyForDatastore(result.Datastore)
-		}
-		s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
 		s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
 		if result.FallbackUsed {
@@ -475,6 +479,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 		setVolumeContextPlacement(response.Volume, result.Metadata.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 		ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
+		if err := selection.CheckProvisioningClaim(ctx); err != nil {
+			return nil, err
+		}
+		s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 		return response, nil
 	}
 	backend = "disk"

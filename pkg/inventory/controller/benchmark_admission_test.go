@@ -2413,6 +2413,65 @@ func TestBenchmarkRunCannotAdoptOrCleanResourcesFromOtherIncarnations(t *testing
 	}
 }
 
+func TestValidationCleanupRetainsUnboundClaimWithUnsettledAllocation(t *testing.T) {
+	for _, phase := range []string{"manual terminal", "benchmark cancellation", "benchmark rollover"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			ctrl, provider := benchmarkProviderFixture(t)
+			s := &Syncer{namespace: "default", ctrl: ctrl}
+			ds := benchmarkAdmissionDatastore()
+			ds.Spec.Validation.Mode = inventoryv1alpha1.DatastoreValidationModeManual
+			ds.Spec.Validation.RunNonce = "fixture"
+			ds.Spec.Validation.JobTemplate.StorageClassName = "local"
+			ds.Status.Validation.LastRunNonce = "fixture"
+			ds.Status.Validation.Phase = inventoryv1alpha1.ValidationPhaseFailed
+			run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "pending", UID: "pending-run", Generation: 1, Finalizers: []string{benchmarkFinalizer}},
+				Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+			}
+			var claim *corev1.PersistentVolumeClaim
+			var err error
+			if phase == "manual terminal" {
+				claim, err = s.buildValidationPVC(ds, inventoryv1alpha1.ValidationResourceName(validationPVCPrefix, ds.Name, "fixture"))
+			} else {
+				claim, err = s.buildBenchmarkPVC(run, "local", inventoryv1alpha1.BenchmarkResourceName(benchmarkPVCPrefix, *run))
+				run.Status.ObservedGeneration, run.Status.DatastoreID = run.Generation, run.Spec.DatastoreID
+			}
+			require.NoError(t, err)
+			claim.UID = "pending-claim"
+			claim.Status.Phase = corev1.ClaimPending
+			benchmarkFixtureBind(provider, claim.DeepCopy(), 111)
+			run.Status.PVCName = claim.Name
+			switch phase {
+			case "benchmark cancellation":
+				now := metav1.Now()
+				run.DeletionTimestamp = &now
+			case "benchmark rollover":
+				run.Generation++
+			}
+			scheme := rc4FixtureScheme(t)
+			require.NoError(t, storagev1.AddToScheme(scheme))
+			client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(ds, run, claim, benchmarkFixtureClass("local", 111)).Build()
+			s.client, s.apiReader = client, client
+			if phase == "manual terminal" {
+				err = s.reconcileValidation(ctx, ds)
+			} else {
+				err = s.reconcileBenchmarkRun(ctx, *run, nil, nil, nil)
+			}
+			require.ErrorContains(t, err, "native allocation outcome is unverified")
+			var retained corev1.PersistentVolumeClaim
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(claim), &retained))
+			require.Equal(t, claim.UID, retained.UID)
+			require.Equal(t, claim.Annotations, retained.Annotations)
+			require.Empty(t, retained.Spec.VolumeName)
+			require.True(t, retained.DeletionTimestamp.IsZero())
+			require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(run), run))
+			require.Contains(t, run.Finalizers, benchmarkFinalizer)
+		})
+	}
+}
+
 func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -2436,6 +2495,7 @@ func TestBenchmarkGenerationWaitsForRecordedChildrenToBeRemoved(t *testing.T) {
 			pvc, err := s.buildBenchmarkPVC(previous, "local", pvcName)
 			require.NoError(t, err)
 			job.UID, pvc.UID = "prior-job", "prior-pvc"
+			pvc.Spec.StorageClassName = ptr.To("")
 			run := previous.DeepCopy()
 			run.Generation, run.Spec.DatastoreID = 2, tc.id
 			run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
@@ -2525,6 +2585,7 @@ func TestBenchmarkPriorZeroCleanupRequiresExplicitIdentity(t *testing.T) {
 			claim, err := s.buildBenchmarkPVC(run, "local", claimName)
 			require.NoError(t, err)
 			job.UID, claim.UID = "modern-job", "modern-claim"
+			claim.Spec.StorageClassName = ptr.To("")
 			run.Generation++
 			run.Status = inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
 				ObservedGeneration: 1, DatastoreID: ptr.To(0), JobName: jobName, PVCName: claimName,

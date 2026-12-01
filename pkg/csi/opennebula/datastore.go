@@ -54,6 +54,7 @@ const (
 
 type DatastoreSelectionConfig struct {
 	Authorize                 func(context.Context, ...int) error
+	RecheckProvisioningClaim  func(context.Context) error
 	RecheckSelectedTopology   func(context.Context) error
 	VerifyProvisionedTopology bool
 	RequiredBytes             int64
@@ -64,6 +65,13 @@ type DatastoreSelectionConfig struct {
 	RequiredSystemDatastores  []int
 	PreferredSystemDatastores []int
 	ValidationClaimUID        string
+}
+
+func (s DatastoreSelectionConfig) CheckProvisioningClaim(ctx context.Context) error {
+	if s.RecheckProvisioningClaim == nil {
+		return nil
+	}
+	return s.RecheckProvisioningClaim(ctx)
 }
 
 func (s DatastoreSelectionConfig) CheckSelectedTopology(ctx context.Context) error {

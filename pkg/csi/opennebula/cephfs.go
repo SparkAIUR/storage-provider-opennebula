@@ -89,7 +89,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			// Static registration does not mutate Ceph, but the resolved
 			// datastore must pass the same authority as a numeric identifier
 			// so an alias cannot bypass a maintenance hold.
-			if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore); err != nil {
+			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore); err != nil {
 				return nil, err
 			}
 
@@ -122,7 +122,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		metadata.SubvolumeName = sanitizeSubvolumeName(req.Name)
 
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
-		if err = p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore); err == nil {
+		if err = p.authorizeCephFSProvisioning(ctx, req.Selection, datastore); err == nil {
 			err = p.ensureSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
 		}
 		finishAttempt()
@@ -143,6 +143,9 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 
 		volumeID, err := EncodeSharedVolumeID(metadata)
 		if err != nil {
+			return nil, err
+		}
+		if err := req.Selection.CheckProvisioningClaim(ctx); err != nil {
 			return nil, err
 		}
 

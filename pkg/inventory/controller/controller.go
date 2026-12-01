@@ -1005,7 +1005,8 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 		}
 		var pending *benchmarkPVCDeleteDenied
 		var ownership *benchmarkOwnershipUnverified
-		if errors.As(err, &pending) || errors.As(err, &ownership) || errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) {
+		if errors.As(err, &pending) || errors.As(err, &ownership) ||
+			errors.Is(err, opennebula.ErrCephFSInventoryValidationDisabled) || errors.Is(err, errValidationAllocationUnsettled) {
 			err = errors.Join(err, s.setBenchmarkCleanupMessage(ctx, &item, err.Error()))
 		} else if err == nil && strings.Contains(item.Status.Message, inventoryv1alpha1.BenchmarkCleanupPendingSeparator) {
 			err = s.setBenchmarkCleanupMessage(ctx, &item, "")
@@ -2896,6 +2897,8 @@ type validationCleanupTarget struct {
 	receipt validationClaimStartReceipt
 }
 
+var errValidationAllocationUnsettled = errors.New("native allocation outcome is unverified")
+
 func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrlclient.Object) (validationCleanupTarget, error) {
 	target := validationCleanupTarget{object: object}
 	pvc, claim := object.(*corev1.PersistentVolumeClaim)
@@ -2906,7 +2909,14 @@ func (s *Syncer) verifyValidationCleanupBacking(ctx context.Context, object ctrl
 		if err := requireUnpinnedValidationClaim(pvc); err != nil {
 			return target, err
 		}
-		return target, s.checkExistingValidationBacking(ctx, pvc)
+		if err := s.checkExistingValidationBacking(ctx, pvc); err != nil {
+			return target, err
+		}
+		if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != "" {
+			return target, fmt.Errorf("unbound fio PVC %s/%s (UID %s) for %s retained for operator review: %w",
+				pvc.Namespace, pvc.Name, pvc.UID, pvc.Annotations[inventoryv1alpha1.ValidationClaimRequestAnnotation], errValidationAllocationUnsettled)
+		}
+		return target, nil
 	}
 	id, err := strconv.Atoi(pvc.Annotations[inventoryv1alpha1.ValidationClaimDatastoreAnnotation])
 	if err != nil || id < 0 {

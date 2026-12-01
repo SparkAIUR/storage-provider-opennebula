@@ -114,6 +114,9 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 	if err != nil {
 		return nil, err
 	}
+	if err := req.Selection.CheckProvisioningClaim(ctx); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -342,7 +345,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 
 		// Admission runs before any backend access for this destination.
-		if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
+		if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 			return nil, release, err
 		}
 		snapshot, seed, bound := plan.forTarget(req, metadata)
@@ -382,27 +385,27 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		} else {
 			if seed == nil {
 				// Restore: recheck after the target read, before dispatch.
-				if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
+				if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
 			} else {
 				plan.seed = seed
 				admit := func() error {
-					authorize := req.Selection.Authorize
-					if authorize != nil && datastore.ID != seed.datastore.ID {
-						authorize = func(ctx context.Context, sourceIDs ...int) error {
+					selection := req.Selection
+					if selection.Authorize != nil && datastore.ID != seed.datastore.ID {
+						selection.Authorize = func(ctx context.Context, sourceIDs ...int) error {
 							return req.Selection.Authorize(ctx, append([]int{datastore.ID}, sourceIDs...)...)
 						}
 					}
-					return p.authorizeCephFSWrite(ctx, authorize, seed.datastore, datastore)
+					return p.authorizeCephFSProvisioning(ctx, selection, seed.datastore, datastore)
 				}
 				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
 				// Recheck the destination after seeding and before dispatch.
-				if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
+				if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 					finishAttempt()
 					return nil, release, err
 				}
@@ -429,7 +432,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 
 		if req.SizeBytes > 0 {
 			// The clone wait can be long; recheck authority before resizing.
-			if err := p.authorizeCephFSWrite(ctx, req.Selection.Authorize, datastore, sourceDatastore); err != nil {
+			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 				return nil, release, err
 			}
 			if _, err := p.expandDynamicSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets); err != nil {

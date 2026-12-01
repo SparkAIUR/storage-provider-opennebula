@@ -517,6 +517,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 		{"legacy manual pending CephFS", true, 111, 111, codes.FailedPrecondition},
 		{"legacy benchmark pending CephFS", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark exact datastore", false, 111, 111, codes.OK},
+		{"benchmark default datastore alias", false, 111, 111, codes.FailedPrecondition},
+		{"manual default datastore alias", true, 111, 111, codes.FailedPrecondition},
+		{"benchmark multiple identifiers", false, 111, 111, codes.FailedPrecondition},
+		{"reuse benchmark default datastore alias", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark changed claim size", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark changed claim access modes", false, 111, 111, codes.FailedPrecondition},
 		{"benchmark equivalent default claim", false, 111, 111, codes.OK},
@@ -773,7 +777,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 			freshLateChange := strings.HasPrefix(tc.name, "fresh ")
 			disableDuringPin := tc.name == "reuse provider disabled before final image read"
 			verifyFreshDisk := !reuse && !strings.HasPrefix(tc.name, "ordinary ") && (tc.code == codes.OK || freshLateChange)
-			if !reuse || disableDuringPin {
+			if !reuse || disableDuringPin || tc.name == "reuse benchmark default datastore alias" {
 				if verifyFreshDisk {
 					initial.Once()
 				} else {
@@ -806,7 +810,7 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					}
 				}
 			}
-			if reuse && !disableDuringPin {
+			if reuse && !disableDuringPin && tc.name != "reuse benchmark default datastore alias" {
 				initial.Once()
 				provider.On("VolumeExists", mock.Anything, volumeName).Return(7, volumeSize, nil).Once()
 				provider.On("VolumeReadyWithTimeout", 7).Return(true, nil).Once()
@@ -949,6 +953,12 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				paramPVCName: claim.Name, paramPVCNamespace: claim.Namespace, paramPVName: volumeName,
 				storageClassParamDatastoreIDs: fmt.Sprint(tc.selected),
 			}
+			switch tc.name {
+			case "benchmark default datastore alias", "manual default datastore alias", "reuse benchmark default datastore alias":
+				params[storageClassParamDatastoreIDs] = "default"
+			case "benchmark multiple identifiers":
+				params[storageClassParamDatastoreIDs] = "111,111"
+			}
 			if tc.name == "manual dynamic CephFS" || strings.HasSuffix(tc.name, "pending CephFS") {
 				params["driver"] = "cephfs"
 			}
@@ -966,6 +976,10 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 				AccessibilityRequirements: topology,
 			})
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if strings.Contains(tc.name, "datastore alias") || tc.name == "benchmark multiple identifiers" {
+				require.ErrorContains(t, err, "must select only OpenNebula datastore 111")
+				require.Empty(t, provider.Calls)
+			}
 			if duringEvent || duringTopology {
 				require.True(t, authorityChanged.Load())
 			}
@@ -1364,6 +1378,61 @@ func TestCreateVolumeRejectsWrongClaimWithUnsupportedRequisite(t *testing.T) {
 	require.Empty(t, shared.Calls)
 }
 
+func TestCreateVolumeHoldsCephFSWhenClaimIncarnationIsLost(t *testing.T) {
+	for _, stage := range []string{"absent", "terminating", "replaced before reply"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			shared := &MockSharedFilesystemProviderTestify{}
+			cs := getTestControllerServerWithAllowedTypes(provider, shared, "cephfs")
+			cs.driver.featureGates.TopologyAccessibility = false
+			claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default", Name: "shared-claim", UID: "original-claim",
+			}}
+			kube := fake.NewSimpleClientset()
+			pvcs := kube.CoreV1().PersistentVolumeClaims(claim.Namespace)
+			if stage != "absent" {
+				if stage == "terminating" {
+					now := metav1.Now()
+					claim.DeletionTimestamp = &now
+				}
+				_, err := pvcs.Create(ctx, claim, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			cs.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
+			datastore := opennebula.Datastore{ID: 100, Backend: "cephfs", Type: "cephfs"}
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).
+				Return([]opennebula.Datastore{datastore}, nil).Once()
+			if stage == "replaced before reply" {
+				shared.On("CreateSharedVolume", mock.Anything, mock.Anything).
+					Return(&opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:original", Datastore: datastore}, nil).
+					Once().Run(func(args mock.Arguments) {
+					selection := args.Get(1).(opennebula.SharedVolumeRequest).Selection
+					require.NotNil(t, selection.RecheckProvisioningClaim)
+					require.NoError(t, selection.CheckProvisioningClaim(ctx))
+					require.NoError(t, pvcs.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+					replacement := claim.DeepCopy()
+					replacement.UID = "replacement-claim"
+					_, err := pvcs.Create(ctx, replacement, metav1.CreateOptions{})
+					require.NoError(t, err)
+				})
+			}
+			response, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
+				Name: "cephfs-claim",
+				Parameters: map[string]string{
+					storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name,
+				},
+				VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("cephfs-claim", "node").VolumeCapability},
+			})
+			require.Nil(t, response)
+			require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+			require.ErrorContains(t, err, "claim incarnation")
+			provider.AssertExpectations(t)
+			shared.AssertExpectations(t)
+		})
+	}
+}
+
 func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	sharedProvider := &MockSharedFilesystemProviderTestify{}
@@ -1380,7 +1449,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 		Type:    "cephfs",
 	}}, nil)
 
-	sharedProvider.On("CreateSharedVolume", mock.Anything, opennebula.SharedVolumeRequest{
+	expected := opennebula.SharedVolumeRequest{
 		Name:      "rwx-volume",
 		SizeBytes: int64(1024 * 1024 * 1024),
 		Selection: opennebula.DatastoreSelectionConfig{
@@ -1393,10 +1462,17 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 			"adminID":  "csi-admin",
 			"adminKey": "super-secret",
 		},
-	}).Return(&opennebula.SharedVolumeCreateResult{
+	}
+	sharedProvider.On("CreateSharedVolume", mock.Anything, mock.MatchedBy(func(req opennebula.SharedVolumeRequest) bool {
+		if req.Selection.RecheckProvisioningClaim == nil {
+			return false
+		}
+		req.Selection.RecheckProvisioningClaim = nil
+		return reflect.DeepEqual(expected, req)
+	})).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:eyJiYWNrZW5kIjoiY2VwaGZzIiwiZGF0YXN0b3JlSUQiOjEwMCwiZnNOYW1lIjoiY2VwaGZzIiwibW9kZSI6ImR5bmFtaWMiLCJzdWJ2b2x1bWVHcm91cCI6ImNzaSIsInN1YnBhdGgiOiIvdm9sdW1lcy9jc2ktcHZjIn0",
 		CapacityBytes: int64(1024 * 1024 * 1024),
-		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file"},
+		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file", Backend: "cephfs", CompatibleSystemDatastores: []int{104}},
 		Metadata: opennebula.SharedVolumeMetadata{
 			Backend: "cephfs",
 			Mode:    opennebula.SharedVolumeModeDynamic,
@@ -1428,7 +1504,8 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 		},
 	})
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	require.Empty(t, resp.GetVolume().GetAccessibleTopology())
 	assert.Equal(t, "cephfs:eyJiYWNrZW5kIjoiY2VwaGZzIiwiZGF0YXN0b3JlSUQiOjEwMCwiZnNOYW1lIjoiY2VwaGZzIiwibW9kZSI6ImR5bmFtaWMiLCJzdWJ2b2x1bWVHcm91cCI6ImNzaSIsInN1YnBhdGgiOiIvdm9sdW1lcy9jc2ktcHZjIn0", resp.GetVolume().GetVolumeId())
 	assert.Equal(t, resp.GetVolume().GetVolumeId(), resp.GetVolume().GetVolumeContext()[volumeContextUUID])
 	assert.Equal(t, "cephfs", resp.GetVolume().GetVolumeContext()[annotationBackend])
@@ -2705,7 +2782,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 		Type:    "cephfs",
 	}}, nil)
 
-	sharedProvider.On("CloneSharedVolume", mock.Anything, opennebula.SharedVolumeCloneRequest{
+	expected := opennebula.SharedVolumeCloneRequest{
 		Name:      "rwx-clone",
 		SizeBytes: int64(1024 * 1024 * 1024),
 		Selection: opennebula.DatastoreSelectionConfig{
@@ -2719,10 +2796,17 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 			"adminKey": "super-secret",
 		},
 		SourceVolumeID: "cephfs:source",
-	}).Return(&opennebula.SharedVolumeCreateResult{
+	}
+	sharedProvider.On("CloneSharedVolume", mock.Anything, mock.MatchedBy(func(req opennebula.SharedVolumeCloneRequest) bool {
+		if req.Selection.RecheckProvisioningClaim == nil {
+			return false
+		}
+		req.Selection.RecheckProvisioningClaim = nil
+		return reflect.DeepEqual(expected, req)
+	})).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:clone",
 		CapacityBytes: int64(1024 * 1024 * 1024),
-		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file"},
+		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file", Backend: "cephfs", CompatibleSystemDatastores: []int{104}},
 		Metadata:      opennebula.SharedVolumeMetadata{Backend: "cephfs", Mode: opennebula.SharedVolumeModeDynamic},
 	}, nil)
 
@@ -2756,7 +2840,8 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 		},
 	})
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	require.Empty(t, resp.GetVolume().GetAccessibleTopology())
 	assert.Equal(t, "cephfs:clone", resp.GetVolume().GetVolumeId())
 	sharedProvider.AssertExpectations(t)
 }
@@ -2779,7 +2864,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 		Type:    "cephfs",
 	}}, nil)
 
-	sharedProvider.On("CloneSharedVolume", mock.Anything, opennebula.SharedVolumeCloneRequest{
+	expected := opennebula.SharedVolumeCloneRequest{
 		Name:      "rwx-restore",
 		SizeBytes: int64(1024 * 1024 * 1024),
 		Selection: opennebula.DatastoreSelectionConfig{
@@ -2793,10 +2878,17 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 			"adminKey": "super-secret",
 		},
 		SourceSnapshotID: "cephfs-snapshot:test",
-	}).Return(&opennebula.SharedVolumeCreateResult{
+	}
+	sharedProvider.On("CloneSharedVolume", mock.Anything, mock.MatchedBy(func(req opennebula.SharedVolumeCloneRequest) bool {
+		if req.Selection.RecheckProvisioningClaim == nil {
+			return false
+		}
+		req.Selection.RecheckProvisioningClaim = nil
+		return reflect.DeepEqual(expected, req)
+	})).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:restore",
 		CapacityBytes: int64(1024 * 1024 * 1024),
-		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file"},
+		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file", Backend: "cephfs", CompatibleSystemDatastores: []int{104}},
 		Metadata:      opennebula.SharedVolumeMetadata{Backend: "cephfs", Mode: opennebula.SharedVolumeModeDynamic},
 	}, nil)
 
@@ -2830,7 +2922,8 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 		},
 	})
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	require.Empty(t, resp.GetVolume().GetAccessibleTopology())
 	assert.Equal(t, "cephfs:restore", resp.GetVolume().GetVolumeId())
 	sharedProvider.AssertExpectations(t)
 }

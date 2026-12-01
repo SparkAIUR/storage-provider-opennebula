@@ -224,6 +224,9 @@ func (r *KubeRuntime) validationClaimDatastore(ctx context.Context, volumeName s
 	if err != nil || id < 0 || strconv.Itoa(id) != rawID || !markedRequest || len(claim.OwnerReferences) != 0 {
 		return nil, fmt.Errorf("validation claim datastore or request marker is unverified")
 	}
+	if strings.TrimSpace(params[storageClassParamDatastoreIDs]) != rawID {
+		return nil, fmt.Errorf("validation claim must select only OpenNebula datastore %d", id)
+	}
 	if r.inventoryClient == nil {
 		return nil, status.Error(codes.Unavailable, "inventory runtime is not enabled")
 	}

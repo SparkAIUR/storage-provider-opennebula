@@ -71,14 +71,9 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volu
 	if namespace == "" || claim == "" || s == nil || s.driver == nil {
 		return selectedNodeTopology{}, fmt.Errorf("claim identity is incomplete for disk topology")
 	}
-	expectedUID := params[paramPVCUID]
-	if suffix, ok := strings.CutPrefix(volumeName, "pvc-"); ok {
-		if uid, err := uuid.Parse(suffix); err == nil && uid.String() == suffix {
-			if expectedUID != "" && expectedUID != suffix {
-				return selectedNodeTopology{}, errSelectedClaimIncarnation
-			}
-			expectedUID = suffix
-		}
+	expectedUID, err := provisioningPVCUID(volumeName, params)
+	if err != nil {
+		return selectedNodeTopology{}, err
 	}
 	selectedNode, claimUID, err := s.driver.kubeRuntime.selectedNodeForPVC(ctx, namespace, claim, expectedUID)
 	if err != nil {
@@ -109,6 +104,45 @@ func (s *ControllerServer) selectedNodeSystemDatastore(ctx context.Context, volu
 		return selectedNodeTopology{}, fmt.Errorf("selected node %s has no verified system datastore", selectedNode)
 	}
 	return selectedNodeTopology{claimUID, selectedNode, string(node.UID), id}, nil
+}
+
+func provisioningPVCUID(volumeName string, params map[string]string) (string, error) {
+	expectedUID := params[paramPVCUID]
+	if suffix, ok := strings.CutPrefix(volumeName, "pvc-"); ok {
+		if uid, err := uuid.Parse(suffix); err == nil && uid.String() == suffix {
+			if expectedUID != "" && expectedUID != suffix {
+				return "", errSelectedClaimIncarnation
+			}
+			return suffix, nil
+		}
+	}
+	return expectedUID, nil
+}
+
+func (s *ControllerServer) sharedProvisioningClaimCheck(ctx context.Context, volumeName string, params map[string]string) (func(context.Context) error, error) {
+	namespace, name := strings.TrimSpace(params[paramPVCNamespace]), strings.TrimSpace(params[paramPVCName])
+	if namespace == "" && name == "" {
+		return nil, nil
+	}
+	invalid := status.Error(codes.Unavailable, "CephFS provisioning claim incarnation could not be verified")
+	if namespace == "" || name == "" {
+		return nil, invalid
+	}
+	uid, err := provisioningPVCUID(volumeName, params)
+	if err != nil {
+		return nil, invalid
+	}
+	pvc, err := s.driver.kubeRuntime.readProvisioningPVC(ctx, namespace, name, uid)
+	if err != nil || pvc.UID == "" {
+		return nil, invalid
+	}
+	uid = string(pvc.UID)
+	return func(ctx context.Context) error {
+		if _, err := s.driver.kubeRuntime.readProvisioningPVC(ctx, namespace, name, uid); err != nil {
+			return invalid
+		}
+		return nil
+	}, nil
 }
 
 func systemDatastoresFromTopologies(topologies []*csi.Topology) []int {

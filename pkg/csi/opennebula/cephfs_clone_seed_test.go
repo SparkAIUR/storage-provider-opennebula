@@ -729,6 +729,87 @@ func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
 	require.True(t, model.hasSnapshot(reservedSeed))
 }
 
+func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
+	for _, stage := range []string{"registration", "before create", "after create"} {
+		t.Run(stage, func(t *testing.T) {
+			model := newCephModel()
+			p := cephFSCloneFixture(t, model)
+			denied := errors.New("claim disappeared")
+			req := SharedVolumeRequest{
+				Name: "pvc-clone",
+				Secrets: map[string]string{
+					cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key",
+				},
+				Selection: DatastoreSelectionConfig{
+					Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
+					RecheckProvisioningClaim: func(context.Context) error {
+						if stage != "after create" || len(model.mentioning("fs subvolume getpath")) > 0 {
+							return denied
+						}
+						return nil
+					},
+				},
+			}
+			if stage == "registration" {
+				req.Parameters = map[string]string{sharedFilesystemPathParam: "/kubernetes/static"}
+			}
+			result, err := p.CreateSharedVolume(context.Background(), req)
+			require.ErrorIs(t, err, denied)
+			require.Nil(t, result)
+			if stage == "after create" {
+				require.Len(t, model.mentioning("fs subvolume create"), 1)
+			} else {
+				require.Empty(t, model.commands)
+			}
+		})
+	}
+}
+
+func TestCephFSCloneRechecksClaimIncarnation(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastReadOrWrite, blocked string
+	}{
+		{"volume seed", "fs subvolume snapshot info ", "fs subvolume snapshot create "},
+		{"volume dispatch", "fs subvolume snapshot create ", "fs subvolume snapshot clone "},
+		{"snapshot dispatch", "fs clone status ", "fs subvolume snapshot clone "},
+		{"resize", "fs subvolume snapshot clone ", "fs subvolume resize "},
+		{"existing result", "fs subvolume info ", "fs subvolume snapshot clone "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newCephModel()
+			p := cephFSCloneFixture(t, model)
+			req := cephFSCloneRequest(t, nil)
+			req.Selection.Authorize = nil
+			denied := errors.New("claim replaced")
+			req.Selection.RecheckProvisioningClaim = func(context.Context) error {
+				if len(model.mentioning(tc.lastReadOrWrite)) > 0 {
+					return denied
+				}
+				return nil
+			}
+			switch tc.name {
+			case "snapshot dispatch":
+				source, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+					DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+					SubvolumeName: "src", SnapshotName: "user-snap", SourceVolumeID: req.SourceVolumeID,
+				})
+				require.NoError(t, err)
+				req.SourceVolumeID, req.SourceSnapshotID = "", source
+			case "resize":
+				req.SizeBytes = 256 * 1024 * 1024
+			case "existing result":
+				model.target = &cephTarget{states: []string{"complete"}}
+				req.SizeBytes = 0
+			}
+			result, err := p.CloneSharedVolume(context.Background(), req)
+			require.ErrorIs(t, err, denied)
+			require.Nil(t, result)
+			require.NotEmpty(t, model.mentioning(tc.lastReadOrWrite))
+			require.Empty(t, model.mentioning(tc.blocked))
+		})
+	}
+}
+
 func TestCephFSStaticRegistrationHonoursHold(t *testing.T) {
 	// Static registration does not mutate Ceph, but it must not hand out a
 	// handle for a held datastore that the numeric filter would refuse.

@@ -249,19 +249,27 @@ func (r *KubeRuntime) GetNode(ctx context.Context, nodeName string) (*corev1.Nod
 	return r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 }
 
-func (r *KubeRuntime) selectedNodeForPVC(ctx context.Context, namespace, name, expectedUID string) (string, string, error) {
-	if r == nil || !r.enabled {
-		return "", "", fmt.Errorf("kubernetes runtime is not enabled")
+func (r *KubeRuntime) readProvisioningPVC(ctx context.Context, namespace, name, expectedUID string) (*corev1.PersistentVolumeClaim, error) {
+	if r == nil || !r.enabled || r.client == nil {
+		return nil, fmt.Errorf("kubernetes runtime is not enabled")
 	}
 	pvc, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	if pvc.Name != name || pvc.Namespace != namespace || !pvc.DeletionTimestamp.IsZero() {
-		return "", "", fmt.Errorf("claim incarnation is unverified")
+		return nil, errSelectedClaimIncarnation
 	}
 	if expectedUID != "" && expectedUID != string(pvc.UID) {
-		return "", "", errSelectedClaimIncarnation
+		return nil, errSelectedClaimIncarnation
+	}
+	return pvc, nil
+}
+
+func (r *KubeRuntime) selectedNodeForPVC(ctx context.Context, namespace, name, expectedUID string) (string, string, error) {
+	pvc, err := r.readProvisioningPVC(ctx, namespace, name, expectedUID)
+	if err != nil {
+		return "", "", err
 	}
 	value, selected := pvc.Annotations[annotationSelectedNode]
 	if selected && (value == "" || value != strings.TrimSpace(value)) {
