@@ -804,6 +804,64 @@ func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
 	}
 }
 
+func TestCephFSProvisioningRechecksOriginalSelector(t *testing.T) {
+	const diskDefault = `<DATASTORE><ID>100</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>`
+	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
+	selection := DatastoreSelectionConfig{
+		Identifiers: []string{"300", "default"}, AllowedTypes: []string{"cephfs", "local"}, Policy: DatastoreSelectionPolicyOrdered,
+	}
+	for _, stage := range []string{"registration", "before create", "after create", "after seed"} {
+		t.Run(stage, func(t *testing.T) {
+			model := newCephModel()
+			model.poolReply = func(read int, rows string) string {
+				switch stage {
+				case "after seed":
+					if model.count(seedCreate) > 0 {
+						return rows + diskDefault
+					}
+				case "after create":
+					if len(model.mentioning("fs subvolume create")) > 0 {
+						return rows + diskDefault
+					}
+				default:
+					if read > 1 {
+						return rows + diskDefault
+					}
+				}
+				return rows + sharedDefault
+			}
+			p := cephFSCloneFixture(t, model)
+			if stage == "after seed" {
+				req := cephFSCloneRequest(t, nil)
+				req.Selection = selection
+				result, err := p.CloneSharedVolume(context.Background(), req)
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Nil(t, result)
+				require.Equal(t, 1, model.count(seedCreate))
+				require.Zero(t, model.count(cloneStart))
+				require.Equal(t, 1, model.count(seedRemove))
+				require.False(t, model.hasSnapshot(reservedSeed))
+				return
+			}
+			req := SharedVolumeRequest{
+				Name: "application", Selection: selection,
+				Secrets: map[string]string{"adminID": "fixture-admin", "adminKey": "fixture-key"},
+			}
+			if stage == "registration" {
+				req.Parameters = map[string]string{sharedFilesystemPathParam: "/kubernetes/application"}
+			}
+			result, err := p.CreateSharedVolume(context.Background(), req)
+			require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+			require.Nil(t, result)
+			if stage == "after create" {
+				require.Len(t, model.mentioning("fs subvolume create"), 1)
+			} else {
+				require.Empty(t, model.commands)
+			}
+		})
+	}
+}
+
 func TestCephFSCloneRechecksClaimIncarnation(t *testing.T) {
 	for _, tc := range []struct {
 		name, lastReadOrWrite, blocked string

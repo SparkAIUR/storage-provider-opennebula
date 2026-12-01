@@ -3193,8 +3193,16 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 		if err != nil {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 		}
-		datastore, err = p.attachmentDatastore(ctx, *initial.DatastoreID)
-		if err != nil || (datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph) {
+		candidates, err := p.resolveProvisioningDatastores(ctx, selection)
+		if err != nil {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
+		}
+		index := slices.IndexFunc(candidates, func(candidate Datastore) bool { return candidate.ID == *initial.DatastoreID })
+		if index < 0 {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
+		}
+		datastore = candidates[index]
+		if datastore.Backend != datastoreTypeLocal && datastore.Backend != datastoreTypeCeph {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "volume datastore is unverified")
 		}
 	}
@@ -3250,12 +3258,15 @@ func (p *PersistentDiskVolumeProvider) attachmentDatastore(ctx context.Context, 
 }
 
 func ReadProvisionedDiskDatastore(ctx context.Context, expected Datastore, selection DatastoreSelectionConfig, resolve func(context.Context, DatastoreSelectionConfig) ([]Datastore, error)) (Datastore, error) {
-	selection.Identifiers = []string{strconv.Itoa(expected.ID)}
 	datastores, err := resolve(ctx, selection)
-	if err != nil || len(datastores) != 1 || !sameProvisionedDiskDatastore(expected, datastores[0]) {
-		return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
+	if err == nil {
+		for _, datastore := range datastores {
+			if sameProvisionedDiskDatastore(expected, datastore) {
+				return datastore, nil
+			}
+		}
 	}
-	return datastores[0], nil
+	return Datastore{}, status.Error(codes.Unavailable, "provisioned disk datastore or topology changed or could not be verified")
 }
 
 func sameProvisionedDiskDatastore(expected, observed Datastore) bool {

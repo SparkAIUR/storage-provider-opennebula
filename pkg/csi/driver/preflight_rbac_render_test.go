@@ -121,6 +121,17 @@ func jobSecretRefs(t *testing.T, job batchv1.Job) map[string][]string {
 	return refs
 }
 
+func parseJobSecretRefs(t *testing.T, job batchv1.Job, flag string) ([]SecretRef, error) {
+	t.Helper()
+	for _, arg := range job.Spec.Template.Spec.Containers[0].Args {
+		if raw, ok := strings.CutPrefix(arg, "--"+flag+"="); ok {
+			return ParseSecretRefsCSV(raw)
+		}
+	}
+	t.Fatalf("Job has no %s argument", flag)
+	return nil, nil
+}
+
 func assertPreflightSecretGrants(t *testing.T, rendered preflightRBAC, account string, expected map[string][]string, advisory bool) {
 	t.Helper()
 	subjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: account, Namespace: rbacReleaseNamespace}}
@@ -343,12 +354,9 @@ func TestPreflightNamespacedSecretGrantMatchesBinaryParsing(t *testing.T) {
 		}
 	}
 	require.Equal(t, []SecretRef{{Namespace: "ceph-trim", Name: "trimmed-secret"}}, nodeRefs)
-	// A ref without a namespace is not granted anywhere; the Job still fails
-	// on it exactly as before because its argument is unchanged.
 	require.False(t, rendered.allowsNamedSecret("get", SecretRef{Namespace: "csi-system", Name: "orphan"}))
-	require.Contains(t, rendered.job.Spec.Template.Spec.Containers[0].Args, "--preflight-provisioner-secrets=/orphan")
-	_, err := ParseSecretRefsCSV("/orphan")
-	require.Error(t, err)
+	_, err := parseJobSecretRefs(t, rendered.job, "preflight-provisioner-secrets")
+	require.ErrorContains(t, err, "entry 1")
 }
 
 func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
@@ -365,9 +373,10 @@ func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
 				},
 			})
 			assertPreflightSecretGrants(t, rendered, rendered.job.Spec.Template.Spec.ServiceAccountName, nil, !mandatory)
-			args := rendered.job.Spec.Template.Spec.Containers[0].Args
-			require.Contains(t, args, "--preflight-node-stage-secrets=ceph-csi/%!s(int=123)")
-			require.Contains(t, args, "--preflight-provisioner-secrets=%!s(bool=true)/cephfs")
+			for _, flag := range []string{"preflight-node-stage-secrets", "preflight-provisioner-secrets"} {
+				_, err := parseJobSecretRefs(t, rendered.job, flag)
+				require.ErrorContains(t, err, "entry 1")
+			}
 		})
 	}
 }
@@ -394,10 +403,43 @@ func TestPreflightMalformedSecretRefsReceiveNoGrant(t *testing.T) {
 			})
 			assertPreflightSecretGrants(t, rendered, rendered.job.Spec.Template.Spec.ServiceAccountName,
 				map[string][]string{"ceph-csi": {"node.stage", "provisioner"}}, !mandatory)
-			args := rendered.job.Spec.Template.Spec.Containers[0].Args
-			require.Contains(t, args, `--preflight-node-stage-secrets=ceph csi/node-stage,ceph-csi/bad"name,ceph-csi/node.stage`)
-			require.Contains(t, args, "--preflight-provisioner-secrets="+longNamespace+"/admin,ceph-csi/"+longName+",ceph.csi/admin,ceph-csi/provisioner")
+			for _, flag := range []string{"preflight-node-stage-secrets", "preflight-provisioner-secrets"} {
+				_, err := parseJobSecretRefs(t, rendered.job, flag)
+				require.ErrorContains(t, err, "entry 1")
+			}
 		})
+	}
+}
+
+func TestPreflightRejectsMalformedSecretDespiteValidSiblingGrant(t *testing.T) {
+	for _, mandatory := range []bool{false, true} {
+		for _, malformedGroup := range []string{"nodeStage", "provisioner"} {
+			t.Run(fmt.Sprintf("mandatory=%t/%s", mandatory, malformedGroup), func(t *testing.T) {
+				values := map[string]interface{}{"enabled": true, "failReleaseOnError": mandatory}
+				for _, group := range []string{"nodeStage", "provisioner"} {
+					name := "shared"
+					if group == malformedGroup {
+						name = "shared,"
+					}
+					values[group+"SecretRefs"] = []interface{}{map[string]interface{}{"namespace": "ceph-csi", "name": name}}
+				}
+				rendered := renderPreflightRBAC(t, "fixture", 3, values)
+				assertPreflightSecretGrants(t, rendered, rendered.job.Spec.Template.Spec.ServiceAccountName,
+					map[string][]string{"ceph-csi": {"shared"}}, !mandatory)
+				for group, flag := range map[string]string{
+					"nodeStage": "preflight-node-stage-secrets", "provisioner": "preflight-provisioner-secrets",
+				} {
+					refs, err := parseJobSecretRefs(t, rendered.job, flag)
+					if group == malformedGroup {
+						require.ErrorContains(t, err, "entry 1")
+						require.Nil(t, refs)
+					} else {
+						require.NoError(t, err)
+						require.Equal(t, []SecretRef{{Namespace: "ceph-csi", Name: "shared"}}, refs)
+					}
+				}
+			})
+		}
 	}
 }
 

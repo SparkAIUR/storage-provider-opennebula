@@ -14,14 +14,6 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $nodeStageRefs := list -}}
-{{- range .Values.preflight.nodeStageSecretRefs }}
-{{- $nodeStageRefs = append $nodeStageRefs (printf "%s/%s" .namespace .name) -}}
-{{- end }}
-{{- $provisionerRefs := list -}}
-{{- range .Values.preflight.provisionerSecretRefs }}
-{{- $provisionerRefs = append $provisionerRefs (printf "%s/%s" .namespace .name) -}}
-{{- end }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -68,11 +60,15 @@ spec:
             {{- if .Values.preflight.datastores }}
             - "--preflight-datastores={{ join "," .Values.preflight.datastores }}"
             {{- end }}
-            {{- if $nodeStageRefs }}
-            - {{ printf "--preflight-node-stage-secrets=%s" (join "," $nodeStageRefs) | quote }}
+            {{- range $flag, $refs := dict "preflight-node-stage-secrets" .Values.preflight.nodeStageSecretRefs "preflight-provisioner-secrets" .Values.preflight.provisionerSecretRefs }}
+            {{- if $refs }}
+            {{- $values := list }}
+            {{- range $i, $ref := $refs }}
+            {{- $value := include "opennebula-csi.preflightSecretRef" $ref | default (printf "invalid Secret pair at entry %d" (add1 $i)) }}
+            {{- $values = append $values $value }}
             {{- end }}
-            {{- if $provisionerRefs }}
-            - {{ printf "--preflight-provisioner-secrets=%s" (join "," $provisionerRefs) | quote }}
+            - {{ printf "--%s=%s" $flag (join "," $values) | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.snapshotter.enabled }}
             - "--require-snapshot-crds"

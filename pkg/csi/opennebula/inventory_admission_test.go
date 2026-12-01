@@ -925,6 +925,66 @@ func TestStrictImageDriversAgreeBeforeAllocation(t *testing.T) {
 	}
 }
 
+func TestDiskProvisioningRechecksOriginalSelector(t *testing.T) {
+	const name = "new-volume"
+	const pinned = `<IMAGE><ID>42</ID><NAME>new-volume</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE></TEMPLATE></IMAGE>`
+	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "images")
+	diskDefault := fmt.Sprintf(admissionLocalDatastoreXML, 101, "default")
+	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
+	selection := DatastoreSelectionConfig{
+		Identifiers: []string{"100", "default"}, AllowedTypes: []string{"local", "cephfs"}, Policy: DatastoreSelectionPolicyOrdered,
+	}
+	for _, stage := range []string{"before allocation", "after allocation", "reply"} {
+		t.Run(stage, func(t *testing.T) {
+			var moved atomic.Bool
+			var poolReads, allocations atomic.Int32
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.datastorepool.info":
+					read := poolReads.Add(1)
+					if moved.Load() || (stage == "before allocation" && read > 1) {
+						return true, "<DATASTORE_POOL>" + base + sharedDefault + "</DATASTORE_POOL>", 0
+					}
+					return true, "<DATASTORE_POOL>" + base + diskDefault + "</DATASTORE_POOL>", 0
+				case "one.image.allocate":
+					allocations.Add(1)
+					if stage == "after allocation" {
+						moved.Store(true)
+					}
+					return true, "42", 0
+				case "one.image.info":
+					return true, pinned, 0
+				default:
+					return false, "unexpected " + method, 0x800
+				}
+			})
+			ctx := context.Background()
+			result, err := p.CreateVolume(ctx, name, 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, selection)
+			switch stage {
+			case "reply":
+				require.NoError(t, err)
+				require.Equal(t, 100, result.Datastore.ID)
+				for _, expected := range []*Datastore{nil, &result.Datastore} {
+					ds, _, err := p.InspectDiskForResponse(ctx, name, 42, expected, nil, selection)
+					require.NoError(t, err)
+					require.Equal(t, 100, ds.ID)
+				}
+				moved.Store(true)
+				for _, expected := range []*Datastore{nil, &result.Datastore} {
+					_, _, err := p.InspectDiskForResponse(ctx, name, 42, expected, nil, selection)
+					require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				}
+			case "before allocation":
+				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				require.Zero(t, allocations.Load())
+			case "after allocation":
+				require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+				require.EqualValues(t, 1, allocations.Load())
+			}
+		})
+	}
+}
+
 func TestValidationDiskAllocationAndReadbackBindExactClaim(t *testing.T) {
 	const uid = "fixture-claim"
 	const name = "pvc-fixture-claim"

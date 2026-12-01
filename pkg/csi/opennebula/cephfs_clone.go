@@ -394,11 +394,11 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 				admit := func() error {
 					selection := req.Selection
 					if selection.Authorize != nil && datastore.ID != seed.datastore.ID {
-						selection.Authorize = func(ctx context.Context, sourceIDs ...int) error {
-							return req.Selection.Authorize(ctx, append([]int{datastore.ID}, sourceIDs...)...)
+						selection.Authorize = func(ctx context.Context, destinationIDs ...int) error {
+							return req.Selection.Authorize(ctx, append(destinationIDs, seed.datastore.ID)...)
 						}
 					}
-					return p.authorizeCephFSProvisioning(ctx, selection, seed.datastore, datastore)
+					return p.authorizeCephFSProvisioning(ctx, selection, datastore, seed.datastore)
 				}
 				if err := p.createTemporarySeed(ctx, seed, req.Secrets, admit); err != nil {
 					finishAttempt()
@@ -440,7 +440,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			}
 		}
 
-		if err := p.authorizeCephFSWrite(ctx, nil, datastore, sourceDatastore); err != nil {
+		if err := p.verifyCephFSBacking(ctx, &req.Selection, datastore, sourceDatastore); err != nil {
 			return nil, release, err
 		}
 		subpath, err := p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)

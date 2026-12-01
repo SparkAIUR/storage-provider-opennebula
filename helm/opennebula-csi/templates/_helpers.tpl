@@ -535,6 +535,17 @@ Create chart name and version as used by the chart label.
 {{- toYaml $aliases -}}
 {{- end -}}
 
+{{- define "opennebula-csi.preflightSecretRef" -}}
+{{- if and (kindIs "map" .) (kindIs "string" .namespace) (kindIs "string" .name) -}}
+{{- $namespace := trim .namespace -}}
+{{- $name := trim .name -}}
+{{- $dnsLabel := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" -}}
+{{- if and (le (len $namespace) 63) (regexMatch (printf "^%s$" $dnsLabel) $namespace) (le (len $name) 253) (regexMatch (printf "^%s([.]%s)*$" $dnsLabel $dnsLabel) $name) -}}
+{{- printf "%s/%s" $namespace $name -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "opennebula-csi.preflightImage" -}}
 {{- $image := .Values.preflight.image -}}
 {{- if or $image.repository $image.tag $image.digest -}}
