@@ -232,14 +232,6 @@ const (
 	cephFSCloneAmbiguous
 )
 
-type cephFSCloneTargetSkip int
-
-const (
-	cephFSCloneTargetEligible cephFSCloneTargetSkip = iota
-	cephFSCloneTargetIncompatible
-	cephFSCloneTargetCapacity
-)
-
 type cephCommandOutcome int
 
 const (
@@ -291,28 +283,22 @@ func (p *CephFSVolumeProvider) reportRetainedSeed(cause error, seed cephFSTempor
 	return &cephFSSeedRetainedError{cause: cause, detail: detail.Error()}
 }
 
-func planCephFSCloneTarget(req SharedVolumeCloneRequest, sourceDatastore, datastore Datastore, overrideGroup string) (SharedVolumeMetadata, cephFSCloneTargetSkip, error) {
-	if err := validateCephFSCloneTarget(sourceDatastore, datastore); err != nil {
-		return SharedVolumeMetadata{}, cephFSCloneTargetIncompatible, nil
-	}
-	if req.SizeBytes > 0 && datastore.FreeBytes > 0 && datastore.FreeBytes < req.SizeBytes {
-		return SharedVolumeMetadata{}, cephFSCloneTargetCapacity, nil
-	}
+func planCephFSCloneTarget(name string, datastore Datastore, overrideGroup string) (SharedVolumeMetadata, error) {
 	metadata := SharedVolumeMetadata{
 		DatastoreID:    datastore.ID,
 		Mode:           SharedVolumeModeDynamic,
 		FSName:         datastore.CephFS.FSName,
 		SubvolumeGroup: datastore.CephFS.SubvolumeGroup,
 		Backend:        sharedBackendCephFS,
-		SubvolumeName:  sanitizeSubvolumeName(req.Name),
+		SubvolumeName:  sanitizeSubvolumeName(name),
 	}
 	if overrideGroup != "" {
 		metadata.SubvolumeGroup = overrideGroup
 	}
 	if metadata.SubvolumeGroup == "" {
-		return SharedVolumeMetadata{}, cephFSCloneTargetEligible, &datastoreConfigError{message: fmt.Sprintf("datastore %d is missing a CephFS subvolume group", datastore.ID)}
+		return SharedVolumeMetadata{}, &datastoreConfigError{message: fmt.Sprintf("datastore %d is missing a CephFS subvolume group", datastore.ID)}
 	}
-	return metadata, cephFSCloneTargetEligible, nil
+	return metadata, nil
 }
 
 func noCephFSCloneTargetError(name string, insufficientCapacity []string) error {
@@ -334,17 +320,12 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 
 	for _, datastore := range candidates {
 		attemptedDatastores = append(attemptedDatastores, datastore.ID)
-		metadata, skip, err := planCephFSCloneTarget(req, sourceDatastore, datastore, overrideGroup)
+		if err := validateCephFSCloneTarget(sourceDatastore, datastore); err != nil {
+			continue
+		}
+		metadata, err := planCephFSCloneTarget(req.Name, datastore, overrideGroup)
 		if err != nil {
 			return nil, release, err
-		}
-		switch skip {
-		case cephFSCloneTargetIncompatible:
-			continue
-		case cephFSCloneTargetCapacity:
-			recordDatastoreProvisioningResult(datastore.ID, false)
-			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
-			continue
 		}
 
 		// Admission runs before any backend access for this destination.
@@ -370,6 +351,12 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		status, exists, err := p.inspectCloneTarget(ctx, datastore, metadata, req.Secrets)
 		if err != nil {
 			return nil, release, err
+		}
+
+		if !exists && datastore.FreeBytes > 0 && req.SizeBytes > datastore.FreeBytes {
+			recordDatastoreProvisioningResult(datastore.ID, false)
+			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
+			continue
 		}
 
 		var outcome cephFSCloneOutcome
@@ -434,14 +421,52 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		recordDatastoreProvisioningResult(datastore.ID, true)
 
 		reused := exists || !acknowledged
-		if !reused && req.SizeBytes > 0 {
-			// The clone wait can be long; recheck authority before resizing.
+		capacityBytes, err := p.readSubvolumeQuota(ctx, datastore, metadata, req.Secrets)
+		if err != nil {
+			return nil, release, err
+		}
+		growthBytes := req.SizeBytes
+		expectedSnapshot := snapshot.SnapshotName
+		if reused {
+			growthBytes = req.Selection.RequiredBytes
+			expectedSnapshot = reportedSnapshot
+		}
+		limit := req.Selection.LimitBytes
+		if capacityBytes < growthBytes && (limit == 0 || growthBytes <= limit) {
+			if reportedSnapshot != "" && reportedSnapshot != expectedSnapshot {
+				return nil, release, fmt.Errorf("%w: CephFS clone reported a different snapshot than the acknowledged dispatch", ErrConflictingAttachmentEvidence)
+			}
 			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 				return nil, release, err
 			}
-			if _, err := p.expandDynamicSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets); err != nil {
+			current, err := p.getCloneStatus(ctx, datastore, metadata, req.Secrets)
+			if err != nil {
+				return nil, release, fmt.Errorf("%w: cannot recheck CephFS clone target before growth: %v", ErrConflictingAttachmentEvidence, err)
+			}
+			if err := verifySource(current); err != nil {
 				return nil, release, err
 			}
+			if current.State != "complete" || (current.Source != nil && expectedSnapshot != "" && current.Source.Snapshot != expectedSnapshot) {
+				return nil, release, fmt.Errorf("%w: CephFS clone state or lineage changed before growth", ErrConflictingAttachmentEvidence)
+			}
+			if !reused || current.Source != nil {
+				if err := req.Selection.CheckProvisioningClaim(ctx); err != nil {
+					return nil, release, err
+				}
+				if err := p.resizeDynamicSubvolume(ctx, datastore, metadata, growthBytes, req.Secrets); err != nil {
+					return nil, release, err
+				}
+				capacityBytes, err = p.readSubvolumeQuota(ctx, datastore, metadata, req.Secrets)
+				if err != nil {
+					return nil, release, err
+				}
+				if capacityBytes < growthBytes {
+					return nil, release, fmt.Errorf("%w: CephFS clone quota did not reach %d bytes after growth", ErrConflictingAttachmentEvidence, growthBytes)
+				}
+			}
+		}
+		if err := checkCephFSProvisionedCapacity(capacityBytes, req.Selection, reused); err != nil {
+			return nil, release, err
 		}
 
 		if err := p.verifyCephFSBacking(ctx, &req.Selection, datastore, sourceDatastore); err != nil {
@@ -456,16 +481,6 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		volumeID, err := EncodeSharedVolumeID(metadata)
 		if err != nil {
 			return nil, release, err
-		}
-
-		capacityBytes := req.SizeBytes
-		if reused {
-			capacityBytes, err = p.existingSubvolumeCapacity(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
-			if err != nil {
-				return nil, release, err
-			}
-		} else if info, err := p.getSubvolumeInfo(ctx, datastore, metadata, req.Secrets); err == nil && info.BytesQuota > 0 {
-			capacityBytes = info.BytesQuota
 		}
 
 		return &SharedVolumeCreateResult{

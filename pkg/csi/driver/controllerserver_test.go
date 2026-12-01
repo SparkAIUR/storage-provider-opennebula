@@ -1714,9 +1714,10 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForRWX(t *testing.T) {
 		Name:      "rwx-volume",
 		SizeBytes: int64(1024 * 1024 * 1024),
 		Selection: opennebula.DatastoreSelectionConfig{
-			Identifiers:  []string{"100"},
-			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
-			AllowedTypes: []string{"local", "cephfs"},
+			RequiredBytes: 1 << 30,
+			Identifiers:   []string{"100"},
+			Policy:        opennebula.DatastoreSelectionPolicyLeastUsed,
+			AllowedTypes:  []string{"local", "cephfs"},
 		},
 		Parameters: parameters,
 		Secrets: map[string]string{
@@ -1794,8 +1795,9 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 
 	sharedProvider.On("CreateSharedVolume", mock.Anything, opennebula.SharedVolumeRequest{
 		Name:      "rwo-cephfs",
-		SizeBytes: int64(1024 * 1024 * 1024),
+		SizeBytes: 512 << 20,
 		Selection: opennebula.DatastoreSelectionConfig{
+			LimitBytes:   512 << 20,
 			Identifiers:  []string{"100"},
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local", "cephfs"},
@@ -1810,7 +1812,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 		},
 	}).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:rwo",
-		CapacityBytes: int64(1024 * 1024 * 1024),
+		CapacityBytes: 256 << 20,
 		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file"},
 		Metadata: opennebula.SharedVolumeMetadata{
 			Backend: "cephfs",
@@ -1821,7 +1823,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: "rwo-cephfs",
 		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: int64(1024 * 1024 * 1024),
+			LimitBytes: 512 << 20,
 		},
 		VolumeCapabilities: []*csi.VolumeCapability{{
 			AccessType: &csi.VolumeCapability_Mount{
@@ -1843,6 +1845,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, "cephfs:rwo", resp.GetVolume().GetVolumeId())
+	require.EqualValues(t, 256<<20, resp.GetVolume().GetCapacityBytes())
 	mockProvider.AssertExpectations(t)
 	sharedProvider.AssertExpectations(t)
 }
@@ -3079,11 +3082,13 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 
 	expected := opennebula.SharedVolumeCloneRequest{
 		Name:      "rwx-clone",
-		SizeBytes: int64(1024 * 1024 * 1024),
+		SizeBytes: 512 << 20,
 		Selection: opennebula.DatastoreSelectionConfig{
-			Identifiers:  []string{"100"},
-			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
-			AllowedTypes: []string{"local", "cephfs"},
+			LimitBytes:    768 << 20,
+			RequiredBytes: 512 << 20,
+			Identifiers:   []string{"100"},
+			Policy:        opennebula.DatastoreSelectionPolicyLeastUsed,
+			AllowedTypes:  []string{"local", "cephfs"},
 		},
 		Parameters: parameters,
 		Secrets: map[string]string{
@@ -3100,7 +3105,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 		return reflect.DeepEqual(expected, req)
 	})).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:clone",
-		CapacityBytes: int64(1024 * 1024 * 1024),
+		CapacityBytes: 640 << 20,
 		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file", Backend: "cephfs", CompatibleSystemDatastores: []int{104}},
 		Metadata:      opennebula.SharedVolumeMetadata{Backend: "cephfs", Mode: opennebula.SharedVolumeModeDynamic},
 	}, nil)
@@ -3111,7 +3116,8 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 		}},
 		Name: "rwx-clone",
 		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: int64(1024 * 1024 * 1024),
+			LimitBytes:    768 << 20,
+			RequiredBytes: 512 << 20,
 		},
 		VolumeCapabilities: []*csi.VolumeCapability{
 			{
@@ -3138,6 +3144,7 @@ func TestCreateVolumeClonesSharedFilesystemVolumeWhenEnabled(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resp.GetVolume().GetAccessibleTopology())
 	assert.Equal(t, "cephfs:clone", resp.GetVolume().GetVolumeId())
+	require.EqualValues(t, 640<<20, resp.GetVolume().GetCapacityBytes())
 	sharedProvider.AssertExpectations(t)
 }
 
@@ -3161,8 +3168,9 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 
 	expected := opennebula.SharedVolumeCloneRequest{
 		Name:      "rwx-restore",
-		SizeBytes: int64(1024 * 1024 * 1024),
+		SizeBytes: 512 << 20,
 		Selection: opennebula.DatastoreSelectionConfig{
+			LimitBytes:   512 << 20,
 			Identifiers:  []string{"100"},
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 			AllowedTypes: []string{"local", "cephfs"},
@@ -3182,7 +3190,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 		return reflect.DeepEqual(expected, req)
 	})).Return(&opennebula.SharedVolumeCreateResult{
 		VolumeID:      "cephfs:restore",
-		CapacityBytes: int64(1024 * 1024 * 1024),
+		CapacityBytes: 256 << 20,
 		Datastore:     opennebula.Datastore{ID: 100, Name: "cephfs-file", Backend: "cephfs", CompatibleSystemDatastores: []int{104}},
 		Metadata:      opennebula.SharedVolumeMetadata{Backend: "cephfs", Mode: opennebula.SharedVolumeModeDynamic},
 	}, nil)
@@ -3193,7 +3201,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 		}},
 		Name: "rwx-restore",
 		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: int64(1024 * 1024 * 1024),
+			LimitBytes: 512 << 20,
 		},
 		VolumeCapabilities: []*csi.VolumeCapability{
 			{
@@ -3220,6 +3228,7 @@ func TestCreateVolumeRestoresSharedFilesystemSnapshotWhenEnabled(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resp.GetVolume().GetAccessibleTopology())
 	assert.Equal(t, "cephfs:restore", resp.GetVolume().GetVolumeId())
+	require.EqualValues(t, 256<<20, resp.GetVolume().GetCapacityBytes())
 	sharedProvider.AssertExpectations(t)
 }
 

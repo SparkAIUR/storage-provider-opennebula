@@ -152,7 +152,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return nil, status.Error(codes.InvalidArgument, "missing volume capabilities")
 	}
 
-	requiredBytes := req.GetCapacityRange().GetRequiredBytes()
+	requiredBytes, limitBytes := req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes()
+	if requiredBytes < 0 || limitBytes < 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid volume capacity range")
+	}
+	if limitBytes > 0 && requiredBytes > limitBytes {
+		return nil, status.Error(codes.OutOfRange, "required capacity exceeds the requested limit")
+	}
 
 	rawParams := req.GetParameters()
 	requestedPVCUUID := strings.TrimSpace(rawParams[paramPVCUID])
@@ -382,7 +388,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		sharedSize := requiredBytes
 		if sharedSize == 0 {
 			sharedSize = DefaultVolumeSizeBytes
+			if limitBytes > 0 {
+				sharedSize = min(sharedSize, limitBytes)
+			}
 		}
+		selection.RequiredBytes = requiredBytes
+		selection.LimitBytes = limitBytes
 		if cephFSValidationHeld {
 			return nil, status.Error(codes.FailedPrecondition, opennebula.ErrCephFSInventoryValidationDisabled.Error())
 		}
@@ -445,6 +456,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				switch {
 				case status.Code(cloneErr) == codes.Unavailable:
 					return nil, cephFSProvisioningUnavailable(cloneErr)
+				case status.Code(cloneErr) == codes.OutOfRange:
+					s.driver.metrics.RecordOperation("create_volume", backend, "out_of_range", time.Since(started))
+					return nil, status.Error(codes.OutOfRange, "the CephFS subvolume cannot satisfy the requested capacity range")
 				case status.Code(cloneErr) == codes.AlreadyExists:
 					s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
 					return nil, status.Error(codes.AlreadyExists, "the existing CephFS subvolume cannot satisfy the requested capacity")
@@ -493,6 +507,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			switch {
 			case status.Code(sharedErr) == codes.Unavailable:
 				return nil, cephFSProvisioningUnavailable(sharedErr)
+			case status.Code(sharedErr) == codes.OutOfRange:
+				s.driver.metrics.RecordOperation("create_volume", backend, "out_of_range", time.Since(started))
+				return nil, status.Error(codes.OutOfRange, "the CephFS subvolume cannot satisfy the requested capacity range")
 			case status.Code(sharedErr) == codes.AlreadyExists:
 				s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
 				return nil, sharedErr
@@ -535,10 +552,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 	backend = "disk"
 	selection.VerifyProvisionedTopology = s.driver.featureGates.TopologyAccessibility
-	selection.LimitBytes = req.GetCapacityRange().GetLimitBytes()
-	if requiredBytes < 0 || selection.LimitBytes < 0 {
-		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
-	}
+	selection.LimitBytes = limitBytes
 
 	if contentSource != nil {
 		switch source := contentSource.Type.(type) {

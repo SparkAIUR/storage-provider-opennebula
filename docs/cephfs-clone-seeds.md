@@ -61,7 +61,10 @@ destination the provider:
    exists, checks source and destination authority at the seed-create boundary,
    creates the seed, then rechecks destination authority before dispatch.
    A restore rechecks destination authority after the target read and dispatches.
-4. Rechecks destination authority before resizing the completed clone.
+4. Rechecks the claim, backing datastores and completed target before quota
+   growth. A retry grows an undersized target only when Ceph still reports
+   the exact expected source and snapshot for that target. The driver reads
+   the resulting quota back and checks both bounds of the CSI capacity range.
 
 ### Seed cleanup
 
@@ -98,8 +101,10 @@ coordination across controller replicas and is not part of this change.
 
 A retry denied by a destination maintenance hold or skipped for capacity leaves
 the earlier seed in place. Ceph can omit the source of a completed clone. A
-retry that finds the target already complete still accepts it by deterministic
-target name, as earlier releases did. A terminal status without a verified
+retry that finds the target complete with a compatible quota can still accept
+it by deterministic target name. When the quota is below the requested
+minimum and terminal lineage is unavailable, the request fails and leaves
+the target intact for operator review. A terminal status without a verified
 source or acknowledged dispatch cannot authorize seed removal. Operators
 should correlate the exact seed with the original clone attempt before
 manual cleanup.

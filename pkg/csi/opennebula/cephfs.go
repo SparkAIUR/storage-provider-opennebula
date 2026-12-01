@@ -106,12 +106,6 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			}, nil
 		}
 
-		if req.SizeBytes > 0 && datastore.FreeBytes > 0 && datastore.FreeBytes < req.SizeBytes {
-			recordDatastoreProvisioningResult(datastore.ID, false)
-			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
-			continue
-		}
-
 		if metadata.SubvolumeGroup == "" {
 			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d is missing a CephFS subvolume group", datastore.ID)}
 		}
@@ -140,11 +134,14 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		}
 		metadata.Subpath = cleanSharedPath(subpath)
 		capacityBytes := req.SizeBytes
-		if reused {
-			capacityBytes, err = p.existingSubvolumeCapacity(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
+		if reused || req.SizeBytes > 0 {
+			capacityBytes, err = p.readSubvolumeQuota(ctx, datastore, metadata, req.Secrets)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if err := checkCephFSProvisionedCapacity(capacityBytes, req.Selection, reused); err != nil {
+			return nil, err
 		}
 
 		volumeID, err := EncodeSharedVolumeID(metadata)
@@ -529,13 +526,7 @@ func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context
 }
 
 func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) (int64, error) {
-	args := []string{"fs", "subvolume", "resize", metadata.FSName, metadata.SubvolumeName, strconv.FormatInt(sizeBytes, 10)}
-	if metadata.SubvolumeGroup != "" {
-		args = append(args, "--group_name", metadata.SubvolumeGroup)
-	}
-	args = append(args, "--no_shrink")
-
-	if _, err := p.runCephCommand(ctx, datastore, secrets, args...); err != nil {
+	if err := p.resizeDynamicSubvolume(ctx, datastore, metadata, sizeBytes, secrets); err != nil {
 		return 0, err
 	}
 
@@ -550,6 +541,17 @@ func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datas
 	return sizeBytes, nil
 }
 
+func (p *CephFSVolumeProvider) resizeDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) error {
+	args := []string{"fs", "subvolume", "resize", metadata.FSName, metadata.SubvolumeName, strconv.FormatInt(sizeBytes, 10)}
+	if metadata.SubvolumeGroup != "" {
+		args = append(args, "--group_name", metadata.SubvolumeGroup)
+	}
+	args = append(args, "--no_shrink")
+
+	_, err := p.runCephCommand(ctx, datastore, secrets, args...)
+	return err
+}
+
 func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string, authorize func() error) (string, bool, error) {
 	if err := authorize(); err != nil {
 		return "", false, err
@@ -560,6 +562,9 @@ func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Da
 	}
 	if !isCephNotFoundError(err, nil) || cephCommandInterrupted(ctx, err) {
 		return "", false, err
+	}
+	if datastore.FreeBytes > 0 && sizeBytes > datastore.FreeBytes {
+		return "", false, &datastoreCapacityError{message: fmt.Sprintf("datastore %d has insufficient free capacity", datastore.ID)}
 	}
 	if err := authorize(); err != nil {
 		return "", false, err
@@ -629,18 +634,26 @@ func (p *CephFSVolumeProvider) getSubvolumeInfo(ctx context.Context, datastore D
 	return info, nil
 }
 
-func (p *CephFSVolumeProvider) existingSubvolumeCapacity(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, requiredBytes int64, secrets map[string]string) (int64, error) {
+func (p *CephFSVolumeProvider) readSubvolumeQuota(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) (int64, error) {
 	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
 	if err != nil {
-		return 0, fmt.Errorf("%w: cannot read existing CephFS subvolume quota: %v", ErrConflictingAttachmentEvidence, err)
+		return 0, fmt.Errorf("%w: cannot read CephFS subvolume quota: %v", ErrConflictingAttachmentEvidence, err)
 	}
 	if info.BytesQuota <= 0 {
-		return 0, fmt.Errorf("%w: existing CephFS subvolume has no verified finite quota", ErrConflictingAttachmentEvidence)
-	}
-	if info.BytesQuota < requiredBytes {
-		return 0, status.Errorf(codes.AlreadyExists, "existing CephFS subvolume quota %d bytes is below the required %d bytes", info.BytesQuota, requiredBytes)
+		return 0, fmt.Errorf("%w: CephFS subvolume has no verified finite quota", ErrConflictingAttachmentEvidence)
 	}
 	return info.BytesQuota, nil
+}
+
+func checkCephFSProvisionedCapacity(capacity int64, selection DatastoreSelectionConfig, reused bool) error {
+	if capacity >= selection.RequiredBytes && (selection.LimitBytes == 0 || capacity <= selection.LimitBytes) {
+		return nil
+	}
+	code := codes.OutOfRange
+	if reused {
+		code = codes.AlreadyExists
+	}
+	return status.Errorf(code, "CephFS subvolume quota %d bytes is outside the requested range (required %d, limit %d)", capacity, selection.RequiredBytes, selection.LimitBytes)
 }
 
 func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {

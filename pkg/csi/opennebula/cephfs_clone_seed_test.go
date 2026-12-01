@@ -51,7 +51,8 @@ type cephTarget struct {
 	states []string
 	// source is the snapshot the clone reads; Ceph reports it while the
 	// clone is pending or in progress.
-	source string
+	source         string
+	terminalSource bool
 }
 
 // cephModel is a small stateful model of the Ceph volumes module.
@@ -134,7 +135,7 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 		if len(m.target.states) > 1 {
 			m.target.states = m.target.states[1:]
 		}
-		if (state == "pending" || state == "in-progress") && m.target.source != "" {
+		if (state == "pending" || state == "in-progress" || m.target.terminalSource) && m.target.source != "" {
 			return []byte(fmt.Sprintf(`{"status":{"state":%q,"source":{"volume":"cephfs-prod","subvolume":"src","snapshot":%q,"group":"csi"}}}`, state, m.target.source)), nil
 		}
 		return []byte(fmt.Sprintf(`{"status":{"state":%q}}`, state)), nil
@@ -160,9 +161,16 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 			return []byte("Error ENOENT: subvolume does not exist"), errCephENOENT
 		}
 		return []byte("/volumes/csi/" + args[4] + "\n"), nil
+	case strings.HasPrefix(command, "fs subvolume resize cephfs-prod one-csi-pvc-clone "):
+		requested, err := strconv.ParseInt(args[5], 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		m.subvolumes[args[4]] = max(m.subvolumes[args[4]], 1<<30, requested)
+		return nil, nil
 	case strings.HasPrefix(command, "--format json fs subvolume info"):
-		quota := m.subvolumes[args[6]]
-		if args[6] == "one-csi-pvc-clone" && m.target != nil {
+		quota, set := m.subvolumes[args[6]]
+		if !set && args[6] == "one-csi-pvc-clone" && m.target != nil {
 			quota = 1 << 30
 		}
 		return []byte(fmt.Sprintf(`{"bytes_quota":%d}`, quota)), nil
@@ -742,7 +750,7 @@ func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
 		}
 		return nil
 	})
-	req.SizeBytes = 256 * 1024 * 1024
+	req.SizeBytes = 2 << 30
 	_, err := p.CloneSharedVolume(context.Background(), req)
 	require.ErrorIs(t, err, denied)
 	require.Equal(t, 5, calls)
@@ -822,6 +830,7 @@ func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
 	first, err := p.CreateSharedVolume(context.Background(), req)
 	require.NoError(t, err)
 	require.False(t, first.Reused)
+	model.pool = strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300), "<FREE_MB>100000</FREE_MB>", "<FREE_MB>128</FREE_MB>", 1)
 	req.SizeBytes = 1 << 29
 	second, err := p.CreateSharedVolume(context.Background(), req)
 	require.NoError(t, err)
@@ -830,6 +839,7 @@ func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
 	require.EqualValues(t, 1<<30, second.CapacityBytes)
 
 	req.SizeBytes = 2 << 30
+	req.Selection.RequiredBytes = 2 << 30
 	result, err := p.CreateSharedVolume(context.Background(), req)
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
 	require.Nil(t, result)
@@ -840,16 +850,19 @@ func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
 func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 	for _, operation := range []string{"create race", "clone", "restore"} {
 		for _, tc := range []struct {
-			name, quota string
-			code        codes.Code
+			name, quota               string
+			required, limit, expected int64
+			code                      codes.Code
 		}{
-			{"compatible", `{"bytes_quota":"1073741824"}`, codes.OK},
-			{"undersized", `{"bytes_quota":268435456}`, codes.AlreadyExists},
-			{"missing", `{}`, codes.Unavailable},
-			{"unlimited", `{"bytes_quota":"infinite"}`, codes.Unavailable},
-			{"malformed", `{"bytes_quota":1073741824.5}`, codes.Unavailable},
-			{"overflow", `{"bytes_quota":9223372036854775808}`, codes.Unavailable},
-			{"unreadable", "", codes.Unavailable},
+			{"compatible", `{"bytes_quota":"1073741824"}`, 1 << 29, 0, 1 << 30, codes.OK},
+			{"above limit", `{"bytes_quota":1073741824}`, 1 << 29, 768 << 20, 0, codes.AlreadyExists},
+			{"limit only", `{"bytes_quota":268435456}`, 0, 512 << 20, 256 << 20, codes.OK},
+			{"undersized", `{"bytes_quota":268435456}`, 1 << 29, 0, 0, codes.AlreadyExists},
+			{"missing", `{}`, 1 << 29, 0, 0, codes.Unavailable},
+			{"unlimited", `{"bytes_quota":"infinite"}`, 1 << 29, 0, 0, codes.Unavailable},
+			{"malformed", `{"bytes_quota":1073741824.5}`, 1 << 29, 0, 0, codes.Unavailable},
+			{"overflow", `{"bytes_quota":9223372036854775808}`, 1 << 29, 0, 0, codes.Unavailable},
+			{"unreadable", "", 1 << 29, 0, 0, codes.Unavailable},
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
@@ -857,6 +870,7 @@ func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 				p := cephFSCloneFixture(t, model)
 				req := cephFSCloneRequest(t, nil)
 				req.SizeBytes = 1 << 29
+				req.Selection.RequiredBytes, req.Selection.LimitBytes = tc.required, tc.limit
 				var result *SharedVolumeCreateResult
 				var err error
 				quota := func(context.Context) ([]byte, error, bool) {
@@ -897,11 +911,96 @@ func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 				}
 				if tc.code == codes.OK {
 					require.True(t, result.Reused)
-					require.EqualValues(t, 1<<30, result.CapacityBytes)
+					require.Equal(t, tc.expected, result.CapacityBytes)
 				} else {
 					require.Nil(t, result)
 				}
 				require.Empty(t, model.mentioning("fs subvolume resize"))
+			})
+		}
+	}
+}
+
+func TestCephFSCloneQuotaRetryRequiresCurrentLineage(t *testing.T) {
+	const quotaRead = "--format json fs subvolume info cephfs-prod one-csi-pvc-clone --group_name csi"
+	const resize = "fs subvolume resize cephfs-prod one-csi-pvc-clone 2147483648 --group_name csi --no_shrink"
+	for _, operation := range []string{"clone", "restore"} {
+		for _, scenario := range []string{"verified", "EEXIST", "missing lineage", "changed lineage", "unchanged quota"} {
+			t.Run(operation+"/"+scenario, func(t *testing.T) {
+				model := newCephModel()
+				provider := cephFSCloneFixture(t, model)
+				req := cephFSCloneRequest(t, nil)
+				req.SizeBytes = 2 << 30
+				req.Selection.RequiredBytes, req.Selection.LimitBytes = 2<<30, 2<<30
+				command, source := cloneStart, reservedSeed
+				if operation == "restore" {
+					snapshot, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+						DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+						SubvolumeName: "src", SnapshotName: "user-snap", SourceVolumeID: req.SourceVolumeID,
+					})
+					require.NoError(t, err)
+					req.SourceVolumeID, req.SourceSnapshotID = "", snapshot
+					source = "user-snap"
+					command = strings.Replace(cloneStart, reservedSeed, source, 1)
+					model.snapshots[source] = true
+				}
+
+				if scenario == "EEXIST" {
+					model.hook(command, func(context.Context) ([]byte, error, bool) {
+						model.target = &cephTarget{states: []string{"complete"}, source: source, terminalSource: true}
+						return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
+					})
+				} else {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					req.Selection.RecheckProvisioningClaim = func(ctx context.Context) error {
+						if model.count(quotaRead) != 0 {
+							cancel()
+						}
+						return ctx.Err()
+					}
+					result, err := provider.CloneSharedVolume(ctx, req)
+					require.ErrorIs(t, err, context.Canceled)
+					require.Nil(t, result)
+					require.Zero(t, model.count(resize))
+					require.NotNil(t, model.target)
+					req.Selection.RecheckProvisioningClaim = nil
+					model.target.terminalSource = scenario != "missing lineage"
+				}
+
+				if scenario == "changed lineage" {
+					model.hook(quotaRead, func(context.Context) ([]byte, error, bool) {
+						model.target.source = "another-snapshot"
+						return nil, nil, false
+					})
+				}
+				if scenario == "unchanged quota" {
+					model.hook(resize, func(context.Context) ([]byte, error, bool) {
+						return nil, nil, true
+					})
+				}
+
+				result, err := provider.CloneSharedVolume(context.Background(), req)
+				require.Equal(t, 1, model.count(command))
+				switch scenario {
+				case "missing lineage":
+					require.Nil(t, result)
+					require.Equal(t, codes.AlreadyExists, status.Code(err))
+					require.Zero(t, model.count(resize))
+				case "changed lineage":
+					require.Nil(t, result)
+					require.ErrorIs(t, err, ErrCloneTargetCollision)
+					require.Zero(t, model.count(resize))
+				case "unchanged quota":
+					require.Nil(t, result)
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+					require.Equal(t, 1, model.count(resize))
+				default:
+					require.NoError(t, err)
+					require.True(t, result.Reused)
+					require.EqualValues(t, 2147483648, result.CapacityBytes)
+					require.Equal(t, 1, model.count(resize))
+				}
 			})
 		}
 	}
@@ -1082,7 +1181,7 @@ func TestCephFSCloneRechecksClaimIncarnation(t *testing.T) {
 				require.NoError(t, err)
 				req.SourceVolumeID, req.SourceSnapshotID = "", source
 			case "resize":
-				req.SizeBytes = 256 * 1024 * 1024
+				req.SizeBytes = 2 << 30
 			case "existing result":
 				model.target = &cephTarget{states: []string{"complete"}}
 				req.SizeBytes = 0
@@ -1358,7 +1457,7 @@ func TestCephFSClonePreservesSeedWhenProviderBackingChangesBeforeResize(t *testi
 		return nil, nil, false
 	})
 	req := cephFSCloneRequest(t, nil)
-	req.SizeBytes = 2 << 20
+	req.SizeBytes = 2 << 30
 	_, err := p.CloneSharedVolume(context.Background(), req)
 	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 	require.Equal(t, 1, model.count(cloneStart))
