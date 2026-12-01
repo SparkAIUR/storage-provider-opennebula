@@ -176,17 +176,17 @@ manifests-dev: $(HELM)
 golangci-lint: $(GOLANGCI_LINT)
 $(LOCAL_GOLANGCI_LINT):
 	@mkdir -p "$(@D)"
-	@tool_dir=$$(mktemp -d "$(@D)/.golangci-lint.XXXXXX"); \
+	@tool_dir=$$(mktemp -d "$(@D)/.golangci-lint.XXXXXX") && test -n "$$tool_dir" || exit 1; \
 	trap 'rm -rf "$$tool_dir"' EXIT; \
-	GOBIN="$$tool_dir" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GOLANGCI_LINT_VERSION); \
+	GOBIN="$$tool_dir" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GOLANGCI_LINT_VERSION) && \
 	mv "$$tool_dir/golangci-lint" "$@"
 
 helm: $(HELM)
 $(LOCAL_HELM):
 	@mkdir -p "$(@D)"
-	@tool_dir=$$(mktemp -d "$(@D)/.helm.XXXXXX"); \
+	@tool_dir=$$(mktemp -d "$(@D)/.helm.XXXXXX") && test -n "$$tool_dir" || exit 1; \
 	trap 'rm -rf "$$tool_dir"' EXIT; \
-	curl -fsSL https://get.helm.sh/helm-v$(HELM_VERSION)-$(HELM_OS)-$(HELM_ARCH).tar.gz \
-		| tar -xzO -f- $(HELM_OS)-$(HELM_ARCH)/helm > "$$tool_dir/helm"; \
-	chmod 755 "$$tool_dir/helm"; \
+	curl -fsSL https://get.helm.sh/helm-v$(HELM_VERSION)-$(HELM_OS)-$(HELM_ARCH).tar.gz -o "$$tool_dir/helm.tar.gz" && \
+	tar -xzO -f "$$tool_dir/helm.tar.gz" $(HELM_OS)-$(HELM_ARCH)/helm > "$$tool_dir/helm" && \
+	test -s "$$tool_dir/helm" && chmod 755 "$$tool_dir/helm" && \
 	mv "$$tool_dir/helm" "$@"

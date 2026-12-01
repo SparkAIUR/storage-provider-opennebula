@@ -19,7 +19,7 @@ BENCHMARK_RUN_LIST_QUERY = [
     "get", "opennebuladatastorebenchmarkruns.storageprovider.opennebula.sparkaiur.io", "-A", "-o", "json",
 ]
 RC1_CHART_QUERY = ("-n", "flux-system", "get", "helmcharts.source.toolkit.fluxcd.io", "opennebula-csi-742-rc1")
-RC1_REPOSITORY_QUERY = ("-n", "flux-system", "get", "helmrepositories.source.toolkit.fluxcd.io", "opennebula-csi-candidates")
+RC1_REPOSITORY_QUERY = ("-n", "flux-system", "get", "gitrepositories.source.toolkit.fluxcd.io", "opennebula-csi-742-rc1-pages")
 
 
 def set_control_pod_images(bundle, images):
@@ -102,6 +102,7 @@ def rc1_evidence(candidate, bundle):
     candidate["quarantineExceptions"]["hpldb"] = []
     candidate["chartVersion"] = "0.6.0-rc.1.one.7.4.2"
     candidate["chartArchiveSHA256"] = "6" * 64
+    candidate["chartPagesCommit"] = "7" * 40
     audited_ids = [21, 42, 63, 84, 105, 126]
     candidate["hpldbPreflightDatastores"] = audited_ids
     bridge_policy = {"version": 1, "datastores": [{
@@ -124,6 +125,7 @@ def rc1_evidence(candidate, bundle):
     bundle.update(cluster="hpldb", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
     bundle["nodeCensus"] = ready_node_census()
     artifact_path = f"helmchart/flux-system/opennebula-csi-742-rc1/opennebula-csi-{candidate['chartVersion']}.tgz"
+    pages_revision = "gh-pages@sha1:" + "7" * 40
     source_status = {"observedGeneration": 1, "conditions": [
         {"type": "Ready", "status": "True", "observedGeneration": 1},
     ]}
@@ -131,20 +133,22 @@ def rc1_evidence(candidate, bundle):
         "helmChart": {
             "kind": "HelmChart", "apiVersion": "source.toolkit.fluxcd.io/v1",
             "metadata": {"namespace": "flux-system", "name": "opennebula-csi-742-rc1",
-                         "uid": "rc1-chart", "generation": 2},
-            "spec": {"chart": "opennebula-csi", "version": candidate["chartVersion"], "suspend": True,
-                     "sourceRef": {"kind": "HelmRepository", "name": "opennebula-csi-candidates"}},
-            "status": {**copy.deepcopy(source_status), "artifact": {
+                         "uid": "rc1-chart", "generation": 1},
+            "spec": {"chart": f"./charts/candidates/opennebula-csi-{candidate['chartVersion']}.tgz",
+                     "reconcileStrategy": "ChartVersion",
+                     "sourceRef": {"kind": "GitRepository", "name": "opennebula-csi-742-rc1-pages"}},
+            "status": {**copy.deepcopy(source_status), "observedSourceArtifactRevision": pages_revision, "artifact": {
                 "revision": candidate["chartVersion"], "digest": "sha256:" + "6" * 64,
                 "path": artifact_path, "url": "http://source-controller.flux-system.svc/" + artifact_path,
             }},
         },
-        "helmRepository": {
-            "kind": "HelmRepository", "apiVersion": "source.toolkit.fluxcd.io/v1",
-            "metadata": {"namespace": "flux-system", "name": "opennebula-csi-candidates",
+        "gitRepository": {
+            "kind": "GitRepository", "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "metadata": {"namespace": "flux-system", "name": "opennebula-csi-742-rc1-pages",
                          "uid": "rc1-repository", "generation": 1},
-            "spec": {"url": "https://sparkaiur.github.io/storage-provider-opennebula/charts/candidates/"},
-            "status": {**copy.deepcopy(source_status), "artifact": {"revision": "sha256:" + "7" * 64}},
+            "spec": {"url": "https://github.com/SparkAIUR/storage-provider-opennebula.git",
+                     "ref": {"branch": "gh-pages", "commit": "7" * 40}},
+            "status": {**copy.deepcopy(source_status), "artifact": {"revision": pages_revision}},
         },
     }
     release = copy.deepcopy(bundle["helmRelease"])
@@ -159,6 +163,13 @@ def rc1_evidence(candidate, bundle):
                                   "image": {"repository": "registry/driver", "digest": "sha256:" + "a" * 64},
                                   "preflight": {"enabled": True, "failReleaseOnError": True,
                                                 "datastores": list(map(str, audited_ids))}}}
+    for action in ("install", "upgrade"):
+        release["spec"][action] = {
+            "strategy": {"name": "RemediateOnFailure"},
+            "disableWait": False, "disableWaitForJobs": False,
+            "remediation": {"retries": 0, "remediateLastFailure": False},
+        }
+    release["spec"]["upgrade"]["cleanupOnFail"] = False
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -172,7 +183,8 @@ def rc1_evidence(candidate, bundle):
     bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
     containers[0]["env"] = copy.deepcopy(NODE_STRICT_ENV)
-    template = {"spec": {"containers": containers, "serviceAccountName": NODE_ACCOUNT}}
+    template = {"spec": {"containers": containers, "serviceAccountName": NODE_ACCOUNT,
+                         "tolerations": [{"operator": "Exists"}]}}
     bundle["daemonset"]["metadata"].update(name="opennebula-csi-node", namespace="kube-system")
     bundle["daemonset"]["spec"]["template"] = template
     revision = bundle["revisions"]["items"][0]
@@ -542,24 +554,29 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     evaluate(bundle, candidate)
 
-    def test_hpldb_readback_requires_suspended_reviewed_archive_and_candidate_source(self):
+    def test_hpldb_readback_requires_reconcilable_pinned_pages_archive(self):
         for path, value, error in (
             (("helmChart", "status", "artifact", "digest"), "sha256:" + "5" * 64, "differs from the protected release archive"),
             (("helmChart", "status", "artifact", "revision"), "0.6.0-rc.4", "differs from the protected release archive"),
             (("helmChart", "status", "artifact", "path"), "", "differs from the protected release archive"),
-            (("helmChart", "spec", "suspend"), False, "must be suspended"),
+            (("helmChart", "spec", "suspend"), True, "must reconcile the approved Pages archive"),
             (("helmChart", "spec", "valuesFiles"), ["alternate.yaml"], "with default values"),
-            (("helmChart", "spec", "version"), "0.6.0-rc.4", "must be suspended at the approved"),
-            (("helmChart", "spec", "sourceRef", "name"), "other", "must be suspended at the approved"),
-            (("helmChart", "metadata", "generation"), 3, "HelmChart observed generation is unverified"),
+            (("helmChart", "spec", "chart"), "./other.tgz", "must reconcile the approved Pages archive"),
+            (("helmChart", "spec", "reconcileStrategy"), "Revision", "must reconcile the approved Pages archive"),
+            (("helmChart", "spec", "sourceRef", "name"), "other", "must reconcile the approved Pages archive"),
+            (("helmChart", "metadata", "generation"), 2, "HelmChart observed generation is unverified"),
             (("helmChart", "status", "conditions", 0, "observedGeneration"), 2, "HelmChart readiness is unverified"),
             (("helmChart", "status", "conditions"), [
                 {"type": "Ready", "status": "True", "observedGeneration": 1},
                 {"type": "Reconciling", "status": "True", "observedGeneration": 2},
             ], "HelmChart readiness is unverified"),
-            (("helmRepository", "spec", "url"), "https://other.invalid/charts/", "approved candidate source"),
-            (("helmRepository", "metadata", "name"), "other", "HelmRepository identity is unverified"),
-            (("helmRepository", "metadata", "generation"), 2, "HelmRepository observed generation is unverified"),
+            (("gitRepository", "spec", "url"), "https://other.invalid/charts/", "approved Pages source"),
+            (("gitRepository", "spec", "suspend"), True, "approved Pages source"),
+            (("gitRepository", "spec", "ref", "commit"), "8" * 40, "approved Pages source"),
+            (("gitRepository", "status", "artifact", "revision"), "gh-pages@sha1:" + "8" * 40, "source revision differs"),
+            (("helmChart", "status", "observedSourceArtifactRevision"), "gh-pages@sha1:" + "8" * 40, "source revision differs"),
+            (("gitRepository", "metadata", "name"), "other", "GitRepository identity is unverified"),
+            (("gitRepository", "metadata", "generation"), 2, "GitRepository observed generation is unverified"),
         ):
             with self.subTest(path=path):
                 candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -570,12 +587,28 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     evaluate(bundle, candidate)
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
-        chart_status = bundle["chartSource"]["helmChart"]["status"]
-        chart_status["observedGeneration"] = chart_status["conditions"][0]["observedGeneration"] = 2
         self.assertTrue(evaluate(bundle, candidate))
         del bundle["chartSource"]
         with self.assertRaisesRegex(ValueError, "staged chart source evidence is missing"):
             evaluate(bundle, candidate)
+
+    def test_hpldb_readback_requires_non_mutating_failure_policy(self):
+        for action, change, error in (
+            ("install", {"strategy": {"name": "RetryOnFailure"}}, "strategy must be explicit"),
+            ("upgrade", {"remediation": {"retries": 1, "remediateLastFailure": False}}, "automatic remediation enabled"),
+            ("install", {"remediation": {"retries": 0, "remediateLastFailure": True}}, "automatic remediation enabled"),
+            ("upgrade", {"remediation": {"retries": 0, "remediateLastFailure": False, "strategy": "uninstall"}},
+             "must prohibit uninstall remediation and force"),
+            ("install", {"disableWait": True}, "wait disabled"),
+            ("upgrade", {"disableWaitForJobs": True}, "wait disabled"),
+            ("upgrade", {"cleanupOnFail": True}, "failed resources would be removed"),
+            ("upgrade", {"force": True}, "must prohibit uninstall remediation and force"),
+        ):
+            with self.subTest(action=action, change=change):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                bundle["helmRelease"]["spec"][action].update(change)
+                with self.assertRaisesRegex(ValueError, error):
+                    evaluate(bundle, candidate)
 
     def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
         for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
@@ -767,7 +800,7 @@ class EvidenceTest(unittest.TestCase):
             ("-n", "kube-system", "get", "pods"): resource("PodList", "controlPods", "v1"),
             ("-n", "kube-system", "get", "helmrelease", "opennebula-csi"): resource("HelmRelease", "helmRelease", "helm.toolkit.fluxcd.io/v2"),
             RC1_CHART_QUERY: bundle["chartSource"]["helmChart"],
-            RC1_REPOSITORY_QUERY: bundle["chartSource"]["helmRepository"],
+            RC1_REPOSITORY_QUERY: bundle["chartSource"]["gitRepository"],
             ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
             ("get", "--raw", "/api/v1/nodes"): bundle["nodeCensus"],
         }
@@ -1322,9 +1355,10 @@ class SupervisionTest(unittest.TestCase):
                 (("spec", "valuesFrom"), [{"kind": "ConfigMap", "name": "fixture",
                                             "targetPath": "preflight.enabled"}], "must use inline Helm values"),
                 (("spec", "upgrade"), {"preserveValues": True}, "must not preserve prior release values"),
+                (("spec", "upgrade", "remediation", "strategy"), "uninstall", "must prohibit uninstall remediation"),
+                (("spec", "values", "storageClassReconcile"), {"enabled": True}, "must disable the StorageClass reconcile hook"),
                 (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
                 (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
-                (("spec", "values", "node", "updateStrategy"), {"type": "RollingUpdate"}, "OnDelete node strategy"),
                 (("spec", "values", "inventoryController"), {}, "must enable inventoryController in kube-system"),
                 (("spec", "values", "inventoryController", "namespace"), "other", "must enable inventoryController in kube-system"),
                 (("spec", "values", "driver", "lastNodePreference", "webhook", "enabled"),
@@ -1344,7 +1378,24 @@ class SupervisionTest(unittest.TestCase):
                         read.assert_not_called()
             valid_plan = copy.deepcopy(bundle["helmRelease"])
             valid_plan["spec"].update(releaseName="opennebula-csi", targetNamespace="kube-system", storageNamespace="kube-system")
-            planned.write_text(json.dumps(valid_plan))
+            default_class = "storageclass.kubernetes.io/is-default-class"
+            valid_plan["spec"]["values"]["storageClasses"] = [
+                {"name": "fixture-local", "parameters": {"datastoreIDs": 42}, "annotations": {default_class: "true"}},
+                {"name": "fixture-rbd"}, {"name": "fixture-shared"}, {"name": "fixture-retain", "reclaimPolicy": "Retain"},
+            ]
+            class_census = [
+                {"metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                              "annotations": {"meta.helm.sh/release-name": "opennebula-csi",
+                                              "meta.helm.sh/release-namespace": "kube-system", **annotations}},
+                 "provisioner": "csi.opennebula.io", "parameters": params, "reclaimPolicy": reclaim,
+                 "volumeBindingMode": "Immediate", "allowVolumeExpansion": False, "mountOptions": [], "allowedTopologies": []}
+                for name, params, reclaim, annotations in (
+                    ("fixture-local", {"datastoreIDs": "42"}, "Delete", {default_class: "true"}),
+                    ("fixture-rbd", {}, "Delete", {}), ("fixture-shared", None, "Delete", {}),
+                    ("fixture-retain", {}, "Retain", {}),
+                )
+            ]
+            class_census.append({"metadata": {"name": "unrelated"}, "provisioner": "other.invalid"})
             for name, claim, labels in (
                 ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
                 ("one-ds-bench-job-legacy-69f2c525", "one-ds-bench-pvc-legacy-69f2c525",
@@ -1359,6 +1410,12 @@ class SupervisionTest(unittest.TestCase):
                     ("incomplete benchmark census", "incomplete inventory fio opennebuladatastorebenchmarkruns"),
                     ("staged chart has wrong checksum", "differs from the protected release archive"),
                     ("staged chart changes during census", "staged chart source changed during census"),
+                    ("changed planned selector", "plan changes the DaemonSet node placement"),
+                    ("changed planned affinity", "plan changes the DaemonSet node placement"),
+                    ("removed planned tolerations", "plan changes the DaemonSet node placement"),
+                    ("changed planned StorageClass membership", "changes Helm-owned StorageClass membership"),
+                    ("changed planned StorageClass default", "changes a Helm-owned StorageClass definition"),
+                    ("StorageClass provisioner changes during census", "changes a Helm-owned StorageClass definition"),
                     ("RC4 deployed", "Flux chart version differs"),
                     ("unready Node", "peer Node 2 is not Ready"),
                     ("Node becomes unready during census", "peer Node 2 is not Ready"),
@@ -1410,6 +1467,21 @@ class SupervisionTest(unittest.TestCase):
                     ("pending native block", ""),
                 ):
                     with self.subTest(name=name, scenario=scenario):
+                        plan = copy.deepcopy(valid_plan)
+                        values = plan["spec"]["values"]
+                        if scenario == "changed planned selector":
+                            values["node"]["nodeSelector"] = {"fixture.example/pool": "other"}
+                        if scenario == "changed planned affinity":
+                            values["node"]["affinity"] = {"nodeAffinity": {
+                                "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": []},
+                            }}
+                        if scenario == "removed planned tolerations":
+                            values["node"]["tolerations"] = []
+                        if scenario == "changed planned StorageClass membership":
+                            values["storageClasses"][1]["name"] = "other"
+                        if scenario == "changed planned StorageClass default":
+                            values["storageClasses"][0]["annotations"][default_class] = "false"
+                        planned.write_text(json.dumps(plan))
                         template = {"containers": [{"name": "fio", "image": "fixture/fio",
                                                     "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
                                     "restartPolicy": "Never", "volumes": [{"name": "data",
@@ -1540,7 +1612,12 @@ class SupervisionTest(unittest.TestCase):
                                     chart["metadata"]["uid"] = "new-chart"
                                 return json.dumps(chart)
                             if tuple(query[:-2]) == RC1_REPOSITORY_QUERY:
-                                return json.dumps(bundle["chartSource"]["helmRepository"])
+                                return json.dumps(bundle["chartSource"]["gitRepository"])
+                            if query == ["get", "storageclasses.storage.k8s.io", "-o", "json"]:
+                                observed = copy.deepcopy(class_census)
+                                if scenario == "StorageClass provisioner changes during census" and inventory_reads == 2:
+                                    observed[0]["provisioner"] = "other.invalid"
+                                return json.dumps({"items": observed})
                             if query == ["-n", "kube-system", "get", "statefulset", "opennebula-csi-controller", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["controller"])
                                 if scenario == "CSI controller has stale counters":
@@ -1558,6 +1635,10 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"items": controller_pods})
                             if query == ["-n", "kube-system", "get", "ds", "opennebula-csi-node", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["daemonset"])
+                                observed["spec"]["template"]["spec"].update(
+                                    nodeSelector={}, affinity={"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": []}},
+                                    tolerations=[{"key": "", "operator": "Exists", "value": "", "effect": ""}],
+                                )
                                 if inventory_reads == 2:
                                     if scenario == "DaemonSet becomes unready during census":
                                         observed["status"]["numberReady"] = 2
@@ -2060,7 +2141,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 chart["status"]["artifact"]["digest"] = "sha256:" + "5" * 64
                             return json.dumps(chart)
                         if tuple(command[5:-2]) == RC1_REPOSITORY_QUERY:
-                            return json.dumps(bundle["chartSource"]["helmRepository"])
+                            return json.dumps(bundle["chartSource"]["gitRepository"])
                         if tuple(command[5:-2]) == NODE_ACCOUNT_QUERY:
                             account = copy.deepcopy(NODE_ACCOUNT_RESPONSE)
                             if scenario == "node account automount disabled":
@@ -2483,10 +2564,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     [resource["metadata"]["uid"], resource["metadata"]["generation"], resource["spec"]]
                                     for resource in (bundle["controller"], bundle["inventory"], bundle["helmRelease"], ds)
                                 ] + [["0.6.0-rc.1.one.7.4.2", 4, "sha256:" + "a" * 64]]
-                                chart, repository = (bundle["chartSource"][key] for key in ("helmChart", "helmRepository"))
+                                chart, repository = (bundle["chartSource"][key] for key in ("helmChart", "gitRepository"))
                                 artifact = chart["status"]["artifact"]
                                 authority.extend([
-                                    ["rc1-chart", 2, chart["spec"]],
+                                    ["rc1-chart", 1, chart["spec"]],
                                     [artifact["revision"], "sha256:" + "6" * 64, artifact["path"], artifact["url"]],
                                     ["rc1-repository", 1, repository["spec"]],
                                 ])

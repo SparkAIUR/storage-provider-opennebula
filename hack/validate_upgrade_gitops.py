@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 import yaml
-from upgrade_evidence import require
+from upgrade_evidence import require, require_preserving_helm_actions
 
 
 def apply_patch(document, patch):
@@ -82,25 +82,7 @@ def main():
             == "opennebula-csi-candidates",
             "candidate channel/version differs",
         )
-        for action in ("install", "upgrade"):
-            require(
-                spec[action]["strategy"]["name"] == "RemediateOnFailure",
-                "strategy must be explicit",
-            )
-            require(
-                spec[action]["disableWait"] is False
-                and spec[action]["disableWaitForJobs"] is False,
-                "wait disabled",
-            )
-            require(
-                spec[action]["remediation"]["retries"] == 0
-                and spec[action]["remediation"]["remediateLastFailure"] is False,
-                "automatic remediation enabled",
-            )
-        require(
-            spec["upgrade"]["cleanupOnFail"] is False,
-            "failed resources would be removed",
-        )
+        require_preserving_helm_actions(spec)
         values = spec["values"]
         require(
             values["snapshotter"]["enabled"] is False

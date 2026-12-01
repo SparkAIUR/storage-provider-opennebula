@@ -21,6 +21,7 @@ from upgrade_evidence import (
     CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
     rc1_rollout_pods, require_rc1_single_controller,
     read_rc1_chart_source, require_rc1_chart_source, require_rc1_desired_release,
+    require_rc1_node_placement, require_rc1_storage_classes,
     RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
     require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
@@ -554,10 +555,12 @@ def main():
     if args.check_inventory_fio:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
         source_authority = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
+        planned_values = planned["spec"]["values"]
 
         def read_ready_rc3_cohort():
             ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
             require(ds["spec"]["updateStrategy"]["type"] == "OnDelete", "wrong live update strategy")
+            require_rc1_node_placement(planned_values, ds)
             uid, generation = ds["metadata"].get("uid"), ds["metadata"].get("generation")
             require(nonempty_text(uid) and type(generation) is int
                     and ds["status"].get("observedGeneration") == generation,
@@ -574,6 +577,7 @@ def main():
             controller = get(*CSI_CONTROL_WORKLOADS["controller"])
             _, controls = rc1_rollout_pods(get(*CSI_ROLLOUT_PODS), controller)
             controller_identity = require_rc1_single_controller(controller, controls)
+            require_rc1_storage_classes(planned_values, get("get", "storageclasses.storage.k8s.io"))
             return (uid, generation, node_uids, pod_uids), controller_identity
 
         cohort, controller_identity = read_ready_rc3_cohort()
