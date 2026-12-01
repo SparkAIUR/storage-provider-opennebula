@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -376,10 +377,10 @@ func TestValidationMetricsDisplayAndCapacityFallback(t *testing.T) {
 			LatencyP99Micros: &p99,
 		},
 	}
-	if got := validationMetricsDisplay(status); got != "R:12k W:8k first-job read p99:4ms" {
+	if got := validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreStatus{Validation: status}); got != "R:12k W:8k p99:4ms" {
 		t.Fatalf("unexpected metrics display: %q", got)
 	}
-	if got := validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{}); got != "-" {
+	if got := validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreStatus{}); got != "-" {
 		t.Fatalf("expected empty validation display to be '-', got %q", got)
 	}
 	if got := formatCapacityDisplay(0, 0); got != unknownCapacityDisplay {
@@ -418,7 +419,8 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 	benchmark := &latestBenchmarkResult{
 		RunName: "ds-111-20260326",
 		Status: inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus{
-			Phase: inventoryv1alpha1.ValidationPhaseSucceeded,
+			Phase:   inventoryv1alpha1.ValidationPhaseSucceeded,
+			Summary: "R:12k W:8k first-job read p99:4ms",
 			Result: inventoryv1alpha1.ValidationResult{
 				ReadIops:         int64PtrTest(12000),
 				WriteIops:        int64PtrTest(8000),
@@ -430,6 +432,26 @@ func TestBuildDatastoreStatusPrefersLatestBenchmarkMetrics(t *testing.T) {
 	if status.MetricsDisplay != "R:12k W:8k first-job read p99:4ms" {
 		t.Fatalf("expected benchmark metrics display to win, got %q", status.MetricsDisplay)
 	}
+	for _, scenario := range []struct {
+		summary string
+		p99     *int64
+	}{
+		{"R:- W:8k p99:0µs", int64PtrTest(0)},
+		{"R:- W:8k first-job read p99:-", nil},
+	} {
+		result := inventoryv1alpha1.ValidationResult{WriteIops: int64PtrTest(8000), LatencyP99Micros: scenario.p99}
+		item.Status.Validation.Result = result
+		item.Status.LastValidationSummary = scenario.summary
+		benchmark.Status.Result = result
+		benchmark.Status.Summary = scenario.summary
+		manual := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, nil)
+		require.Equal(t, scenario.summary, manual.MetricsDisplay)
+		require.Equal(t, scenario.summary, manual.LastValidationSummary)
+		withBenchmark := s.buildDatastoreStatus(item, ds, normalizeDatastore(ds, nil), nil, nil, nil, nil, benchmark)
+		require.Equal(t, scenario.summary, withBenchmark.MetricsDisplay)
+		require.Equal(t, scenario.summary, meta.FindStatusCondition(withBenchmark.Conditions, "RecentBenchmarkSucceeded").Message)
+	}
+
 }
 
 func TestBenchmarkHelpers(t *testing.T) {

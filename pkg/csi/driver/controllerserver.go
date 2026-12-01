@@ -330,6 +330,39 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	response.Volume.VolumeContext = volumeContext
 
+	reportPlacement := func(volumeID, backend string, datastore opennebula.Datastore, fallback bool, attempts []int, cloneMessage string) {
+		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
+		s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
+		if eventClaimUID == "" {
+			return
+		}
+		claim := corev1.ObjectReference{
+			Namespace: rawParams[paramPVCNamespace], Name: rawParams[paramPVCName], UID: types.UID(eventClaimUID),
+		}
+		s.driver.kubeRuntime.annotateProvisionedPVAsync(ctx, rawParams[paramPVName], s.driver.name, volumeID, claim, PlacementReport{
+			Backend:                     backend,
+			DatastoreID:                 datastore.ID,
+			DatastoreName:               datastore.Name,
+			SelectionPolicy:             string(selection.Policy),
+			FallbackUsed:                fallback,
+			CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
+		})
+		go func() {
+			eventCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			emit := func(reason, message string) {
+				s.driver.kubeRuntime.EmitPVCEvent(eventCtx, claim.Namespace, claim.Name, reason, message, claim.UID)
+			}
+			if cloneMessage != "" {
+				emit(eventReasonCloneCreated, cloneMessage)
+			}
+			if fallback {
+				emit(eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", datastore.ID, attempts))
+			}
+			emit(eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", datastore.Backend, datastore.ID, datastore.Name, selection.Policy))
+		}()
+	}
+
 	if volumeAccessModel == opennebula.VolumeAccessModelSharedFS {
 		sharedSize := requiredBytes
 		if sharedSize == 0 {
@@ -420,27 +453,14 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 			response.Volume.VolumeId = result.VolumeID
 			response.Volume.CapacityBytes = result.CapacityBytes
-			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
-			s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
-			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonCloneCreated, fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
-			if result.FallbackUsed {
-				emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
-			}
-			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
-			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
-				Backend:                     result.Metadata.Backend,
-				DatastoreID:                 result.Datastore.ID,
-				DatastoreName:               result.Datastore.Name,
-				SelectionPolicy:             string(selection.Policy),
-				FallbackUsed:                result.FallbackUsed,
-				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
-			})
 			setVolumeContextPlacement(response.Volume, result.Metadata.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			response.Volume.ContentSource = contentSource
 			if err := selection.CheckProvisioningClaim(ctx); err != nil {
 				return nil, err
 			}
+			reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs,
+				fmt.Sprintf("created CephFS clone in datastore %d from content source", result.Datastore.ID))
 			s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 			return response, nil
 		}
@@ -480,31 +500,17 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 		response.Volume.VolumeId = result.VolumeID
 		response.Volume.CapacityBytes = result.CapacityBytes
-		s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), result.Datastore.Backend, result.Datastore.ID, "selected")
-		s.driver.metrics.SetDatastoreCapacity(result.Datastore.Backend, result.Datastore.ID, result.Datastore.FreeBytes, result.Datastore.TotalBytes)
-		if result.FallbackUsed {
-			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
-		}
-		emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
-		s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
-			Backend:                     result.Metadata.Backend,
-			DatastoreID:                 result.Datastore.ID,
-			DatastoreName:               result.Datastore.Name,
-			SelectionPolicy:             string(selection.Policy),
-			FallbackUsed:                result.FallbackUsed,
-			CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
-		})
-		klog.V(1).InfoS("Shared filesystem volume created successfully",
-			"method", "CreateVolume", "volumeName", name, "requiredBytes", requiredBytes,
-			"policy", selection.Policy, "datastores", selection.Identifiers,
-			"selectedDatastoreID", result.Datastore.ID, "selectedDatastoreName", result.Datastore.Name,
-			"backend", result.Metadata.Backend, "mode", result.Metadata.Mode)
-
 		setVolumeContextPlacement(response.Volume, result.Metadata.Backend, result.Datastore.ID, result.Datastore.Name, string(selection.Policy))
 		ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 		if err := selection.CheckProvisioningClaim(ctx); err != nil {
 			return nil, err
 		}
+		reportPlacement(result.VolumeID, result.Metadata.Backend, result.Datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, "")
+		klog.V(1).InfoS("Shared filesystem volume created successfully",
+			"method", "CreateVolume", "volumeName", name, "requiredBytes", requiredBytes,
+			"policy", selection.Policy, "datastores", selection.Identifiers,
+			"selectedDatastoreID", result.Datastore.ID, "selectedDatastoreName", result.Datastore.Name,
+			"backend", result.Metadata.Backend, "mode", result.Metadata.Mode)
 		s.driver.metrics.RecordOperation("create_volume", backend, "success", time.Since(started))
 		return response, nil
 	}
@@ -562,19 +568,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			if result.CloneSourceImageID == nil || *result.CloneSourceImageID < 0 {
 				return nil, status.Error(codes.Unavailable, "clone response has no verified source image identity")
 			}
-			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonCloneCreated, fmt.Sprintf("cloned source volume %s into datastore %d", source.Volume.GetVolumeId(), result.Datastore.ID))
-			if result.FallbackUsed {
-				emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
-			}
-			emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
-			s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
-				Backend:                     result.Datastore.Backend,
-				DatastoreID:                 result.Datastore.ID,
-				DatastoreName:               result.Datastore.Name,
-				SelectionPolicy:             string(selection.Policy),
-				FallbackUsed:                result.FallbackUsed,
-				CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
-			})
 			datastore, cloneCapacity, err := checkDiskResponse(&result.Datastore, result.ImageID, result.CloneSourceImageID)
 			if err != nil {
 				return nil, err
@@ -585,8 +578,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				response.Volume.AccessibleTopology = accessibleTopologyForDatastore(datastore)
 			}
 			s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
-			s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
-			s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
+			reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs,
+				fmt.Sprintf("cloned source volume %s into datastore %d", sourceID, datastore.ID))
 			setVolumeContextPlacement(response.Volume, datastore.Backend, datastore.ID, datastore.Name, string(selection.Policy))
 			ensureVolumeContextUUID(response.Volume, requestedPVCUUID)
 			return response, nil
@@ -695,19 +688,6 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			"policy", selection.Policy, "datastores", selection.Identifiers, "params", params)
 		return nil, status.Error(codes.Internal, "failed to create volume")
 	}
-	if result.FallbackUsed {
-		emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreFallback, fmt.Sprintf("fallback selected datastore %d after attempts %v", result.Datastore.ID, result.AttemptedDatastoreIDs))
-	}
-	emitProvisioningEvent(corev1.EventTypeNormal, eventReasonDatastoreSelected, fmt.Sprintf("selected %s datastore %d (%s) with policy %s", result.Datastore.Backend, result.Datastore.ID, result.Datastore.Name, selection.Policy))
-	s.annotatePlacementFromParams(ctx, rawParams, PlacementReport{
-		Backend:                     result.Datastore.Backend,
-		DatastoreID:                 result.Datastore.ID,
-		DatastoreName:               result.Datastore.Name,
-		SelectionPolicy:             string(selection.Policy),
-		FallbackUsed:                result.FallbackUsed,
-		CompatibilityAwareSelection: s.driver.featureGates.CompatibilityAwareSelection,
-	})
-
 	datastore, capacity, err := checkDiskResponse(&result.Datastore, result.ImageID, nil)
 	if err != nil {
 		return nil, err
@@ -726,8 +706,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		volumeContext[opennebula.ValidationImageIDAttribute] = strconv.Itoa(*result.ImageID)
 	}
 	s.driver.metrics.RecordOperation("create_volume", datastore.Backend, "success", time.Since(started))
-	s.driver.metrics.RecordDatastoreSelection(string(selection.Policy), datastore.Backend, datastore.ID, "selected")
-	s.driver.metrics.SetDatastoreCapacity(datastore.Backend, datastore.ID, datastore.FreeBytes, datastore.TotalBytes)
+	reportPlacement(name, datastore.Backend, datastore, result.FallbackUsed, result.AttemptedDatastoreIDs, "")
 	klog.V(1).InfoS("Volume created successfully",
 		"method", "CreateVolume", "volumeName", name, "requiredBytes",
 		requiredBytes, "defaultDriverName", DefaultDriverName, "immutableVolume", immutableVolume,
@@ -3151,13 +3130,6 @@ func (s *ControllerServer) recordPVCWarningFromParams(ctx context.Context, param
 		return
 	}
 	s.driver.kubeRuntime.EmitWarningEventOnPVC(ctx, params[paramPVCNamespace], params[paramPVCName], reason, message)
-}
-
-func (s *ControllerServer) annotatePlacementFromParams(ctx context.Context, params map[string]string, report PlacementReport) {
-	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil {
-		return
-	}
-	s.driver.kubeRuntime.AnnotatePVAsync(ctx, params[paramPVName], report)
 }
 
 func (s *ControllerServer) runStickyDetachReaper(ctx context.Context) {

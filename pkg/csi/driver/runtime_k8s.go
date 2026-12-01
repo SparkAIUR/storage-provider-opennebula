@@ -425,30 +425,48 @@ func (r *KubeRuntime) EmitWarningEventOnPVC(ctx context.Context, namespace, name
 }
 
 func (r *KubeRuntime) AnnotatePVAsync(ctx context.Context, pvName string, report PlacementReport) {
+	r.annotatePVAsync(ctx, pvName, report, nil)
+}
+
+func (r *KubeRuntime) annotateProvisionedPVAsync(ctx context.Context, pvName, driver, volume string, claim corev1.ObjectReference, report PlacementReport) {
+	if claim.UID == "" || claim.Namespace == "" || claim.Name == "" {
+		return
+	}
+	r.annotatePVAsync(ctx, pvName, report, func(pv *corev1.PersistentVolume) bool {
+		ref := pv.Spec.ClaimRef
+		return pv.UID != "" && pv.ResourceVersion != "" && pv.DeletionTimestamp == nil &&
+			ref != nil && ref.UID == claim.UID && ref.Namespace == claim.Namespace && ref.Name == claim.Name &&
+			pv.Spec.CSI != nil && pv.Spec.CSI.Driver == driver && pv.Spec.CSI.VolumeHandle == volume
+	})
+}
+
+func (r *KubeRuntime) annotatePVAsync(ctx context.Context, pvName string, report PlacementReport, owns func(*corev1.PersistentVolume) bool) {
 	if r == nil || !r.enabled || pvName == "" {
 		return
 	}
 
 	go func() {
-		pollCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
 		err := wait.PollUntilContextTimeout(pollCtx, time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
-			_, err := r.client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+			pv, err := r.client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 			if err != nil {
 				return false, nil
 			}
-
-			payload, err := buildPVAnnotationPatch(report)
+			var observed *corev1.PersistentVolume
+			if owns != nil {
+				if !owns(pv) {
+					return pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.UID != "", nil
+				}
+				observed = pv
+			}
+			payload, err := buildPVAnnotationPatch(report, observed)
 			if err != nil {
 				return false, err
 			}
-
 			_, err = r.client.CoreV1().PersistentVolumes().Patch(ctx, pvName, types.MergePatchType, payload, metav1.PatchOptions{})
-			if err != nil {
-				return false, nil
-			}
-			return true, nil
+			return err == nil, nil
 		})
 		if err != nil {
 			klog.V(2).InfoS("Failed to annotate PV", "pvName", pvName, "err", err)
@@ -1103,12 +1121,17 @@ func placementAnnotations(report PlacementReport) (map[string]string, error) {
 	return annotations, nil
 }
 
-func buildPVAnnotationPatch(report PlacementReport) ([]byte, error) {
+func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentVolume) ([]byte, error) {
 	annotations, err := placementAnnotations(report)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
+	metadata := map[string]any{"annotations": annotations}
+	if observed != nil {
+		metadata["uid"] = observed.UID
+		metadata["resourceVersion"] = observed.ResourceVersion
+	}
+	return json.Marshal(map[string]any{"metadata": metadata})
 }
 
 func namespaceFromServiceAccount() string {

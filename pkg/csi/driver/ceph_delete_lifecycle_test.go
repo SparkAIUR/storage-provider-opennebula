@@ -931,12 +931,10 @@ func TestControllerPublishAndDeleteHonorValidationImagePin(t *testing.T) {
 						if scenario == "exact" {
 							require.NoError(t, err)
 							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])
-							if backend == "local" {
-								require.Eventually(t, func() bool {
-									current, err := driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
-									return err == nil && current.Annotations[annotationLastAttachedNode] == node.Name
-								}, time.Second, time.Millisecond)
-							}
+							require.Eventually(t, func() bool {
+								current, err := driver.kubeRuntime.client.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+								return err == nil && current.Annotations[annotationLastAttachedNode] == node.Name
+							}, time.Second, time.Millisecond)
 							response, err = client.ControllerPublishVolume(ctx, req)
 							require.NoError(t, err)
 							require.Equal(t, "7", response.GetPublishContext()[publishContextOpenNebulaImageID])

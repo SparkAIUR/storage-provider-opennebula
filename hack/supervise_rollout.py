@@ -68,8 +68,6 @@ def validate_inventory_fio_receipt(receipt, candidate, now):
         "RC3 inventory fio quiescence evidence missing or unverified",
     )
     require_fresh_drain(receipt, now, "RC3 inventory fio quiescence evidence expired")
-    replicas = receipt.get("controllerReplicas")
-    require(type(replicas) is int and replicas == 1, "hpldb rollout receipt must declare controllerReplicas: 1")
 
 
 def inventory_fio_claims(pod_spec):

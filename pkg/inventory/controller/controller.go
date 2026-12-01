@@ -353,7 +353,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 				Backend:               item.Spec.Discovery.ExpectedBackend,
 				CapacityDisplay:       unknownCapacityDisplay,
 				StorageClassesDisplay: "-",
-				MetricsDisplay:        validationMetricsDisplay(item.Status.Validation),
+				MetricsDisplay:        validationMetricsDisplay(item.Status),
+				LastValidationSummary: item.Status.LastValidationSummary,
 				LastValidationAge:     validationAgeDisplay(item.Status.Validation),
 				Validation:            item.Status.Validation,
 				Conditions: []metav1.Condition{
@@ -692,7 +693,8 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 	status.Validation = item.Status.Validation
 	status.StorageClassesDisplay = storageClassesDisplay(status.Usage.StorageClasses)
 	status.CapacityDisplay = formatCapacityDisplay(status.Capacity.FreeBytes, status.Capacity.TotalBytes)
-	status.MetricsDisplay = validationMetricsDisplay(status.Validation)
+	status.LastValidationSummary = item.Status.LastValidationSummary
+	status.MetricsDisplay = validationMetricsDisplay(status)
 	if benchmark != nil {
 		if summary := benchmarkSummaryDisplay(benchmark.Status); summary != "-" {
 			status.MetricsDisplay = summary
@@ -1349,10 +1351,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 		}
 		if err == nil {
 			result := nextStatus.Result
-			nextStatus.Summary = validationMetricsDisplay(inventoryv1alpha1.OpenNebulaDatastoreValidationStatus{
-				Phase:  inventoryv1alpha1.ValidationPhaseSucceeded,
-				Result: result,
-			})
+			nextStatus.Summary = fioMetricsDisplay(result, "first-job read p99")
 			if thresholdErr := benchmarkThresholdFailure(result, p99Nanoseconds, resolved.Spec.Thresholds); thresholdErr != "" {
 				nextStatus.Phase = inventoryv1alpha1.ValidationPhaseFailed
 				nextStatus.Message = thresholdErr
@@ -1699,6 +1698,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 	status.Result = inventoryv1alpha1.ValidationResult{}
 	status.Phase = inventoryv1alpha1.ValidationPhaseFailed
 	status.Message = "validation failed"
+	summary := ""
 	if succeeded {
 		attempt, err := s.validationResultPod(ctx, job, corev1.PodSucceeded, pvc)
 		if err != nil {
@@ -1713,6 +1713,7 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		if logErr == nil {
 			if result, _, err := parseFIOResult(body); err == nil {
 				status.Result = result
+				summary = fioMetricsDisplay(result, "first-job read p99")
 			}
 		}
 	}
@@ -1731,6 +1732,8 @@ func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.
 		return recordWait(err)
 	}
 	ds.Status.Validation = status
+	ds.Status.LastValidationSummary = summary
+	refreshValidationDisplay(&ds.Status)
 	if err := s.client.Status().Update(ctx, ds); err != nil {
 		return err
 	}
@@ -2461,26 +2464,40 @@ func humanizeBytes(value int64) string {
 	return fmt.Sprintf("%d %s", int(math.Round(scaled)), units[unitIdx])
 }
 
-func validationMetricsDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
-	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded || (status.Result.ReadIops == nil && status.Result.WriteIops == nil && status.Result.LatencyP99Micros == nil) {
+func validationMetricsDisplay(status inventoryv1alpha1.OpenNebulaDatastoreStatus) string {
+	validation := status.Validation
+	if validation.Phase != inventoryv1alpha1.ValidationPhaseSucceeded {
 		return "-"
 	}
-	metrics := fioMetricsDisplay(status.Result)
-	if strings.Contains(status.Message, historicalValidationMessage) {
-		return historicalValidationDisplay(status.Phase, metrics)
+	if strings.Contains(validation.Message, historicalValidationMessage) {
+		metrics := fioMetricsDisplay(validation.Result, "p99")
+		if metrics == "-" {
+			return "-"
+		}
+		return historicalValidationDisplay(validation.Phase, metrics)
 	}
-	return metrics
+	current := fioMetricsDisplay(validation.Result, "first-job read p99")
+	if status.LastValidationSummary == current {
+		return current
+	}
+	return fioMetricsDisplay(validation.Result, "p99")
 }
 
 func benchmarkSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunStatus) string {
-	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded || (status.Result.ReadIops == nil && status.Result.WriteIops == nil && status.Result.LatencyP99Micros == nil) {
+	if status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded {
 		return "-"
 	}
-	return fioMetricsDisplay(status.Result)
+	if status.Summary != "" {
+		return status.Summary
+	}
+	return fioMetricsDisplay(status.Result, "p99")
 }
 
-func fioMetricsDisplay(result inventoryv1alpha1.ValidationResult) string {
-	return fmt.Sprintf("R:%s W:%s first-job read p99:%s", compactIOPS(result.ReadIops), compactIOPS(result.WriteIops), humanizeLatency(result.LatencyP99Micros))
+func fioMetricsDisplay(result inventoryv1alpha1.ValidationResult, latencyLabel string) string {
+	if result.ReadIops == nil && result.WriteIops == nil && result.LatencyP99Micros == nil {
+		return "-"
+	}
+	return fmt.Sprintf("R:%s W:%s %s:%s", compactIOPS(result.ReadIops), compactIOPS(result.WriteIops), latencyLabel, humanizeLatency(result.LatencyP99Micros))
 }
 
 func (s *Syncer) validationEligible(ds inventoryv1alpha1.OpenNebulaDatastore, datastore opennebula.Datastore) bool {
@@ -2495,7 +2512,7 @@ func isValidationMissingJobHeld(status inventoryv1alpha1.OpenNebulaDatastoreVali
 func refreshValidationDisplay(status *inventoryv1alpha1.OpenNebulaDatastoreStatus) {
 	status.ValidationLastOutcome = validationLastOutcome(status.Validation)
 	status.LastValidationPhase = validationPhaseDisplay(status.Validation)
-	status.LastValidationSummary = validationSummaryDisplay(status.Validation)
+	status.LastValidationSummary = validationSummaryDisplay(*status)
 }
 
 func validationLastOutcome(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
@@ -2546,11 +2563,12 @@ func validationAgeDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidation
 	return "-"
 }
 
-func validationSummaryDisplay(status inventoryv1alpha1.OpenNebulaDatastoreValidationStatus) string {
+func validationSummaryDisplay(datastoreStatus inventoryv1alpha1.OpenNebulaDatastoreStatus) string {
+	status := datastoreStatus.Validation
 	if isValidationMissingJobHeld(status) {
 		return status.Message
 	}
-	metrics := validationMetricsDisplay(status)
+	metrics := validationMetricsDisplay(datastoreStatus)
 	if strings.Contains(status.Message, historicalValidationMessage) && metrics == "-" {
 		return historicalValidationDisplay(status.Phase, "")
 	}

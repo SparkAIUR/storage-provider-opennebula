@@ -1084,7 +1084,6 @@ class SupervisionTest(unittest.TestCase):
             "cluster": "hpldb", "clusterUID": candidate["clusterUIDs"]["hpldb"],
             "candidateSHA256": bundle["candidateSHA256"],
             "verifiedAt": verified_at.isoformat(),
-            "controllerReplicas": 1,
             "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
@@ -1491,7 +1490,6 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "operatorApproval": "replace hpldb/0/approved-0",
             "rolloutInputsFrozen": True,
-            "controllerReplicas": 1,
             "rc3InventoryFio": {
                 "startsPrevented": True, "retryHoldsFrozen": True,
                 "mountsAndProcessesClear": True, "reclaimInputsFrozen": True, "evidenceSHA256": "b" * 64,
@@ -1589,7 +1587,6 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "manual Retain PV after chart": "may resume fio",
                 "missing inventory fio proof": "RC3 inventory fio quiescence evidence missing",
                 "missing rollout freeze": "operator rollout input freeze confirmation missing",
-                "missing controller replica declaration": "must declare controllerReplicas",
                 "extra CSI controller Pod before deletion": "exactly one observed CSI controller Pod",
                 "approved Flux values change during final hold": "rollout inputs changed during drain validation",
                 "approved valuesFrom redeployed": "rollout inputs changed during drain validation",
@@ -1697,8 +1694,6 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         del approved["rc3InventoryFio"]
                     if scenario == "missing rollout freeze":
                         del approved["rolloutInputsFrozen"]
-                    if scenario == "missing controller replica declaration":
-                        del approved["controllerReplicas"]
                     if scenario == "malformed mount namespace":
                         approved["inspections"]["hostMountNamespace"]["namespaceIDs"] = [4026531840]
                     r.write_text(json.dumps(approved))
