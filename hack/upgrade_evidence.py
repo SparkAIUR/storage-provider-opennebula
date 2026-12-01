@@ -642,6 +642,42 @@ def require_legacy_rollout_version(*versions):
             "live OpenNebula 7.4.2 RC1 requires the exact supervised hpldb rollout")
 
 
+def require_rc1_preflight(spec, candidate):
+    values = spec.get("values", {})
+    preflight = values.get("preflight", {}) if isinstance(values, dict) else {}
+    require(isinstance(preflight, dict) and preflight.get("enabled") is True
+            and preflight.get("failReleaseOnError") is True,
+            "hpldb HelmRelease must explicitly enable blocking preflight")
+    for action in ("install", "upgrade"):
+        settings = spec.get(action, {})
+        require(isinstance(settings, dict) and settings.get("disableHooks", False) is False,
+                f"hpldb HelmRelease must run {action} hooks")
+
+    digest = candidate["images"]["opennebula-csi"].rsplit("@", 1)[1]
+    image = values.get("image", {})
+    hook_image = preflight.get("image", {})
+    require(isinstance(image, dict) and image.get("digest") == digest
+            and isinstance(hook_image, dict)
+            and (not any(hook_image.get(key) for key in ("repository", "tag", "digest"))
+                 or hook_image.get("digest") == digest),
+            "hpldb preflight must use the reviewed candidate image digest")
+
+    def datastore_ids(entries):
+        if not isinstance(entries, list):
+            return set()
+        ids = set()
+        for entry in entries:
+            value = str(entry)
+            if type(entry) not in (int, str) or not re.fullmatch(r"0|[1-9][0-9]*", value) or value in ids:
+                return set()
+            ids.add(value)
+        return ids
+
+    approved = datastore_ids(candidate.get("hpldbPreflightDatastores"))
+    require(approved and datastore_ids(preflight.get("datastores")) == approved,
+            "hpldb preflight must cover the exact reviewed bridge datastore scope")
+
+
 def require_rollout_helm_release(release, candidate, *, rc1):
     metadata = release.get("metadata", {})
     target = "hpldb HelmRelease" if rc1 else "rollout HelmRelease"
@@ -652,6 +688,7 @@ def require_rollout_helm_release(release, candidate, *, rc1):
     )
     require(not metadata.get("deletionTimestamp"), f"{target} is terminating")
     if rc1:
+        require_rc1_preflight(release.get("spec", {}), candidate)
         values = release.get("spec", {}).get("values", {})
         controller = values.get("controller", {}) if isinstance(values, dict) else {}
         replicas = controller.get("replicaCount") if isinstance(controller, dict) else None

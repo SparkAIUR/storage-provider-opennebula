@@ -94,6 +94,7 @@ def rc1_evidence(candidate, bundle):
     candidate["nodeRevisions"]["hpldb"] = "ds-new"
     candidate["quarantineExceptions"]["hpldb"] = []
     candidate["chartVersion"] = "0.6.0-rc.1.one.7.4.2"
+    candidate["hpldbPreflightDatastores"] = [21, 42]
     node_pins = {
         "opennebula-csi": "registry/driver@sha256:" + "a" * 64,
         "csi-node-driver-registrar": "registry/registrar@sha256:" + "e" * 64,
@@ -112,7 +113,10 @@ def rc1_evidence(candidate, bundle):
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}},
                        "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
                                   "featureGates": {"topologyAccessibility": True},
-                                  "driver": {"lastNodePreference": {"webhook": {"enabled": False}}}}}
+                                  "driver": {"lastNodePreference": {"webhook": {"enabled": False}}},
+                                  "image": {"repository": "registry/driver", "digest": "sha256:" + "a" * 64},
+                                  "preflight": {"enabled": True, "failReleaseOnError": True,
+                                                "datastores": ["21", "42"]}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -442,6 +446,35 @@ class EvidenceTest(unittest.TestCase):
                     webhook["enabled"] = enabled
                 with self.assertRaisesRegex(ValueError, r"must declare driver\.lastNodePreference\.webhook\.enabled: false"):
                     evaluate(bundle, candidate)
+
+    def test_hpldb_rc1_readback_requires_blocking_preflight_with_reviewed_inputs(self):
+        for field, override, error in (
+            ("upgrade", {"disableHooks": True}, "must run upgrade hooks"),
+            ("install", {"disableHooks": True}, "must run install hooks"),
+            ("image", {"digest": ""}, "reviewed candidate image digest"),
+            ("preflight", {"enabled": False}, "explicitly enable blocking preflight"),
+            ("preflight", {"failReleaseOnError": False}, "explicitly enable blocking preflight"),
+            ("preflight", {"image": {"tag": "mutable"}}, "reviewed candidate image digest"),
+            ("preflight", {"image": {"digest": "sha256:" + "b" * 64}}, "reviewed candidate image digest"),
+            ("preflight", {"datastores": []}, "exact reviewed bridge datastore scope"),
+            ("preflight", {"datastores": [21]}, "exact reviewed bridge datastore scope"),
+            ("preflight", {"datastores": [21, 42, 42]}, "exact reviewed bridge datastore scope"),
+            ("preflight", {"datastores": [21, 42, 64]}, "exact reviewed bridge datastore scope"),
+        ):
+            with self.subTest(field=field, override=override):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                spec = bundle["helmRelease"]["spec"]
+                if field in ("install", "upgrade"):
+                    spec[field] = override
+                else:
+                    spec["values"][field].update(override)
+                with self.assertRaisesRegex(ValueError, error):
+                    evaluate(bundle, candidate)
+
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        spec = bundle["helmRelease"]["spec"]
+        spec["values"]["preflight"]["image"] = {"repository": "mirror/driver", "digest": "sha256:" + "a" * 64}
+        self.assertTrue(evaluate(bundle, candidate))
 
     def test_hpldb_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -1136,11 +1169,24 @@ class SupervisionTest(unittest.TestCase):
             "spec": {"replicas": 0}, "status": {"observedGeneration": 4},
         }
         with tempfile.TemporaryDirectory() as tmp:
-            c, r = Path(tmp) / "candidate.json", Path(tmp) / "drain.json"
+            c, r, planned = (Path(tmp) / name for name in ("candidate.json", "drain.json", "planned-release.json"))
             c.write_text(json.dumps(candidate))
             r.write_text(json.dumps(receipt))
             argv = ["supervise_rollout.py", "--context", "hpldb", "--check-inventory-fio",
                     "--candidate", str(c), "--drain", str(r)]
+            with patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output") as read:
+                with self.assertRaisesRegex(ValueError, "requires --planned-release"):
+                    main()
+                read.assert_not_called()
+            argv += ["--planned-release", str(planned)]
+            invalid_plan = copy.deepcopy(bundle["helmRelease"])
+            del invalid_plan["spec"]["values"]["preflight"]
+            planned.write_text(json.dumps(invalid_plan))
+            with patch("sys.argv", argv), patch("supervise_rollout.subprocess.check_output") as read:
+                with self.assertRaisesRegex(ValueError, "explicitly enable blocking preflight"):
+                    main()
+                read.assert_not_called()
+            planned.write_text(json.dumps(bundle["helmRelease"]))
             for name, claim, labels in (
                 ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
                 ("one-ds-bench-job-legacy-69f2c525", "one-ds-bench-pvc-legacy-69f2c525",

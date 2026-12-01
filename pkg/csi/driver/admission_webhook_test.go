@@ -13,7 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -89,10 +92,55 @@ func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPa
 	return result
 }
 
-func assertWebhookNodeEligibility(t *testing.T, pod *corev1.Pod, name string, labels map[string]string, want bool) {
+func matchWebhookSelectorTerm(t *testing.T, term corev1.NodeSelectorTerm, name string, nodeLabels labels.Set) bool {
 	t.Helper()
-	allowed, reason := podAllowsNodeTarget(pod, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}})
-	assert.Equal(t, want, allowed, "node %s with labels %v: %s", name, labels, reason)
+	if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+		return false
+	}
+	operators := map[corev1.NodeSelectorOperator]selection.Operator{
+		corev1.NodeSelectorOpIn:           selection.In,
+		corev1.NodeSelectorOpNotIn:        selection.NotIn,
+		corev1.NodeSelectorOpExists:       selection.Exists,
+		corev1.NodeSelectorOpDoesNotExist: selection.DoesNotExist,
+		corev1.NodeSelectorOpGt:           selection.GreaterThan,
+		corev1.NodeSelectorOpLt:           selection.LessThan,
+	}
+	selector := labels.NewSelector()
+	for _, expression := range term.MatchExpressions {
+		requirement, err := labels.NewRequirement(expression.Key, operators[expression.Operator], expression.Values)
+		require.NoError(t, err)
+		selector = selector.Add(*requirement)
+	}
+	var fieldSelectors []fields.Selector
+	for _, field := range term.MatchFields {
+		require.Equal(t, "metadata.name", field.Key)
+		require.Len(t, field.Values, 1)
+		switch field.Operator {
+		case corev1.NodeSelectorOpIn:
+			fieldSelectors = append(fieldSelectors, fields.OneTermEqualSelector(field.Key, field.Values[0]))
+		case corev1.NodeSelectorOpNotIn:
+			fieldSelectors = append(fieldSelectors, fields.OneTermNotEqualSelector(field.Key, field.Values[0]))
+		default:
+			t.Fatalf("invalid node selector field operator %q", field.Operator)
+		}
+	}
+	return selector.Matches(nodeLabels) && fields.AndSelectors(fieldSelectors...).Matches(fields.Set{"metadata.name": name})
+}
+
+func assertWebhookNodeEligibility(t *testing.T, pod *corev1.Pod, name string, nodeLabels labels.Set, want bool) {
+	t.Helper()
+	selector, err := labels.ValidatedSelectorFromSet(pod.Spec.NodeSelector)
+	require.NoError(t, err)
+	affinityMatches := true
+	if affinity := pod.Spec.Affinity; affinity != nil && affinity.NodeAffinity != nil {
+		if required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution; required != nil {
+			affinityMatches = false
+			for _, term := range required.NodeSelectorTerms {
+				affinityMatches = matchWebhookSelectorTerm(t, term, name, nodeLabels) || affinityMatches
+			}
+		}
+	}
+	assert.Equal(t, want, selector.Matches(nodeLabels) && affinityMatches, "node %s with labels %v", name, nodeLabels)
 }
 
 func TestLastNodePreferenceWebhookPinsHistoricalOwner(t *testing.T) {
@@ -568,9 +616,9 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 	preferred := patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
 	require.Len(t, preferred, 1)
 	assert.Positive(t, preferred[0].Weight)
-	assert.Equal(t, corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
-		Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"host-b"},
-	}}}, preferred[0].Preference)
+	assert.True(t, matchWebhookSelectorTerm(t, preferred[0].Preference, node.Name, node.Labels))
+	assert.True(t, matchWebhookSelectorTerm(t, preferred[0].Preference, "hostname-peer", labels.Set{corev1.LabelHostname: "host-b"}))
+	assert.False(t, matchWebhookSelectorTerm(t, preferred[0].Preference, node.Name, labels.Set{corev1.LabelHostname: "host-c"}))
 	assertWebhookNodeEligibility(t, patched, node.Name, node.Labels, true)
 	assertWebhookNodeEligibility(t, patched, "node-c", map[string]string{corev1.LabelHostname: "host-c", topologySystemDSLabel: "104"}, true)
 	assertWebhookNodeEligibility(t, patched, "node-d", map[string]string{corev1.LabelHostname: "host-b", topologySystemDSLabel: "106"}, false)
@@ -968,8 +1016,8 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 					Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"},
 				}}, term.MatchFields)
 			}
-			allowed, _ := podAllowsNodeTarget(patched, other)
-			require.False(t, allowed)
+			assertWebhookNodeEligibility(t, patched, node.Name, node.Labels, true)
+			assertWebhookNodeEligibility(t, patched, other.Name, other.Labels, false)
 		})
 	}
 }

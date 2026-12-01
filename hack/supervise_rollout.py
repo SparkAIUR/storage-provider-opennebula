@@ -20,7 +20,8 @@ from upgrade_evidence import (
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS, CSI_ROLLOUT_PODS,
     CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
     rc1_rollout_pods, require_rc1_single_controller,
-    RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
+    require_rc1_preflight,
+    RC1_CHART_VERSION, RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
     require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
 
@@ -462,6 +463,7 @@ def main():
     p.add_argument("--context", choices=TARGETS, required=True)
     p.add_argument("--node")
     p.add_argument("--check-inventory-fio", action="store_true")
+    p.add_argument("--planned-release", type=Path)
     p.add_argument("--candidate", type=Path, required=True)
     p.add_argument("--drain", type=Path, required=True)
     p.add_argument("--execute", action="store_true")
@@ -475,6 +477,13 @@ def main():
     require(not args.check_inventory_fio or rc1, "inventory fio check requires the exact RC1 candidate")
     if rc1:
         validate_rc1_candidate(candidate)
+    if args.check_inventory_fio:
+        require(args.planned_release is not None, "inventory fio check requires --planned-release")
+        planned = strict_json_loads(args.planned_release.read_bytes())
+        spec = planned.get("spec", {})
+        require(spec.get("chart", {}).get("spec", {}).get("version") == RC1_CHART_VERSION,
+                "hpldb preflight requires the exact planned RC1 chart")
+        require_rc1_preflight(spec, candidate)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
     receipt = strict_json_loads(args.drain.read_bytes())
     def kc(*words):

@@ -521,32 +521,37 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 			continue
 		}
 		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, systemDatastore, hotplugStates, hotplugObservations)
-		label, conflict, err := s.syncNodeTopologyLabel(ctx, node, nextStatus.OpenNebula.SystemDatastoreID)
+		systemDSID := nextStatus.OpenNebula.SystemDatastoreID
+		labels, err := s.syncNodeTopologyLabel(ctx, node, systemDSID)
 		if err != nil {
 			log.Error(err, "failed to sync node topology label", "node", node.Name)
 			nextStatus.OpenNebula.SystemDatastoreID = nil
 			nextStatus.OpenNebula.SystemDatastoreName = ""
 			nextStatus.SystemDatastoreDisplay = ""
-		} else if !conflict {
-			delete(nextStatus.Kubernetes.Labels, inventoryv1alpha1.NodeSystemDatastoreConflictLabel)
-		} else if nextStatus.OpenNebula.SystemDatastoreID != nil {
-			nextStatus.Kubernetes.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel] = "true"
 		}
-		nextStatus.Storage.TopologySystemDatastore = label
-		if label == "" {
-			delete(nextStatus.Kubernetes.Labels, topologySystemDSLabel)
-		} else {
-			nextStatus.Kubernetes.Labels[topologySystemDSLabel] = label
-		}
-		for i := range nextStatus.Conditions {
-			if nextStatus.Conditions[i].Type == "TopologyResolved" {
-				nextStatus.Conditions[i].Status = boolCondition(label != "")
-				if conflict {
-					nextStatus.Conditions[i].Reason = "ProviderTopologyConflict"
-					nextStatus.Conditions[i].Message = "Node label conflicts with verified OpenNebula system datastore"
-				}
+		conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+		for _, key := range []string{topologySystemDSLabel, conflictKey} {
+			if value, present := labels[key]; present {
+				nextStatus.Kubernetes.Labels[key] = value
+			} else {
+				delete(nextStatus.Kubernetes.Labels, key)
 			}
 		}
+		label := labels[topologySystemDSLabel]
+		_, conflict := labels[conflictKey]
+		if err == nil && !conflict {
+			nextStatus.Storage.TopologySystemDatastore = label
+		}
+		condition := newCondition("TopologyResolved", boolCondition(nextStatus.Storage.TopologySystemDatastore != ""),
+			"TopologyEvaluated", "Topology label evaluated")
+		if conflict && err == nil && systemDSID != nil && label != strconv.Itoa(*systemDSID) {
+			condition.Reason = "ProviderTopologyConflict"
+			condition.Message = "Node label conflicts with verified OpenNebula system datastore"
+		} else if conflict {
+			condition.Reason = "TopologyConflictRetained"
+			condition.Message = "Node topology conflict label remains present"
+		}
+		nextStatus.Conditions = append(nextStatus.Conditions, condition)
 		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
 		status.Status = nextStatus
 		if apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
@@ -729,9 +734,6 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 			Addresses:  append([]corev1.NodeAddress(nil), node.Status.Addresses...),
 			Conditions: convertNodeConditions(node.Status.Conditions),
 		},
-		Storage: inventoryv1alpha1.OpenNebulaNodeStorageStatus{
-			TopologySystemDatastore: node.Labels[topologySystemDSLabel],
-		},
 	}
 
 	vmName := item.Spec.OpenNebulaVMName
@@ -856,7 +858,6 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 		newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
 		newCondition("OpenNebulaVMFound", metav1.ConditionTrue, "VMFound", "OpenNebula VM was found"),
 		newCondition("VMReady", boolCondition(status.Hotplug.Ready), "VMReadinessEvaluated", "OpenNebula VM readiness evaluated"),
-		newCondition("TopologyResolved", boolCondition(status.Storage.TopologySystemDatastore != ""), "TopologyEvaluated", "Topology label evaluated"),
 		newCondition("HotplugCooldown", boolCondition(status.Hotplug.InCooldown), boolReason(status.Hotplug.InCooldown, "CooldownActive", "CooldownClear"), "Controller hotplug cooldown state evaluated"),
 		newCondition("HotplugProgressing", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing, "HotplugProgressing", "HotplugNotProgressing"), status.Hotplug.Diagnosis.Message),
 		newCondition("HotplugStuck", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck, "HotplugStuck", "HotplugNotStuck"), status.Hotplug.Diagnosis.Message),
@@ -890,23 +891,21 @@ func recordNodeVolumeAttachmentStatus(status *inventoryv1alpha1.OpenNebulaNodeSt
 	status.Storage.AttachedPersistentDisks = append(status.Storage.AttachedPersistentDisks, summary)
 }
 
-func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (string, bool, error) {
-	label := node.Labels[topologySystemDSLabel]
-	owner := node.Annotations[nodeTopologyOwnerAnnotation]
+func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (map[string]string, error) {
 	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
 	_, conflictObserved := node.Labels[conflictKey]
-	if systemDSID == nil && owner == "" && !conflictObserved && !rc4ManagedTopologyLabel(node) {
-		return label, false, nil
+	if systemDSID == nil && node.Annotations[nodeTopologyOwnerAnnotation] == "" && !conflictObserved && !rc4ManagedTopologyLabel(node) {
+		return node.Labels, nil
 	}
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return "", false, err
+		return node.Labels, err
 	}
 	if node.UID == "" || current.UID != node.UID || current.ResourceVersion == "" {
-		return "", false, fmt.Errorf("node %s identity changed during topology observation", node.Name)
+		return node.Labels, fmt.Errorf("node %s identity changed during topology observation", node.Name)
 	}
-	label = current.Labels[topologySystemDSLabel]
-	owner = current.Annotations[nodeTopologyOwnerAnnotation]
+	label := current.Labels[topologySystemDSLabel]
+	owner := current.Annotations[nodeTopologyOwnerAnnotation]
 	owned := (owner != "" && owner == label) || (owner == "" && rc4ManagedTopologyLabel(*current))
 	labelPatch := map[string]any{}
 	annotationPatch := map[string]any{}
@@ -920,7 +919,7 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 		if owner != desired {
 			annotationPatch[nodeTopologyOwnerAnnotation] = desired
 		}
-		label, conflict = desired, false
+		conflict = false
 	} else {
 		if owner != "" {
 			annotationPatch[nodeTopologyOwnerAnnotation] = nil
@@ -928,7 +927,7 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 		switch {
 		case owned:
 			labelPatch[topologySystemDSLabel] = nil
-			label, conflict = "", false
+			conflict = false
 		case systemDSID != nil:
 			conflict = label != strconv.Itoa(*systemDSID)
 		case label == "":
@@ -940,11 +939,8 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 	} else if !conflict && conflictPresent {
 		labelPatch[conflictKey] = nil
 	}
-	if conflict {
-		label = ""
-	}
 	if len(labelPatch) == 0 && len(annotationPatch) == 0 {
-		return label, conflict, nil
+		return current.Labels, nil
 	}
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
@@ -953,13 +949,13 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 		},
 	})
 	if err != nil {
-		return "", conflict, err
+		return current.Labels, err
 	}
-	_, err = s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{FieldManager: "opennebula-csi"})
+	updated, err := s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{FieldManager: "opennebula-csi"})
 	if err != nil {
-		return "", conflict, err
+		return current.Labels, err
 	}
-	return label, conflict, nil
+	return updated.Labels, nil
 }
 
 func rc4ManagedTopologyLabel(node corev1.Node) bool {

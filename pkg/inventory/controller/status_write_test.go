@@ -764,6 +764,64 @@ func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
 	}
 }
 
+func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
+	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+	for _, tc := range []struct {
+		name     string
+		listed   *string
+		current  *string
+		status   metav1.ConditionStatus
+		reason   string
+		resolved string
+	}{
+		{"added conflict", nil, ptr.To("false"), metav1.ConditionFalse, "TopologyConflictRetained", ""},
+		{"changed conflict value", ptr.To("true"), ptr.To(""), metav1.ConditionFalse, "TopologyConflictRetained", ""},
+		{"removed conflict", ptr.To("true"), nil, metav1.ConditionTrue, "TopologyEvaluated", "106"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			syncer, client, provider, _ := statusWriteFixture(t)
+			nodes := syncer.kube.CoreV1().Nodes()
+			node, err := nodes.Get(ctx, "node-test", metav1.GetOptions{})
+			require.NoError(t, err)
+			node.Annotations = map[string]string{nodeTopologyOwnerAnnotation: "104"}
+			node.Labels = map[string]string{topologySystemDSLabel: "104"}
+			if tc.listed != nil {
+				node.Labels[conflictKey] = *tc.listed
+			}
+			listed, err := nodes.Update(ctx, node, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			provider.beforeDatastoreRead = func() {
+				provider.beforeDatastoreRead = nil
+				current := listed.DeepCopy()
+				current.Annotations = nil
+				current.Labels = map[string]string{topologySystemDSLabel: "106"}
+				if tc.current != nil {
+					current.Labels[conflictKey] = *tc.current
+				}
+				_, err := nodes.Update(ctx, current, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, syncer.syncNodes(ctx))
+			var observed inventoryv1alpha1.OpenNebulaNode
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &observed))
+			require.Nil(t, observed.Status.OpenNebula.SystemDatastoreID)
+			require.Equal(t, "106", observed.Status.Kubernetes.Labels[topologySystemDSLabel])
+			if tc.current == nil {
+				require.NotContains(t, observed.Status.Kubernetes.Labels, conflictKey)
+			} else {
+				require.Contains(t, observed.Status.Kubernetes.Labels, conflictKey)
+				require.Equal(t, *tc.current, observed.Status.Kubernetes.Labels[conflictKey])
+			}
+			require.Equal(t, tc.resolved, observed.Status.Storage.TopologySystemDatastore)
+			condition := conditionsByType(observed.Status.Conditions)["TopologyResolved"]
+			require.Equal(t, tc.status, condition.Status)
+			require.Equal(t, tc.reason, condition.Reason)
+		})
+	}
+}
+
 func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing.T) {
 	ctx := context.Background()
 	gone := &inventoryv1alpha1.OpenNebulaNode{
