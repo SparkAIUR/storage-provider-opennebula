@@ -682,7 +682,7 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
 | `preflight.failReleaseOnError` | Add Helm hook annotations so failed preflight blocks the release. | `true` | No |
 | `preflight.image.repository` | Override image repository for the preflight Job. Empty falls back to `image.repository`. | `""` | No |
 | `preflight.image.tag` | Override image tag for the preflight Job. Empty falls back to `image.tag`. | `""` | No |
-| `preflight.image.digest` | Override the preflight image digest. A digest-only override inherits `image.repository`. With all preflight image overrides unset, the hook inherits the main image. | unset | No |
+| `preflight.image.digest` | Pin the preflight image when a repository or tag override is set. Mandatory preflight also accepts a digest-only override against `image.repository`, subject to the controller image check. Advisory preflight with only a digest override inherits the full main image reference. | unset | No |
 | `preflight.datastores` | Datastore identifiers checked by preflight. | `[]` | No |
 | `preflight.localImmediateBindingPolicy` | Policy for local-backed StorageClasses using `Immediate` binding during preflight. Supported values: `warn`, `fail`. | `"warn"` | No |
 | `preflight.nodeStageSecretRefs` | `namespace/name` secret refs validated for CephFS node stage. | `[]` | Conditional |

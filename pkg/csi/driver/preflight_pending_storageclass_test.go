@@ -801,12 +801,16 @@ func TestPreflightImageIdentity(t *testing.T) {
 		{name: "different digest", controllerDigest: digest, override: map[string]any{"repository": repository, "digest": otherDigest}, reject: true},
 		{name: "matching digest only", controllerDigest: digest, override: map[string]any{"digest": digest}, wantImage: repository + "@" + digest},
 		{name: "different digest only", controllerDigest: digest, override: map[string]any{"digest": otherDigest}, reject: true},
+		{name: "digest only with tagged controller", override: map[string]any{"digest": otherDigest}, reject: true},
 		{name: "different tag only", override: map[string]any{"tag": "other"}, reject: true},
 		{name: "same tag different repository", override: map[string]any{"repository": mirror}, reject: true},
 		{name: "unpinned mirror", controllerDigest: digest, override: map[string]any{"repository": mirror}, reject: true},
 		{name: "invalid matching digests", controllerDigest: uppercaseDigest, override: map[string]any{"repository": mirror, "digest": uppercaseDigest}, reject: true},
-		{name: "advisory override", override: map[string]any{"repository": mirror}, advisory: true, wantImage: mirror + ":" + tag},
-		{name: "advisory digest only", controllerDigest: digest, override: map[string]any{"digest": otherDigest}, advisory: true, wantImage: repository + "@" + otherDigest},
+		{name: "advisory repository only", override: map[string]any{"repository": mirror}, advisory: true, wantImage: mirror + ":" + tag},
+		{name: "advisory repository and digest", controllerDigest: digest, override: map[string]any{"repository": mirror, "digest": otherDigest}, advisory: true, wantImage: mirror + "@" + otherDigest},
+		{name: "advisory tag only", controllerDigest: digest, override: map[string]any{"tag": "advisory"}, advisory: true, wantImage: repository + ":advisory"},
+		{name: "advisory digest only with pinned controller", controllerDigest: digest, override: map[string]any{"digest": otherDigest}, advisory: true, wantImage: repository + "@" + digest},
+		{name: "advisory digest only with tagged controller", override: map[string]any{"digest": otherDigest}, advisory: true, wantImage: repository + ":" + tag},
 		{name: "disabled override", override: map[string]any{"repository": mirror}, disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
