@@ -660,10 +660,8 @@ def require_rc1_preflight(spec, candidate):
                 f"hpldb HelmRelease must run {action} hooks")
 
     digest = candidate["images"]["opennebula-csi"].rsplit("@", 1)[1]
-    image = values.get("image", {})
     hook_image = preflight.get("image", {})
-    require(isinstance(image, dict) and image.get("digest") == digest
-            and isinstance(hook_image, dict)
+    require(isinstance(hook_image, dict)
             and (not any(hook_image.get(key) for key in ("repository", "tag", "digest"))
                  or hook_image.get("digest") == digest),
             "hpldb preflight must use the reviewed candidate image digest")
@@ -726,6 +724,33 @@ def require_preserving_helm_actions(spec):
     require(spec["upgrade"].get("cleanupOnFail") is False, "failed resources would be removed")
 
 
+def require_rc1_workload_images(values, images):
+    def digest_reference(settings, default_repository):
+        if not isinstance(settings, dict):
+            return None
+        repository = settings.get("repository", default_repository)
+        digest = settings.get("digest")
+        return f"{repository}@{digest}" if isinstance(repository, str) and isinstance(digest, str) else None
+
+    driver = digest_reference(values.get("image", {}), "nudevco/opennebula-csi")
+    pins = {"opennebula-csi": driver, "inventory-controller": driver}
+    sidecars = values.get("sidecarImages", {})
+    snapshotter = values.get("snapshotter", {})
+    require(isinstance(sidecars, dict) and isinstance(snapshotter, dict)
+            and type(snapshotter.get("enabled", True)) is bool, "hpldb workload image settings are unverified")
+    for key, name in PACKAGED_SIDECARS.items():
+        if key == "snapshotter" and not snapshotter.get("enabled", True):
+            continue
+        image_name = "livenessprobe" if key == "liveness" else name
+        override = snapshotter.get("image") if key == "snapshotter" else None
+        pins[name] = override if override not in (None, "") else digest_reference(
+            sidecars.get(key, {}), f"registry.k8s.io/sig-storage/{image_name}",
+        )
+    for name, pin in pins.items():
+        require(isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin) and pin == images.get(name),
+                f"hpldb planned workload image pin differs for {name}")
+
+
 def require_rc1_desired_release(release, candidate):
     require_rollout_release_identity(release, rc1=True)
     spec = release.get("spec")
@@ -772,9 +797,11 @@ def require_rc1_desired_release(release, candidate):
             ) for entry in env
         )), "hpldb HelmRelease must use the chart settings for bridge policy and topology")
     require_rc1_preflight(spec, candidate)
+    require_rc1_workload_images(values, candidate["images"])
     require_preserving_helm_actions(spec)
     require(upgrade["remediation"].get("strategy", "rollback") == "rollback"
             and upgrade.get("force", False) is False, "hpldb HelmRelease must prohibit uninstall remediation and force")
+    require(spec.get("waitStrategy") == {"name": "legacy"}, "hpldb HelmRelease must use the legacy wait strategy for OnDelete")
     reconcile = values.get("storageClassReconcile", {})
     require(isinstance(reconcile, dict) and reconcile.get("enabled", False) is False,
             "hpldb HelmRelease must disable the StorageClass reconcile hook")
@@ -835,6 +862,13 @@ def require_rc1_chart_source(source, candidate):
             require(spec.get("suspend", False) is False and spec.get("url") == RC1_REPOSITORY_URL
                     and spec.get("ref") == {"branch": "gh-pages", "commit": candidate["chartPagesCommit"]},
                     "hpldb GitRepository differs from the approved Pages source")
+            require(spec.get("ignore") in (None, "") and status.get("observedIgnore") in (None, "")
+                    and spec.get("recurseSubmodules", False) is False
+                    and status.get("observedRecurseSubmodules", False) is False
+                    and all(spec.get(field) in (None, []) for field in ("include", "sparseCheckout"))
+                    and all(status.get(field) in (None, []) for field in (
+                        "observedInclude", "includedArtifacts", "observedSparseCheckout",
+                    )), "hpldb GitRepository must use a plain Pages checkout")
             require(artifact["revision"] == "gh-pages@sha1:" + candidate["chartPagesCommit"]
                     and source["helmChart"]["status"].get("observedSourceArtifactRevision") == artifact["revision"],
                     "hpldb HelmChart source revision differs from the approved Pages commit")

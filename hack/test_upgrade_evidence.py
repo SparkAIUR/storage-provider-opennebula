@@ -161,8 +161,15 @@ def rc1_evidence(candidate, bundle):
                                   "driver": {"lastNodePreference": {"webhook": {"enabled": False}},
                                              "cephBridgeIdentities": bridge_policy},
                                   "image": {"repository": "registry/driver", "digest": "sha256:" + "a" * 64},
+                                  "snapshotter": {"enabled": False},
                                   "preflight": {"enabled": True, "failReleaseOnError": True,
                                                 "datastores": list(map(str, audited_ids))}}}
+    release["spec"]["waitStrategy"] = {"name": "legacy"}
+    release["spec"]["values"]["sidecarImages"] = {
+        key: dict(zip(("repository", "digest"), candidate["images"][name].split("@")))
+        for key, name in (("provisioner", "csi-provisioner"), ("attacher", "csi-attacher"), ("resizer", "csi-resizer"),
+                          ("registrar", "csi-node-driver-registrar"), ("liveness", "liveness-probe"))
+    }
     for action in ("install", "upgrade"):
         release["spec"][action] = {
             "strategy": {"name": "RemediateOnFailure"},
@@ -505,7 +512,7 @@ class EvidenceTest(unittest.TestCase):
         for field, override, error in (
             ("upgrade", {"disableHooks": True}, "must run upgrade hooks"),
             ("install", {"disableHooks": True}, "must run install hooks"),
-            ("image", {"digest": ""}, "reviewed candidate image digest"),
+            ("image", {"digest": ""}, "planned workload image pin differs for opennebula-csi"),
             ("preflight", {"enabled": False}, "explicitly enable blocking preflight"),
             ("preflight", {"failReleaseOnError": False}, "explicitly enable blocking preflight"),
             ("preflight", {"image": {"tag": "mutable"}}, "reviewed candidate image digest"),
@@ -573,6 +580,15 @@ class EvidenceTest(unittest.TestCase):
             (("gitRepository", "spec", "url"), "https://other.invalid/charts/", "approved Pages source"),
             (("gitRepository", "spec", "suspend"), True, "approved Pages source"),
             (("gitRepository", "spec", "ref", "commit"), "8" * 40, "approved Pages source"),
+            (("gitRepository", "spec", "ignore"), "charts/", "must use a plain Pages checkout"),
+            (("gitRepository", "spec", "include"), [{"repository": {"name": "other"}}], "must use a plain Pages checkout"),
+            (("gitRepository", "spec", "sparseCheckout"), ["docs"], "must use a plain Pages checkout"),
+            (("gitRepository", "spec", "recurseSubmodules"), True, "must use a plain Pages checkout"),
+            (("gitRepository", "status", "observedIgnore"), "charts/", "must use a plain Pages checkout"),
+            (("gitRepository", "status", "observedSparseCheckout"), ["docs"], "must use a plain Pages checkout"),
+            (("gitRepository", "status", "observedInclude"), [{"repository": {"name": "other"}}], "must use a plain Pages checkout"),
+            (("gitRepository", "status", "includedArtifacts"), [{"revision": "other"}], "must use a plain Pages checkout"),
+            (("gitRepository", "status", "observedRecurseSubmodules"), True, "must use a plain Pages checkout"),
             (("gitRepository", "status", "artifact", "revision"), "gh-pages@sha1:" + "8" * 40, "source revision differs"),
             (("helmChart", "status", "observedSourceArtifactRevision"), "gh-pages@sha1:" + "8" * 40, "source revision differs"),
             (("gitRepository", "metadata", "name"), "other", "GitRepository identity is unverified"),
@@ -587,6 +603,10 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     evaluate(bundle, candidate)
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        repository = bundle["chartSource"]["gitRepository"]
+        repository["spec"].update(ignore="", include=[], sparseCheckout=[], recurseSubmodules=False)
+        repository["status"].update(observedIgnore="", observedInclude=[], includedArtifacts=[],
+                                    observedSparseCheckout=[], observedRecurseSubmodules=False)
         self.assertTrue(evaluate(bundle, candidate))
         del bundle["chartSource"]
         with self.assertRaisesRegex(ValueError, "staged chart source evidence is missing"):
@@ -609,6 +629,64 @@ class EvidenceTest(unittest.TestCase):
                 bundle["helmRelease"]["spec"][action].update(change)
                 with self.assertRaisesRegex(ValueError, error):
                     evaluate(bundle, candidate)
+
+    def test_hpldb_planned_images_match_rendered_workload_pins(self):
+        from upgrade_evidence import require_rc1_desired_release
+
+        for scenario, rejected in (
+            ("approved", None),
+            ("driver repository differs", "opennebula-csi"),
+            ("sidecar defaults to tag", "csi-node-driver-registrar"),
+            ("liveness repository differs", "liveness-probe"),
+            ("default repository with digest", None),
+            ("snapshotter defaults to enabled", "csi-snapshotter"),
+            ("snapshotter direct override differs", "csi-snapshotter"),
+            ("snapshotter direct override matches", None),
+            ("snapshotter sidecar pin matches", None),
+        ):
+            with self.subTest(scenario=scenario):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                release = bundle["helmRelease"]
+                values = release["spec"]["values"]
+                values["credentials"] = {"existingSecret": {"name": "fixture-opennebula"}}
+                if scenario == "driver repository differs":
+                    values["image"]["repository"] = "registry/other"
+                elif scenario == "sidecar defaults to tag":
+                    del values["sidecarImages"]["registrar"]
+                elif scenario == "liveness repository differs":
+                    values["sidecarImages"]["liveness"]["repository"] = "registry/other"
+                elif scenario == "default repository with digest":
+                    del values["sidecarImages"]["liveness"]["repository"]
+                    candidate["images"]["liveness-probe"] = "registry.k8s.io/sig-storage/livenessprobe@sha256:" + "f" * 64
+                elif scenario == "snapshotter defaults to enabled":
+                    del values["snapshotter"]
+                elif scenario.startswith("snapshotter"):
+                    snapshotter_pin = "registry/snapshotter@sha256:" + "7" * 64
+                    candidate["images"]["csi-snapshotter"] = snapshotter_pin
+                    values["snapshotter"]["enabled"] = True
+                    values["sidecarImages"]["snapshotter"] = {"repository": "registry/snapshotter", "digest": "sha256:" + "7" * 64}
+                    if scenario != "snapshotter sidecar pin matches":
+                        values["snapshotter"]["image"] = "registry/snapshotter:mutable" if rejected else snapshotter_pin
+                rendered = subprocess.run(
+                    ["helm", "template", "opennebula-csi", "helm/opennebula-csi", "-n", "kube-system", "-f", "-"],
+                    input=json.dumps(values), text=True, capture_output=True, check=True,
+                )
+                workloads = {doc["kind"]: doc["spec"]["template"]["spec"]["containers"]
+                             for doc in yaml.safe_load_all(rendered.stdout) if doc
+                             and doc["kind"] in ("StatefulSet", "DaemonSet", "Deployment")}
+                for containers in workloads.values():
+                    for container in containers:
+                        name, pin = container["name"], container["image"]
+                        if name == rejected or (rejected == "opennebula-csi" and name == "inventory-controller"):
+                            self.assertNotEqual(pin, candidate["images"].get(name))
+                        else:
+                            self.assertEqual(pin, candidate["images"][name])
+                if rejected:
+                    self.assertIn(rejected, {container["name"] for pods in workloads.values() for container in pods})
+                    with self.assertRaisesRegex(ValueError, f"planned workload image pin differs for {rejected}"):
+                        require_rc1_desired_release(release, candidate)
+                else:
+                    require_rc1_desired_release(release, candidate)
 
     def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
         for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
@@ -1356,6 +1434,10 @@ class SupervisionTest(unittest.TestCase):
                                             "targetPath": "preflight.enabled"}], "must use inline Helm values"),
                 (("spec", "upgrade"), {"preserveValues": True}, "must not preserve prior release values"),
                 (("spec", "upgrade", "remediation", "strategy"), "uninstall", "must prohibit uninstall remediation"),
+                (("spec", "upgrade", "force"), True, "must prohibit uninstall remediation and force"),
+                (("spec", "waitStrategy"), None, "must use the legacy wait strategy"),
+                (("spec", "waitStrategy", "name"), "poller", "must use the legacy wait strategy"),
+                (("spec", "values", "sidecarImages", "provisioner", "digest"), "", "planned workload image pin differs for csi-provisioner"),
                 (("spec", "values", "storageClassReconcile"), {"enabled": True}, "must disable the StorageClass reconcile hook"),
                 (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
                 (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
@@ -2331,6 +2413,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
                             observed = copy.deepcopy(bundle["helmRelease"])
+                            if scenario == "execute with snapshotter":
+                                observed["spec"]["values"]["snapshotter"] = {
+                                    "enabled": True, "image": frozen["images"]["csi-snapshotter"],
+                                }
                             if scenario in ("release config redeployed during first CSI Pod census",
                                             "release config redeployed during inventory census"):
                                 if redeployed:
