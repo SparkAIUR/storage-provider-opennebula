@@ -18,6 +18,8 @@ from supervise_rollout import validate_drain
 BENCHMARK_RUN_LIST_QUERY = [
     "get", "opennebuladatastorebenchmarkruns.storageprovider.opennebula.sparkaiur.io", "-A", "-o", "json",
 ]
+RC1_CHART_QUERY = ("-n", "flux-system", "get", "helmcharts.source.toolkit.fluxcd.io", "opennebula-csi-742-rc1")
+RC1_REPOSITORY_QUERY = ("-n", "flux-system", "get", "helmrepositories.source.toolkit.fluxcd.io", "opennebula-csi-candidates")
 
 
 def set_control_pod_images(bundle, images):
@@ -99,6 +101,7 @@ def rc1_evidence(candidate, bundle):
     candidate["nodeRevisions"]["hpldb"] = "ds-new"
     candidate["quarantineExceptions"]["hpldb"] = []
     candidate["chartVersion"] = "0.6.0-rc.1.one.7.4.2"
+    candidate["chartArchiveSHA256"] = "6" * 64
     audited_ids = [21, 42, 63, 84, 105, 126]
     candidate["hpldbPreflightDatastores"] = audited_ids
     bridge_policy = {"version": 1, "datastores": [{
@@ -120,11 +123,36 @@ def rc1_evidence(candidate, bundle):
     set_control_pod_images(bundle, candidate["images"])
     bundle.update(cluster="hpldb", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
     bundle["nodeCensus"] = ready_node_census()
+    artifact_path = f"helmchart/flux-system/opennebula-csi-742-rc1/opennebula-csi-{candidate['chartVersion']}.tgz"
+    source_status = {"observedGeneration": 1, "conditions": [
+        {"type": "Ready", "status": "True", "observedGeneration": 1},
+    ]}
+    bundle["chartSource"] = {
+        "helmChart": {
+            "kind": "HelmChart", "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "metadata": {"namespace": "flux-system", "name": "opennebula-csi-742-rc1",
+                         "uid": "rc1-chart", "generation": 2},
+            "spec": {"chart": "opennebula-csi", "version": candidate["chartVersion"], "suspend": True,
+                     "sourceRef": {"kind": "HelmRepository", "name": "opennebula-csi-candidates"}},
+            "status": {**copy.deepcopy(source_status), "artifact": {
+                "revision": candidate["chartVersion"], "digest": "sha256:" + "6" * 64,
+                "path": artifact_path, "url": "http://source-controller.flux-system.svc/" + artifact_path,
+            }},
+        },
+        "helmRepository": {
+            "kind": "HelmRepository", "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "metadata": {"namespace": "flux-system", "name": "opennebula-csi-candidates",
+                         "uid": "rc1-repository", "generation": 1},
+            "spec": {"url": "https://sparkaiur.github.io/storage-provider-opennebula/charts/candidates/"},
+            "status": {**copy.deepcopy(source_status), "artifact": {"revision": "sha256:" + "7" * 64}},
+        },
+    }
     release = copy.deepcopy(bundle["helmRelease"])
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
-    release["spec"] = {"chart": {"spec": {"chart": "opennebula-csi", "version": candidate["chartVersion"]}},
+    release["spec"] = {"chartRef": {"kind": "HelmChart", "name": "opennebula-csi-742-rc1", "namespace": "flux-system"},
                        "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
+                                  "inventoryController": {"enabled": True, "namespace": "kube-system"},
                                   "featureGates": {"topologyAccessibility": True},
                                   "driver": {"lastNodePreference": {"webhook": {"enabled": False}},
                                              "cephBridgeIdentities": bridge_policy},
@@ -506,13 +534,48 @@ class EvidenceTest(unittest.TestCase):
              "must use inline Helm values"),
             ({"upgrade": {"preserveValues": True}}, "must not preserve prior release values"),
             ({"chart": {"spec": {"chart": "opennebula-csi", "version": "0.6.0-rc.1.one.7.4.2",
-                                 "valuesFiles": ["alternate.yaml"]}}}, "must use the chart's default values file"),
+                                 "valuesFiles": ["alternate.yaml"]}}}, "must reference the staged RC1 HelmChart"),
         ):
             with self.subTest(override=override):
                 candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 bundle["helmRelease"]["spec"].update(override)
                 with self.assertRaisesRegex(ValueError, error):
                     evaluate(bundle, candidate)
+
+    def test_hpldb_readback_requires_suspended_reviewed_archive_and_candidate_source(self):
+        for path, value, error in (
+            (("helmChart", "status", "artifact", "digest"), "sha256:" + "5" * 64, "differs from the protected release archive"),
+            (("helmChart", "status", "artifact", "revision"), "0.6.0-rc.4", "differs from the protected release archive"),
+            (("helmChart", "status", "artifact", "path"), "", "differs from the protected release archive"),
+            (("helmChart", "spec", "suspend"), False, "must be suspended"),
+            (("helmChart", "spec", "valuesFiles"), ["alternate.yaml"], "with default values"),
+            (("helmChart", "spec", "version"), "0.6.0-rc.4", "must be suspended at the approved"),
+            (("helmChart", "spec", "sourceRef", "name"), "other", "must be suspended at the approved"),
+            (("helmChart", "metadata", "generation"), 3, "HelmChart observed generation is unverified"),
+            (("helmChart", "status", "conditions", 0, "observedGeneration"), 2, "HelmChart readiness is unverified"),
+            (("helmChart", "status", "conditions"), [
+                {"type": "Ready", "status": "True", "observedGeneration": 1},
+                {"type": "Reconciling", "status": "True", "observedGeneration": 2},
+            ], "HelmChart readiness is unverified"),
+            (("helmRepository", "spec", "url"), "https://other.invalid/charts/", "approved candidate source"),
+            (("helmRepository", "metadata", "name"), "other", "HelmRepository identity is unverified"),
+            (("helmRepository", "metadata", "generation"), 2, "HelmRepository observed generation is unverified"),
+        ):
+            with self.subTest(path=path):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                target = bundle["chartSource"]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    evaluate(bundle, candidate)
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        chart_status = bundle["chartSource"]["helmChart"]["status"]
+        chart_status["observedGeneration"] = chart_status["conditions"][0]["observedGeneration"] = 2
+        self.assertTrue(evaluate(bundle, candidate))
+        del bundle["chartSource"]
+        with self.assertRaisesRegex(ValueError, "staged chart source evidence is missing"):
+            evaluate(bundle, candidate)
 
     def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
         for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
@@ -703,6 +766,8 @@ class EvidenceTest(unittest.TestCase):
             ("-n", "kube-system", "get", "pods", "-l", "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component=node"): resource("PodList", "nodePods", "v1"),
             ("-n", "kube-system", "get", "pods"): resource("PodList", "controlPods", "v1"),
             ("-n", "kube-system", "get", "helmrelease", "opennebula-csi"): resource("HelmRelease", "helmRelease", "helm.toolkit.fluxcd.io/v2"),
+            RC1_CHART_QUERY: bundle["chartSource"]["helmChart"],
+            RC1_REPOSITORY_QUERY: bundle["chartSource"]["helmRepository"],
             ("-n", "flux-system", "get", "kustomization", "infra-opennebula-csi"): resource("Kustomization", "kustomization", "kustomize.toolkit.fluxcd.io/v1"),
             ("get", "--raw", "/api/v1/nodes"): bundle["nodeCensus"],
         }
@@ -754,13 +819,21 @@ class EvidenceTest(unittest.TestCase):
                 self.assertEqual(seen, set(responses) | queries)
                 self.assertEqual(observed["cephfsNodeBindingAuthority"], bundle["cephfsNodeBindingAuthority"])
                 self.assertEqual(observed["nodeCensus"], bundle["nodeCensus"])
+                self.assertEqual(observed["chartSource"], bundle["chartSource"])
                 seen.clear()
                 native = collect("hpldb", candidate, native=True)
                 self.assertNotIn("cephfsNodeBindingAuthority", native)
                 self.assertNotIn("nodeCensus", native)
+                self.assertNotIn("chartSource", native)
                 self.assertEqual(seen, set(responses) - {
                     NODE_ACCOUNT_QUERY, ("get", "--raw", "/api/v1/nodes"), CSI_ROLLOUT_PODS,
+                    RC1_CHART_QUERY, RC1_REPOSITORY_QUERY,
                 } | {CSI_CONTROL_PODS})
+                artifact = bundle["chartSource"]["helmChart"]["status"]["artifact"]
+                artifact["digest"] = "sha256:" + "5" * 64
+                with self.assertRaisesRegex(ValueError, "differs from the protected release archive"):
+                    collect("hpldb", candidate)
+                artifact["digest"] = "sha256:" + "6" * 64
                 denied = True
                 with self.assertRaisesRegex(ValueError, "denied get persistentvolumeclaims"):
                     collect("hpldb", candidate)
@@ -1208,7 +1281,8 @@ class SupervisionTest(unittest.TestCase):
             },
         }
         release = copy.deepcopy(bundle["helmRelease"])
-        release["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.3"
+        del release["spec"]["chartRef"]
+        release["spec"]["chart"] = {"spec": {"chart": "opennebula-csi", "version": "0.6.0-rc.3"}}
         release["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "chart-settings"}]
         release["status"]["history"][0]["chartVersion"] = "0.6.0-rc.3"
         release["status"]["lastAttemptedRevision"] = "0.6.0-rc.3"
@@ -1233,14 +1307,26 @@ class SupervisionTest(unittest.TestCase):
                 (("kind",), "ConfigMap", "unexpected hpldb HelmRelease identity"),
                 (("metadata", "name"), "other", "unexpected hpldb HelmRelease identity"),
                 (("metadata", "namespace"), "other", "unexpected hpldb HelmRelease identity"),
-                (("spec", "chart", "spec", "chart"), "other", "chart name is unverified"),
-                (("spec", "chart", "spec", "version"), "0.6.0-rc.4", "Flux chart version differs"),
-                (("spec", "chart", "spec", "valuesFiles"), ["alternate.yaml"], "must use the chart's default values file"),
+                (("spec", "chartRef", "name"), "other", "must reference the staged RC1 HelmChart"),
+                (("spec", "chartRef", "namespace"), "kube-system", "must reference the staged RC1 HelmChart"),
+                (("spec", "chart"), {"spec": {"version": "0.6.0-rc.4"}}, "must reference the staged RC1 HelmChart"),
+                (("spec", "targetNamespace"), "other", "must preserve release name"),
+                (("spec", "targetNamespace"), "kube-system", "must preserve release name"),
+                (("spec", "storageNamespace"), "other", "must preserve release name"),
+                (("spec", "releaseName"), "other", "must preserve release name"),
+                (("spec", "kubeConfig"), {"secretRef": {"name": "other"}}, "must deploy locally"),
+                (("spec", "postRenderers"), [{"kustomize": {"patches": []}}], "without post-renderers"),
+                (("spec", "values", "nameOverride"), "other", "must preserve chart workload names"),
+                (("spec", "values", "fullnameOverride"), "other", "must preserve chart workload names"),
+                (("spec", "values", "namespaceOverride"), "other", "must preserve chart workload names"),
                 (("spec", "valuesFrom"), [{"kind": "ConfigMap", "name": "fixture",
                                             "targetPath": "preflight.enabled"}], "must use inline Helm values"),
                 (("spec", "upgrade"), {"preserveValues": True}, "must not preserve prior release values"),
                 (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
                 (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
+                (("spec", "values", "node", "updateStrategy"), {"type": "RollingUpdate"}, "OnDelete node strategy"),
+                (("spec", "values", "inventoryController"), {}, "must enable inventoryController in kube-system"),
+                (("spec", "values", "inventoryController", "namespace"), "other", "must enable inventoryController in kube-system"),
                 (("spec", "values", "driver", "lastNodePreference", "webhook", "enabled"),
                  True, "must declare driver.lastNodePreference.webhook.enabled"),
                 (("spec", "values", "preflight"), None, "explicitly enable blocking preflight"),
@@ -1256,7 +1342,9 @@ class SupervisionTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, error):
                             main()
                         read.assert_not_called()
-            planned.write_text(json.dumps(bundle["helmRelease"]))
+            valid_plan = copy.deepcopy(bundle["helmRelease"])
+            valid_plan["spec"].update(releaseName="opennebula-csi", targetNamespace="kube-system", storageNamespace="kube-system")
+            planned.write_text(json.dumps(valid_plan))
             for name, claim, labels in (
                 ("one-ds-validate-job-manual-store-cef08194", "one-ds-validate-pvc-manual-store-cef08194", {}),
                 ("one-ds-bench-job-legacy-69f2c525", "one-ds-bench-pvc-legacy-69f2c525",
@@ -1269,6 +1357,8 @@ class SupervisionTest(unittest.TestCase):
                     ("stale terminal auto benchmark", "unresolved auto benchmark Run"),
                     ("terminal auto benchmark", ""), ("terminating auto benchmark", ""),
                     ("incomplete benchmark census", "incomplete inventory fio opennebuladatastorebenchmarkruns"),
+                    ("staged chart has wrong checksum", "differs from the protected release archive"),
+                    ("staged chart changes during census", "staged chart source changed during census"),
                     ("RC4 deployed", "Flux chart version differs"),
                     ("unready Node", "peer Node 2 is not Ready"),
                     ("Node becomes unready during census", "peer Node 2 is not Ready"),
@@ -1442,6 +1532,15 @@ class SupervisionTest(unittest.TestCase):
                                 return json.dumps({"metadata": {"uid": receipt["clusterUID"]}})
                             if query == ["version", "-o", "json"]:
                                 return json.dumps({"serverVersion": {"gitVersion": "v1.36.6"}})
+                            if tuple(query[:-2]) == RC1_CHART_QUERY:
+                                chart = copy.deepcopy(bundle["chartSource"]["helmChart"])
+                                if scenario == "staged chart has wrong checksum":
+                                    chart["status"]["artifact"]["digest"] = "sha256:" + "5" * 64
+                                if scenario == "staged chart changes during census" and inventory_reads == 2:
+                                    chart["metadata"]["uid"] = "new-chart"
+                                return json.dumps(chart)
+                            if tuple(query[:-2]) == RC1_REPOSITORY_QUERY:
+                                return json.dumps(bundle["chartSource"]["helmRepository"])
                             if query == ["-n", "kube-system", "get", "statefulset", "opennebula-csi-controller", "-o", "json"]:
                                 observed = copy.deepcopy(bundle["controller"])
                                 if scenario == "CSI controller has stale counters":
@@ -1709,6 +1808,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "replacement started terminating during authority read": "node pod changed during replacement",
                 "replacement revision drifts during hold read": "candidate revision not owned",
                 "replacement chart drifts during hold read": "Flux chart version differs",
+                "replacement chart archive changes": "differs from the protected release archive",
                 "replacement release config redeployed": "rollout inputs changed during replacement",
                 "replacement inventory pin drifts during hold read": "inventory workload image pin differs for inventory-controller",
                 "replacement inventory digest drifts": "not ready at candidate digest",
@@ -1731,7 +1831,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
             }
             live_evidence_errors = {
                 "live chart deployed RC4": "Flux chart version differs",
-                "live chart pins RC4": "Flux chart version differs",
+                "live chart references a different source": "must reference the staged RC1 HelmChart",
+                "live chart archive differs": "differs from the protected release archive",
                 "live chart attempted RC4": "attempted chart revision differs",
                 "live chart generation unobserved": "current Flux HelmRelease generation",
                 "same-version preflight failed": "current Flux HelmRelease attempt failed",
@@ -1775,7 +1876,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "pending inventory pod": "pod not Running",
                 "wrong controller runtime digest": "not ready at candidate digest",
                 "hold released during approved authority read": "FUSE consumer controller is not quiesced",
-                "approved chart drifts during hold read": "Flux chart version differs",
+                "approved chart drifts during hold read": "must reference the staged RC1 HelmChart",
                 "approved controller pin drifts during hold read": "controller workload image pin differs for csi-provisioner",
                 "peer goes unready during hold read": "another node unavailable",
                 "hold released after namespace census": "FUSE consumer controller is not quiesced",
@@ -1951,6 +2052,15 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 if scenario == "replacement list fails":
                                     raise subprocess.CalledProcessError(1, command)
                                 raise KeyboardInterrupt()
+                        if tuple(command[5:-2]) == RC1_CHART_QUERY:
+                            chart = copy.deepcopy(bundle["chartSource"]["helmChart"])
+                            if scenario == "live chart archive differs" or (
+                                scenario == "replacement chart archive changes" and mutate.called
+                            ):
+                                chart["status"]["artifact"]["digest"] = "sha256:" + "5" * 64
+                            return json.dumps(chart)
+                        if tuple(command[5:-2]) == RC1_REPOSITORY_QUERY:
+                            return json.dumps(bundle["chartSource"]["helmRepository"])
                         if tuple(command[5:-2]) == NODE_ACCOUNT_QUERY:
                             account = copy.deepcopy(NODE_ACCOUNT_RESPONSE)
                             if scenario == "node account automount disabled":
@@ -2150,8 +2260,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 return json.dumps(observed)
                             if scenario == "live chart deployed RC4":
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
-                            elif scenario == "live chart pins RC4" or (rollout_drift and scenario == "approved chart drifts during hold read"):
-                                observed["spec"]["chart"]["spec"]["version"] = "0.6.0-rc.4"
+                            elif scenario == "live chart references a different source" or (rollout_drift and scenario == "approved chart drifts during hold read"):
+                                observed["spec"]["chartRef"]["name"] = "other"
                             elif rollout_drift and scenario == "replacement chart drifts during hold read":
                                 observed["status"]["history"][0]["chartVersion"] = "0.6.0-rc.4"
                             elif rollout_drift and scenario == "approved Flux values change during final hold":
@@ -2373,6 +2483,13 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     [resource["metadata"]["uid"], resource["metadata"]["generation"], resource["spec"]]
                                     for resource in (bundle["controller"], bundle["inventory"], bundle["helmRelease"], ds)
                                 ] + [["0.6.0-rc.1.one.7.4.2", 4, "sha256:" + "a" * 64]]
+                                chart, repository = (bundle["chartSource"][key] for key in ("helmChart", "helmRepository"))
+                                artifact = chart["status"]["artifact"]
+                                authority.extend([
+                                    ["rc1-chart", 2, chart["spec"]],
+                                    [artifact["revision"], "sha256:" + "6" * 64, artifact["path"], artifact["url"]],
+                                    ["rc1-repository", 1, repository["spec"]],
+                                ])
                                 self.assertEqual(record["authoritySHA256"], hashlib.sha256(
                                     json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()
                                 ).hexdigest())

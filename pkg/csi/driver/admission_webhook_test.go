@@ -68,10 +68,10 @@ func applyWebhookPatch(t *testing.T, pod *corev1.Pod, operations []jsonPatchOper
 	return &result
 }
 
-func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation, expectedNode string) *corev1.Pod {
+func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation, node *corev1.Node) *corev1.Pod {
 	t.Helper()
 	result := applyWebhookPatch(t, pod, operations)
-	assert.Equal(t, expectedNode, result.Annotations[annotationRequiredNodeInjected])
+	assert.Equal(t, node.Name, result.Annotations[annotationRequiredNodeInjected])
 	assert.Equal(t, "required", result.Annotations[annotationPlacementDecision])
 	assert.NotEmpty(t, result.Annotations[annotationPlacementSource])
 	require.NotNil(t, result.Spec.Affinity)
@@ -85,10 +85,12 @@ func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPa
 		}
 		viableTerms++
 		assert.Contains(t, term.MatchFields, corev1.NodeSelectorRequirement{
-			Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{expectedNode},
+			Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node.Name},
 		}, "required affinity term %d", i)
 	}
 	require.Positive(t, viableTerms)
+	assertWebhookNodeEligibility(t, result, node.Name, node.Labels, true)
+	assertWebhookNodeEligibility(t, result, node.Name+"-peer", node.Labels, false)
 	return result
 }
 
@@ -168,7 +170,7 @@ func TestLastNodePreferenceWebhookPinsHistoricalOwner(t *testing.T) {
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *testing.T) {
@@ -307,7 +309,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testin
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t *testing.T) {
@@ -348,7 +350,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingNodesDuringMaintenance(t *testing.T) {
@@ -433,7 +435,7 @@ func TestLastNodePreferenceWebhookKeepsHardPinWhenSoftPlacementOptsOut(t *testin
 	require.NotEmpty(t, patch)
 	assert.Empty(t, warnings)
 
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
@@ -489,7 +491,10 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	requirePatchedPodNodePin(t, pod, patch, "node-b")
+	patched := requirePatchedPodNodePin(t, pod, patch, node)
+	wrongDatastoreLabels := node.DeepCopy().Labels
+	wrongDatastoreLabels[topologySystemDSLabel] = "106"
+	assertWebhookNodeEligibility(t, patched, node.Name, wrongDatastoreLabels, false)
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *testing.T) {
@@ -698,7 +703,11 @@ func TestLastNodePreferenceWebhookKeepsPinForTombstonedHistoricalOwner(t *testin
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	patched := requirePatchedPodNodePin(t, pod, patch, node)
+	wrongDatastoreLabels := node.DeepCopy().Labels
+	wrongDatastoreLabels[topologySystemDSLabel] = "106"
+	assertWebhookNodeEligibility(t, patched, node.Name, wrongDatastoreLabels, false)
+	assert.Empty(t, patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookSkipsMissingExplicitPreferredNode(t *testing.T) {
@@ -774,7 +783,7 @@ func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.NotEmpty(t, warnings)
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func hostLabel(suffix string) string {
@@ -882,11 +891,9 @@ func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
 				require.Empty(t, patch)
 				return
 			}
-			patched := requirePatchedPodNodePin(t, pod, patch, "node-a")
+			patched := requirePatchedPodNodePin(t, pod, patch, node)
 			require.Equal(t, "104", patched.Annotations[annotationSystemDSAffinity])
-			assertWebhookNodeEligibility(t, patched, "node-a", node.Labels, true)
 			assertWebhookNodeEligibility(t, patched, "node-a", map[string]string{topologySystemDSLabel: "106"}, false)
-			assertWebhookNodeEligibility(t, patched, "other-node", node.Labels, false)
 		})
 	}
 }
@@ -944,11 +951,9 @@ func TestLastNodePreferenceWebhookRechecksBindingAcrossProjections(t *testing.T)
 				require.Empty(t, patch)
 				return
 			}
-			patched := requirePatchedPodNodePin(t, pod, patch, "node-before")
+			patched := requirePatchedPodNodePin(t, pod, patch, node)
 			require.Equal(t, "104", patched.Annotations[annotationSystemDSAffinity])
-			assertWebhookNodeEligibility(t, patched, "node-before", node.Labels, true)
 			assertWebhookNodeEligibility(t, patched, "node-before", map[string]string{topologySystemDSLabel: "106"}, false)
-			assertWebhookNodeEligibility(t, patched, "retired-node", node.Labels, false)
 		})
 	}
 }
@@ -1003,7 +1008,7 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			patched := requirePatchedPodNodePin(t, pod, patch, "node-a")
+			patched := requirePatchedPodNodePin(t, pod, patch, node)
 			terms := patched.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 			require.Len(t, terms, 3)
 			require.Empty(t, terms[0].MatchExpressions)
@@ -1016,7 +1021,6 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 					Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"},
 				}}, term.MatchFields)
 			}
-			assertWebhookNodeEligibility(t, patched, node.Name, node.Labels, true)
 			assertWebhookNodeEligibility(t, patched, other.Name, other.Labels, false)
 		})
 	}

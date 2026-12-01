@@ -20,6 +20,9 @@ from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 RC1_ROLLOUT_CONTEXT = "hpldb"
 RC1_CHART_VERSION = "0.6.0-rc.1.one.7.4.2"
+RC1_CHART_REF = {"kind": "HelmChart", "name": "opennebula-csi-742-rc1", "namespace": "flux-system"}
+RC1_REPOSITORY_NAME = "opennebula-csi-candidates"
+RC1_REPOSITORY_URL = "https://sparkaiur.github.io/storage-provider-opennebula/charts/candidates/"
 NATIVE_GATES = (
     "createDelete",
     "attachDetach",
@@ -396,9 +399,9 @@ def recorded_quarantine(candidate, cluster):
 
 
 def validate_rc1_candidate(candidate):
-    for field in ("sourceCommit", "sourceTree"):
+    for field, pattern in (("sourceCommit", SHA), ("sourceTree", SHA), ("chartArchiveSHA256", SHA256_HEX)):
         value = candidate.get(field)
-        require(isinstance(value, str) and SHA.fullmatch(value), f"invalid candidate {field}")
+        require(isinstance(value, str) and pattern.fullmatch(value), f"invalid candidate {field}")
     require(
         candidate.get("chartVersion") == RC1_CHART_VERSION,
         f"invalid candidate chartVersion for hpldb, expected {RC1_CHART_VERSION}",
@@ -708,17 +711,23 @@ def require_rc1_desired_release(release, candidate):
     require_rollout_release_identity(release, rc1=True)
     spec = release.get("spec")
     require(isinstance(spec, dict), "hpldb HelmRelease spec is missing")
-    chart = spec.get("chart", {})
-    chart_spec = chart.get("spec", {}) if isinstance(chart, dict) else {}
-    require(isinstance(chart_spec, dict) and chart_spec.get("chart") == "opennebula-csi"
-            and chart_spec.get("version") == RC1_CHART_VERSION, "Flux chart version differs or chart name is unverified")
-    require(chart_spec.get("valuesFiles") in (None, []), "hpldb HelmRelease must use the chart's default values file")
+    require(spec.get("chart") is None and spec.get("chartRef") == RC1_CHART_REF,
+            "hpldb HelmRelease must reference the staged RC1 HelmChart")
+    target = spec.get("targetNamespace")
+    release_name = spec.get("releaseName")
+    require(target in (None, "", "kube-system") and spec.get("storageNamespace") in (None, "", "kube-system")
+            and (release_name == "opennebula-csi" or (release_name in (None, "") and target in (None, ""))),
+            "hpldb HelmRelease must preserve release name and target and storage namespaces")
+    require(spec.get("kubeConfig") is None and spec.get("postRenderers") in (None, []),
+            "hpldb HelmRelease must deploy locally without post-renderers")
     require(spec.get("valuesFrom") in (None, []), "hpldb HelmRelease must use inline Helm values")
     upgrade = spec.get("upgrade", {})
     require(isinstance(upgrade, dict) and upgrade.get("preserveValues", False) is False,
             "hpldb HelmRelease must not preserve prior release values")
     values = spec.get("values")
     require(isinstance(values, dict), "hpldb HelmRelease must use inline Helm values")
+    require(all(values.get(key) in (None, "") for key in ("nameOverride", "fullnameOverride", "namespaceOverride")),
+            "hpldb HelmRelease must preserve chart workload names and namespace")
     controller = values.get("controller", {})
     replicas = controller.get("replicaCount") if isinstance(controller, dict) else None
     require(type(replicas) is int and replicas == 1,
@@ -728,6 +737,12 @@ def require_rc1_desired_release(release, candidate):
     require(isinstance(node, dict) and node.get("requireTopology") is True
             and isinstance(gates, dict) and gates.get("topologyAccessibility") is True,
             "hpldb HelmRelease must declare node.requireTopology and featureGates.topologyAccessibility")
+    require(node.get("updateStrategy") in (None, {"type": "OnDelete"}),
+            "hpldb HelmRelease must use the chart's OnDelete node strategy")
+    inventory = values.get("inventoryController")
+    require(isinstance(inventory, dict) and inventory.get("enabled") is True
+            and inventory.get("namespace") == "kube-system",
+            "hpldb HelmRelease must enable inventoryController in kube-system")
     driver = values.get("driver", {})
     preference = driver.get("lastNodePreference", {}) if isinstance(driver, dict) else {}
     webhook = preference.get("webhook", {}) if isinstance(preference, dict) else {}
@@ -740,6 +755,63 @@ def require_rc1_desired_release(release, candidate):
             ) for entry in env
         )), "hpldb HelmRelease must use the chart settings for bridge policy and topology")
     require_rc1_preflight(spec, candidate)
+
+
+def read_rc1_chart_source(get):
+    namespace = RC1_CHART_REF["namespace"]
+    return {
+        "helmChart": get("-n", namespace, "get", "helmcharts.source.toolkit.fluxcd.io", RC1_CHART_REF["name"]),
+        "helmRepository": get("-n", namespace, "get", "helmrepositories.source.toolkit.fluxcd.io", RC1_REPOSITORY_NAME),
+    }
+
+
+def require_rc1_chart_source(source, candidate):
+    require(isinstance(source, dict), "hpldb staged chart source evidence is missing")
+    authority = []
+    for key, kind, name in (
+        ("helmChart", "HelmChart", RC1_CHART_REF["name"]),
+        ("helmRepository", "HelmRepository", RC1_REPOSITORY_NAME),
+    ):
+        obj = source.get(key)
+        require(isinstance(obj, dict) and obj.get("apiVersion") == "source.toolkit.fluxcd.io/v1"
+                and obj.get("kind") == kind, f"hpldb {kind} identity is unverified")
+        metadata, spec, status = (obj.get(field) for field in ("metadata", "spec", "status"))
+        require(isinstance(metadata, dict) and (metadata.get("namespace"), metadata.get("name"))
+                == (RC1_CHART_REF["namespace"], name) and nonempty_text(metadata.get("uid"))
+                and not metadata.get("deletionTimestamp"), f"hpldb {kind} identity is unverified")
+        require(isinstance(spec, dict) and isinstance(status, dict), f"hpldb {kind} state is unverified")
+        generation, observed = metadata.get("generation"), status.get("observedGeneration")
+        require(type(generation) is int and type(observed) is int and 0 < observed <= generation
+                and generation - observed <= (1 if key == "helmChart" else 0),
+                f"hpldb {kind} observed generation is unverified")
+        conditions = status.get("conditions")
+        require(isinstance(conditions, list) and all(isinstance(condition, dict) for condition in conditions),
+                f"hpldb {kind} readiness is unverified")
+        ready_conditions = [condition for condition in conditions if condition.get("type") == "Ready"]
+        require(len(ready_conditions) == 1 and ready_conditions[0].get("status") == "True"
+                and type(ready_conditions[0].get("observedGeneration")) is int
+                and ready_conditions[0]["observedGeneration"] == observed
+                and not any(condition.get("type") in ("Reconciling", "Stalled", "ArtifactOutdated")
+                            and condition.get("status") == "True" for condition in conditions),
+                f"hpldb {kind} readiness is unverified")
+        artifact = status.get("artifact")
+        require(isinstance(artifact, dict) and nonempty_text(artifact.get("revision")),
+                f"hpldb {kind} artifact is unverified")
+        authority.append((metadata["uid"], generation, spec))
+        if key == "helmChart":
+            require(spec.get("suspend") is True and spec.get("chart") == "opennebula-csi"
+                    and spec.get("version") == RC1_CHART_VERSION and spec.get("valuesFiles") in (None, [])
+                    and spec.get("sourceRef") == {"kind": "HelmRepository", "name": RC1_REPOSITORY_NAME},
+                    "hpldb HelmChart must be suspended at the approved chart and source with default values")
+            require(artifact["revision"] == RC1_CHART_VERSION
+                    and artifact.get("digest") == "sha256:" + candidate["chartArchiveSHA256"]
+                    and nonempty_text(artifact.get("path")) and nonempty_text(artifact.get("url")),
+                    "hpldb HelmChart artifact differs from the protected release archive")
+            authority.append(tuple(artifact[field] for field in ("revision", "digest", "path", "url")))
+        else:
+            require(spec.get("type", "default") == "default" and spec.get("url") == RC1_REPOSITORY_URL,
+                    "hpldb HelmRepository differs from the approved candidate source")
+    return authority
 
 
 def require_rollout_helm_release(release, candidate, *, rc1):
@@ -1077,6 +1149,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     )
     if rc1:
         require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
+        require_rc1_chart_source(bundle.get("chartSource"), candidate)
     else:
         if not (stable or public or restricted):
             release = bundle["helmRelease"]
@@ -1432,6 +1505,8 @@ def collect(context, candidate=None, *, native=False):
     if rc1:
         require_rollout_minor(bundle["kubernetesVersion"], TARGETS[context][1])
         require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
+        bundle["chartSource"] = read_rc1_chart_source(get)
+        require_rc1_chart_source(bundle["chartSource"], candidate)
         census = bundle["controlPods"]
         _, controls = rc1_rollout_pods(census, bundle["controller"])
         require_rc1_single_controller(bundle["controller"], controls)

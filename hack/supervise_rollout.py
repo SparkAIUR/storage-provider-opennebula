@@ -20,7 +20,7 @@ from upgrade_evidence import (
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS, CSI_ROLLOUT_PODS,
     CSI_HELM_RELEASE, check_rollout_control_pods, control_workload_images,
     rc1_rollout_pods, require_rc1_single_controller,
-    require_rc1_desired_release,
+    read_rc1_chart_source, require_rc1_chart_source, require_rc1_desired_release,
     RC1_ROLLOUT_CONTEXT, node_ready, rc1_node_names, read_rc1_node_census, require_rc1_ready_nodes,
     require_legacy_resolved_chart, require_not_terminating, require_rc1_rollout_scope, require_rollout_helm_release, require_rollout_minor,
 )
@@ -553,6 +553,7 @@ def main():
 
     if args.check_inventory_fio:
         require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
+        source_authority = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
 
         def read_ready_rc3_cohort():
             ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
@@ -580,6 +581,8 @@ def main():
         current_cohort, current_controller = read_ready_rc3_cohort()
         require(current_cohort == cohort, "RC3 node cohort changed during census")
         require(current_controller == controller_identity, "RC3 CSI controller changed during census")
+        require(require_rc1_chart_source(read_rc1_chart_source(get), candidate) == source_authority,
+                "hpldb staged chart source changed during census")
         validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
         print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
         return
@@ -635,6 +638,7 @@ def main():
             control_workload_images(workload, key, candidate["images"])
         release = get(*CSI_HELM_RELEASE)
         deployment = require_rollout_helm_release(release, candidate, rc1=True)
+        source_authority = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
         observed_ds, pins = lab_daemonset_authority(expected_ds, phase)
         inputs = [*workloads.values(), release, observed_ds]
         authority = []
@@ -645,6 +649,7 @@ def main():
                     f"rollout input identity is unverified during {phase}")
             authority.append((uid, generation, resource["spec"]))
         authority.append(deployment)
+        authority.extend(source_authority)
         return authority, observed_ds, pins, workloads
 
     def lab_authority(expected_ds, phase):
