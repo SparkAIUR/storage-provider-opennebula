@@ -206,9 +206,7 @@ func volumeRuntimeContextFromPVAndPVC(pv *corev1.PersistentVolume, pvc *corev1.P
 		AccessModes:   append([]corev1.PersistentVolumeAccessMode(nil), pv.Spec.AccessModes...),
 	}
 	runtimeCtx.Backend = strings.TrimSpace(runtimeCtx.PVAnnotations[annotationBackend])
-	if datastoreID := annotatedPlacementDatastoreID(runtimeCtx.PVAnnotations); datastoreID != nil {
-		runtimeCtx.DatastoreID = *datastoreID
-	}
+	runtimeCtx.setDatastorePlacement(pv)
 	runtimeCtx.RestartMode = strings.TrimSpace(runtimeCtx.PVAnnotations[annotationRestartOpt])
 	if rawGrace := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDetachGrace]); rawGrace != "" {
 		if parsed, err := strconv.Atoi(rawGrace); err == nil {
@@ -286,11 +284,8 @@ func (r *KubeRuntime) CompatibleSystemDatastoresForRuntimeContext(ctx context.Co
 	if !strings.EqualFold(strings.TrimSpace(runtimeCtx.Backend), "local") {
 		return nil, "non-local backend is not topology restricted", nil
 	}
-	if runtimeCtx.DatastoreID == 0 {
-		raw := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDatastoreID])
-		if id, err := strconv.Atoi(raw); err != nil || id != 0 {
-			return nil, "", fmt.Errorf("missing datastore-id annotation")
-		}
+	if runtimeCtx.DatastoreID == 0 && !runtimeCtx.datastorePlacementKnown {
+		return nil, "", fmt.Errorf("PV datastore placement is unverified")
 	}
 	return r.compatibleSystemDatastoresForDatastore(ctx, runtimeCtx.DatastoreID)
 }

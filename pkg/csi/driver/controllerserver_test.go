@@ -1044,7 +1044,7 @@ func (*unavailableValidationAuthority) AuthorizeDatastores(context.Context, ...i
 }
 
 func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
-	for _, operation := range []string{"create", "clone", "reuse"} {
+	for _, operation := range []string{"create", "clone", "reuse", "clone reuse"} {
 		for _, observation := range []string{"topology changed", "foreign claim", "foreign driver", "foreign handle", "verified PV"} {
 			t.Run(operation+"/"+observation, func(t *testing.T) {
 				ctx := context.Background()
@@ -1091,7 +1091,7 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 				} else {
 					initialResolution.Twice()
 				}
-				result := &opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize}
+				result := &opennebula.VolumeCreateResult{ImageID: ptr.To(7), Datastore: datastore, CapacityBytes: volumeSize, Reused: operation == "clone reuse"}
 				req := &csi.CreateVolumeRequest{
 					Name: "pvc-fixture-claim", CapacityRange: &csi.CapacityRange{RequiredBytes: volumeSize},
 					VolumeCapabilities: []*csi.VolumeCapability{{
@@ -1105,7 +1105,7 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 					},
 				}
 				switch operation {
-				case "clone":
+				case "clone", "clone reuse":
 					result.CloneSourceImageID = ptr.To(6)
 					req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
 						Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "source-volume"},
@@ -1136,6 +1136,9 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 						require.NoError(t, err)
 						require.Equal(t, req.Name, response.GetVolume().GetVolumeId())
 						require.Equal(t, "100", response.GetVolume().GetVolumeContext()[annotationDatastoreID])
+						if operation == "reuse" || result.Reused {
+							require.NotContains(t, response.GetVolume().GetVolumeContext(), annotationSelectionPolicy)
+						}
 					}
 				})
 				var selected, patches int
@@ -1159,7 +1162,7 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 					var summary map[string]json.RawMessage
 					require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
 					require.JSONEq(t, `"previous-node"`, string(summary["lastAttachedNode"]))
-					if operation == "reuse" {
+					if operation == "reuse" || result.Reused {
 						require.Equal(t, "least-used", current.Annotations[annotationSelectionPolicy])
 						require.JSONEq(t, `"least-used"`, string(summary["selectionPolicy"]))
 						require.JSONEq(t, "true", string(summary["fallbackUsed"]))
@@ -1171,7 +1174,7 @@ func TestCreateVolumeReportsOnlyVerifiedDiskPlacement(t *testing.T) {
 					require.Zero(t, patches)
 					require.Equal(t, pv.Annotations, current.Annotations)
 				}
-				wantSelection := observation != "topology changed" && operation != "reuse"
+				wantSelection := observation != "topology changed" && operation != "reuse" && !result.Reused
 				if wantSelection {
 					require.Equal(t, 1, selected)
 				} else {
@@ -1582,10 +1585,11 @@ func TestCreateVolumeRejectionEventsStayWithRequestClaim(t *testing.T) {
 
 func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
 	const uid = "20e586e1-da88-448a-a6ed-1c855822bc75"
-	for _, operation := range []string{"create", "clone", "restore", "create rejected"} {
+	for _, operation := range []string{"create", "clone", "restore", "create rejected", "reuse create", "reuse clone", "reuse restore"} {
 		for _, replaced := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/replaced=%t", operation, replaced), func(t *testing.T) {
 				ctx := context.Background()
+				operation, reused := strings.CutPrefix(operation, "reuse ")
 				provider := &MockOpenNebulaVolumeProviderTestify{}
 				shared := &MockSharedFilesystemProviderTestify{}
 				cs := getTestControllerServerWithAllowedTypes(provider, shared, "cephfs")
@@ -1594,20 +1598,31 @@ func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
 				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default", Name: "shared-claim", UID: uid,
 				}}
-				kube := fake.NewSimpleClientset(claim)
+				pv := &corev1.PersistentVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: "pvc-" + uid, UID: "pv-uid", ResourceVersion: "1", Annotations: map[string]string{
+						annotationPlacementSummary: `{"selectionPolicy":"least-used","fallbackUsed":true}`,
+					}},
+					Spec: corev1.PersistentVolumeSpec{
+						ClaimRef: &corev1.ObjectReference{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
+						PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+							Driver: DefaultDriverName, VolumeHandle: "cephfs:fixture",
+						}},
+					},
+				}
+				kube := fake.NewSimpleClientset(claim, pv)
 				cs.driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true}
 				ds := opennebula.Datastore{ID: 100, Backend: "cephfs", Type: "cephfs"}
 				provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{ds}, nil).Once()
 				req := &csi.CreateVolumeRequest{
 					Name: "pvc-" + uid,
 					Parameters: map[string]string{
-						storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name,
+						storageClassParamDatastoreIDs: "100", paramPVCNamespace: claim.Namespace, paramPVCName: claim.Name, paramPVName: pv.Name,
 					},
 					VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("shared-claim", "node").VolumeCapability},
 				}
 				method := "CreateSharedVolume"
 				reasons := []string{eventReasonDatastoreFallback, eventReasonDatastoreSelected}
-				result := &opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:fixture", Datastore: ds, FallbackUsed: true}
+				result := &opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:fixture", Datastore: ds, Reused: reused, FallbackUsed: !reused}
 				var providerErr error
 				wantCode := codes.OK
 				switch operation {
@@ -1629,6 +1644,9 @@ func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
 					method = "CloneSharedVolume"
 					reasons = append([]string{eventReasonCloneCreated}, reasons...)
 				}
+				if reused {
+					reasons = nil
+				}
 				if replaced {
 					reasons = nil
 					if wantCode == codes.OK {
@@ -1645,28 +1663,30 @@ func TestCreateVolumeCephFSEventsStayWithVerifiedClaim(t *testing.T) {
 						require.NoError(t, err)
 					}
 				})
-				response, err := cs.CreateVolume(ctx, req)
-				require.Equal(t, wantCode, status.Code(err), "%v", err)
-				if wantCode != codes.OK {
-					require.Nil(t, response)
-				}
-				eventReasons := func() []string {
-					var actual []string
-					for _, action := range kube.Actions() {
-						if action.Matches("create", "events") {
-							event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
-							require.EqualValues(t, uid, event.InvolvedObject.UID)
-							actual = append(actual, event.Reason)
-						}
+				synctest.Test(t, func(t *testing.T) {
+					response, err := cs.CreateVolume(ctx, req)
+					require.Equal(t, wantCode, status.Code(err), "%v", err)
+					if wantCode != codes.OK {
+						require.Nil(t, response)
+					} else if reused {
+						require.NotContains(t, response.GetVolume().GetVolumeContext(), annotationSelectionPolicy)
 					}
-					return actual
+				})
+				var actual []string
+				for _, action := range kube.Actions() {
+					if action.Matches("create", "events") {
+						event := action.(ktesting.CreateAction).GetObject().(*corev1.Event)
+						require.EqualValues(t, uid, event.InvolvedObject.UID)
+						actual = append(actual, event.Reason)
+					}
 				}
-				if wantCode == codes.OK {
-					require.Eventually(t, func() bool {
-						return len(eventReasons()) == len(reasons)
-					}, time.Second, time.Millisecond)
+				require.Equal(t, reasons, actual)
+				if reused && !replaced {
+					current, err := kube.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					require.Equal(t, "100", current.Annotations[annotationDatastoreID])
+					require.JSONEq(t, `{"datastoreID":100,"selectionPolicy":"least-used","fallbackUsed":true}`, current.Annotations[annotationPlacementSummary])
 				}
-				require.Equal(t, reasons, eventReasons())
 				provider.AssertExpectations(t)
 				shared.AssertExpectations(t)
 			})
@@ -3374,6 +3394,7 @@ func TestControllerUnpublishVolumeStartsStickyDetachGraceForOptedInLocalPVC(t *t
 				delete(pv.Annotations, annotationDatastoreID)
 			} else {
 				pv.Annotations[annotationDatastoreID] = datastore
+				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: datastore}
 			}
 			driver := newStickyTestDriver(t, pv, pvc)
 			mockProvider := new(MockOpenNebulaVolumeProviderTestify)

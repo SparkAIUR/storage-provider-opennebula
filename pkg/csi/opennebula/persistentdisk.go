@@ -488,7 +488,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 					return nil, e
 				}
 
-				return &VolumeCreateResult{ImageID: &existing, CloneSourceImageID: &sourceVolumeID, Datastore: candidate, CapacityBytes: targetSize, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
+				return &VolumeCreateResult{ImageID: &existing, CloneSourceImageID: &sourceVolumeID, Datastore: candidate, CapacityBytes: targetSize, Reused: true, AttemptedDatastoreIDs: []int{candidate.ID}}, nil
 			}
 		}
 		return nil, fmt.Errorf("%w: existing clone is outside selected datastores", ErrCloneConflict)

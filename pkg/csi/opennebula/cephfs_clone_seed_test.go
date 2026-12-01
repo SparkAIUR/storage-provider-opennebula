@@ -53,10 +53,11 @@ type cephTarget struct {
 
 // cephModel is a small stateful model of the Ceph volumes module.
 type cephModel struct {
-	mu        sync.Mutex
-	commands  []string
-	snapshots map[string]bool // snapshots on the source subvolume
-	target    *cephTarget
+	mu         sync.Mutex
+	commands   []string
+	snapshots  map[string]bool // snapshots on the source subvolume
+	target     *cephTarget
+	subvolumes map[string]bool
 	// dispatched are the states a newly dispatched clone goes through.
 	dispatched []string
 	// hooks run before the model answers a command; handled results win.
@@ -67,7 +68,7 @@ type cephModel struct {
 }
 
 func newCephModel() *cephModel {
-	return &cephModel{snapshots: map[string]bool{}}
+	return &cephModel{snapshots: map[string]bool{}, subvolumes: map[string]bool{}}
 }
 
 func (m *cephModel) Command(cmd string, args ...string) utilexec.Cmd {
@@ -140,8 +141,14 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 			names = append(names, fmt.Sprintf(`{"name":%q}`, name))
 		}
 		return []byte("[" + strings.Join(names, ",") + "]"), nil
+	case strings.HasPrefix(command, "fs subvolume create "):
+		m.subvolumes[args[4]] = true
+		return nil, nil
 	case strings.HasPrefix(command, "fs subvolume getpath"):
-		return []byte("/volumes/csi/one-csi-pvc-clone\n"), nil
+		if m.target == nil && !m.subvolumes[args[4]] {
+			return []byte("Error ENOENT: subvolume does not exist"), errCephENOENT
+		}
+		return []byte("/volumes/csi/" + args[4] + "\n"), nil
 	case strings.HasPrefix(command, "--format json fs subvolume info"):
 		return []byte(`{"bytes_quota": 0}`), nil
 	}
@@ -635,6 +642,7 @@ func TestCephFSCloneLegacyCloneCrossingUpgradeResumes(t *testing.T) {
 	p := cephFSCloneFixture(t, model)
 	result, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
 	require.NoError(t, err)
+	require.True(t, result.Reused)
 	require.Equal(t, 300, result.Datastore.ID)
 	require.Zero(t, model.count(seedCreate), "no new seed is taken for a bound target")
 	require.Empty(t, model.mentioning("fs subvolume snapshot clone"), "no new clone is dispatched")
@@ -787,6 +795,24 @@ func TestCephFSProvisioningRejectsDiskOnlySelector(t *testing.T) {
 	require.Empty(t, model.commands)
 }
 
+func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
+	model := newCephModel()
+	p := cephFSCloneFixture(t, model)
+	req := SharedVolumeRequest{
+		Name:      "application",
+		Selection: DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}},
+		Secrets:   map[string]string{"adminID": "admin", "adminKey": "key"},
+	}
+	first, err := p.CreateSharedVolume(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, first.Reused)
+	second, err := p.CreateSharedVolume(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, second.Reused)
+	require.Equal(t, first.VolumeID, second.VolumeID)
+	require.Len(t, model.mentioning("fs subvolume create"), 1)
+}
+
 func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
 	for _, stage := range []string{"registration", "before create", "after create"} {
 		t.Run(stage, func(t *testing.T) {
@@ -801,7 +827,7 @@ func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
 				Selection: DatastoreSelectionConfig{
 					Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"},
 					RecheckProvisioningClaim: func(context.Context) error {
-						if stage != "after create" || len(model.mentioning("fs subvolume getpath")) > 0 {
+						if stage != "after create" || len(model.mentioning("fs subvolume create")) > 0 {
 							return denied
 						}
 						return nil

@@ -181,9 +181,14 @@ func (d *Driver) nodeAccessibleTopology(ctx context.Context) (*csi.Topology, err
 			return nil, err
 		}
 		value, err = liveNodeSystemDatastore(node)
-		if errors.Is(err, errNodeSystemDatastoreConflict) {
+		if errors.Is(err, errNodeSystemDatastoreConflict) || (d.featureGates.NodeRequireTopology && err != nil) {
 			return nil, err
 		}
+		if d.featureGates.NodeRequireTopology && value == "" {
+			return nil, fmt.Errorf("node %s has no system datastore label", node.Name)
+		}
+	} else if d.featureGates.NodeRequireTopology {
+		return nil, fmt.Errorf("live Kubernetes node topology is required")
 	} else {
 		value, _ = d.PluginConfig.GetString(config.NodeTopologySystemDSVar)
 	}

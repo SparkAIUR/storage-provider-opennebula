@@ -30,6 +30,39 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+func TestChartRendersStrictNodeTopologyOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			chart, err := loader.Load("../../../helm/opennebula-csi")
+			require.NoError(t, err)
+			input := map[string]interface{}{"credentials": map[string]interface{}{"existingSecret": map[string]interface{}{
+				"name": "fixture", "userKey": "user", "passwordKey": "password",
+			}}}
+			if enabled {
+				input["node"] = map[string]interface{}{"requireTopology": true}
+			}
+			values, err := chartutil.ToRenderValues(chart, input, chartutil.ReleaseOptions{Name: "test", Namespace: "default"}, chartutil.DefaultCapabilities)
+			require.NoError(t, err)
+			rendered, err := engine.Render(chart, values)
+			require.NoError(t, err)
+			var nodes appsv1.DaemonSet
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[chart.Metadata.Name+"/templates/csi-node-server.yaml"]), &nodes))
+			var settings []corev1.EnvVar
+			for _, container := range nodes.Spec.Template.Spec.Containers {
+				if container.Name != "opennebula-csi" {
+					continue
+				}
+				for _, env := range container.Env {
+					if env.Name == "ONE_CSI_NODE_REQUIRE_TOPOLOGY" {
+						settings = append(settings, env)
+					}
+				}
+			}
+			require.Equal(t, []corev1.EnvVar{{Name: "ONE_CSI_NODE_REQUIRE_TOPOLOGY", Value: strconv.FormatBool(enabled)}}, settings)
+		})
+	}
+}
+
 func TestChartPreservesExplicitBooleanSettings(t *testing.T) {
 	for _, setting := range []string{"absent", "true", "false"} {
 		for _, metrics := range []bool{false, true} {

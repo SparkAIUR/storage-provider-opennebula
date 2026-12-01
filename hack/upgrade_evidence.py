@@ -159,6 +159,7 @@ def rollout_node_images(ds, revision, expected_revision, images):
 
 RC1_NODE_ENV = {
     "ONE_CSI_CEPHFS_STRICT_NODE_BINDING": "true",
+    "ONE_CSI_NODE_REQUIRE_TOPOLOGY": "true",
     "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE": "kube-system",
 }
 RC1_BINDING_READS = (
@@ -201,6 +202,12 @@ def rc1_node_account(spec):
     for name, value in RC1_NODE_ENV.items():
         entries = [entry for entry in env if entry.get("name") == name]
         require(entries == [{"name": name, "value": value}], f"hpldb node driver requires literal {name}={value}")
+    gates = [entry for entry in env if entry.get("name") == "ONE_CSI_FEATURE_GATES"]
+    require(len(gates) == 1 and isinstance(gates[0].get("value"), str) and "valueFrom" not in gates[0],
+            "hpldb node driver feature gates are unverified")
+    topology = [value.strip() for key, _, value in (pair.partition("=") for pair in gates[0]["value"].split(","))
+                if key.strip() == "topologyAccessibility"]
+    require(topology == ["true"], "hpldb node driver requires topologyAccessibility=true")
     account = spec.get("serviceAccountName")
     require(nonempty_text(account) and spec.get("serviceAccount", account) == account,
             "hpldb node ServiceAccount is unverified")
@@ -272,7 +279,7 @@ def read_rc1_node_census(kc):
         raise EvidenceError("cannot read Node census") from None
 
 
-def require_rc1_ready_nodes(census, names, *, selected=None):
+def require_rc1_ready_nodes(census, names, *, selected=None, require_topology=False):
     require(len(names) == TARGETS[RC1_ROLLOUT_CONTEXT][0]
             and all(nonempty_text(name) for name in names), "eligible pod coverage differs")
     require(isinstance(census, dict) and census.get("kind") == "NodeList"
@@ -285,6 +292,13 @@ def require_rc1_ready_nodes(census, names, *, selected=None):
         name = node.get("metadata", {}).get("name")
         if name in names:
             require(name not in nodes, f"duplicate Node {name} in census")
+            if require_topology:
+                labels = node["metadata"].get("labels", {})
+                label = labels.get("topology.opennebula.sparkaiur.io/system-ds")
+                require(isinstance(label, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", label)
+                        and int(label) <= 2**63 - 1
+                        and "topology.opennebula.sparkaiur.io/system-ds-conflict" not in labels,
+                        f"Node {name} system datastore topology is unverified")
             nodes[name] = node
     seen = set()
     if selected is not None:
@@ -643,6 +657,11 @@ def require_rollout_helm_release(release, candidate, *, rc1):
         replicas = controller.get("replicaCount") if isinstance(controller, dict) else None
         require(type(replicas) is int and replicas == 1,
                 "hpldb HelmRelease must declare controller.replicaCount: 1")
+        node = values.get("node", {})
+        gates = values.get("featureGates", {})
+        require(isinstance(node, dict) and node.get("requireTopology") is True
+                and isinstance(gates, dict) and gates.get("topologyAccessibility") is True,
+                "hpldb HelmRelease must declare node.requireTopology and featureGates.topologyAccessibility")
     release_status = release.get("status", {})
     history = release_status.get("history")
     require(
@@ -858,7 +877,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
         node_account = rc1_node_account(ds["spec"]["template"]["spec"])
         names = rc1_node_names(bundle)
-        require_rc1_ready_nodes(bundle.get("nodeCensus"), names)
+        require_rc1_ready_nodes(bundle.get("nodeCensus"), names, require_topology=True)
         node_automount = require_rc1_binding_readback(bundle, ds, expected_revision, node_account, names)
     else:
         require_not_terminating(revision, "node ControllerRevision")
@@ -1344,7 +1363,7 @@ def collect(context, candidate=None, *, native=False):
             require_rc1_node_pod(pod, account, proof["serviceAccountAutomount"])
         bundle["cephfsNodeBindingAuthority"] = proof
         census = read_rc1_node_census(kc)
-        require_rc1_ready_nodes(census, names)
+        require_rc1_ready_nodes(census, names, require_topology=True)
         bundle["nodeCensus"] = census
     return bundle
 

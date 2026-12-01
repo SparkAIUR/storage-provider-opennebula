@@ -294,25 +294,26 @@ type PlacementReport struct {
 }
 
 type VolumeRuntimeContext struct {
-	PVName               string
-	pvUID                types.UID
-	pvClaimRef           *corev1.ObjectReference
-	pvPhase              corev1.PersistentVolumePhase
-	pvDeleting           bool
-	pvcPhase             corev1.PersistentVolumeClaimPhase
-	pvcDeleting          bool
-	PVCNamespace         string
-	PVCName              string
-	PVCUID               types.UID
-	verifiedClaimBinding bool
-	PVAnnotations        map[string]string
-	PVCAnnotations       map[string]string
-	AccessModes          []corev1.PersistentVolumeAccessMode
-	Backend              string
-	backendAttribute     string
-	DatastoreID          int
-	RestartMode          string
-	DetachGraceHint      int
+	PVName                  string
+	pvUID                   types.UID
+	pvClaimRef              *corev1.ObjectReference
+	pvPhase                 corev1.PersistentVolumePhase
+	pvDeleting              bool
+	pvcPhase                corev1.PersistentVolumeClaimPhase
+	pvcDeleting             bool
+	PVCNamespace            string
+	PVCName                 string
+	PVCUID                  types.UID
+	verifiedClaimBinding    bool
+	PVAnnotations           map[string]string
+	PVCAnnotations          map[string]string
+	AccessModes             []corev1.PersistentVolumeAccessMode
+	Backend                 string
+	backendAttribute        string
+	DatastoreID             int
+	datastorePlacementKnown bool
+	RestartMode             string
+	DetachGraceHint         int
 }
 
 type KubeRuntime struct {
@@ -464,7 +465,12 @@ func (r *KubeRuntime) annotatePublishedPVAsync(binding *VolumeRuntimeContext, dr
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := r.annotatePublishedPV(ctx, binding, driver, volume, node, graceSeconds); err != nil {
+		err := retry.OnError(retry.DefaultRetry, func(err error) bool {
+			return errors.IsConflict(err) || errors.IsInvalid(err)
+		}, func() error {
+			return r.annotatePublishedPV(ctx, binding, driver, volume, node, graceSeconds)
+		})
+		if err != nil {
 			if binding.PVAnnotations[annotationPublishMoveReceipt] != "" || binding.PVAnnotations[annotationAllowCrossNodeUntil] != "" {
 				klog.V(2).InfoS("Failed to annotate published PV", "pvName", binding.PVName)
 				return
@@ -480,8 +486,9 @@ func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRu
 	}
 	pvs := r.client.CoreV1().PersistentVolumes()
 	pv, err := pvs.Get(ctx, binding.PVName, metav1.GetOptions{})
-	if err != nil || !publishPVMatches(pv, binding, driver, volume) ||
-		pv.Annotations[annotationPlacementSummary] != binding.PVAnnotations[annotationPlacementSummary] {
+	if err != nil || !publishPVIdentityMatches(pv, binding, driver, volume) ||
+		!samePublishAnnotations(binding.PVAnnotations, pv.Annotations, annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy) ||
+		!samePlacementAttachment(binding.PVAnnotations, pv.Annotations) {
 		return err
 	}
 	if binding.verifiedClaimBinding {
@@ -495,7 +502,7 @@ func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRu
 		LastAttachedNode:    node,
 		RestartOptimization: binding.RestartMode,
 		DetachGraceSeconds:  graceSeconds,
-	}, pv.Annotations)
+	}, pv)
 	if err != nil {
 		return err
 	}
@@ -815,9 +822,7 @@ func (r *KubeRuntime) volumeRuntimeContext(ctx context.Context, pv *corev1.Persi
 			runtimeCtx.DetachGraceHint = parsed
 		}
 	}
-	if datastoreID := annotatedPlacementDatastoreID(runtimeCtx.PVAnnotations); datastoreID != nil {
-		runtimeCtx.DatastoreID = *datastoreID
-	}
+	runtimeCtx.setDatastorePlacement(pv)
 
 	if pv.Spec.ClaimRef != nil {
 		runtimeCtx.PVCNamespace = pv.Spec.ClaimRef.Namespace
@@ -1083,34 +1088,74 @@ func (r *KubeRuntime) emitNamespacedEvent(ctx context.Context, namespace, name s
 	}
 }
 
-func annotatedPlacementDatastoreID(annotations map[string]string) *int {
-	id, err := strconv.Atoi(strings.TrimSpace(annotations[annotationDatastoreID]))
-	if err != nil || id < 0 {
-		return nil
+func pvPlacementDatastoreID(pv *corev1.PersistentVolume) (*int, error) {
+	var annotation *int
+	if raw := strings.TrimSpace(pv.Annotations[annotationDatastoreID]); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id < 0 {
+			return nil, fmt.Errorf("invalid datastore-id annotation %q", raw)
+		}
+		annotation = &id
 	}
-	return &id
+	if csi := pv.Spec.CSI; csi != nil && csi.Driver == DefaultDriverName && csi.VolumeHandle != "" {
+		if raw, present := csi.VolumeAttributes[annotationDatastoreID]; present {
+			id, ok := opennebula.ParseSystemDatastoreTopologyID(raw)
+			if !ok {
+				return nil, fmt.Errorf("invalid CSI datastore-id attribute %q", raw)
+			}
+			if annotation != nil && *annotation != 0 && *annotation != id {
+				return nil, fmt.Errorf("PV datastore-id annotation differs from CSI placement")
+			}
+			return &id, nil
+		}
+	}
+	if annotation != nil && *annotation != 0 {
+		return annotation, nil
+	}
+	return nil, nil
 }
 
-func placementAnnotations(report PlacementReport, observed map[string]string) (map[string]string, error) {
-	fields := make(map[string]json.RawMessage)
-	if recorded := observed[annotationPlacementSummary]; recorded != "" {
-		if err := json.Unmarshal([]byte(recorded), &fields); err != nil {
-			return nil, fmt.Errorf("failed to read placement summary: %w", err)
+func (v *VolumeRuntimeContext) setDatastorePlacement(pv *corev1.PersistentVolume) {
+	if id, _ := pvPlacementDatastoreID(pv); id != nil {
+		v.DatastoreID, v.datastorePlacementKnown = *id, true
+	}
+}
+
+func readPlacementReport(annotations map[string]string) (PlacementReport, error) {
+	var report PlacementReport
+	if recorded := annotations[annotationPlacementSummary]; recorded != "" {
+		if err := json.Unmarshal([]byte(recorded), &report); err != nil {
+			return PlacementReport{}, fmt.Errorf("failed to read placement summary: %w", err)
 		}
+	}
+	return report, nil
+}
+
+func samePlacementAttachment(admitted, current map[string]string) bool {
+	before, beforeErr := readPlacementReport(admitted)
+	after, afterErr := readPlacementReport(current)
+	return beforeErr == nil && afterErr == nil &&
+		before.LastAttachedNode == after.LastAttachedNode &&
+		before.RestartOptimization == after.RestartOptimization &&
+		before.DetachGraceSeconds == after.DetachGraceSeconds
+}
+
+func placementAnnotations(report PlacementReport, pv *corev1.PersistentVolume) (map[string]string, error) {
+	merged, err := readPlacementReport(pv.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	if merged.DatastoreID == nil || *merged.DatastoreID == 0 {
+		merged.DatastoreID, _ = pvPlacementDatastoreID(pv)
 	}
 	update, err := json.Marshal(report)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal placement update: %w", err)
 	}
-	if err := json.Unmarshal(update, &fields); err != nil {
+	if err := json.Unmarshal(update, &merged); err != nil {
 		return nil, fmt.Errorf("failed to merge placement summary: %w", err)
 	}
-	if _, recorded := fields["datastoreID"]; !recorded {
-		if id := annotatedPlacementDatastoreID(observed); id != nil {
-			fields["datastoreID"] = json.RawMessage(strconv.Itoa(*id))
-		}
-	}
-	summary, err := json.Marshal(fields)
+	summary, err := json.Marshal(merged)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal placement summary: %w", err)
 	}
@@ -1141,7 +1186,7 @@ func placementAnnotations(report PlacementReport, observed map[string]string) (m
 }
 
 func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentVolume) ([]byte, error) {
-	annotations, err := placementAnnotations(report, observed.Annotations)
+	annotations, err := placementAnnotations(report, observed)
 	if err != nil {
 		return nil, err
 	}

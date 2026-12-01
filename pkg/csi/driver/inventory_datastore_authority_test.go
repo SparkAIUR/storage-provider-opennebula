@@ -70,14 +70,34 @@ func TestInventoryTopologyUsesCanonicalDatastoreRecord(t *testing.T) {
 
 func TestInventoryTopologyRetainsExplicitZeroInRecoveryAndPodAdmission(t *testing.T) {
 	ctx := context.Background()
-	runtime := topologyRuntime(t, topologyRecord("ds-0", 0, 0, 0, 106))
-	pv, pvc := newLocalPVAndPVC("zero-topology", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-		map[string]string{annotationDatastoreID: "0"})
-	values, _, err := runtime.CompatibleSystemDatastoresForRuntimeContext(ctx, volumeRuntimeContextFromPVAndPVC(pv, pvc))
-	require.NoError(t, err)
-	require.Equal(t, []string{"0", "106"}, values)
+	runtime := topologyRuntime(t, topologyRecord("ds-0", 0, 0, 0, 106), topologyRecord("ds-111", 111, 111, 104))
 	webhook := &LastNodePreferenceWebhook{driver: &Driver{kubeRuntime: runtime}}
-	values, _, err = webhook.compatibleSystemDatastoresForPV(ctx, pv)
-	require.NoError(t, err)
-	require.Equal(t, []string{"0", "106"}, values)
+	for _, tc := range []struct {
+		name, annotation, attribute string
+		want                        []string
+	}{
+		{"placeholder only", "0", "", nil},
+		{"placeholder with backing identity", "0", "111", []string{"104"}},
+		{"corroborated zero", "0", "0", []string{"0", "106"}},
+		{"attribute-only zero", "", "0", []string{"0", "106"}},
+		{"legacy nonzero", "111", "", []string{"104"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pv, pvc := newLocalPVAndPVC("topology", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				map[string]string{annotationDatastoreID: tc.annotation})
+			if tc.attribute != "" {
+				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: tc.attribute}
+			}
+			values, _, err := runtime.CompatibleSystemDatastoresForRuntimeContext(ctx, volumeRuntimeContextFromPVAndPVC(pv, pvc))
+			if tc.want == nil {
+				require.ErrorContains(t, err, "placement is unverified")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, values)
+			values, _, err = webhook.compatibleSystemDatastoresForPV(ctx, pv)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, values)
+		})
+	}
 }

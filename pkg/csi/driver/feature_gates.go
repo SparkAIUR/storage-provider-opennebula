@@ -20,6 +20,7 @@ type FeatureGates struct {
 	LocalRWOStaleMountRecovery  bool
 	LocalRWOAutoProtection      bool
 	TopologyAccessibility       bool
+	NodeRequireTopology         bool
 }
 
 func defaultFeatureGates() FeatureGates {
@@ -41,6 +42,7 @@ func defaultFeatureGates() FeatureGates {
 func loadFeatureGates(cfg config.CSIPluginConfig) FeatureGates {
 	gates := defaultFeatureGates()
 	gates.CephFSStrictNodeBinding, _ = cfg.GetBool(config.CephFSStrictNodeBindingVar)
+	gates.NodeRequireTopology, _ = cfg.GetBool(config.NodeRequireTopologyVar)
 	raw, ok := cfg.GetString(config.FeatureGatesVar)
 	if !ok {
 		return gates

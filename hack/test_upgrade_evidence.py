@@ -34,6 +34,8 @@ def set_control_pod_images(bundle, images):
 NODE_ACCOUNT = "opennebula-csi-node-sa"
 NODE_STRICT_ENV = [
     {"name": "ONE_CSI_CEPHFS_STRICT_NODE_BINDING", "value": "true"},
+    {"name": "ONE_CSI_NODE_REQUIRE_TOPOLOGY", "value": "true"},
+    {"name": "ONE_CSI_FEATURE_GATES", "value": "topologyAccessibility=true"},
     {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
 ]
 NODE_ACCOUNT_QUERY = ("-n", "kube-system", "get", "serviceaccount", NODE_ACCOUNT)
@@ -77,7 +79,8 @@ def ready_node_census():
     return {
         "apiVersion": "v1", "kind": "NodeList", "metadata": {"resourceVersion": "40"},
         "items": [
-            {"metadata": {"name": name, "uid": f"node-{name}"}, "spec": {},
+            {"metadata": {"name": name, "uid": f"node-{name}",
+                          "labels": {"topology.opennebula.sparkaiur.io/system-ds": "0"}}, "spec": {},
              "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
             for name in ("0", "1", "2")
         ],
@@ -107,7 +110,8 @@ def rc1_evidence(candidate, bundle):
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}},
-                       "values": {"controller": {"replicaCount": 1}}}
+                       "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
+                                  "featureGates": {"topologyAccessibility": True}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -393,6 +397,8 @@ class EvidenceTest(unittest.TestCase):
             ("partial", "incomplete Node census"),
             ("wrong node", "cannot verify peer Node 2"),
             ("NotReady", "peer Node 2 is not Ready"),
+            ("unlabeled", "Node 2 system datastore topology is unverified"),
+            ("conflicted", "Node 2 system datastore topology is unverified"),
         ):
             with self.subTest(scenario=scenario):
                 candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -403,10 +409,26 @@ class EvidenceTest(unittest.TestCase):
                     census["metadata"]["continue"] = "another-page"
                 elif scenario == "wrong node":
                     census["items"][2]["metadata"]["name"] = "other"
+                elif scenario == "unlabeled":
+                    del census["items"][2]["metadata"]["labels"]
+                elif scenario == "conflicted":
+                    census["items"][2]["metadata"]["labels"]["topology.opennebula.sparkaiur.io/system-ds-conflict"] = "true"
                 else:
                     census["items"][2]["status"]["conditions"][0]["status"] = "False"
                 with self.assertRaisesRegex(ValueError, message):
                     evaluate(bundle, candidate)
+
+    def test_hpldb_rc1_readback_requires_strict_node_topology_configuration(self):
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        bundle["helmRelease"]["spec"]["values"]["node"]["requireTopology"] = False
+        with self.assertRaisesRegex(ValueError, "must declare node.requireTopology"):
+            evaluate(bundle, candidate)
+        candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+        for entry in bundle["nodePods"]["items"][0]["spec"]["containers"][0]["env"]:
+            if entry["name"] == "ONE_CSI_NODE_REQUIRE_TOPOLOGY":
+                entry["value"] = "false"
+        with self.assertRaisesRegex(ValueError, "requires literal ONE_CSI_NODE_REQUIRE_TOPOLOGY=true"):
+            evaluate(bundle, candidate)
 
     def test_hpldb_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)
@@ -1725,6 +1747,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     def node_observation(name, phase):
                         if name == "0":
                             observed = copy.deepcopy(node)
+                            observed["metadata"]["labels"] = {"topology.opennebula.sparkaiur.io/system-ds": "200"}
                             if node_drift or (mutate.called and scenario == "node uncordoned"):
                                 observed["spec"]["unschedulable"] = False
                             if mutate.called:
@@ -1736,7 +1759,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                     observed["metadata"]["deletionTimestamp"] = bundle["capturedAt"]
                             return observed
                         peer = {
-                            "metadata": {"name": name, "uid": f"node-{name}", "resourceVersion": "20"},
+                            "metadata": {"name": name, "uid": f"node-{name}", "resourceVersion": "20",
+                                         "labels": {"topology.opennebula.sparkaiur.io/system-ds": "200"}},
                             "status": {"conditions": [{"type": "Ready", "status": "True"}]},
                         }
                         metadata = peer["metadata"]
@@ -1979,7 +2003,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             elif rollout_drift and scenario == "approved Flux values change during final hold":
                                 observed["metadata"]["generation"] += 1
                                 observed["status"]["observedGeneration"] = observed["metadata"]["generation"]
-                                observed["spec"]["values"]["node"] = {"enabled": False}
+                                observed["spec"]["values"]["node"]["enabled"] = False
                             elif scenario == "wrong HelmRelease":
                                 observed["metadata"]["name"] = "other"
                             elif scenario == "live chart attempted RC4":

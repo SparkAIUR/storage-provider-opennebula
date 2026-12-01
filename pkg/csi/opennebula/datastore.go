@@ -104,6 +104,7 @@ type VolumeCreateResult struct {
 	CloneSourceImageID    *int
 	Datastore             Datastore
 	CapacityBytes         int64
+	Reused                bool
 	FallbackUsed          bool
 	AttemptedDatastoreIDs []int
 }

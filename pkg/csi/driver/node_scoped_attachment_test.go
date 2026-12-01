@@ -10375,7 +10375,7 @@ func TestControllerPublishRefreshesProtectionAndTarget(t *testing.T) {
 }
 
 func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
-	for _, mode := range []string{"renewed-grant", "replaced-pv", "unchanged", "datastore missing", "datastore zero"} {
+	for _, mode := range []string{"renewed-grant", "replaced-pv", "unchanged", "datastore missing", "placeholder zero", "datastore zero", "provisioning during patch"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const volume = "volume-test"
@@ -10387,6 +10387,9 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			case "datastore missing":
 				delete(pv.Annotations, annotationDatastoreID)
 				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "100"}
+			case "placeholder zero":
+				pv.Annotations[annotationDatastoreID] = "0"
+				pv.Annotations[annotationPlacementSummary] = `{"datastoreID":0,"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true}`
 			case "datastore zero":
 				pv.Annotations[annotationDatastoreID] = "0"
 				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "0"}
@@ -10396,7 +10399,17 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			driver := newStickyTestDriver(t, pv, pvc, node)
 			kube := driver.kubeRuntime.client.(*fake.Clientset)
 			attempted := make(chan struct{})
+			patches := 0
 			kube.PrependReactor("patch", "persistentvolumes", func(action ktesting.Action) (bool, kruntime.Object, error) {
+				patches++
+				if mode == "provisioning during patch" && patches == 1 {
+					changed := pv.DeepCopy()
+					changed.ResourceVersion = "2"
+					changed.Annotations[annotationDatastoreID] = "100"
+					changed.Annotations[annotationPlacementSummary] = `{"datastoreID":100,"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true,"unknown":1}`
+					require.NoError(t, kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumes"), changed, ""))
+					return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumes"), pv.Name, fmt.Errorf("resource version changed"))
+				}
 				defer close(attempted)
 				if mode == "renewed-grant" || mode == "replaced-pv" {
 					changedPV := pv.DeepCopy()
@@ -10443,7 +10456,15 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 				switch mode {
 				case "datastore missing":
 					require.NotContains(t, current.Annotations, annotationDatastoreID)
+					require.JSONEq(t, "100", string(summary["datastoreID"]))
+				case "placeholder zero":
+					require.Equal(t, "0", current.Annotations[annotationDatastoreID])
 					require.NotContains(t, summary, "datastoreID")
+				case "provisioning during patch":
+					require.Equal(t, 2, patches)
+					require.Equal(t, "100", current.Annotations[annotationDatastoreID])
+					require.JSONEq(t, "100", string(summary["datastoreID"]))
+					require.NotContains(t, summary, "unknown")
 				case "datastore zero":
 					require.Equal(t, "0", current.Annotations[annotationDatastoreID])
 					require.JSONEq(t, "0", string(summary["datastoreID"]))

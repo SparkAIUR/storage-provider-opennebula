@@ -471,6 +471,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			CapacityBytes:         capacityBytes,
 			Datastore:             datastore,
 			Metadata:              metadata,
+			Reused:                exists || !acknowledged,
 			FallbackUsed:          len(attemptedDatastores) > 1,
 			AttemptedDatastoreIDs: append([]int(nil), attemptedDatastores...),
 		}, release, nil

@@ -143,6 +143,8 @@ the reply with stale placement.
 
 After source approval and protected candidate publication, record the candidate's exact source, chart version `0.6.0-rc.1.one.7.4.2`, image pins and runtime digest aliases, and the live `kube-system` UID. Complete the inventory fio gate before changing the hpldb HelmRelease, chart, or control workloads.
 
+Set `featureGates.topologyAccessibility: true` and `node.requireTopology: true` in the hpldb RC1 HelmRelease. The replacement node driver waits for a valid live system datastore label before it registers. The supervisor and final readback verify these settings and the live Node labels.
+
 This hpldb rollout requires one CSI controller replica. Freeze the planned RC1 HelmRelease value `controller.replicaCount: 1` before the RC3 preactivation check. Preactivation verifies the same Ready StatefulSet-owned controller Pod before and after the fio census. Node deletion, replacement acceptance, and final readback each require an observed single Ready Pod at the current controller StatefulSet revision. The live StatefulSet counters and Pod ownership must agree with the configured replica count.
 
 The CSI clone and expand lock lives in a single controller process. Multi-replica operation is outside the approved RC1 rollout. The lock does not cover out-of-band provider writes or an interrupted operation whose outcome is still unresolved.

@@ -1072,6 +1072,32 @@ func TestNodeGetInfoRetriesAuthoritativeTopologyRead(t *testing.T) {
 	assert.Equal(t, 2, nodeReads)
 }
 
+func TestNodeGetInfoStrictTopologyRecoversAfterLabelAcquisition(t *testing.T) {
+	ctx := context.Background()
+	node := newReadyNode("worker", true)
+	client := fake.NewSimpleClientset(node)
+	ns := getTestNodeServer(nil)
+	ns.Driver.nodeID = node.Name
+	ns.Driver.PluginConfig.OverrideVal(config.NodeRequireTopologyVar, true)
+	ns.Driver.featureGates = loadFeatureGates(ns.Driver.PluginConfig)
+	ns.Driver.kubeRuntime = &KubeRuntime{client: client, enabled: true}
+	for _, label := range []string{"", "0104", "0"} {
+		node.Labels = map[string]string{"topology.opennebula.sparkaiur.io/system-ds": label}
+		_, err := client.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+		if !assert.NoError(t, err) {
+			return
+		}
+		info, err := ns.NodeGetInfo(ctx, &csi.NodeGetInfoRequest{})
+		if label == "0" {
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]string{"topology.opennebula.sparkaiur.io/system-ds": "0"}, info.GetAccessibleTopology().GetSegments())
+		} else {
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			assert.Nil(t, info)
+		}
+	}
+}
+
 func TestNodeGetInfoIncludesAccessibleTopologyWhenEnabled(t *testing.T) {
 	tempDir := t.TempDir()
 	ns := getTestNodeServer([]string{tempDir})

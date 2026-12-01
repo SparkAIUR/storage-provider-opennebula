@@ -155,6 +155,7 @@ func TestCloneLostAcknowledgementRestartAndCloneOfClone(t *testing.T) {
 			restarted := *p
 			result, err = restarted.CloneVolume(context.Background(), "child", "source", selection)
 			require.NoError(t, err)
+			require.True(t, result.Reused)
 			require.EqualValues(t, 128*sizeConversion, result.CapacityBytes)
 			require.Equal(t, 1, mutations)
 			require.Equal(t, 7, parent[8])

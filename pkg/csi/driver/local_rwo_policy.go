@@ -575,9 +575,9 @@ var publishAuthorityAnnotations = []string{
 	annotationPublishMoveReceipt,
 }
 
-func samePublishAnnotations(admitted, current map[string]string) bool {
+func samePublishAnnotations(admitted, current map[string]string, ignored ...string) bool {
 	for _, key := range publishAuthorityAnnotations {
-		if admitted[key] != current[key] {
+		if !slices.Contains(ignored, key) && admitted[key] != current[key] {
 			return false
 		}
 	}
@@ -640,11 +640,14 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 }
 
 func publishPVMatches(pv *corev1.PersistentVolume, binding *VolumeRuntimeContext, driver, volumeID string) bool {
+	return publishPVIdentityMatches(pv, binding, driver, volumeID) && samePublishAnnotations(binding.PVAnnotations, pv.Annotations)
+}
+
+func publishPVIdentityMatches(pv *corev1.PersistentVolume, binding *VolumeRuntimeContext, driver, volumeID string) bool {
 	return pv != nil && pv.UID == binding.pvUID && pv.Spec.CSI != nil && pv.Spec.CSI.Driver == driver &&
 		pv.Spec.CSI.VolumeHandle == volumeID && pv.Status.Phase == binding.pvPhase &&
 		(pv.DeletionTimestamp != nil) == binding.pvDeleting && reflect.DeepEqual(binding.pvClaimRef, pv.Spec.ClaimRef) &&
-		slices.Equal(pv.Spec.AccessModes, binding.AccessModes) && pv.Spec.CSI.VolumeAttributes[annotationBackend] == binding.backendAttribute &&
-		samePublishAnnotations(binding.PVAnnotations, pv.Annotations)
+		slices.Equal(pv.Spec.AccessModes, binding.AccessModes) && pv.Spec.CSI.VolumeAttributes[annotationBackend] == binding.backendAttribute
 }
 
 type publishProtectionCheckKey struct{}

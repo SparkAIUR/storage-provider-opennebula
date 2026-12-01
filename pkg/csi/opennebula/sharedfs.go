@@ -89,6 +89,7 @@ type SharedVolumeCreateResult struct {
 	Datastore             Datastore
 	VolumeContext         map[string]string
 	Metadata              SharedVolumeMetadata
+	Reused                bool
 	FallbackUsed          bool
 	AttemptedDatastoreIDs []int
 }

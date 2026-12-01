@@ -579,7 +579,7 @@ def main():
 
     def read_node_census(names):
         require(args.node in names, "eligible pod coverage differs")
-        nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, selected=args.node)
+        nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, selected=args.node, require_topology=True)
         return nodes[args.node], {name: node["metadata"].get("uid") for name, node in nodes.items()}
 
     def recheck_node_census():

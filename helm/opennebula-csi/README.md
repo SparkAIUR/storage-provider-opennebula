@@ -550,6 +550,7 @@ Node replacement follows the [supervised upgrade procedure](../../docs/opennebul
 | `node.tolerations` | Tolerations for the node DaemonSet. | `[{"operator":"Exists"}]` | No |
 | `node.affinity` | Affinity rules for the node DaemonSet. | `{}` | No |
 | `node.extraArgs` | Extra CLI args appended only to the node driver container. | `[]` | No |
+| `node.requireTopology` | Require a live system datastore label for NodeGetInfo when topology is enabled. Set this to `true` with `featureGates.topologyAccessibility: true` for the supervised hpldb RC1 rollout. | `false` | No |
 | `node.extraEnv` | Extra environment variables appended only to the node driver container. | `[]` | No |
 | `node.kubeAPI.qps` | Kubernetes client QPS for the node driver container. | `20` | No |
 | `node.kubeAPI.burst` | Kubernetes client burst for the node driver container. | `40` | No |

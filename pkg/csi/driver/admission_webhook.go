@@ -405,15 +405,14 @@ func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.
 	if opennebula.IsSharedFilesystemVolumeID(pv.Spec.CSI.VolumeHandle) || strings.EqualFold(strings.TrimSpace(pv.Annotations[annotationBackend]), "cephfs") {
 		return nil, "shared filesystem volumes are node-agnostic", nil
 	}
-	rawDatastoreID := strings.TrimSpace(pv.Annotations[annotationDatastoreID])
-	if rawDatastoreID == "" {
-		return nil, "missing datastore-id annotation", nil
+	datastoreID, err := pvPlacementDatastoreID(pv)
+	if err != nil {
+		return nil, "", err
 	}
-	datastoreID, err := strconv.Atoi(rawDatastoreID)
-	if err != nil || datastoreID < 0 {
-		return nil, "", fmt.Errorf("invalid datastore-id annotation %q", rawDatastoreID)
+	if datastoreID == nil {
+		return nil, "PV datastore placement is unverified", nil
 	}
-	return w.driver.kubeRuntime.compatibleSystemDatastoresForDatastore(ctx, datastoreID)
+	return w.driver.kubeRuntime.compatibleSystemDatastoresForDatastore(ctx, *datastoreID)
 }
 
 func (w *LastNodePreferenceWebhook) lastNodePreferenceEnabled() bool {

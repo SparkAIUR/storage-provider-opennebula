@@ -118,9 +118,9 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		metadata.SubvolumeName = sanitizeSubvolumeName(req.Name)
 
 		finishAttempt := beginDatastoreAttempt(datastore.ID)
-		if err = p.authorizeCephFSProvisioning(ctx, req.Selection, datastore); err == nil {
-			err = p.ensureSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
-		}
+		subpath, reused, err := p.ensureSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets, func() error {
+			return p.authorizeCephFSProvisioning(ctx, req.Selection, datastore)
+		})
 		finishAttempt()
 		recordDatastoreProvisioningResult(datastore.ID, err == nil)
 		if err != nil {
@@ -130,10 +130,11 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			}
 			return nil, err
 		}
-
-		subpath, err := p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)
-		if err != nil {
-			return nil, err
+		if subpath == "" {
+			subpath, err = p.getSubvolumePath(ctx, datastore, metadata, req.Secrets)
+			if err != nil {
+				return nil, err
+			}
 		}
 		metadata.Subpath = cleanSharedPath(subpath)
 
@@ -153,6 +154,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			CapacityBytes:         req.SizeBytes,
 			Datastore:             datastore,
 			Metadata:              metadata,
+			Reused:                reused,
 			FallbackUsed:          len(attemptedDatastores) > 1,
 			AttemptedDatastoreIDs: append([]int(nil), attemptedDatastores...),
 		}, nil
@@ -539,7 +541,20 @@ func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datas
 	return sizeBytes, nil
 }
 
-func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) error {
+func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string, authorize func() error) (string, bool, error) {
+	if err := authorize(); err != nil {
+		return "", false, err
+	}
+	path, err := p.getSubvolumePath(ctx, datastore, metadata, secrets)
+	if err == nil {
+		return path, true, nil
+	}
+	if !isCephNotFoundError(err, nil) || cephCommandInterrupted(ctx, err) {
+		return "", false, err
+	}
+	if err := authorize(); err != nil {
+		return "", false, err
+	}
 	args := []string{"fs", "subvolume", "create", metadata.FSName, metadata.SubvolumeName}
 	if metadata.SubvolumeGroup != "" {
 		args = append(args, "--group_name", metadata.SubvolumeGroup)
@@ -549,14 +564,11 @@ func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Da
 	}
 
 	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
-	if err != nil {
-		if isCephAlreadyExistsError(err, output) {
-			return nil
-		}
-		return err
+	reused := isCephAlreadyExistsError(err, output)
+	if err != nil && !reused {
+		return "", false, err
 	}
-
-	return nil
+	return "", reused, nil
 }
 
 func (p *CephFSVolumeProvider) createSubvolumeSnapshot(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, snapshotName string, secrets map[string]string) error {

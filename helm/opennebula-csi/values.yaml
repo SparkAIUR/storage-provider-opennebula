@@ -218,6 +218,7 @@ inventoryController:
     burst: 40
 
 node:
+  requireTopology: false
   podAnnotations: {}
   resources: {}
   nodeSelector: {}
