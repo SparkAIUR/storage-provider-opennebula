@@ -422,6 +422,14 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		case cephFSCloneAmbiguous:
 			release.retain = fmt.Sprintf("clone %s on datastore %d may still be in progress", metadata.SubvolumeName, datastore.ID)
 		}
+		if err == nil {
+			switch {
+			case !acknowledged && reportedSnapshot == "":
+				err = fmt.Errorf("%w: completed CephFS clone %s has no verified source lineage", ErrConflictingAttachmentEvidence, metadata.SubvolumeName)
+			case acknowledged && reportedSnapshot != "" && reportedSnapshot != snapshot.SnapshotName:
+				err = fmt.Errorf("%w: CephFS clone reported a different snapshot than the acknowledged dispatch", ErrConflictingAttachmentEvidence)
+			}
+		}
 		if err != nil {
 			recordDatastoreProvisioningResult(datastore.ID, false)
 			return nil, release, err
@@ -441,9 +449,6 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 		limit := req.Selection.LimitBytes
 		if capacityBytes < growthBytes && (limit == 0 || growthBytes <= limit) {
-			if reportedSnapshot != "" && reportedSnapshot != expectedSnapshot {
-				return nil, release, fmt.Errorf("%w: CephFS clone reported a different snapshot than the acknowledged dispatch", ErrConflictingAttachmentEvidence)
-			}
 			current, err := p.getCloneStatus(ctx, datastore, metadata, req.Secrets)
 			if err != nil {
 				return nil, release, fmt.Errorf("%w: cannot recheck CephFS clone target before growth: %v", ErrConflictingAttachmentEvidence, err)

@@ -29,13 +29,16 @@ snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
 Listing snapshots by source returns the RC4 identity-only handle with any
-verified quota and creation time reported separately. `CreateSnapshot` retains
-the RC4 handle encoding when Ceph supplies the historical quota and creation
+verified quota and creation time reported separately. `CreateSnapshot` uses
+the RC4 handle format when Ceph supplies the snapshot's quota and creation
 time. If Ceph omits the historical quota, the driver returns the identity-only
-handle and reports size zero, which CSI uses for unknown size. RC4 embedded the
-source volume's observed size in its create reply. Without a recorded historical
-quota, the driver cannot reconstruct the exact handle from a lost RC4 reply.
-Previously issued handles remain usable for lookup, restore and deletion.
+handle and reports size zero, which CSI uses for unknown size. RC4 embedded a
+size read from the live source after taking the snapshot. If the source grew
+between snapshot creation and that read, RC4 could record a larger size than
+the snapshot quota. An RC1 retry can therefore return a different handle after
+a lost RC4 reply, even when Ceph still reports the snapshot quota. Recovering
+the exact earlier handle requires a retained copy of it. Previously issued
+handles remain usable for lookup, restore and deletion.
 
 The reserved namespace is private to the clone lifecycle: a CSI snapshot
 handle naming a `one-csi-seed-*` snapshot is refused for restore, deletion and
@@ -65,7 +68,10 @@ destination the provider:
    subvolume with the reserved seed, the legacy seed (a clone dispatched
    before upgrade), or, for a restore, the user snapshot. A pending or
    running clone that reports no source, or another source, stops the request
-   with `ErrCloneConflict` and a logged diagnostic.
+   with `ErrCloneConflict` and a logged diagnostic. A completed target can
+   be returned only after a status read verifies its source during this request
+   or Ceph acknowledges dispatch of the exact requested clone. `EEXIST` does
+   not acknowledge dispatch.
 3. Otherwise, for a volume clone, checks whether the reserved seed already
    exists, checks source and destination authority at the seed-create boundary,
    creates the seed. For a new clone or restore with a CSI capacity limit,
@@ -101,8 +107,18 @@ A failed Ceph command is settled three ways: it never started, Ceph answered
 with an error (`Error E...`), or its reply was lost (caller cancellation, the
 command deadline, a client-side `ETIMEDOUT`/`EINTR`/connection error, or no
 Ceph answer). Only the first two prove the request did
-not apply. Removal uses `--force`, which only tolerates
-an absent snapshot. Ceph still refuses to remove a snapshot with pending clones.
+not apply. Snapshot removal uses `--force` for idempotency. Ceph still
+refuses to remove a snapshot with pending clones.
+
+Absence checks require the Ceph CLI's `ENOENT` exit status and a diagnostic
+naming the requested snapshot, subvolume, or snapshot's source subvolume as
+appropriate to the command. Subvolume path lookup, removal, and clone status
+use the manager's subvolume discovery. Snapshot info also identifies a missing
+snapshot by name. The offline tests use these provider diagnostics. [Ceph CLI
+exit status](https://github.com/ceph/ceph/blob/v19.2.3/src/ceph.in#L1208-L1228)
+· [Ceph volume commands](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/fs/volume.py)
+· [Subvolume discovery](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/fs/operations/versions/subvolume_base.py#L354-L359)
+· [Snapshot info](https://github.com/ceph/ceph/blob/v19.2.3/src/pybind/mgr/volumes/fs/operations/versions/subvolume_v1.py#L759-L763)
 
 ### Known gaps
 
@@ -112,12 +128,10 @@ provisioner normally serializes a claim, but closing this fully needs
 coordination across controller replicas and is not part of this change.
 
 A retry denied by a destination maintenance hold or skipped for capacity leaves
-the earlier seed in place. Ceph can omit the source of a completed clone. A
-retry that finds the target complete with a compatible quota can still accept
-it by deterministic target name. When the quota is below the requested
-minimum and terminal lineage is unavailable, the request fails and leaves
-the target intact for operator review. A terminal status without a verified
-source or acknowledged dispatch cannot authorize seed removal. Operators
+the earlier seed in place. Ceph can omit the source of a completed clone. If a
+retry cannot verify lineage for that target, it fails and leaves the target
+intact for operator review regardless of quota. A terminal status without a
+verified source or acknowledged dispatch cannot authorize seed removal. Operators
 should correlate the exact seed with the original clone attempt before
 manual cleanup.
 

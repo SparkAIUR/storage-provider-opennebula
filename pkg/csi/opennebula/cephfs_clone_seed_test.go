@@ -730,12 +730,16 @@ func TestCephFSCloneRetryAfterUnboundCompletionRetainsReservedSeed(t *testing.T)
 	model.snapshots[reservedSeed] = true
 	model.target = &cephTarget{states: []string{"complete"}}
 	p := cephFSCloneFixture(t, model)
-	_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
-	require.NoError(t, err)
+	req := cephFSCloneRequest(t, nil)
+	req.Selection.RequiredBytes = 1 << 29
+	result, err := p.CloneSharedVolume(context.Background(), req)
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+	require.Nil(t, result)
 	require.Zero(t, model.count(seedCreate))
 	require.Empty(t, model.mentioning("fs subvolume snapshot clone"))
 	require.Zero(t, model.count(seedRemove))
 	require.True(t, model.hasSnapshot(reservedSeed))
+	require.NotNil(t, model.target)
 }
 
 func TestCephFSCloneUnboundTerminalReadbackDoesNotReleaseSeed(t *testing.T) {
@@ -744,7 +748,7 @@ func TestCephFSCloneUnboundTerminalReadbackDoesNotReleaseSeed(t *testing.T) {
 			model := newCephModel()
 			model.hook(cloneStart, func(context.Context) ([]byte, error, bool) {
 				model.mu.Lock()
-				model.target = &cephTarget{states: []string{"complete"}}
+				model.target = &cephTarget{states: []string{"complete"}, source: "another-snapshot"}
 				model.mu.Unlock()
 				if reply == "lost" {
 					return nil, context.DeadlineExceeded, true
@@ -752,15 +756,61 @@ func TestCephFSCloneUnboundTerminalReadbackDoesNotReleaseSeed(t *testing.T) {
 				return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
 			})
 			p := cephFSCloneFixture(t, model)
-			_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
+			result, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
+			require.Nil(t, result)
 			if reply == "lost" {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.ErrorContains(t, err, "not bound to this seed")
 			} else {
-				require.NoError(t, err)
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 			}
 			require.Zero(t, model.count(seedRemove))
 			require.True(t, model.hasSnapshot(reservedSeed))
+			require.Equal(t, "another-snapshot", model.target.source)
+		})
+	}
+}
+
+func TestCephFSSnapshotRestoreRequiresProofOfCompletedSource(t *testing.T) {
+	for _, scenario := range []string{"existing", "EEXIST", "acknowledged", "verified lineage"} {
+		t.Run(scenario, func(t *testing.T) {
+			model := newCephModel()
+			p := cephFSCloneFixture(t, model)
+			req := cephFSCloneRequest(t, nil)
+			req.Selection.RequiredBytes = 1 << 29
+			const source = "user-snap"
+			snapshotID, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+				DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+				SubvolumeName: "src", SnapshotName: source, SourceVolumeID: req.SourceVolumeID,
+			})
+			require.NoError(t, err)
+			req.SourceVolumeID, req.SourceSnapshotID = "", snapshotID
+			model.snapshots[source] = true
+			other := &cephTarget{states: []string{"complete"}, source: "another-snapshot"}
+			switch scenario {
+			case "existing":
+				model.target = other
+			case "EEXIST":
+				model.hook(strings.Replace(cloneStart, reservedSeed, source, 1), func(context.Context) ([]byte, error, bool) {
+					model.target = other
+					return []byte("Error EEXIST: subvolume 'one-csi-pvc-clone' exists"), errors.New("exit status 17"), true
+				})
+			case "verified lineage":
+				model.target = &cephTarget{states: []string{"in-progress", "complete"}, source: source}
+			}
+			result, err := p.CloneSharedVolume(context.Background(), req)
+			if scenario == "existing" || scenario == "EEXIST" {
+				require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				require.Nil(t, result)
+				require.Same(t, other, model.target)
+			} else {
+				require.NoError(t, err)
+				require.NotEmpty(t, result.VolumeID)
+				require.Equal(t, scenario == "verified lineage", result.Reused)
+			}
+			require.True(t, model.hasSnapshot(source))
+			require.Empty(t, model.mentioning("snapshot rm"))
+			require.Empty(t, model.mentioning("subvolume resize"))
 		})
 	}
 }
@@ -774,6 +824,23 @@ func TestCephFSCloneRetryResumesReservedSeedClone(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, model.count(seedCreate))
 	require.Equal(t, 1, model.count(seedRemove))
+}
+
+func TestCephFSCloneRejectsDifferentSnapshotAfterAcknowledgement(t *testing.T) {
+	model := newCephModel()
+	model.hook(cloneStart, func(context.Context) ([]byte, error, bool) {
+		model.target = &cephTarget{states: []string{"complete"}, source: legacySeed, terminalSource: true}
+		return nil, nil, true
+	})
+	p := cephFSCloneFixture(t, model)
+	req := cephFSCloneRequest(t, nil)
+	req.Selection.RequiredBytes = 1 << 29
+	result, err := p.CloneSharedVolume(context.Background(), req)
+	require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+	require.Nil(t, result)
+	require.Equal(t, legacySeed, model.target.source)
+	require.True(t, model.hasSnapshot(reservedSeed))
+	require.Zero(t, model.count(seedRemove))
 }
 
 func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
@@ -965,6 +1032,33 @@ func TestCephFSLifecyclePreservesCredentialFailures(t *testing.T) {
 	require.Len(t, model.mentioning("snapshot create"), 1)
 }
 
+func TestCephFSSubvolumeDeletionRequiresNamedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		absent bool
+	}{
+		{"Error ENOENT: subvolume 'src' does not exist\n", true},
+		{"Error ENOENT: subvolume 'other' does not exist", false},
+		{"Error ENOENT: mount path missing for subvolume 'src'", false},
+		{"Error ENOENT: subvolume does not exist", false},
+	} {
+		t.Run(strings.TrimSpace(tc.output), func(t *testing.T) {
+			model := newCephModel()
+			p := cephFSCloneFixture(t, model)
+			req := cephFSCloneRequest(t, nil)
+			model.hook("fs subvolume rm cephfs-prod src --group_name csi", func(context.Context) ([]byte, error, bool) {
+				return []byte(tc.output), errCephENOENT, true
+			})
+			err := p.DeleteSharedVolume(context.Background(), req.SourceVolumeID, req.Secrets)
+			if tc.absent {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errCephENOENT)
+			}
+		})
+	}
+}
+
 func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 	for _, operation := range []string{"create race", "clone", "restore"} {
 		for _, tc := range []struct {
@@ -1003,14 +1097,20 @@ func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
 						return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
 					})
 				} else {
-					model.target = &cephTarget{states: []string{"complete"}}
+					source := reservedSeed
 					if operation == "restore" {
+						source = "user-snap"
 						snapshotID, encodeErr := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
 							DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
 							SubvolumeName: "src", SnapshotName: "user-snap", SourceVolumeID: req.SourceVolumeID,
 						})
 						require.NoError(t, encodeErr)
 						req.SourceVolumeID, req.SourceSnapshotID = "", snapshotID
+					}
+					model.target = &cephTarget{states: []string{"complete"}, source: source, terminalSource: true}
+					if tc.name == "undersized" {
+						model.target.states = []string{"in-progress", "complete"}
+						model.target.terminalSource = false
 					}
 				}
 				model.hook("--format json fs subvolume info cephfs-prod one-csi-pvc-clone --group_name csi", quota)
@@ -1162,7 +1262,7 @@ func TestCephFSCloneQuotaRetryRequiresCurrentLineage(t *testing.T) {
 				switch scenario {
 				case "missing lineage":
 					require.Nil(t, result)
-					require.Equal(t, codes.AlreadyExists, status.Code(err))
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
 					require.Zero(t, model.count(resize))
 				case "changed lineage":
 					require.Nil(t, result)
@@ -1360,7 +1460,7 @@ func TestCephFSCloneRechecksClaimIncarnation(t *testing.T) {
 			case "resize":
 				req.SizeBytes = 2 << 30
 			case "existing result":
-				model.target = &cephTarget{states: []string{"complete"}}
+				model.target = &cephTarget{states: []string{"complete"}, source: reservedSeed, terminalSource: true}
 				req.SizeBytes = 0
 			}
 			result, err := p.CloneSharedVolume(context.Background(), req)
@@ -1556,6 +1656,14 @@ func TestCephFSCloneClientTimeoutKeepsSeed(t *testing.T) {
 }
 
 func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
+	const rc4HandlePrefix = "cephfs-snapshot:eyJkYXRhc3RvcmVJRCI6MzAwLCJiYWNrZW5kIjoiY2VwaGZzIiwiZnNOYW1lIjoiY2VwaGZzLXByb2QiLCJzdWJ2b2x1bWVH" +
+		"cm91cCI6ImNzaSIsInN1YnZvbHVtZU5hbWUiOiJzcmMiLCJzbmFwc2hvdE5hbWUiOiJvbmUtY3NpLXNuYXAtZGF0YSIsInNvdXJjZVZvbHVtZUlE" +
+		"IjoiY2VwaGZzOmV5SmtZWFJoYzNSdmNtVkpSQ0k2TXpBd0xDSnRiMlJsSWpvaVpIbHVZVzFwWXlJc0ltWnpUbUZ0WlNJNkltTmxjR2htY3kxd2Nt" +
+		"OWtJaXdpYzNWaWRtOXNkVzFsUjNKdmRYQWlPaUpqYzJraUxDSnpkV0p3WVhSb0lqb2lMM1p2YkhWdFpYTXZZM05wTDNOeVl5SXNJbUpoWTJ0bGJt" +
+		"UWlPaUpqWlhCb1puTWlMQ0p6ZFdKMmIyeDFiV1ZPWVcxbElqb2ljM0pqSW4wI"
+	const rc4ListID = rc4HandlePrefix + "n0"
+	const rc4CreateID = rc4HandlePrefix + "iwiY3JlYXRpb25Vbml4IjoxNzk1MzkyMDAwLCJzaXplQnl0ZXMiOjEwNzM3NDE4MjR9"
+	const rc4ExpandedSourceID = rc4HandlePrefix + "iwiY3JlYXRpb25Vbml4IjoxNzk1MzkyMDAwLCJzaXplQnl0ZXMiOjIxNDc0ODM2NDh9"
 	ctx := context.Background()
 	model := newCephModel()
 	provider := cephFSCloneFixture(t, model)
@@ -1565,22 +1673,14 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1<<30, initial.SizeBytes)
 	created := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
-	rc4Identity := SharedVolumeSnapshotMetadata{
-		DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
-		SubvolumeName: "src", SnapshotName: "one-csi-snap-data", SourceVolumeID: req.SourceVolumeID,
-	}
-	rc4ListID, err := EncodeSharedVolumeSnapshotID(rc4Identity)
-	require.NoError(t, err)
-	rc4Identity.CreationUnix, rc4Identity.SizeBytes = created.Unix(), 1<<30
-	rc4CreateID, err := EncodeSharedVolumeSnapshotID(rc4Identity)
-	require.NoError(t, err)
 	require.Equal(t, rc4CreateID, initial.SnapshotID)
 
 	model.subvolumes["src"] = 2 << 30
 	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
 	require.NoError(t, err)
 	require.EqualValues(t, 1<<30, retry.SizeBytes)
-	require.Equal(t, initial.SnapshotID, retry.SnapshotID)
+	require.Equal(t, rc4CreateID, retry.SnapshotID)
+	require.NotEqual(t, rc4ExpandedSourceID, retry.SnapshotID)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
 	for snapshotID, expectedID := range map[string]string{rc4CreateID: rc4CreateID, "": rc4ListID} {
@@ -1594,21 +1694,23 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	require.Len(t, model.mentioning("snapshot create"), 1)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
-	legacy, err := DecodeSharedVolumeSnapshotID(initial.SnapshotID)
-	require.NoError(t, err)
-	legacy.SizeBytes = 2 << 30
-	legacyID, err := EncodeSharedVolumeSnapshotID(legacy)
-	require.NoError(t, err)
-	snapshots, _, err := provider.ListSharedSnapshots(ctx, legacyID, "", 0, "", req.Secrets)
+	snapshots, _, err := provider.ListSharedSnapshots(ctx, rc4ExpandedSourceID, "", 0, "", req.Secrets)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
-	require.Equal(t, legacyID, snapshots[0].SnapshotID)
+	require.Equal(t, rc4ExpandedSourceID, snapshots[0].SnapshotID)
 	require.EqualValues(t, 1<<30, snapshots[0].SizeBytes)
-	snapshots, _, err = provider.ListSharedSnapshots(ctx, legacyID, "", 0, "", nil)
+	snapshots, _, err = provider.ListSharedSnapshots(ctx, rc4ExpandedSourceID, "", 0, "", nil)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
-	require.Equal(t, legacyID, snapshots[0].SnapshotID)
+	require.Equal(t, rc4ExpandedSourceID, snapshots[0].SnapshotID)
 	require.Zero(t, snapshots[0].SizeBytes)
+	req.SourceVolumeID, req.SourceSnapshotID = "", rc4ExpandedSourceID
+	restored, err := provider.CloneSharedVolume(ctx, req)
+	require.NoError(t, err)
+	require.NotEmpty(t, restored.VolumeID)
+	require.True(t, model.hasSnapshot("one-csi-snap-data"))
+	require.NoError(t, provider.DeleteSharedSnapshot(ctx, rc4ExpandedSourceID, req.Secrets))
+	require.False(t, model.hasSnapshot("one-csi-snap-data"))
 }
 
 func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
@@ -1690,9 +1792,11 @@ func TestCephFSCredentialedSnapshotLookupRequiresCephReadback(t *testing.T) {
 		cause        error
 		absent       bool
 	}{
-		{"authoritative absence", "Error ENOENT: snapshot 'one-csi-snap-data' does not exist", errCephENOENT, true},
+		{"authoritative absence", "\nError ENOENT: snapshot 'one-csi-snap-data' does not exist\n", errCephENOENT, true},
 		{"authoritative source absence", "Error ENOENT: subvolume 'src' does not exist", errCephENOENT, true},
 		{"different snapshot", "Error ENOENT: snapshot 'other' does not exist", errCephENOENT, false},
+		{"unnamed snapshot", "Error ENOENT: snapshot does not exist", errCephENOENT, false},
+		{"wrong exit status", "Error ENOENT: snapshot 'one-csi-snap-data' does not exist", utilexec.CodeExitError{Err: errors.New("exit status 1"), Code: 1}, false},
 		{"missing keyring", "Error ENOENT: keyring not found", errCephENOENT, false},
 		{"permission error", "Error EACCES: keyring not found", errors.New("exit status 13"), false},
 		{"transport error", "Error ENOTCONN: not connected", errors.New("connection lost"), false},
