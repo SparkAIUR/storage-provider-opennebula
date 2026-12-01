@@ -1756,13 +1756,13 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	issued.SizeBytes = 1 << 30
 	issuedID, err := EncodeSharedVolumeSnapshotID(issued)
 	require.NoError(t, err)
-	for requestedID, wantTime := range map[string]time.Time{legacy.SnapshotID: created, issuedID: created.Add(-time.Hour)} {
+	for _, requestedID := range []string{legacy.SnapshotID, issuedID} {
 		found, _, err := provider.ListSharedSnapshots(ctx, requestedID, "", 0, "", req.Secrets)
 		require.NoError(t, err)
 		require.Len(t, found, 1)
 		require.Zero(t, found[0].SizeBytes)
 		require.Equal(t, requestedID, found[0].SnapshotID)
-		require.Equal(t, wantTime, found[0].CreationTime)
+		require.Equal(t, created, found[0].CreationTime)
 		require.True(t, found[0].ReadyToUse)
 	}
 
@@ -1807,26 +1807,59 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	require.False(t, model.hasSnapshot("one-csi-snap-legacy"))
 }
 
-func TestCephFSSnapshotRepliesUseLegacyCreationTimeFallback(t *testing.T) {
+func TestCephFSSnapshotReplayRequiresCreationTime(t *testing.T) {
 	ctx := context.Background()
 	model := newCephModel()
 	provider := cephFSCloneFixture(t, model)
 	req := cephFSCloneRequest(t, nil)
-	model.snapshots["one-csi-snap-data"] = true
+	createdAt := time.Date(2026, 11, 23, 0, 0, 0, 123456000, time.UTC)
+	snapshotInfo := `{"created_at":"2026-11-23 00:00:00.123456","bytes_quota":1073741824}`
 	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-data --group_name csi", func(context.Context) ([]byte, error, bool) {
-		return []byte(`{"created_at":"unknown","bytes_quota":1073741824}`), nil, true
+		if !model.hasSnapshot("one-csi-snap-data") {
+			return nil, nil, false
+		}
+		return []byte(snapshotInfo), nil, true
 	})
 	created, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
 	require.NoError(t, err)
-	want := VolumeSnapshot{
-		SnapshotID: created.SnapshotID, SourceVolumeID: req.SourceVolumeID,
-		CreationTime: time.Unix(0, 0).UTC(), SizeBytes: 1 << 30, ReadyToUse: true,
-	}
-	require.Equal(t, want, *created)
-	for _, snapshotID := range []string{created.SnapshotID, ""} {
-		found, next, err := provider.ListSharedSnapshots(ctx, snapshotID, req.SourceVolumeID, 0, "", req.Secrets)
+	require.Equal(t, createdAt, created.CreationTime)
+	replay, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
+	require.NoError(t, err)
+	require.Equal(t, created.SnapshotID, replay.SnapshotID)
+
+	listed, _, err := provider.ListSharedSnapshots(ctx, "", req.SourceVolumeID, 0, "", req.Secrets)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Equal(t, createdAt, listed[0].CreationTime)
+	identityID := listed[0].SnapshotID
+	require.NotEqual(t, created.SnapshotID, identityID)
+	for _, snapshotID := range []string{created.SnapshotID, identityID} {
+		found, _, err := provider.ListSharedSnapshots(ctx, snapshotID, "", 0, "", req.Secrets)
 		require.NoError(t, err)
-		require.Equal(t, []VolumeSnapshot{want}, found)
+		require.Len(t, found, 1)
+		require.Equal(t, snapshotID, found[0].SnapshotID)
+		require.Equal(t, createdAt, found[0].CreationTime)
+	}
+
+	snapshotInfo = `{"created_at":"unknown","bytes_quota":1073741824}`
+	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
+	require.ErrorContains(t, err, "has no verified creation time")
+	require.Nil(t, retry)
+	require.Len(t, model.mentioning("snapshot create"), 1)
+	for _, tc := range []struct {
+		requested, expected string
+		time                time.Time
+	}{
+		{created.SnapshotID, created.SnapshotID, time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)},
+		{identityID, identityID, time.Unix(0, 0).UTC()},
+		{"", identityID, time.Unix(0, 0).UTC()},
+	} {
+		found, next, err := provider.ListSharedSnapshots(ctx, tc.requested, req.SourceVolumeID, 0, "", req.Secrets)
+		require.NoError(t, err)
+		require.Equal(t, []VolumeSnapshot{{
+			SnapshotID: tc.expected, SourceVolumeID: req.SourceVolumeID,
+			CreationTime: tc.time, SizeBytes: 1 << 30, ReadyToUse: true,
+		}}, found)
 		require.Empty(t, next)
 	}
 }

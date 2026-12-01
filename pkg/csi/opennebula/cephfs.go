@@ -272,10 +272,11 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, err
 	}
 
-	if info.CreatedAt.Unix() != 0 {
-		snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
-		snapshotMetadata.SizeBytes = info.BytesQuota
+	if info.CreatedAt.IsZero() {
+		return nil, fmt.Errorf("CephFS snapshot %q has no verified creation time", snapshotName)
 	}
+	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+	snapshotMetadata.SizeBytes = info.BytesQuota
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -318,26 +319,21 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		var size int64
-		createdAt := time.Unix(metadata.CreationUnix, 0).UTC()
+		var info cephFSSnapshotInfo
 		if len(secrets) > 0 {
-			info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
+			info, err = p.getSnapshotInfo(ctx, datastore, metadata, secrets)
 			if errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) {
 				return nil, "", nil
 			}
 			if err != nil {
 				return nil, "", err
 			}
-			if metadata.CreationUnix == 0 {
-				createdAt = info.CreatedAt
-			}
-			size = info.BytesQuota
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
 			SnapshotID:     snapshotID,
 			SourceVolumeID: metadata.SourceVolumeID,
-			CreationTime:   createdAt,
-			SizeBytes:      size,
+			CreationTime:   info.listCreationTime(metadata.CreationUnix),
+			SizeBytes:      info.BytesQuota,
 			ReadyToUse:     true,
 		})
 	case strings.TrimSpace(sourceVolumeID) != "":
@@ -374,7 +370,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			snapshots = append(snapshots, VolumeSnapshot{
 				SnapshotID:     encodedSnapshotID,
 				SourceVolumeID: sourceVolumeID,
-				CreationTime:   info.CreatedAt,
+				CreationTime:   info.listCreationTime(0),
 				SizeBytes:      info.BytesQuota,
 				ReadyToUse:     true,
 			})
@@ -918,7 +914,14 @@ func parseCephTimestamp(value string) time.Time {
 		}
 	}
 
-	return time.Unix(0, 0).UTC()
+	return time.Time{}
+}
+
+func (info cephFSSnapshotInfo) listCreationTime(handleUnix int64) time.Time {
+	if info.CreatedAt.IsZero() {
+		return time.Unix(handleUnix, 0).UTC()
+	}
+	return info.CreatedAt
 }
 
 func isCephAlreadyExistsError(err error, output []byte) bool {

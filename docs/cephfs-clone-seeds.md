@@ -29,13 +29,15 @@ snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
 Listing snapshots by source returns the RC4 identity-only handle with any
-verified quota and creation time reported separately. `CreateSnapshot` uses
-the RC4 handle format and records the verified creation time even if Ceph
-omits the historical quota. In that case the driver reports size zero, which
-CSI uses for unknown size. Snapshot lookup by ID uses the handle's timestamp
-when present. For an identity-only handle, credentialed lookup can obtain the
-creation time from Ceph. When no creation time is available, the Unix epoch
-is the legacy compatibility placeholder.
+verified quota and creation time reported separately. `CreateSnapshot` requires
+a valid Ceph creation time before returning a handle. If Ceph cannot verify the
+time on retry, the request returns an error. The handle records the verified
+time even if Ceph omits the historical quota, in which case the driver reports
+size zero. Snapshot listings use Ceph's full creation timestamp when available,
+including fractional seconds. Lookup by ID can fall back to the handle's
+timestamp. Listings use the Unix epoch as a legacy compatibility placeholder
+when neither source provides a time. Identity-only handles remain usable for
+lookup without credentials.
 
 RC4 embedded a size read from the live source after taking the snapshot. If
 the source grew before that read, RC4 could record a size larger than the
