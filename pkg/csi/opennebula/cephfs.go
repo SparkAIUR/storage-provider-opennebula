@@ -275,7 +275,12 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 	if info.CreatedAt.IsZero() {
 		return nil, fmt.Errorf("CephFS snapshot %q has no verified creation time", snapshotName)
 	}
-	snapshotID, err := info.encodeSnapshotID(snapshotMetadata)
+	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+	if info.HasFractionalTime {
+		nanosecond := info.CreatedAt.Nanosecond()
+		snapshotMetadata.CreationNanosecond = &nanosecond
+	}
+	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +374,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			if err != nil {
 				return nil, "", err
 			}
-			encodedSnapshotID, err := info.encodeSnapshotID(snapshotMetadata)
+			encodedSnapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 			if err != nil {
 				return nil, "", err
 			}
@@ -653,13 +658,15 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 	}
 
 	createdAt := parseCephTimestamp(raw.CreatedAt)
-	fractional := !createdAt.IsZero() && strings.ContainsAny(raw.CreatedAt, ".,")
-	if metadata.CreationNanosecond != nil && !fractional {
-		return cephFSSnapshotInfo{}, fmt.Errorf("CephFS snapshot %q has no verified fractional creation time", metadata.SnapshotName)
+	if metadata.hasCreationTime() && !createdAt.IsZero() && createdAt.Unix() != metadata.CreationUnix {
+		return cephFSSnapshotInfo{}, errCephSnapshotIncarnationMismatch
 	}
-	if metadata.hasCreationTime() && !createdAt.IsZero() {
-		if createdAt.Unix() != metadata.CreationUnix ||
-			(metadata.CreationNanosecond != nil && createdAt.Nanosecond() != *metadata.CreationNanosecond) {
+	fractional := !createdAt.IsZero() && strings.ContainsAny(raw.CreatedAt, ".,")
+	if nanosecond := metadata.CreationNanosecond; nanosecond != nil {
+		if !fractional {
+			return cephFSSnapshotInfo{}, fmt.Errorf("CephFS snapshot %q has no verified fractional creation time", metadata.SnapshotName)
+		}
+		if createdAt.Nanosecond() != *nanosecond {
 			return cephFSSnapshotInfo{}, errCephSnapshotIncarnationMismatch
 		}
 	}
@@ -947,17 +954,6 @@ func parseCephTimestamp(value string) time.Time {
 	}
 
 	return time.Time{}
-}
-
-func (info cephFSSnapshotInfo) encodeSnapshotID(metadata SharedVolumeSnapshotMetadata) (string, error) {
-	if !info.CreatedAt.IsZero() {
-		metadata.CreationUnix = info.CreatedAt.Unix()
-		if info.HasFractionalTime {
-			nanosecond := info.CreatedAt.Nanosecond()
-			metadata.CreationNanosecond = &nanosecond
-		}
-	}
-	return EncodeSharedVolumeSnapshotID(metadata)
 }
 
 func (info cephFSSnapshotInfo) listCreationTime(metadata SharedVolumeSnapshotMetadata) time.Time {

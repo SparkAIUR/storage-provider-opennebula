@@ -28,17 +28,18 @@ Nothing else changes on disk. Existing volume handles, snapshot handles, user
 snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
-`CreateSnapshot` and listing by source encode verified Ceph creation time in
-the handle, including fractional seconds when Ceph provides them. Create
-requires a valid creation time. Listing by source can return a name-only handle
-when Ceph supplies no valid timestamp. Quota is reported separately as size,
-with zero representing unknown quota.
+`CreateSnapshot` requires a valid Ceph creation time and encodes it in the
+handle, including fractional seconds when Ceph provides them. Listing by source
+returns stable name-only handles and reports observed creation time separately.
+Quota is reported separately as size, with zero representing unknown quota.
 
-Credentialed lookup by ID requires fractional readback for a fractional handle.
-Missing or whole-second readback returns a verification error. A verified
-timestamp mismatch returns an empty result. Handles carrying only whole seconds
-retain the whole-second comparison and can supply the response time when Ceph
-has none. Lookup without credentials reports the handle's time and unknown
+Credentialed lookup by ID returns an empty result for a verified timestamp
+mismatch, including a different whole second. A fractional handle requires
+fractional readback when the whole seconds agree. Missing time or same-second
+readback without fractions returns a verification error for that handle.
+Handles carrying only whole seconds retain the whole-second comparison and
+can supply the response time when Ceph has none. Lookup without credentials
+reports the handle's time and unknown
 quota. Legacy name-only handles and RC4 handles containing Go's zero-time value
 use the Unix epoch as a compatibility placeholder when no time is available.
 

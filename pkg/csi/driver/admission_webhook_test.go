@@ -8,6 +8,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -49,7 +50,41 @@ func newBoundWebhookPVAndPVC(handle string, modes []corev1.PersistentVolumeAcces
 	return pv, pvc
 }
 
-func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
+func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation, expectedNode string) *corev1.Pod {
+	t.Helper()
+	original, err := json.Marshal(pod)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(operations)
+	require.NoError(t, err)
+	patch, err := jsonpatch.DecodePatch(encoded)
+	require.NoError(t, err)
+	patched, err := patch.Apply(original)
+	require.NoError(t, err)
+	var result corev1.Pod
+	require.NoError(t, json.Unmarshal(patched, &result))
+
+	assert.Equal(t, expectedNode, result.Annotations[annotationRequiredNodeInjected])
+	assert.Equal(t, "required", result.Annotations[annotationPlacementDecision])
+	assert.NotEmpty(t, result.Annotations[annotationPlacementSource])
+	require.NotNil(t, result.Spec.Affinity)
+	require.NotNil(t, result.Spec.Affinity.NodeAffinity)
+	required := result.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	require.NotNil(t, required)
+	viableTerms := 0
+	for i, term := range required.NodeSelectorTerms {
+		if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+			continue
+		}
+		viableTerms++
+		assert.Contains(t, term.MatchFields, corev1.NodeSelectorRequirement{
+			Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{expectedNode},
+		}, "required affinity term %d", i)
+	}
+	require.Positive(t, viableTerms)
+	return &result
+}
+
+func TestLastNodePreferenceWebhookPinsHistoricalOwner(t *testing.T) {
 	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
@@ -58,7 +93,7 @@ func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
 	driver := newWebhookTestDriver(pv, pvc, node)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -68,20 +103,13 @@ func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementSource))
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementDecision))
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-a")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *testing.T) {
@@ -200,7 +228,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testin
 	driver.maintenanceMode.setState(true, true, false)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -210,17 +238,13 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testin
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-a")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t *testing.T) {
@@ -241,7 +265,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 	}))
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "minio-0",
 			Namespace:   "default",
@@ -255,17 +279,13 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-a")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingNodesDuringMaintenance(t *testing.T) {
@@ -321,7 +341,7 @@ func TestLastNodePreferenceWebhookSkipsConflictingPVCs(t *testing.T) {
 	assert.Contains(t, warnings[len(warnings)-1], "conflicting local RWO volumes require different manual or protected nodes")
 }
 
-func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
+func TestLastNodePreferenceWebhookKeepsHardPinWhenSoftPlacementOptsOut(t *testing.T) {
 	pv, pvc := newBoundWebhookPVAndPVC("vol-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-a"
 	pvc.Spec.VolumeName = pv.Name
@@ -330,7 +350,7 @@ func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
 	driver := newWebhookTestDriver(pv, pvc, node)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "minio-0",
 			Namespace:   "default",
@@ -344,18 +364,13 @@ func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	require.NotEmpty(t, patch)
 	assert.Empty(t, warnings)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-a")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
@@ -397,7 +412,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 	)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -407,17 +422,11 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementSource))
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementDecision))
-	assert.Contains(t, string(raw), `"required"`)
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-b")
+	requirePatchedPodNodePin(t, pod, patch, "node-b")
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *testing.T) {
@@ -564,7 +573,7 @@ func TestLastNodePreferenceWebhookSkipsMissingHistoricalLastAttachedNode(t *test
 	assert.Contains(t, err.Error(), "node-missing")
 }
 
-func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *testing.T) {
+func TestLastNodePreferenceWebhookKeepsPinForTombstonedHistoricalOwner(t *testing.T) {
 	pv, pvc := newBoundWebhookPVAndPVC("vol-tombstoned-last", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{
 		annotationDatastoreID: "111",
 	})
@@ -600,7 +609,7 @@ func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *t
 	)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -610,14 +619,11 @@ func TestLastNodePreferenceWebhookSkipsTombstonedHistoricalLastAttachedNode(t *t
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestLastNodePreferenceWebhookSkipsMissingExplicitPreferredNode(t *testing.T) {
@@ -679,7 +685,7 @@ func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.
 	driver := newWebhookTestDriver(pv, pvc, node)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -689,16 +695,11 @@ func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.NotEmpty(t, warnings)
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "metadata.name")
-	assert.Contains(t, string(raw), "node-a")
-	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
+	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, "node-a").Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
 }
 
 func hostLabel(suffix string) string {
@@ -926,14 +927,8 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			var affinity corev1.Affinity
-			for _, operation := range patch {
-				if operation.Path == "/spec/affinity" {
-					affinity = operation.Value.(corev1.Affinity)
-				}
-			}
-			require.NotNil(t, affinity.NodeAffinity)
-			terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			patched := requirePatchedPodNodePin(t, pod, patch, "node-a")
+			terms := patched.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 			require.Len(t, terms, 3)
 			require.Empty(t, terms[0].MatchExpressions)
 			require.Empty(t, terms[0].MatchFields)
@@ -945,8 +940,7 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 					Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"},
 				}}, term.MatchFields)
 			}
-			pod.Spec.Affinity = &affinity
-			allowed, _ := podAllowsNodeTarget(pod, other)
+			allowed, _ := podAllowsNodeTarget(patched, other)
 			require.False(t, allowed)
 		})
 	}
