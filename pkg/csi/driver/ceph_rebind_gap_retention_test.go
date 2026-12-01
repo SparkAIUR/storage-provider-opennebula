@@ -250,6 +250,9 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 		"owner-during-pinned-read",
 		"owner-during-handle-lookup",
 		"global-release", // zero owners and VM 41 verified free of the image: cleared
+		"image-zero-released",
+		"image-zero-deleted",
+		"image-zero-omitted",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
@@ -298,23 +301,43 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			protocol = wire
 			wire.mu.Lock()
 			wire.ceph, wire.version = true, "7.4.0"
+			wire.zeroImage = mode == "image-zero-released" || mode == "image-zero-deleted" || mode == "image-zero-omitted"
 			wire.disks[41], wire.marker = 128, 128*1024*1024
 			wire.vmNames = map[int]string{}
 			wire.mu.Unlock()
 			server := NewControllerServer(driver, provider, nil)
 			kube := driver.kubeRuntime.client.(*fake.Clientset)
-			client := reviewControllerClient(t, server)
-
-			publish := newPublishReq(volume, node.Name)
-			publish.VolumeContext = map[string]string{paramPVName: pv.Name, paramPVCName: pvc.Name, paramPVCNamespace: pvc.Namespace}
-			publish.VolumeCapability.GetMount().FsType = "ext4"
-			_, err := client.ControllerPublishVolume(ctx, publish)
-			require.NoError(t, err)
+			if wire.zeroImage {
+				_, err := driver.volumeHistory.Upsert(ctx, volume, func(history *VolumeHistoryRecord) {
+					history.Backend = "ceph"
+					history.LastSuccessfulNodeName = node.Name
+					history.LastSuccessfulNodeUID = string(node.UID)
+					history.LastSuccessfulOpenNebulaVMID = 41
+					history.LastSuccessfulPublishTime = time.Now()
+					if mode != "image-zero-omitted" {
+						history.LastSuccessfulDeviceSerial = "onecsi-0"
+					}
+				})
+				require.NoError(t, err)
+			} else {
+				publish := newPublishReq(volume, node.Name)
+				publish.VolumeContext = map[string]string{paramPVName: pv.Name, paramPVCName: pvc.Name, paramPVCNamespace: pvc.Namespace}
+				publish.VolumeCapability.GetMount().FsType = "ext4"
+				_, err := reviewControllerClient(t, server).ControllerPublishVolume(ctx, publish)
+				require.NoError(t, err)
+			}
 			published, err := server.readAttachmentHistory(ctx, volume)
 			require.NoError(t, err)
 			require.True(t, cephHistoryHasObservedAuthority(published))
 			require.Equal(t, 41, published.LastSuccessfulOpenNebulaVMID)
-			require.Equal(t, 7, published.LastSuccessfulImageID)
+			if wire.zeroImage {
+				require.Zero(t, published.LastSuccessfulImageID)
+				if mode != "image-zero-omitted" {
+					require.Equal(t, "onecsi-0", published.LastSuccessfulDeviceSerial)
+				}
+			} else {
+				require.Equal(t, 7, published.LastSuccessfulImageID)
+			}
 
 			require.NoError(t, kube.CoreV1().PersistentVolumes().Delete(ctx, pv.Name, metav1.DeleteOptions{}))
 			require.NoError(t, kube.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(ctx, pvc.Name, metav1.DeleteOptions{}))
@@ -329,7 +352,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			case "unknown-image-readback":
 				delete(wire.disks, 41)
 				wire.failMethod = "one.image.info"
-			case "image-deleted":
+			case "image-deleted", "image-zero-deleted":
 				delete(wire.disks, 41)
 				wire.missingImage = true
 			case "owner-during-pinned-read":
@@ -338,7 +361,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 			case "owner-during-handle-lookup":
 				delete(wire.disks, 41)
 				partialCensus.Store(true)
-			case "global-release":
+			case "global-release", "image-zero-released", "image-zero-omitted":
 				delete(wire.disks, 41)
 			}
 			wire.mu.Unlock()
@@ -351,7 +374,7 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 				require.NoError(t, err)
 				return record
 			}
-			if mode == "image-deleted" || mode == "global-release" {
+			if mode == "image-deleted" || mode == "global-release" || mode == "image-zero-released" || mode == "image-zero-deleted" {
 				require.Equal(t, VolumeHistoryRecord{}, pass(), "a positive global release proof keeps ordinary cleanup")
 				_, cached := driver.volumeHistory.Get(volume)
 				require.False(t, cached)
@@ -361,6 +384,9 @@ func TestPVlessCephHistoryRequiresGlobalReleaseProof(t *testing.T) {
 				return
 			}
 			require.Equal(t, published, pass(), "release is not globally proven")
+			if mode == "image-zero-omitted" {
+				return
+			}
 			if mode == "old-vm-gone-other-owner" || mode == "owner-during-handle-lookup" {
 				require.Positive(t, censusReads.Load())
 				require.False(t, partialCensus.Load(), "the other owner must appear after the inventory census")
@@ -434,4 +460,21 @@ func TestProviderAbsenceRejectsHandleRecreatedDuringVMCensus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProviderImageZeroAbsenceChecksVMOwnership(t *testing.T) {
+	ctx := context.Background()
+	provider, wire := nodeAttachmentProvider(t)
+	wire.mu.Lock()
+	wire.zeroImage = true
+	delete(wire.disks, 41)
+	wire.disks[42] = 256
+	wire.mu.Unlock()
+	require.NoError(t, provider.VerifyVolumeAbsentFromVM(ctx, "volume-test", 0, 41))
+	require.Error(t, provider.VerifyVolumeAbsentFromVM(ctx, "volume-test", 0, 42))
+	require.Error(t, provider.VerifyVolumeReleased(ctx, "volume-test", 0, 41))
+	wire.mu.Lock()
+	delete(wire.disks, 42)
+	wire.mu.Unlock()
+	require.NoError(t, provider.VerifyVolumeReleased(ctx, "volume-test", 0, 41))
 }

@@ -28,6 +28,15 @@ Nothing else changes on disk. Existing volume handles, snapshot handles, user
 snapshot names and target subvolume names are unchanged. No existing object is
 renamed, migrated or stamped with new metadata.
 
+Listing snapshots by source returns the RC4 identity-only handle with any
+verified quota and creation time reported separately. `CreateSnapshot` retains
+the RC4 handle encoding when Ceph supplies the historical quota and creation
+time. If Ceph omits the historical quota, the driver returns the identity-only
+handle and reports size zero, which CSI uses for unknown size. RC4 embedded the
+source volume's observed size in its create reply. Without a recorded historical
+quota, the driver cannot reconstruct the exact handle from a lost RC4 reply.
+Previously issued handles remain usable for lookup, restore and deletion.
+
 The reserved namespace is private to the clone lifecycle: a CSI snapshot
 handle naming a `one-csi-seed-*` snapshot is refused for restore, deletion and
 listing. Existing snapshot handles, including any that name a legacy seed, keep

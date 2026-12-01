@@ -371,7 +371,7 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeReleased(ctx context.Context,
 }
 
 func (p *PersistentDiskVolumeProvider) verifyVolumeAttachmentAbsence(ctx context.Context, volume string, imageID, vmID int, imageWide bool) error {
-	if imageID <= 0 || vmID <= 0 {
+	if imageID < 0 || vmID <= 0 {
 		return fmt.Errorf("pinned image and VM identities are required")
 	}
 	metadata, err := p.inspectVolumeAttachment(WithExpectedImageID(ctx, imageID), volume, "", vmID, false)

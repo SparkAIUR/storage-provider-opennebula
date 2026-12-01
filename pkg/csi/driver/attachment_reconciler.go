@@ -523,15 +523,16 @@ func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, hist
 	if !cephHistoryHasObservedAuthority(history) || strings.TrimSpace(history.LastSuccessfulNodeUID) == "" {
 		return false
 	}
+	imageID := history.LastSuccessfulImageID
+	pinnedImage := imageID > 0 || (imageID == 0 && opennebula.DeviceSerialMatchesImage(history.LastSuccessfulDeviceSerial, imageID))
 	if slices.ContainsFunc(attachments, func(attachment opennebula.ObservedAttachment) bool {
-		return attachment.VolumeHandle == history.VolumeID ||
-			(history.LastSuccessfulImageID > 0 && attachment.ImageID == history.LastSuccessfulImageID)
+		return attachment.VolumeHandle == history.VolumeID || (pinnedImage && attachment.ImageID == imageID)
 	}) {
 		return true
 	}
 	// The inventory may be stale, partial, or omit images with conflicting or
 	// unverifiable identity, so its silence alone does not prove release.
-	return !r.pvlessCephReleaseProven(ctx, history.VolumeID, history.LastSuccessfulImageID, history.LastSuccessfulOpenNebulaVMID)
+	return !pinnedImage || !r.pvlessCephReleaseProven(ctx, history.VolumeID, imageID, history.LastSuccessfulOpenNebulaVMID)
 }
 
 // pvlessCephReleaseProven requires a positive, global release proof for the
@@ -539,7 +540,7 @@ func (r *AttachmentReconciler) retainPVlessCephHistory(ctx context.Context, hist
 // with zero owners and the recorded VM is verified free of it, or the pinned
 // image is authoritatively deleted with no remaining VM disk reference.
 func (r *AttachmentReconciler) pvlessCephReleaseProven(ctx context.Context, volume string, imageID, vmID int) bool {
-	if imageID <= 0 || vmID <= 0 {
+	if vmID <= 0 {
 		return false
 	}
 	provider := r.server.volumeProvider

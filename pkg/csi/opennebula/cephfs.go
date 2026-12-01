@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
@@ -193,15 +194,11 @@ func (p *CephFSVolumeProvider) DeleteSharedVolume(ctx context.Context, volumeID 
 		args = append(args, "--group_name", metadata.SubvolumeGroup)
 	}
 
-	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
-	if err != nil {
-		if isCephNotFoundError(err, output) {
-			return nil
-		}
-		return err
+	_, err = p.runCephCommand(ctx, datastore, secrets, args...)
+	if errors.Is(err, errCephSubvolumeNotFound) {
+		return nil
 	}
-
-	return nil
+	return err
 }
 
 func (p *CephFSVolumeProvider) PublishSharedVolume(ctx context.Context, volumeID string, readonly bool) (map[string]string, error) {
@@ -254,10 +251,6 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 	}
 
 	snapshotName = sanitizeCephFSSnapshotName(snapshotName)
-	if err := p.createSubvolumeSnapshot(ctx, datastore, metadata, snapshotName, secrets); err != nil {
-		return nil, err
-	}
-
 	snapshotMetadata := SharedVolumeSnapshotMetadata{
 		DatastoreID:    metadata.DatastoreID,
 		Backend:        sharedSnapshotBackendCephFS,
@@ -269,12 +262,20 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 	}
 
 	info, err := p.getSnapshotInfo(ctx, datastore, snapshotMetadata, secrets)
+	if errors.Is(err, errCephSnapshotNotFound) {
+		if err := p.createSubvolumeSnapshot(ctx, datastore, metadata, snapshotName, secrets); err != nil {
+			return nil, err
+		}
+		info, err = p.getSnapshotInfo(ctx, datastore, snapshotMetadata, secrets)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
-	snapshotMetadata.SizeBytes = info.BytesQuota
+	if info.BytesQuota > 0 && info.CreatedAt.Unix() != 0 {
+		snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+		snapshotMetadata.SizeBytes = info.BytesQuota
+	}
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -301,15 +302,11 @@ func (p *CephFSVolumeProvider) DeleteSharedSnapshot(ctx context.Context, snapsho
 	}
 	args = append(args, "--force")
 
-	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
-	if err != nil {
-		if isCephNotFoundError(err, output) {
-			return nil
-		}
-		return err
+	_, err = p.runCephCommand(ctx, datastore, secrets, args...)
+	if errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) {
+		return nil
 	}
-
-	return nil
+	return err
 }
 
 func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshotID string, sourceVolumeID string, maxEntries int32, startingToken string, secrets map[string]string) ([]VolumeSnapshot, string, error) {
@@ -325,7 +322,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		createdAt := time.Unix(metadata.CreationUnix, 0).UTC()
 		if len(secrets) > 0 {
 			info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
-			if errors.Is(err, errCephFSSnapshotNotFound) {
+			if errors.Is(err, errCephSnapshotNotFound) || errors.Is(err, errCephSubvolumeNotFound) {
 				return nil, "", nil
 			}
 			if err != nil {
@@ -370,8 +367,6 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			if err != nil {
 				return nil, "", err
 			}
-			snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
-			snapshotMetadata.SizeBytes = info.BytesQuota
 			encodedSnapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 			if err != nil {
 				return nil, "", err
@@ -540,7 +535,7 @@ func (p *CephFSVolumeProvider) ensureSubvolume(ctx context.Context, datastore Da
 	if err == nil {
 		return path, true, nil
 	}
-	if !isCephNotFoundError(err, nil) || cephCommandInterrupted(ctx, err) {
+	if !errors.Is(err, errCephSubvolumeNotFound) {
 		return "", false, err
 	}
 	if datastore.FreeBytes > 0 && sizeBytes > datastore.FreeBytes {
@@ -636,8 +631,6 @@ func checkCephFSProvisionedCapacity(capacity int64, selection DatastoreSelection
 	return status.Errorf(code, "CephFS subvolume quota %d bytes is outside the requested range (required %d, limit %d)", capacity, selection.RequiredBytes, selection.LimitBytes)
 }
 
-var errCephFSSnapshotNotFound = errors.New("CephFS snapshot not found")
-
 func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {
 	args := []string{"--format", "json", "fs", "subvolume", "snapshot", "info", metadata.FSName, metadata.SubvolumeName, metadata.SnapshotName}
 	if metadata.SubvolumeGroup != "" {
@@ -646,9 +639,6 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 
 	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
 	if err != nil {
-		if !cephCommandInterrupted(ctx, err) && strings.HasPrefix(strings.TrimSpace(string(output)), "Error ENOENT:") {
-			return cephFSSnapshotInfo{}, fmt.Errorf("%w: %w", errCephFSSnapshotNotFound, err)
-		}
 		return cephFSSnapshotInfo{}, err
 	}
 
@@ -781,6 +771,9 @@ func (p *CephFSVolumeProvider) runCephCommand(ctx context.Context, datastore Dat
 	}
 	if err != nil {
 		trimmedOutput := strings.TrimSpace(string(output))
+		if absent := cephCommandAbsence(args, trimmedOutput, err); absent != nil && !cephCommandInterrupted(commandCtx, err) {
+			return output, fmt.Errorf("%w: %w: %s", absent, err, trimmedOutput)
+		}
 		if trimmedOutput != "" {
 			return output, fmt.Errorf("ceph command failed: %w: %s", err, trimmedOutput)
 		}
@@ -937,11 +930,39 @@ func isCephAlreadyExistsError(err error, output []byte) bool {
 	return strings.Contains(message, "already exists") || strings.Contains(message, "eexist")
 }
 
-func isCephNotFoundError(err error, output []byte) bool {
-	if err == nil {
-		return false
-	}
+var (
+	errCephSnapshotNotFound  = errors.New("CephFS snapshot not found")
+	errCephSubvolumeNotFound = errors.New("CephFS subvolume not found")
+)
 
-	message := strings.ToLower(err.Error() + " " + string(output))
-	return strings.Contains(message, "not found") || strings.Contains(message, "enoent")
+func cephCommandAbsence(args []string, output string, err error) error {
+	var exitErr utilexec.ExitError
+	if !errors.As(err, &exitErr) || !exitErr.Exited() || exitErr.ExitStatus() != int(syscall.ENOENT) {
+		return nil
+	}
+	message, ok := strings.CutPrefix(output, "Error ENOENT: ")
+	if !ok {
+		return nil
+	}
+	if len(args) >= 2 && args[0] == "--format" && args[1] == "json" {
+		args = args[2:]
+	}
+	if len(args) < 5 || args[0] != "fs" {
+		return nil
+	}
+	switch {
+	case len(args) >= 7 && args[1] == "subvolume" && args[2] == "snapshot" && (args[3] == "info" || args[3] == "rm"):
+		if message == fmt.Sprintf("snapshot '%s' does not exist", args[6]) {
+			return errCephSnapshotNotFound
+		}
+		if message == fmt.Sprintf("subvolume '%s' does not exist", args[5]) {
+			return errCephSubvolumeNotFound
+		}
+	case args[1] == "clone" && args[2] == "status",
+		args[1] == "subvolume" && (args[2] == "getpath" || args[2] == "rm"):
+		if message == fmt.Sprintf("subvolume '%s' does not exist", args[4]) {
+			return errCephSubvolumeNotFound
+		}
+	}
+	return nil
 }

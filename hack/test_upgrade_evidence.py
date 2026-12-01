@@ -111,7 +111,8 @@ def rc1_evidence(candidate, bundle):
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
     release["spec"] = {"chart": {"spec": {"version": candidate["chartVersion"]}},
                        "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
-                                  "featureGates": {"topologyAccessibility": True}}}
+                                  "featureGates": {"topologyAccessibility": True},
+                                  "driver": {"lastNodePreference": {"webhook": {"enabled": False}}}}}
     release["status"]["lastAttemptedRevision"] = candidate["chartVersion"]
     release["status"]["lastAttemptedConfigDigest"] = "sha256:" + "a" * 64
     release["status"]["conditions"] = [{
@@ -429,6 +430,18 @@ class EvidenceTest(unittest.TestCase):
                 entry["value"] = "false"
         with self.assertRaisesRegex(ValueError, "requires literal ONE_CSI_NODE_REQUIRE_TOPOLOGY=true"):
             evaluate(bundle, candidate)
+
+    def test_hpldb_rc1_readback_requires_explicit_webhook_disable(self):
+        for enabled in (None, True, "false"):
+            with self.subTest(enabled=enabled):
+                candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                webhook = bundle["helmRelease"]["spec"]["values"]["driver"]["lastNodePreference"]["webhook"]
+                if enabled is None:
+                    del webhook["enabled"]
+                else:
+                    webhook["enabled"] = enabled
+                with self.assertRaisesRegex(ValueError, r"must declare driver\.lastNodePreference\.webhook\.enabled: false"):
+                    evaluate(bundle, candidate)
 
     def test_hpldb_rejects_an_unauthorized_flux_revision(self):
         candidate, bundle = rc1_evidence(self.candidate, self.bundle)

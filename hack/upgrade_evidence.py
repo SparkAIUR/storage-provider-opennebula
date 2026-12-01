@@ -662,6 +662,11 @@ def require_rollout_helm_release(release, candidate, *, rc1):
         require(isinstance(node, dict) and node.get("requireTopology") is True
                 and isinstance(gates, dict) and gates.get("topologyAccessibility") is True,
                 "hpldb HelmRelease must declare node.requireTopology and featureGates.topologyAccessibility")
+        driver = values.get("driver", {})
+        preference = driver.get("lastNodePreference", {}) if isinstance(driver, dict) else {}
+        webhook = preference.get("webhook", {}) if isinstance(preference, dict) else {}
+        require(isinstance(webhook, dict) and webhook.get("enabled") is False,
+                "hpldb HelmRelease must declare driver.lastNodePreference.webhook.enabled: false")
     release_status = release.get("status", {})
     history = release_status.get("history")
     require(

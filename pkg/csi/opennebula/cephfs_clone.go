@@ -534,7 +534,7 @@ func cephFSCloneSourceVerifier(source SharedVolumeMetadata, boundSnapshots []str
 func (p *CephFSVolumeProvider) inspectCloneTarget(ctx context.Context, datastore Datastore, target SharedVolumeMetadata, secrets map[string]string) (cephFSCloneStatus, bool, error) {
 	status, err := p.getCloneStatus(ctx, datastore, target, secrets)
 	if err != nil {
-		if isCephNotFoundError(err, nil) && !cephCommandInterrupted(ctx, err) {
+		if errors.Is(err, errCephSubvolumeNotFound) {
 			return cephFSCloneStatus{}, false, nil
 		}
 		return cephFSCloneStatus{}, false, fmt.Errorf("failed to inspect CephFS clone target %s: %w", target.SubvolumeName, err)
@@ -601,7 +601,7 @@ func (p *CephFSVolumeProvider) seedExists(ctx context.Context, seed cephFSTempor
 	if err == nil {
 		return true, nil
 	}
-	if isCephNotFoundError(err, nil) {
+	if errors.Is(err, errCephSnapshotNotFound) {
 		return false, nil
 	}
 	return false, err
@@ -699,7 +699,7 @@ func (p *CephFSVolumeProvider) probeCloneOutcome(ctx context.Context, datastore 
 	defer cancel()
 	status, err := p.getCloneStatus(probeCtx, datastore, target, secrets)
 	if err != nil {
-		if isCephNotFoundError(err, nil) && !interrupted && !cephCommandInterrupted(probeCtx, err) {
+		if !interrupted && errors.Is(err, errCephSubvolumeNotFound) {
 			return cephFSCloneNotStarted
 		}
 		return cephFSCloneAmbiguous

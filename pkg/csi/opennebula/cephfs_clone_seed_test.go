@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -43,7 +44,7 @@ var (
 	cloneState = "--format json fs clone status cephfs-prod one-csi-pvc-clone --group_name csi"
 )
 
-var errCephENOENT = errors.New("exit status 2")
+var errCephENOENT = utilexec.CodeExitError{Err: errors.New("exit status 2"), Code: 2}
 
 // cephTarget is the clone target subvolume as Ceph sees it.
 type cephTarget struct {
@@ -107,7 +108,7 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 	switch {
 	case strings.HasPrefix(command, "--format json fs subvolume snapshot info cephfs-prod src "):
 		if !m.snapshots[args[8]] {
-			return []byte("Error ENOENT: snapshot does not exist"), errCephENOENT
+			return fmt.Appendf(nil, "Error ENOENT: snapshot '%s' does not exist", args[8]), errCephENOENT
 		}
 		return []byte(`{"created_at":"2026-11-23 00:00:00.000000","bytes_quota":1073741824}`), nil
 	case strings.HasPrefix(command, "fs subvolume snapshot create cephfs-prod src "):
@@ -129,7 +130,7 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 		return nil, nil
 	case strings.HasPrefix(command, "--format json fs clone status cephfs-prod one-csi-pvc-clone --group_name "):
 		if m.target == nil {
-			return []byte("Error ENOENT: subvolume does not exist"), errCephENOENT
+			return []byte("Error ENOENT: subvolume 'one-csi-pvc-clone' does not exist"), errCephENOENT
 		}
 		state := m.target.states[0]
 		if len(m.target.states) > 1 {
@@ -158,7 +159,7 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 		return nil, nil
 	case strings.HasPrefix(command, "fs subvolume getpath"):
 		if _, exists := m.subvolumes[args[4]]; m.target == nil && !exists {
-			return []byte("Error ENOENT: subvolume does not exist"), errCephENOENT
+			return fmt.Appendf(nil, "Error ENOENT: subvolume '%s' does not exist", args[4]), errCephENOENT
 		}
 		return []byte("/volumes/csi/" + args[4] + "\n"), nil
 	case strings.HasPrefix(command, "fs subvolume resize cephfs-prod one-csi-pvc-clone "):
@@ -331,10 +332,15 @@ func TestCephFSSeedNamespaceIsDisjointFromUserSnapshots(t *testing.T) {
 	model := newCephModel()
 	p := cephFSCloneFixture(t, model)
 	for _, name := range []string{"snapshot-1", "pvc-clone-seed", reservedSeed, "one-csi-seed-x", strings.ToUpper(reservedSeed), " " + reservedSeed, strings.Repeat("s", 300)} {
-		_, _ = p.CreateSharedSnapshot(context.Background(), cephFSSourceVolumeID(t), name, map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"})
+		snapshot, err := p.CreateSharedSnapshot(context.Background(), cephFSSourceVolumeID(t), name, map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"})
+		require.NoError(t, err)
+		identity, err := DecodeSharedVolumeSnapshotID(snapshot.SnapshotID)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(identity.SnapshotName, "one-csi-snap-"))
+		require.True(t, model.hasSnapshot(identity.SnapshotName))
 	}
 	creates := model.mentioning("fs subvolume snapshot create cephfs-prod src ")
-	require.Len(t, creates, 7)
+	require.Len(t, creates, 5)
 	for _, create := range creates {
 		require.NotContains(t, create, " one-csi-seed-", "user snapshot entered the seed namespace: %s", create)
 		require.Contains(t, create, " one-csi-snap-")
@@ -512,6 +518,38 @@ func TestCephFSCloneRejectedRequestRemovesOwnedSeed(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 1, model.count(seedRemove), "a clone Ceph rejected cannot read the seed")
 	require.False(t, model.hasSnapshot(reservedSeed))
+}
+
+func TestCephFSCloneDoesNotTreatUnreadableResourcesAsAbsent(t *testing.T) {
+	for _, read := range []string{cloneState, seedInfo, "cleanup probe"} {
+		t.Run(read, func(t *testing.T) {
+			model := newCephModel()
+			failedRead := read
+			if read == "cleanup probe" {
+				failedRead = cloneState
+				model.hook(cloneStart, func(context.Context) ([]byte, error, bool) {
+					return []byte("Error EINVAL: invalid target group"), errors.New("exit status 22"), true
+				})
+			}
+			model.hook(failedRead, func(context.Context) ([]byte, error, bool) {
+				if read == "cleanup probe" && model.count(cloneStart) == 0 {
+					return nil, nil, false
+				}
+				return []byte("Error EACCES: keyring not found"), errors.New("exit status 13"), true
+			})
+			p := cephFSCloneFixture(t, model)
+			_, err := p.CloneSharedVolume(context.Background(), cephFSCloneRequest(t, nil))
+			require.Error(t, err)
+			if read == "cleanup probe" {
+				require.True(t, model.hasSnapshot(reservedSeed))
+			} else {
+				require.ErrorContains(t, err, "keyring not found")
+				require.Zero(t, model.count(seedCreate))
+				require.Zero(t, model.count(cloneStart))
+			}
+			require.Zero(t, model.count(seedRemove))
+		})
+	}
 }
 
 func TestCephFSCloneCancelledAfterCompletionRemovesSeed(t *testing.T) {
@@ -901,6 +939,30 @@ func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
 	require.Nil(t, result)
 	require.Len(t, model.mentioning("fs subvolume create"), 1)
 	require.Empty(t, model.mentioning("fs subvolume resize"))
+}
+
+func TestCephFSLifecyclePreservesCredentialFailures(t *testing.T) {
+	ctx := context.Background()
+	model := newCephModel()
+	p := cephFSCloneFixture(t, model)
+	clone := cephFSCloneRequest(t, nil)
+	snapshot, err := p.CreateSharedSnapshot(ctx, clone.SourceVolumeID, "data", clone.Secrets)
+	require.NoError(t, err)
+	denied := func(context.Context) ([]byte, error, bool) {
+		return []byte("Error EACCES: keyring not found"), errors.New("exit status 13"), true
+	}
+	model.hook("fs subvolume getpath cephfs-prod one-csi-pvc-clone --group_name csi", denied)
+	model.hook("fs subvolume rm cephfs-prod src --group_name csi", denied)
+	model.hook("fs subvolume snapshot rm cephfs-prod src one-csi-snap-data --group_name csi --force", denied)
+	model.hook("--format json fs subvolume snapshot info cephfs-prod src one-csi-snap-data --group_name csi", denied)
+	_, err = p.CreateSharedVolume(ctx, SharedVolumeRequest{Name: clone.Name, Selection: clone.Selection, Secrets: clone.Secrets})
+	require.ErrorContains(t, err, "keyring not found")
+	require.Empty(t, model.mentioning("fs subvolume create"))
+	require.ErrorContains(t, p.DeleteSharedVolume(ctx, clone.SourceVolumeID, clone.Secrets), "keyring not found")
+	require.ErrorContains(t, p.DeleteSharedSnapshot(ctx, snapshot.SnapshotID, clone.Secrets), "keyring not found")
+	_, err = p.CreateSharedSnapshot(ctx, clone.SourceVolumeID, "data", clone.Secrets)
+	require.ErrorContains(t, err, "keyring not found")
+	require.Len(t, model.mentioning("snapshot create"), 1)
 }
 
 func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
@@ -1502,6 +1564,17 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	initial, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
 	require.NoError(t, err)
 	require.EqualValues(t, 1<<30, initial.SizeBytes)
+	created := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	rc4Identity := SharedVolumeSnapshotMetadata{
+		DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+		SubvolumeName: "src", SnapshotName: "one-csi-snap-data", SourceVolumeID: req.SourceVolumeID,
+	}
+	rc4ListID, err := EncodeSharedVolumeSnapshotID(rc4Identity)
+	require.NoError(t, err)
+	rc4Identity.CreationUnix, rc4Identity.SizeBytes = created.Unix(), 1<<30
+	rc4CreateID, err := EncodeSharedVolumeSnapshotID(rc4Identity)
+	require.NoError(t, err)
+	require.Equal(t, rc4CreateID, initial.SnapshotID)
 
 	model.subvolumes["src"] = 2 << 30
 	retry, err := provider.CreateSharedSnapshot(ctx, req.SourceVolumeID, "data", req.Secrets)
@@ -1510,13 +1583,15 @@ func TestCephFSSnapshotRepliesKeepObservedQuotaAfterSourceGrowth(t *testing.T) {
 	require.Equal(t, initial.SnapshotID, retry.SnapshotID)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
-	for _, snapshotID := range []string{initial.SnapshotID, ""} {
+	for snapshotID, expectedID := range map[string]string{rc4CreateID: rc4CreateID, "": rc4ListID} {
 		snapshots, _, err := provider.ListSharedSnapshots(ctx, snapshotID, req.SourceVolumeID, 0, "", req.Secrets)
 		require.NoError(t, err)
 		require.Len(t, snapshots, 1)
 		require.EqualValues(t, 1<<30, snapshots[0].SizeBytes)
-		require.Equal(t, initial.SnapshotID, snapshots[0].SnapshotID)
+		require.Equal(t, expectedID, snapshots[0].SnapshotID)
+		require.Equal(t, created, snapshots[0].CreationTime)
 	}
+	require.Len(t, model.mentioning("snapshot create"), 1)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
 
 	legacy, err := DecodeSharedVolumeSnapshotID(initial.SnapshotID)
@@ -1563,6 +1638,9 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 
 	issued, err := DecodeSharedVolumeSnapshotID(legacy.SnapshotID)
 	require.NoError(t, err)
+	require.Zero(t, issued.CreationUnix)
+	require.Zero(t, issued.SizeBytes)
+	issued.CreationUnix = time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC).Unix()
 	issued.SizeBytes = 1 << 30
 	issuedID, err := EncodeSharedVolumeSnapshotID(issued)
 	require.NoError(t, err)
@@ -1580,9 +1658,11 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	for _, entry := range snapshots {
 		identity, err := DecodeSharedVolumeSnapshotID(entry.SnapshotID)
 		require.NoError(t, err)
+		require.Zero(t, identity.CreationUnix)
+		require.Zero(t, identity.SizeBytes)
+		require.Equal(t, time.Unix(issued.CreationUnix, 0).UTC(), entry.CreationTime)
 		capacities[identity.SnapshotName] = entry.SizeBytes
 		if identity.SnapshotName == "one-csi-snap-legacy" {
-			require.Zero(t, identity.SizeBytes)
 			require.Equal(t, legacy.SnapshotID, entry.SnapshotID)
 		}
 	}
@@ -1592,6 +1672,15 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 		"one-csi-snap-legacy": 0,
 	}, capacities)
 	require.Empty(t, model.mentioning(" fs subvolume info "))
+	require.Empty(t, model.mentioning("snapshot create"))
+
+	req.SourceVolumeID, req.SourceSnapshotID = "", issuedID
+	restored, err := provider.CloneSharedVolume(ctx, req)
+	require.NoError(t, err)
+	require.NotEmpty(t, restored.VolumeID)
+	require.True(t, model.hasSnapshot("one-csi-snap-legacy"))
+	require.NoError(t, provider.DeleteSharedSnapshot(ctx, issuedID, req.Secrets))
+	require.False(t, model.hasSnapshot("one-csi-snap-legacy"))
 }
 
 func TestCephFSCredentialedSnapshotLookupRequiresCephReadback(t *testing.T) {
@@ -1601,10 +1690,13 @@ func TestCephFSCredentialedSnapshotLookupRequiresCephReadback(t *testing.T) {
 		cause        error
 		absent       bool
 	}{
-		{"authoritative absence", "Error ENOENT: snapshot does not exist", errCephENOENT, true},
+		{"authoritative absence", "Error ENOENT: snapshot 'one-csi-snap-data' does not exist", errCephENOENT, true},
+		{"authoritative source absence", "Error ENOENT: subvolume 'src' does not exist", errCephENOENT, true},
+		{"different snapshot", "Error ENOENT: snapshot 'other' does not exist", errCephENOENT, false},
+		{"missing keyring", "Error ENOENT: keyring not found", errCephENOENT, false},
 		{"permission error", "Error EACCES: keyring not found", errors.New("exit status 13"), false},
 		{"transport error", "Error ENOTCONN: not connected", errors.New("connection lost"), false},
-		{"timed out with partial output", "Error ENOENT: snapshot does not exist", context.DeadlineExceeded, false},
+		{"timed out with partial output", "Error ENOENT: snapshot 'one-csi-snap-data' does not exist", context.DeadlineExceeded, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			model := newCephModel()
