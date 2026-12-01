@@ -273,12 +273,8 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		return nil, err
 	}
 
-	size := info.BytesQuota
-	if size <= 0 {
-		size = p.legacySnapshotSize(ctx, datastore, metadata, secrets)
-	}
-	snapshotMetadata.CreationUnix = info.CreatedAt.UTC().Unix()
-	snapshotMetadata.SizeBytes = size
+	snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+	snapshotMetadata.SizeBytes = info.BytesQuota
 	snapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 	if err != nil {
 		return nil, err
@@ -288,7 +284,7 @@ func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceV
 		SnapshotID:     snapshotID,
 		SourceVolumeID: sourceVolumeID,
 		CreationTime:   info.CreatedAt,
-		SizeBytes:      size,
+		SizeBytes:      info.BytesQuota,
 		ReadyToUse:     true,
 	}, nil
 }
@@ -325,29 +321,20 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		size := metadata.SizeBytes
+		var size int64
 		createdAt := time.Unix(metadata.CreationUnix, 0).UTC()
 		if len(secrets) > 0 {
 			info, err := p.getSnapshotInfo(ctx, datastore, metadata, secrets)
+			if errors.Is(err, errCephFSSnapshotNotFound) {
+				return nil, "", nil
+			}
+			if err != nil {
+				return nil, "", err
+			}
 			if metadata.CreationUnix == 0 {
-				if err != nil {
-					return nil, "", err
-				}
 				createdAt = info.CreatedAt
 			}
-			if err == nil && info.BytesQuota > 0 {
-				size = info.BytesQuota
-			}
-			if size == 0 {
-				size = p.legacySnapshotSize(ctx, datastore, SharedVolumeMetadata{
-					DatastoreID:    metadata.DatastoreID,
-					Mode:           SharedVolumeModeDynamic,
-					FSName:         metadata.FSName,
-					SubvolumeGroup: metadata.SubvolumeGroup,
-					SubvolumeName:  metadata.SubvolumeName,
-					Backend:        metadata.Backend,
-				}, secrets)
-			}
+			size = info.BytesQuota
 		}
 		snapshots = append(snapshots, VolumeSnapshot{
 			SnapshotID:     snapshotID,
@@ -369,7 +356,6 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		var legacySize *int64
 		for _, name := range names {
 			snapshotMetadata := SharedVolumeSnapshotMetadata{
 				DatastoreID:    volumeMetadata.DatastoreID,
@@ -384,17 +370,8 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			if err != nil {
 				return nil, "", err
 			}
-			size := info.BytesQuota
-			if size > 0 {
-				snapshotMetadata.CreationUnix = info.CreatedAt.UTC().Unix()
-				snapshotMetadata.SizeBytes = size
-			} else {
-				if legacySize == nil {
-					fallback := p.legacySnapshotSize(ctx, datastore, volumeMetadata, secrets)
-					legacySize = &fallback
-				}
-				size = *legacySize
-			}
+			snapshotMetadata.CreationUnix = info.CreatedAt.Unix()
+			snapshotMetadata.SizeBytes = info.BytesQuota
 			encodedSnapshotID, err := EncodeSharedVolumeSnapshotID(snapshotMetadata)
 			if err != nil {
 				return nil, "", err
@@ -403,7 +380,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 				SnapshotID:     encodedSnapshotID,
 				SourceVolumeID: sourceVolumeID,
 				CreationTime:   info.CreatedAt,
-				SizeBytes:      size,
+				SizeBytes:      info.BytesQuota,
 				ReadyToUse:     true,
 			})
 		}
@@ -431,17 +408,6 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 	}
 
 	return append([]VolumeSnapshot(nil), snapshots[start:end]...), nextToken, nil
-}
-
-func (p *CephFSVolumeProvider) legacySnapshotSize(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) int64 {
-	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
-	if err != nil {
-		return 0
-	}
-	if info.BytesQuota != 0 {
-		return info.BytesQuota
-	}
-	return info.BytesUsed
 }
 
 func (p *CephFSVolumeProvider) ValidateSharedVolume(ctx context.Context, volumeID string) (*SharedVolumeMetadata, error) {
@@ -670,6 +636,8 @@ func checkCephFSProvisionedCapacity(capacity int64, selection DatastoreSelection
 	return status.Errorf(code, "CephFS subvolume quota %d bytes is outside the requested range (required %d, limit %d)", capacity, selection.RequiredBytes, selection.LimitBytes)
 }
 
+var errCephFSSnapshotNotFound = errors.New("CephFS snapshot not found")
+
 func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {
 	args := []string{"--format", "json", "fs", "subvolume", "snapshot", "info", metadata.FSName, metadata.SubvolumeName, metadata.SnapshotName}
 	if metadata.SubvolumeGroup != "" {
@@ -678,6 +646,9 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 
 	output, err := p.runCephCommand(ctx, datastore, secrets, args...)
 	if err != nil {
+		if !cephCommandInterrupted(ctx, err) && strings.HasPrefix(strings.TrimSpace(string(output)), "Error ENOENT:") {
+			return cephFSSnapshotInfo{}, fmt.Errorf("%w: %w", errCephFSSnapshotNotFound, err)
+		}
 		return cephFSSnapshotInfo{}, err
 	}
 
@@ -689,7 +660,7 @@ func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Da
 		return cephFSSnapshotInfo{}, fmt.Errorf("failed to parse CephFS snapshot info: %w", err)
 	}
 
-	return cephFSSnapshotInfo{CreatedAt: parseCephTimestamp(raw.CreatedAt), BytesQuota: parseCephQuota(raw.BytesQuota)}, nil
+	return cephFSSnapshotInfo{CreatedAt: parseCephTimestamp(raw.CreatedAt), BytesQuota: max(0, parseCephQuota(raw.BytesQuota))}, nil
 }
 
 func (p *CephFSVolumeProvider) listSnapshotNames(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) ([]string, error) {
@@ -941,10 +912,6 @@ func (s cephFSCloneStatus) Error() string {
 
 func parseCephTimestamp(value string) time.Time {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return time.Now().UTC()
-	}
-
 	layouts := []string{
 		"2006-01-02 15:04:05.999999",
 		"2006-01-02 15:04:05",
@@ -958,7 +925,7 @@ func parseCephTimestamp(value string) time.Time {
 		}
 	}
 
-	return time.Now().UTC()
+	return time.Unix(0, 0).UTC()
 }
 
 func isCephAlreadyExistsError(err error, output []byte) bool {

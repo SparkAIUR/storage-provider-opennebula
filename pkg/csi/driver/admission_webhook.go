@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -148,11 +149,11 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 			Key:      topologySystemDSLabel,
 			Operator: corev1.NodeSelectorOpIn,
 			Values:   systemDatastores,
-		})
+		}, false)
 		applyRequiredNodeSelector(ensureAffinity(), corev1.NodeSelectorRequirement{
 			Key:      inventoryv1alpha1.NodeSystemDatastoreConflictLabel,
 			Operator: corev1.NodeSelectorOpDoesNotExist,
-		})
+		}, false)
 		annotations[annotationSystemDSAffinity] = strings.Join(systemDatastores, ",")
 		annotations[annotationSystemDSInjected] = "true"
 		affinityChanged = true
@@ -181,15 +182,11 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 				return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
 			}
 		}
-		hostname := strings.TrimSpace(node.Labels[corev1.LabelHostname])
-		if hostname == "" {
-			hostname = placement.TargetNode
-		}
 		applyRequiredNodeSelector(ensureAffinity(), corev1.NodeSelectorRequirement{
-			Key:      corev1.LabelHostname,
+			Key:      "metadata.name",
 			Operator: corev1.NodeSelectorOpIn,
-			Values:   []string{hostname},
-		})
+			Values:   []string{placement.TargetNode},
+		}, true)
 		projectedPod := *pod
 		projectedPod.Spec.Affinity = &affinity
 		if allowed, reason := podAllowsNodeTarget(&projectedPod, node); !allowed {
@@ -200,7 +197,7 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		annotations[annotationPlacementSource] = firstNonEmpty(placement.Source, protectionSourceExplicitRequiredNode)
 		annotations[annotationPlacementDecision] = placementDecisionRequired
 		affinityChanged = true
-		w.driver.metrics.RecordLastNodePreference("injected", firstNonEmpty(placement.Source, "protected_required_hostname"))
+		w.driver.metrics.RecordLastNodePreference("injected", firstNonEmpty(placement.Source, "protected_required_node"))
 		return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
 	}
 	if softPlacementRequiresFeatureGate(placement.Source) && !w.lastNodePreferenceEnabled() {
@@ -410,7 +407,17 @@ func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespac
 	if ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name || ref.UID != pvc.UID {
 		return nil, nil, nil
 	}
-	return pv, pvc, nil
+	current, err := w.driver.kubeRuntime.readProvisioningPVC(ctx, namespace, claimName, string(pvc.UID))
+	if apierrors.IsNotFound(err) || errors.Is(err, errSelectedClaimIncarnation) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("skipping PVC %s: %w", claimName, err)
+	}
+	if current.Status.Phase != corev1.ClaimBound || current.Spec.VolumeName != pv.Name {
+		return nil, nil, nil
+	}
+	return pv, current, nil
 }
 
 func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.Context, pv *corev1.PersistentVolume) ([]string, string, error) {
@@ -634,40 +641,35 @@ func appendPreferredHostname(affinity *corev1.Affinity, hostname string) {
 	})
 }
 
-func applyRequiredNodeSelector(affinity *corev1.Affinity, requirement corev1.NodeSelectorRequirement) {
-	if affinity == nil || strings.TrimSpace(requirement.Key) == "" ||
-		(len(requirement.Values) == 0 && requirement.Operator != corev1.NodeSelectorOpDoesNotExist) {
-		return
-	}
+func applyRequiredNodeSelector(affinity *corev1.Affinity, requirement corev1.NodeSelectorRequirement, matchField bool) {
 	if affinity.NodeAffinity == nil {
 		affinity.NodeAffinity = &corev1.NodeAffinity{}
 	}
 	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if required == nil {
-		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
-			NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-				MatchExpressions: []corev1.NodeSelectorRequirement{requirement},
-			}},
-		}
-		return
+	initial := required == nil
+	if initial {
+		required = &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{}}}
+		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = required
 	}
 	for i := range required.NodeSelectorTerms {
 		term := &required.NodeSelectorTerms[i]
-		if len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+		if !initial && len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
 			continue
 		}
-		if !nodeSelectorTermHasRequirement(*term, requirement) {
-			term.MatchExpressions = append(term.MatchExpressions, requirement)
+		requirements := &term.MatchExpressions
+		if matchField {
+			requirements = &term.MatchFields
+		}
+		if !nodeSelectorHasRequirement(*requirements, requirement) {
+			*requirements = append(*requirements, requirement)
 		}
 	}
 }
 
-func nodeSelectorTermHasRequirement(term corev1.NodeSelectorTerm, requirement corev1.NodeSelectorRequirement) bool {
-	for _, expr := range term.MatchExpressions {
-		if expr.Key != requirement.Key || expr.Operator != requirement.Operator {
-			continue
-		}
-		if equalStringSets(expr.Values, requirement.Values) {
+func nodeSelectorHasRequirement(requirements []corev1.NodeSelectorRequirement, requirement corev1.NodeSelectorRequirement) bool {
+	for _, expr := range requirements {
+		if expr.Key == requirement.Key && expr.Operator == requirement.Operator &&
+			len(expr.Values) == len(requirement.Values) && equalStringSets(expr.Values, requirement.Values) {
 			return true
 		}
 	}

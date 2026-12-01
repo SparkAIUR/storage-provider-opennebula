@@ -255,7 +255,7 @@ Resolution precedence is fixed:
 
 Behavior:
 
-- `required-node` is hard. The webhook injects required hostname affinity, and the controller rejects publish attempts to any other node with retryable `Unavailable`.
+- `required-node` is hard. The webhook pins the Kubernetes Node name through required node affinity, and the controller rejects publish attempts to any other node with retryable `Unavailable`.
 - invalid or conflicting explicit `required-node` values return `FailedPrecondition`. Validation checks that the Kubernetes node exists, is not tombstoned in OpenNebula inventory, and belongs to a compatible system datastore for the volume.
 - `required-node-until` uses RFC3339 UTC. After expiry, the driver ignores the manual requirement, keeps the annotation in place, and surfaces the expired state in warnings, events, and support-bundle output.
 - `preferred-node` is soft. It injects preferred hostname affinity even when pod-level `last-node-preference: disabled` opt-out is set, because this is an explicit operator decision rather than an automatic heuristic.

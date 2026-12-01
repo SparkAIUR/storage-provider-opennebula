@@ -79,7 +79,8 @@ func TestLastNodePreferenceWebhookInjectsSoftAffinity(t *testing.T) {
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementSource))
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementDecision))
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "host-a")
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-a")
 	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
 }
 
@@ -217,7 +218,8 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityDuringMaintenance(t *testin
 	raw, err := json.Marshal(patch)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "host-a")
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-a")
 	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
 }
 
@@ -261,7 +263,8 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 	raw, err := json.Marshal(patch)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), "host-a")
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-a")
 	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
 }
 
@@ -350,7 +353,8 @@ func TestLastNodePreferenceWebhookHonorsOptOut(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), hostLabel("a"))
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-a")
 	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
 }
 
@@ -412,7 +416,8 @@ func TestLastNodePreferenceWebhookInjectsExplicitRequiredNode(t *testing.T) {
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementSource))
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationPlacementDecision))
 	assert.Contains(t, string(raw), `"required"`)
-	assert.Contains(t, string(raw), hostLabel("b"))
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-b")
 }
 
 func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *testing.T) {
@@ -691,7 +696,8 @@ func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
 	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
-	assert.Contains(t, string(raw), hostLabel("a"))
+	assert.Contains(t, string(raw), "metadata.name")
+	assert.Contains(t, string(raw), "node-a")
 	assert.NotContains(t, string(raw), "preferredDuringSchedulingIgnoredDuringExecution")
 }
 
@@ -807,63 +813,78 @@ func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
 	}
 }
 
-func TestLastNodePreferenceWebhookUsesOneBindingAcrossProjections(t *testing.T) {
-	modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-	pv, pvc := newBoundWebhookPVAndPVC("volume-before", modes, map[string]string{annotationDatastoreID: "111"})
-	newPV, newPVC := newBoundWebhookPVAndPVC("volume-after", modes, map[string]string{annotationDatastoreID: "112"})
-	newPVC.Name = pvc.Name
-	newPV.Spec.ClaimRef.Name = pvc.Name
-	pv.Annotations[annotationLastAttachedNode] = "node-before"
-	newPV.Annotations[annotationLastAttachedNode] = "node-after"
-	before, after := newReadyNode("node-before", true), newReadyNode("node-after", true)
-	before.Labels = map[string]string{corev1.LabelHostname: "host-before", topologySystemDSLabel: "104"}
-	after.Labels = map[string]string{corev1.LabelHostname: "host-after", topologySystemDSLabel: "105"}
-	driver := newWebhookTestDriver(pv, pvc, newPV, before, after)
-	driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104), topologyRecord("ds-112", 112, 112, 105))
-	client := driver.kubeRuntime.client.(*fake.Clientset)
-	claimReads := 0
-	client.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
-		claimReads++
-		if claimReads == 1 {
-			return true, pvc.DeepCopy(), nil
-		}
-		return true, newPVC.DeepCopy(), nil
-	})
+func TestLastNodePreferenceWebhookRechecksBindingAcrossProjections(t *testing.T) {
+	for _, scenario := range []string{"stable", "claim replaced", "claim rebound", "claim pending", "placement updated"} {
+		t.Run(scenario, func(t *testing.T) {
+			modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			pv, pvc := newBoundWebhookPVAndPVC("volume-before", modes, map[string]string{annotationDatastoreID: "111"})
+			pv.Annotations[annotationLastAttachedNode] = "node-before"
+			current := pvc.DeepCopy()
+			switch scenario {
+			case "claim replaced":
+				current.UID = "new-claim-uid"
+			case "claim rebound":
+				current.Spec.VolumeName = "new-pv"
+			case "claim pending":
+				current.Status.Phase = corev1.ClaimPending
+			case "placement updated":
+				pvc.Annotations[annotationRequiredNode] = "retired-node"
+			}
+			node := newReadyNode("node-before", true)
+			node.Labels = map[string]string{topologySystemDSLabel: "104"}
+			driver := newWebhookTestDriver(pv, pvc, node)
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104))
+			client := driver.kubeRuntime.client.(*fake.Clientset)
+			claimReads := 0
+			client.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				claimReads++
+				if claimReads == 1 {
+					return true, pvc.DeepCopy(), nil
+				}
+				return true, current.DeepCopy(), nil
+			})
 
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace}}
-	for _, name := range []string{"data", "same-claim"} {
-		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
-		}})
-	}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace}}
+			for _, name := range []string{"data", "same-claim"} {
+				pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
+				}})
+			}
 
-	patch, warnings, err := NewLastNodePreferenceWebhook(driver).buildPatch(context.Background(), pod)
-	require.NoError(t, err)
-	require.Empty(t, warnings)
-	require.Equal(t, 1, claimReads)
-	annotations := map[string]any{}
-	pvReads := 0
-	for _, action := range client.Actions() {
-		if action.Matches("get", "persistentvolumes") {
-			pvReads++
-		}
+			patch, warnings, err := NewLastNodePreferenceWebhook(driver).buildPatch(context.Background(), pod)
+			require.NoError(t, err)
+			require.Empty(t, warnings)
+			require.Equal(t, 2, claimReads)
+			var bindingReads []string
+			for _, action := range client.Actions() {
+				if action.Matches("get", "persistentvolumes") || action.Matches("get", "persistentvolumeclaims") {
+					bindingReads = append(bindingReads, action.GetResource().Resource)
+				}
+			}
+			require.Equal(t, []string{"persistentvolumeclaims", "persistentvolumes", "persistentvolumeclaims"}, bindingReads)
+			if scenario != "stable" && scenario != "placement updated" {
+				require.Empty(t, patch)
+				return
+			}
+			annotations := map[string]any{}
+			for _, operation := range patch {
+				annotations[operation.Path] = operation.Value
+			}
+			require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
+			require.Equal(t, "node-before", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+		})
 	}
-	for _, operation := range patch {
-		annotations[operation.Path] = operation.Value
-	}
-	require.Equal(t, 1, pvReads)
-	require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
-	require.Equal(t, "node-before", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
 }
 
 func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 	for _, tc := range []struct {
 		name, nodeDatastore, selectedRegion string
-		allowed                             bool
+		allowed, sharedHostname             bool
 	}{
-		{"in the intersection", "105", "east", true},
-		{"outside the intersection", "104", "east", false},
-		{"excluded by the pod selector", "105", "west", false},
+		{"in the intersection without hostname", "105", "east", true, false},
+		{"in the intersection with shared hostname", "105", "east", true, true},
+		{"outside the intersection", "104", "east", false, false},
+		{"excluded by the pod selector", "105", "west", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
@@ -871,8 +892,13 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 			second, claim2 := newBoundWebhookPVAndPVC("volume-2", modes, map[string]string{annotationDatastoreID: "112"})
 			first.Annotations[annotationLastAttachedNode] = "node-a"
 			node := newReadyNode("node-a", true)
-			node.Labels = map[string]string{corev1.LabelHostname: "host-a", topologySystemDSLabel: tc.nodeDatastore, "region": "east"}
-			driver := newWebhookTestDriver(first, claim1, second, claim2, node)
+			node.Labels = map[string]string{topologySystemDSLabel: tc.nodeDatastore, "region": "east"}
+			if tc.sharedHostname {
+				node.Labels[corev1.LabelHostname] = "shared-host"
+			}
+			other := node.DeepCopy()
+			other.Name = "other-node"
+			driver := newWebhookTestDriver(first, claim1, second, claim2, node, other)
 			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104, 105), topologyRecord("ds-112", 112, 112, 105))
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: claim1.Namespace},
@@ -885,7 +911,8 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 					Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
 							{},
-							{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"}}}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpExists}}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpIn, Values: []string{"east"}}}},
 						}},
 					}},
 				},
@@ -899,20 +926,28 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			var terms []corev1.NodeSelectorTerm
+			var affinity corev1.Affinity
 			for _, operation := range patch {
 				if operation.Path == "/spec/affinity" {
-					terms = operation.Value.(corev1.Affinity).NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+					affinity = operation.Value.(corev1.Affinity)
 				}
 			}
-			require.Len(t, terms, 2)
+			require.NotNil(t, affinity.NodeAffinity)
+			terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 3)
 			require.Empty(t, terms[0].MatchExpressions)
-			require.Contains(t, terms[1].MatchExpressions, corev1.NodeSelectorRequirement{
-				Key: topologySystemDSLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"105"},
-			})
-			require.Contains(t, terms[1].MatchExpressions, corev1.NodeSelectorRequirement{
-				Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"host-a"},
-			})
+			require.Empty(t, terms[0].MatchFields)
+			for _, term := range terms[1:] {
+				require.Contains(t, term.MatchExpressions, corev1.NodeSelectorRequirement{
+					Key: topologySystemDSLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"105"},
+				})
+				require.Equal(t, []corev1.NodeSelectorRequirement{{
+					Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"},
+				}}, term.MatchFields)
+			}
+			pod.Spec.Affinity = &affinity
+			allowed, _ := podAllowsNodeTarget(pod, other)
+			require.False(t, allowed)
 		})
 	}
 }
