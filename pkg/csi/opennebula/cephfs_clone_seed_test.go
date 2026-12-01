@@ -729,6 +729,45 @@ func TestCephFSCloneRechecksAdmissionBeforeResize(t *testing.T) {
 	require.True(t, model.hasSnapshot(reservedSeed))
 }
 
+func TestCephFSCreateRejectsMixedBackendsAfterDefaultMoves(t *testing.T) {
+	model := newCephModel()
+	model.poolReply = func(read int, rows string) string {
+		if read == 1 {
+			return rows + strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)
+		}
+		return rows + `<DATASTORE><ID>100</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE>`
+	}
+	p := cephFSCloneFixture(t, model)
+	ctx := context.Background()
+	selection := DatastoreSelectionConfig{
+		Identifiers: []string{"300", "default"}, AllowedTypes: []string{"cephfs", "local"},
+		Policy: DatastoreSelectionPolicyOrdered,
+	}
+	disk := &PersistentDiskVolumeProvider{ctrl: p.ctrl}
+	candidates, err := disk.ResolveProvisioningDatastores(ctx, selection)
+	require.NoError(t, err)
+	require.Len(t, candidates, 2)
+	require.Equal(t, 301, candidates[1].ID)
+	require.Equal(t, "cephfs", candidates[1].Backend)
+
+	result, err := p.CreateSharedVolume(ctx, SharedVolumeRequest{
+		Name: "pvc-clone", Selection: selection,
+		Secrets: map[string]string{cephProvisionerSecretAdminIDKey: "admin", cephProvisionerSecretAdminKeyKey: "key"},
+	})
+	require.ErrorContains(t, err, "mixes CephFS and disk datastores")
+	require.True(t, IsDatastoreConfigError(err))
+	require.Nil(t, result)
+	require.Empty(t, model.commands)
+
+	audit, err := ReadDatastoreAuditResolver(ctx, p.ctrl)
+	require.NoError(t, err)
+	candidates, err = audit(selection)
+	require.NoError(t, err)
+	require.Len(t, candidates, 2)
+	require.Equal(t, 300, candidates[0].ID)
+	require.Equal(t, 100, candidates[1].ID)
+}
+
 func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {
 	for _, stage := range []string{"registration", "before create", "after create"} {
 		t.Run(stage, func(t *testing.T) {

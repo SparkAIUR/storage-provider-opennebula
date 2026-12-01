@@ -188,10 +188,10 @@ func NewDatastoreSelector(policy DatastoreSelectionPolicy) (DatastoreSelector, e
 // ResolveDatastores resolves configured identifiers for read-only callers
 // (capacity, preflight, recovery) with the established semantics.
 func ResolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return resolveDatastores(pool, selection, nil)
+	return resolveDatastores(pool, selection, nil, false)
 }
 
-func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig, authority []datastoreAuthorityXML) ([]Datastore, error) {
+func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSelectionConfig, authority []datastoreAuthorityXML, forProvisioning bool) ([]Datastore, error) {
 	strict := authority != nil
 	if len(selection.Identifiers) == 0 {
 		return nil, &datastoreConfigError{message: "no datastores configured for provisioning"}
@@ -248,11 +248,14 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 		resolved = append(resolved, normalized)
 	}
 
-	var topologyFiltered []int
-	if len(selection.RequiredSystemDatastores) != 0 {
+	if forProvisioning || len(selection.RequiredSystemDatastores) != 0 {
 		if err := ValidateNoMixedSharedFilesystemCandidates(resolved); err != nil {
 			return nil, err
 		}
+	}
+
+	var topologyFiltered []int
+	if len(selection.RequiredSystemDatastores) != 0 {
 		resolved = slices.DeleteFunc(resolved, func(candidate Datastore) bool {
 			if DatastoreSatisfiesRequiredSystemDatastores(candidate, selection.RequiredSystemDatastores) {
 				return false

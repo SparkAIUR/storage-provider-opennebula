@@ -372,6 +372,35 @@ func TestPreflightNonStringSecretRefsReceiveNoGrant(t *testing.T) {
 	}
 }
 
+func TestPreflightMalformedSecretRefsReceiveNoGrant(t *testing.T) {
+	for _, mandatory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mandatory=%t", mandatory), func(t *testing.T) {
+			longNamespace := strings.Repeat("n", 64)
+			longName := strings.Repeat("a", 254)
+			rendered := renderPreflightRBAC(t, "fixture", 3, map[string]interface{}{
+				"enabled":            true,
+				"failReleaseOnError": mandatory,
+				"nodeStageSecretRefs": []interface{}{
+					map[string]interface{}{"namespace": "ceph csi", "name": "node-stage"},
+					map[string]interface{}{"namespace": "ceph-csi", "name": `bad"name`},
+					map[string]interface{}{"namespace": "ceph-csi", "name": "node.stage"},
+				},
+				"provisionerSecretRefs": []interface{}{
+					map[string]interface{}{"namespace": longNamespace, "name": "admin"},
+					map[string]interface{}{"namespace": "ceph-csi", "name": longName},
+					map[string]interface{}{"namespace": "ceph.csi", "name": "admin"},
+					map[string]interface{}{"namespace": "ceph-csi", "name": "provisioner"},
+				},
+			})
+			assertPreflightSecretGrants(t, rendered, rendered.job.Spec.Template.Spec.ServiceAccountName,
+				map[string][]string{"ceph-csi": {"node.stage", "provisioner"}}, !mandatory)
+			args := rendered.job.Spec.Template.Spec.Containers[0].Args
+			require.Contains(t, args, `--preflight-node-stage-secrets=ceph csi/node-stage,ceph-csi/bad"name,ceph-csi/node.stage`)
+			require.Contains(t, args, "--preflight-provisioner-secrets="+longNamespace+"/admin,ceph-csi/"+longName+",ceph.csi/admin,ceph-csi/provisioner")
+		})
+	}
+}
+
 func TestPreflightNamespacedGrantsKeepRevisionNames(t *testing.T) {
 	refs := []interface{}{map[string]interface{}{"namespace": "ceph-csi", "name": "cephfs"}}
 	for _, name := range []string{"fixture", longHookReleaseName} {

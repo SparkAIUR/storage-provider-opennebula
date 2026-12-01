@@ -268,6 +268,14 @@ func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (Datasto
 }
 
 func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
+	return readDatastoreResolver(ctx, ctrl, true)
+}
+
+func ReadDatastoreAuditResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
+	return readDatastoreResolver(ctx, ctrl, false)
+}
+
+func readDatastoreResolver(ctx context.Context, ctrl *goca.Controller, forProvisioning bool) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
 	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
 	if err != nil {
 		return nil, err
@@ -276,7 +284,7 @@ func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controlle
 		rows = []datastoreAuthorityXML{}
 	}
 	return func(selection DatastoreSelectionConfig) ([]Datastore, error) {
-		resolved, err := resolveDatastores(nil, selection, rows)
+		resolved, err := resolveDatastores(nil, selection, rows, forProvisioning)
 		if err != nil {
 			return nil, err
 		}

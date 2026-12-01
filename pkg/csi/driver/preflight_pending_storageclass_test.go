@@ -847,19 +847,31 @@ func TestPreflightImageIdentity(t *testing.T) {
 	}
 }
 
-func TestReconcileImageDigestOnlyOverride(t *testing.T) {
+func TestReconcileImageRequiresRepositoryOrTagOverride(t *testing.T) {
 	const repository = "registry.example/csi"
+	mainDigest := "sha256:" + strings.Repeat("a", 64)
 	digest := "sha256:" + strings.Repeat("b", 64)
-	rendered, err := renderUpgradeChart(t, map[string]any{
-		"image":                 map[string]any{"repository": repository, "digest": "sha256:" + strings.Repeat("a", 64)},
-		"storageClassReconcile": map[string]any{"enabled": true, "image": map[string]any{"digest": digest}},
-		"storageClasses":        []any{map[string]any{"name": "fixture", "parameters": map[string]any{"datastoreIDs": "100"}}},
-	})
-	require.NoError(t, err)
-	var job batchv1.Job
-	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/storageclass-reconcile-job.yaml"]), &job))
-	require.Len(t, job.Spec.Template.Spec.Containers, 1)
-	require.Equal(t, repository+"@"+digest, job.Spec.Template.Spec.Containers[0].Image)
+	for _, tc := range []struct {
+		name, want string
+		override   map[string]any
+	}{
+		{name: "digest only", override: map[string]any{"digest": digest}, want: repository + "@" + mainDigest},
+		{name: "repository and digest", override: map[string]any{"repository": "mirror.example/csi", "digest": digest}, want: "mirror.example/csi@" + digest},
+		{name: "tag only", override: map[string]any{"tag": "reconcile"}, want: repository + ":reconcile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered, err := renderUpgradeChart(t, map[string]any{
+				"image":                 map[string]any{"repository": repository, "digest": mainDigest},
+				"storageClassReconcile": map[string]any{"enabled": true, "image": tc.override},
+				"storageClasses":        []any{map[string]any{"name": "fixture", "parameters": map[string]any{"datastoreIDs": "100"}}},
+			})
+			require.NoError(t, err)
+			var job batchv1.Job
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/storageclass-reconcile-job.yaml"]), &job))
+			require.Len(t, job.Spec.Template.Spec.Containers, 1)
+			require.Equal(t, tc.want, job.Spec.Template.Spec.Containers[0].Image)
+		})
+	}
 }
 
 func TestMandatoryPreflightFailsUnresolvedStorageClassDatastores(t *testing.T) {

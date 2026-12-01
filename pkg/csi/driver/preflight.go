@@ -154,7 +154,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 	ctrl := goca.NewController(client.Client)
 	var resolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error)
 	if r.Options.RequirePendingStorageClasses {
-		resolve, err = opennebula.ReadProvisioningDatastoreResolver(ctx, ctrl)
+		resolve, err = opennebula.ReadDatastoreAuditResolver(ctx, ctrl)
 	} else {
 		pool, poolErr := ctrl.Datastores().InfoContext(ctx)
 		err = poolErr

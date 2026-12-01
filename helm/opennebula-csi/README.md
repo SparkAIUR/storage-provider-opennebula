@@ -765,7 +765,7 @@ For reconcile Job and input ConfigMap naming and retention, see the [failed-hook
 | `storageClassReconcile.adoptUnannotated` | Adopt exact-match legacy StorageClasses with absent CSI ownership and hash annotations and absent or matching Helm ownership. | `true` | No |
 | `storageClassReconcile.image.repository` | Override image repository for the reconcile hook. Empty falls back to `image.repository`. | `""` | No |
 | `storageClassReconcile.image.tag` | Override image tag for the reconcile hook. Empty falls back to `image.tag`. | `""` | No |
-| `storageClassReconcile.image.digest` | Override the reconcile hook image digest. A digest-only override inherits `image.repository`. With all reconcile image overrides unset, the hook inherits the main image. | unset | No |
+| `storageClassReconcile.image.digest` | Digest for an explicitly overridden repository or tag. Without either override, the hook uses the main `image` configuration, including its digest. | unset | No |
 
 Common `storageClasses[].parameters` used by this driver:
 

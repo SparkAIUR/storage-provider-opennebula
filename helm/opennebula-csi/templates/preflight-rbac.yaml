@@ -49,11 +49,14 @@ the same way the preflight binary parses them; refs missing a namespace or
 name are left ungranted so the Job keeps failing on them as before.
 */}}
 {{- $secretNamesByNamespace := dict -}}
+{{- $dnsLabel := "[a-z0-9]([-a-z0-9]*[a-z0-9])?" -}}
+{{- $namespacePattern := printf "^%s$" $dnsLabel -}}
+{{- $secretNamePattern := printf "^%s([.]%s)*$" $dnsLabel $dnsLabel -}}
 {{- range concat (.Values.preflight.nodeStageSecretRefs | default list) (.Values.preflight.provisionerSecretRefs | default list) -}}
 {{- if and (kindIs "string" .namespace) (kindIs "string" .name) -}}
 {{- $secretNamespace := trim .namespace -}}
 {{- $secretName := trim .name -}}
-{{- if and $secretNamespace $secretName -}}
+{{- if and (le (len $secretNamespace) 63) (regexMatch $namespacePattern $secretNamespace) (le (len $secretName) 253) (regexMatch $secretNamePattern $secretName) -}}
 {{- $_ := set $secretNamesByNamespace $secretNamespace (append (get $secretNamesByNamespace $secretNamespace | default list) $secretName | uniq) -}}
 {{- end -}}
 {{- end -}}

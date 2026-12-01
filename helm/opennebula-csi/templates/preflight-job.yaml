@@ -69,10 +69,10 @@ spec:
             - "--preflight-datastores={{ join "," .Values.preflight.datastores }}"
             {{- end }}
             {{- if $nodeStageRefs }}
-            - "--preflight-node-stage-secrets={{ join "," $nodeStageRefs }}"
+            - {{ printf "--preflight-node-stage-secrets=%s" (join "," $nodeStageRefs) | quote }}
             {{- end }}
             {{- if $provisionerRefs }}
-            - "--preflight-provisioner-secrets={{ join "," $provisionerRefs }}"
+            - {{ printf "--preflight-provisioner-secrets=%s" (join "," $provisionerRefs) | quote }}
             {{- end }}
             {{- if .Values.snapshotter.enabled }}
             - "--require-snapshot-crds"
