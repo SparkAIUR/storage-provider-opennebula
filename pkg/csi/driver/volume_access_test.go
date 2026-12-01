@@ -53,20 +53,3 @@ func TestResolveVolumeAccessModelUsesSharedFilesystemForCephFSRWO(t *testing.T) 
 		t.Fatalf("expected shared filesystem access model, got %q", model)
 	}
 }
-
-func TestResolveVolumeAccessModelRejectsMixedCephFSAndDiskCandidates(t *testing.T) {
-	_, err := resolveVolumeAccessModel(&csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{
-			Mount: &csi.VolumeCapability_MountVolume{},
-		},
-		AccessMode: &csi.VolumeCapability_AccessMode{
-			Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-		},
-	}, []string{"local", "ceph", "cephfs"}, nil, []opennebula.Datastore{
-		{ID: 300, Name: "cephfs-a", Backend: "cephfs", Type: "cephfs"},
-		{ID: 111, Name: "local-a", Backend: "local", Type: "local"},
-	})
-	if err == nil {
-		t.Fatal("expected mixed cephfs and disk datastores to fail")
-	}
-}

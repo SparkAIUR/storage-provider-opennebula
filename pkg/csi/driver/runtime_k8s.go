@@ -487,8 +487,7 @@ func (r *KubeRuntime) annotatePublishedPV(ctx context.Context, binding *VolumeRu
 	pvs := r.client.CoreV1().PersistentVolumes()
 	pv, err := pvs.Get(ctx, binding.PVName, metav1.GetOptions{})
 	if err != nil || !publishPVIdentityMatches(pv, binding, driver, volume) ||
-		!samePublishAnnotations(binding.PVAnnotations, pv.Annotations, annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy) ||
-		!samePlacementAttachment(binding.PVAnnotations, pv.Annotations) {
+		!attachmentPlacementMatches(binding.PVAnnotations, pv) {
 		return err
 	}
 	if binding.verifiedClaimBinding {
@@ -1131,13 +1130,31 @@ func readPlacementReport(annotations map[string]string) (PlacementReport, error)
 	return report, nil
 }
 
-func samePlacementAttachment(admitted, current map[string]string) bool {
+func attachmentPlacementMatches(admitted map[string]string, pv *corev1.PersistentVolume) bool {
+	placementKeys := []string{annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy}
+	if !samePublishAnnotations(admitted, pv.Annotations, placementKeys...) {
+		return false
+	}
 	before, beforeErr := readPlacementReport(admitted)
-	after, afterErr := readPlacementReport(current)
-	return beforeErr == nil && afterErr == nil &&
-		before.LastAttachedNode == after.LastAttachedNode &&
-		before.RestartOptimization == after.RestartOptimization &&
-		before.DetachGraceSeconds == after.DetachGraceSeconds
+	after, afterErr := readPlacementReport(pv.Annotations)
+	if beforeErr != nil || afterErr != nil || before.LastAttachedNode != after.LastAttachedNode ||
+		before.RestartOptimization != after.RestartOptimization || before.DetachGraceSeconds != after.DetachGraceSeconds {
+		return false
+	}
+
+	beforeSummary, afterSummary := placementIdentityAnnotations(before), placementIdentityAnnotations(after)
+	for _, key := range placementKeys {
+		verified := pv.Spec.CSI.VolumeAttributes[key]
+		if !verifiedPlacementChange(admitted[key], pv.Annotations[key], verified) ||
+			!verifiedPlacementChange(beforeSummary[key], afterSummary[key], verified) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifiedPlacementChange(before, current, verified string) bool {
+	return before == current || (current != "" && current == verified)
 }
 
 func placementAnnotations(report PlacementReport, pv *corev1.PersistentVolume) (map[string]string, error) {
@@ -1159,7 +1176,23 @@ func placementAnnotations(report PlacementReport, pv *corev1.PersistentVolume) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal placement summary: %w", err)
 	}
-	annotations := map[string]string{annotationPlacementSummary: string(summary)}
+	annotations := placementIdentityAnnotations(report)
+	annotations[annotationPlacementSummary] = string(summary)
+	if strings.TrimSpace(report.LastAttachedNode) != "" {
+		annotations[annotationLastAttachedNode] = strings.TrimSpace(report.LastAttachedNode)
+	}
+	if strings.TrimSpace(report.RestartOptimization) != "" {
+		annotations[annotationRestartOpt] = strings.TrimSpace(report.RestartOptimization)
+	}
+	if report.DetachGraceSeconds > 0 {
+		annotations[annotationDetachGrace] = strconv.Itoa(report.DetachGraceSeconds)
+	}
+
+	return annotations, nil
+}
+
+func placementIdentityAnnotations(report PlacementReport) map[string]string {
+	annotations := make(map[string]string)
 	if report.Backend != "" {
 		annotations[annotationBackend] = report.Backend
 	}
@@ -1172,17 +1205,7 @@ func placementAnnotations(report PlacementReport, pv *corev1.PersistentVolume) (
 	if report.SelectionPolicy != "" {
 		annotations[annotationSelectionPolicy] = report.SelectionPolicy
 	}
-	if strings.TrimSpace(report.LastAttachedNode) != "" {
-		annotations[annotationLastAttachedNode] = strings.TrimSpace(report.LastAttachedNode)
-	}
-	if strings.TrimSpace(report.RestartOptimization) != "" {
-		annotations[annotationRestartOpt] = strings.TrimSpace(report.RestartOptimization)
-	}
-	if report.DetachGraceSeconds > 0 {
-		annotations[annotationDetachGrace] = strconv.Itoa(report.DetachGraceSeconds)
-	}
-
-	return annotations, nil
+	return annotations
 }
 
 func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentVolume) ([]byte, error) {

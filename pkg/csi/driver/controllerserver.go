@@ -445,6 +445,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				switch {
 				case status.Code(cloneErr) == codes.Unavailable:
 					return nil, cephFSProvisioningUnavailable(cloneErr)
+				case status.Code(cloneErr) == codes.AlreadyExists:
+					s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
+					return nil, status.Error(codes.AlreadyExists, "the existing CephFS subvolume cannot satisfy the requested capacity")
 				case errors.Is(cloneErr, opennebula.ErrConflictingAttachmentEvidence):
 					s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 					return nil, provisioningConflictStatus(cloneErr)
@@ -490,6 +493,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			switch {
 			case status.Code(sharedErr) == codes.Unavailable:
 				return nil, cephFSProvisioningUnavailable(sharedErr)
+			case status.Code(sharedErr) == codes.AlreadyExists:
+				s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
+				return nil, sharedErr
 			case errors.Is(sharedErr, opennebula.ErrConflictingAttachmentEvidence):
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 				return nil, provisioningConflictStatus(sharedErr)

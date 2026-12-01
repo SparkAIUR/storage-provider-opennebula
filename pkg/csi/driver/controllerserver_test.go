@@ -1850,7 +1850,7 @@ func TestCreateVolumeCreatesSharedFilesystemVolumeForCephFSRWO(t *testing.T) {
 func TestCreateVolumeRejectsMixedBackendsBeforeTopologyFiltering(t *testing.T) {
 	const sharedDatastore = `<DATASTORE><ID>300</ID><NAME>shared</NAME><TYPE>2</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>shared</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB><TEMPLATE><TYPE>FILE_DS</TYPE><SPARKAI_CSI_SHARE_BACKEND>cephfs</SPARKAI_CSI_SHARE_BACKEND><SPARKAI_CSI_CEPHFS_FS_NAME>fixture</SPARKAI_CSI_CEPHFS_FS_NAME><SPARKAI_CSI_CEPHFS_ROOT_PATH>/kubernetes</SPARKAI_CSI_CEPHFS_ROOT_PATH><SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP>csi</SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP><CEPH_HOST>fixture.invalid</CEPH_HOST></TEMPLATE></DATASTORE>`
 	for _, operation := range []string{"create", "clone", "restore"} {
-		for _, topology := range []string{"incompatible", "ambiguous"} {
+		for _, topology := range []string{"no constraints", "incompatible", "ambiguous"} {
 			t.Run(operation+"/"+topology, func(t *testing.T) {
 				provider, wire := nodeAttachmentProvider(t)
 				required := "999"
@@ -1880,6 +1880,9 @@ func TestCreateVolumeRejectsMixedBackendsBeforeTopologyFiltering(t *testing.T) {
 						topologyForSystemDatastore(required),
 					}},
 				}
+				if topology == "no constraints" {
+					req.AccessibilityRequirements = nil
+				}
 				result := &opennebula.SharedVolumeCreateResult{VolumeID: "cephfs:fixture"}
 				if operation == "create" {
 					shared.On("CreateSharedVolume", mock.Anything, mock.Anything).Return(result, nil).Maybe()
@@ -1906,45 +1909,6 @@ func TestCreateVolumeRejectsMixedBackendsBeforeTopologyFiltering(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestCreateVolumeRejectsMixedCephFSAndDiskDatastores(t *testing.T) {
-	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
-	sharedProvider := &MockSharedFilesystemProviderTestify{}
-	cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local,cephfs")
-	mockProvider.On("ResolveProvisioningDatastores", mock.Anything, opennebula.DatastoreSelectionConfig{
-		Identifiers:  []string{"100"},
-		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
-		AllowedTypes: []string{"local", "cephfs"},
-	}).Return([]opennebula.Datastore{
-		{ID: 100, Name: "cephfs-file", Backend: "cephfs", Type: "cephfs"},
-		{ID: 101, Name: "lvm-local", Backend: "local", Type: "local"},
-	}, nil)
-
-	_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
-		Name: "mixed-cephfs",
-		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: int64(1024 * 1024 * 1024),
-		},
-		VolumeCapabilities: []*csi.VolumeCapability{{
-			AccessType: &csi.VolumeCapability_Mount{
-				Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"},
-			},
-			AccessMode: &csi.VolumeCapability_AccessMode{
-				Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-			},
-		}},
-		Parameters: map[string]string{
-			storageClassParamDatastoreIDs:          "100",
-			storageClassParamSharedFilesystemGroup: "csi",
-		},
-	})
-
-	assert.Error(t, err)
-	assert.Equal(t, codes.InvalidArgument, status.Code(err))
-	assert.Contains(t, err.Error(), "mixes CephFS and disk datastores")
-	mockProvider.AssertExpectations(t)
-	sharedProvider.AssertExpectations(t)
 }
 
 func TestControllerGetCapabilitiesIncludesCloneAndListSnapshots(t *testing.T) {

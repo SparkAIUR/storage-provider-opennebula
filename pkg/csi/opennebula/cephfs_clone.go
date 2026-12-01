@@ -433,7 +433,8 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 		recordDatastoreProvisioningResult(datastore.ID, true)
 
-		if req.SizeBytes > 0 {
+		reused := exists || !acknowledged
+		if !reused && req.SizeBytes > 0 {
 			// The clone wait can be long; recheck authority before resizing.
 			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
 				return nil, release, err
@@ -457,12 +458,13 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			return nil, release, err
 		}
 
-		info, infoErr := p.getSubvolumeInfo(ctx, datastore, metadata, req.Secrets)
-		if infoErr != nil {
-			info = cephFSSubvolumeInfo{BytesQuota: req.SizeBytes}
-		}
 		capacityBytes := req.SizeBytes
-		if info.BytesQuota > 0 {
+		if reused {
+			capacityBytes, err = p.existingSubvolumeCapacity(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
+			if err != nil {
+				return nil, release, err
+			}
+		} else if info, err := p.getSubvolumeInfo(ctx, datastore, metadata, req.Secrets); err == nil && info.BytesQuota > 0 {
 			capacityBytes = info.BytesQuota
 		}
 
@@ -471,7 +473,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			CapacityBytes:         capacityBytes,
 			Datastore:             datastore,
 			Metadata:              metadata,
-			Reused:                exists || !acknowledged,
+			Reused:                reused,
 			FallbackUsed:          len(attemptedDatastores) > 1,
 			AttemptedDatastoreIDs: append([]int(nil), attemptedDatastores...),
 		}, release, nil

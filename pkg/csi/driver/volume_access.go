@@ -13,10 +13,6 @@ func resolveVolumeAccessModel(capability *csi.VolumeCapability, allowedBackends 
 		return "", fmt.Errorf("missing access mode")
 	}
 
-	if err := opennebula.ValidateNoMixedSharedFilesystemCandidates(candidates); err != nil {
-		return "", err
-	}
-
 	mode := capability.AccessMode.Mode
 	if _, ok := capability.GetAccessType().(*csi.VolumeCapability_Block); ok {
 		if isSharedFilesystemAccessMode(mode) {

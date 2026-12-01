@@ -9,12 +9,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	utilexec "k8s.io/utils/exec"
 )
 
@@ -57,7 +60,7 @@ type cephModel struct {
 	commands   []string
 	snapshots  map[string]bool // snapshots on the source subvolume
 	target     *cephTarget
-	subvolumes map[string]bool
+	subvolumes map[string]int64
 	// dispatched are the states a newly dispatched clone goes through.
 	dispatched []string
 	// hooks run before the model answers a command; handled results win.
@@ -68,7 +71,7 @@ type cephModel struct {
 }
 
 func newCephModel() *cephModel {
-	return &cephModel{snapshots: map[string]bool{}, subvolumes: map[string]bool{}}
+	return &cephModel{snapshots: map[string]bool{}, subvolumes: map[string]int64{}}
 }
 
 func (m *cephModel) Command(cmd string, args ...string) utilexec.Cmd {
@@ -142,15 +145,27 @@ func (m *cephModel) answer(args []string) ([]byte, error) {
 		}
 		return []byte("[" + strings.Join(names, ",") + "]"), nil
 	case strings.HasPrefix(command, "fs subvolume create "):
-		m.subvolumes[args[4]] = true
+		var quota int64
+		if args[len(args)-2] == "--size" {
+			var err error
+			quota, err = strconv.ParseInt(args[len(args)-1], 10, 64)
+			if err != nil {
+				return nil, err
+			}
+		}
+		m.subvolumes[args[4]] = quota
 		return nil, nil
 	case strings.HasPrefix(command, "fs subvolume getpath"):
-		if m.target == nil && !m.subvolumes[args[4]] {
+		if _, exists := m.subvolumes[args[4]]; m.target == nil && !exists {
 			return []byte("Error ENOENT: subvolume does not exist"), errCephENOENT
 		}
 		return []byte("/volumes/csi/" + args[4] + "\n"), nil
 	case strings.HasPrefix(command, "--format json fs subvolume info"):
-		return []byte(`{"bytes_quota": 0}`), nil
+		quota := m.subvolumes[args[6]]
+		if args[6] == "one-csi-pvc-clone" && m.target != nil {
+			quota = 1 << 30
+		}
+		return []byte(fmt.Sprintf(`{"bytes_quota":%d}`, quota)), nil
 	}
 	return nil, nil
 }
@@ -800,17 +815,96 @@ func TestCephFSCreateReportsExistingSubvolumeAsReuse(t *testing.T) {
 	p := cephFSCloneFixture(t, model)
 	req := SharedVolumeRequest{
 		Name:      "application",
+		SizeBytes: 1 << 30,
 		Selection: DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}},
 		Secrets:   map[string]string{"adminID": "admin", "adminKey": "key"},
 	}
 	first, err := p.CreateSharedVolume(context.Background(), req)
 	require.NoError(t, err)
 	require.False(t, first.Reused)
+	req.SizeBytes = 1 << 29
 	second, err := p.CreateSharedVolume(context.Background(), req)
 	require.NoError(t, err)
 	require.True(t, second.Reused)
 	require.Equal(t, first.VolumeID, second.VolumeID)
+	require.EqualValues(t, 1<<30, second.CapacityBytes)
+
+	req.SizeBytes = 2 << 30
+	result, err := p.CreateSharedVolume(context.Background(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	require.Nil(t, result)
 	require.Len(t, model.mentioning("fs subvolume create"), 1)
+	require.Empty(t, model.mentioning("fs subvolume resize"))
+}
+
+func TestCephFSReuseRequiresVerifiedQuota(t *testing.T) {
+	for _, operation := range []string{"create race", "clone", "restore"} {
+		for _, tc := range []struct {
+			name, quota string
+			code        codes.Code
+		}{
+			{"compatible", `{"bytes_quota":"1073741824"}`, codes.OK},
+			{"undersized", `{"bytes_quota":268435456}`, codes.AlreadyExists},
+			{"missing", `{}`, codes.Unavailable},
+			{"unlimited", `{"bytes_quota":"infinite"}`, codes.Unavailable},
+			{"malformed", `{"bytes_quota":1073741824.5}`, codes.Unavailable},
+			{"overflow", `{"bytes_quota":9223372036854775808}`, codes.Unavailable},
+			{"unreadable", "", codes.Unavailable},
+		} {
+			t.Run(operation+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				model := newCephModel()
+				p := cephFSCloneFixture(t, model)
+				req := cephFSCloneRequest(t, nil)
+				req.SizeBytes = 1 << 29
+				var result *SharedVolumeCreateResult
+				var err error
+				quota := func(context.Context) ([]byte, error, bool) {
+					if tc.quota == "" {
+						return nil, errors.New("quota read failed"), true
+					}
+					return []byte(tc.quota), nil, true
+				}
+				if operation == "create race" {
+					model.hook("fs subvolume create cephfs-prod one-csi-pvc-clone --group_name csi --size 536870912", func(context.Context) ([]byte, error, bool) {
+						model.subvolumes["one-csi-pvc-clone"] = 1 << 30
+						return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
+					})
+				} else {
+					model.target = &cephTarget{states: []string{"complete"}}
+					if operation == "restore" {
+						snapshotID, encodeErr := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+							DatastoreID: 300, Backend: sharedSnapshotBackendCephFS, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+							SubvolumeName: "src", SnapshotName: "user-snap", SourceVolumeID: req.SourceVolumeID,
+						})
+						require.NoError(t, encodeErr)
+						req.SourceVolumeID, req.SourceSnapshotID = "", snapshotID
+					}
+				}
+				model.hook("--format json fs subvolume info cephfs-prod one-csi-pvc-clone --group_name csi", quota)
+				if operation == "create race" {
+					result, err = p.CreateSharedVolume(ctx, SharedVolumeRequest{
+						Name: req.Name, SizeBytes: req.SizeBytes, Selection: req.Selection, Secrets: req.Secrets,
+					})
+				} else {
+					result, err = p.CloneSharedVolume(ctx, req)
+					require.Empty(t, model.mentioning("fs subvolume snapshot clone"))
+				}
+				if tc.code == codes.Unavailable {
+					require.ErrorIs(t, err, ErrConflictingAttachmentEvidence)
+				} else {
+					require.Equal(t, tc.code, status.Code(err), "%v", err)
+				}
+				if tc.code == codes.OK {
+					require.True(t, result.Reused)
+					require.EqualValues(t, 1<<30, result.CapacityBytes)
+				} else {
+					require.Nil(t, result)
+				}
+				require.Empty(t, model.mentioning("fs subvolume resize"))
+			})
+		}
+	}
 }
 
 func TestCephFSCreateRechecksClaimIncarnation(t *testing.T) {

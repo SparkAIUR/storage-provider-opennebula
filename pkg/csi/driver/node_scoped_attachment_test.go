@@ -10390,6 +10390,13 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 			case "placeholder zero":
 				pv.Annotations[annotationDatastoreID] = "0"
 				pv.Annotations[annotationPlacementSummary] = `{"datastoreID":0,"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true}`
+			case "provisioning during patch":
+				for _, key := range []string{annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy, annotationPlacementSummary} {
+					delete(pv.Annotations, key)
+				}
+				pv.Spec.CSI.VolumeAttributes = map[string]string{
+					annotationBackend: "ceph", annotationDatastoreID: "100", annotationDatastoreName: "images", annotationSelectionPolicy: "least-used",
+				}
 			case "datastore zero":
 				pv.Annotations[annotationDatastoreID] = "0"
 				pv.Spec.CSI.VolumeAttributes = map[string]string{annotationDatastoreID: "0"}
@@ -10405,8 +10412,10 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 				if mode == "provisioning during patch" && patches == 1 {
 					changed := pv.DeepCopy()
 					changed.ResourceVersion = "2"
-					changed.Annotations[annotationDatastoreID] = "100"
-					changed.Annotations[annotationPlacementSummary] = `{"datastoreID":100,"selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true,"unknown":1}`
+					for key, value := range pv.Spec.CSI.VolumeAttributes {
+						changed.Annotations[key] = value
+					}
+					changed.Annotations[annotationPlacementSummary] = `{"backend":"ceph","datastoreID":100,"datastoreName":"images","selectionPolicy":"least-used","fallbackUsed":true,"compatibilityAwareSelection":true,"unknown":1}`
 					require.NoError(t, kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumes"), changed, ""))
 					return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumes"), pv.Name, fmt.Errorf("resource version changed"))
 				}
@@ -10449,7 +10458,9 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 				require.Equal(t, "2099-01-01T00:00:00Z", current.Annotations[annotationAllowCrossNodeUntil])
 				var summary map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal([]byte(current.Annotations[annotationPlacementSummary]), &summary))
-				require.Equal(t, "ordered", current.Annotations[annotationSelectionPolicy])
+				if mode != "provisioning during patch" {
+					require.Equal(t, "ordered", current.Annotations[annotationSelectionPolicy])
+				}
 				require.JSONEq(t, `"least-used"`, string(summary["selectionPolicy"]))
 				require.JSONEq(t, "true", string(summary["fallbackUsed"]))
 				require.JSONEq(t, "true", string(summary["compatibilityAwareSelection"]))
@@ -10462,7 +10473,9 @@ func TestControllerPublishPlacementPatchRejectsChangedPV(t *testing.T) {
 					require.NotContains(t, summary, "datastoreID")
 				case "provisioning during patch":
 					require.Equal(t, 2, patches)
-					require.Equal(t, "100", current.Annotations[annotationDatastoreID])
+					for key, value := range pv.Spec.CSI.VolumeAttributes {
+						require.Equal(t, value, current.Annotations[key])
+					}
 					require.JSONEq(t, "100", string(summary["datastoreID"]))
 					require.NotContains(t, summary, "unknown")
 				case "datastore zero":

@@ -12,6 +12,8 @@ import (
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 	utilexec "k8s.io/utils/exec"
 )
@@ -137,6 +139,13 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			}
 		}
 		metadata.Subpath = cleanSharedPath(subpath)
+		capacityBytes := req.SizeBytes
+		if reused {
+			capacityBytes, err = p.existingSubvolumeCapacity(ctx, datastore, metadata, req.SizeBytes, req.Secrets)
+			if err != nil {
+				return nil, err
+			}
+		}
 
 		volumeID, err := EncodeSharedVolumeID(metadata)
 		if err != nil {
@@ -151,7 +160,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 
 		return &SharedVolumeCreateResult{
 			VolumeID:              volumeID,
-			CapacityBytes:         req.SizeBytes,
+			CapacityBytes:         capacityBytes,
 			Datastore:             datastore,
 			Metadata:              metadata,
 			Reused:                reused,
@@ -620,6 +629,20 @@ func (p *CephFSVolumeProvider) getSubvolumeInfo(ctx context.Context, datastore D
 	return info, nil
 }
 
+func (p *CephFSVolumeProvider) existingSubvolumeCapacity(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, requiredBytes int64, secrets map[string]string) (int64, error) {
+	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
+	if err != nil {
+		return 0, fmt.Errorf("%w: cannot read existing CephFS subvolume quota: %v", ErrConflictingAttachmentEvidence, err)
+	}
+	if info.BytesQuota <= 0 {
+		return 0, fmt.Errorf("%w: existing CephFS subvolume has no verified finite quota", ErrConflictingAttachmentEvidence)
+	}
+	if info.BytesQuota < requiredBytes {
+		return 0, status.Errorf(codes.AlreadyExists, "existing CephFS subvolume quota %d bytes is below the required %d bytes", info.BytesQuota, requiredBytes)
+	}
+	return info.BytesQuota, nil
+}
+
 func (p *CephFSVolumeProvider) getSnapshotInfo(ctx context.Context, datastore Datastore, metadata SharedVolumeSnapshotMetadata, secrets map[string]string) (cephFSSnapshotInfo, error) {
 	args := []string{"--format", "json", "fs", "subvolume", "snapshot", "info", metadata.FSName, metadata.SubvolumeName, metadata.SnapshotName}
 	if metadata.SubvolumeGroup != "" {
@@ -824,17 +847,26 @@ type cephFSSubvolumeInfo struct {
 
 func (i *cephFSSubvolumeInfo) UnmarshalJSON(data []byte) error {
 	type rawInfo struct {
-		BytesQuota any    `json:"bytes_quota"`
-		BytesUsed  int64  `json:"bytes_used"`
-		Path       string `json:"path"`
-		CreatedRaw string `json:"created_at"`
+		BytesQuota json.RawMessage `json:"bytes_quota"`
+		BytesUsed  int64           `json:"bytes_used"`
+		Path       string          `json:"path"`
+		CreatedRaw string          `json:"created_at"`
 	}
 	var raw rawInfo
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 
-	i.BytesQuota = coerceJSONInt64(raw.BytesQuota)
+	quota := string(raw.BytesQuota)
+	if strings.HasPrefix(quota, `"`) {
+		if err := json.Unmarshal(raw.BytesQuota, &quota); err != nil {
+			return err
+		}
+	}
+	i.BytesQuota = 0
+	if parsed, err := strconv.ParseInt(strings.TrimSpace(quota), 10, 64); err == nil {
+		i.BytesQuota = parsed
+	}
 	i.BytesUsed = raw.BytesUsed
 	i.Path = raw.Path
 	i.CreatedRaw = raw.CreatedRaw
@@ -871,26 +903,6 @@ func (s cephFSCloneStatus) Error() string {
 		return fmt.Sprintf("errno=%s", s.ErrNo)
 	}
 	return s.State
-}
-
-func coerceJSONInt64(value any) int64 {
-	switch typed := value.(type) {
-	case float64:
-		return int64(typed)
-	case int64:
-		return typed
-	case string:
-		if strings.EqualFold(strings.TrimSpace(typed), "infinite") || strings.EqualFold(strings.TrimSpace(typed), "inf") {
-			return 0
-		}
-		parsed, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
-		if err != nil {
-			return 0
-		}
-		return parsed
-	default:
-		return 0
-	}
 }
 
 func parseCephTimestamp(value string) time.Time {
