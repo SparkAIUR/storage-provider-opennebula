@@ -830,6 +830,23 @@ func TestSyncNodeTopologyLabelPreservesReplacementAndOperatorLabels(t *testing.T
 	}
 }
 
+func TestSyncNodeTopologyLabelRetainsConflictWithoutProviderEvidence(t *testing.T) {
+	ctx := context.Background()
+	key := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node-a", UID: "node-uid", ResourceVersion: "1",
+		Labels: map[string]string{topologySystemDSLabel: "104", key: "false"},
+	}}
+	s := &Syncer{kube: fake.NewSimpleClientset(node)}
+	label, conflict, err := s.syncNodeTopologyLabel(ctx, *node, nil)
+	require.NoError(t, err)
+	require.True(t, conflict)
+	require.Empty(t, label)
+	live, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, node.Labels, live.Labels)
+}
+
 func boolPtr(value bool) *bool {
 	return &value
 }

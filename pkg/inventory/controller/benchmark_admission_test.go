@@ -1346,7 +1346,7 @@ func TestAutoBenchmarkExpansionReplaysExactChild(t *testing.T) {
 				}
 			}
 			require.True(t, strings.HasPrefix(child.Name, "ds-111-"))
-			require.Equal(t, "1Gi", child.Spec.Size)
+			require.Empty(t, child.Spec.Size)
 			require.Empty(t, child.OwnerReferences)
 			if scenario == "edited terminating unacknowledged child" {
 				child.Generation++
@@ -1563,9 +1563,9 @@ func TestAutoBenchmarkAcceptedHandoffSurvivesGenerationEdit(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.True(t, apierrors.IsNotFound(client.Get(ctx, parentKey, parent)))
-			wantSizes := map[string]int{"1Gi": 1, "2Gi": 1}
+			wantSizes := map[string]int{"": 1, "2Gi": 1}
 			if scenario == "accepted child disappeared" {
-				delete(wantSizes, "1Gi")
+				delete(wantSizes, "")
 			} else {
 				live := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 				require.NoError(t, client.Get(ctx, acceptedKey, live))
@@ -1823,7 +1823,7 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 				require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
 				run := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1, UID: types.UID(name + "-run")},
-					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local"},
+					Spec:       inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunSpec{DatastoreID: ptr.To(111), StorageClassName: "local", Profile: "throughput"},
 				}
 				datastore := benchmarkAdmissionDatastore()
 				builder := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(run, &corev1.PersistentVolumeClaim{}).WithObjects(run)
@@ -1869,6 +1869,9 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 				if state == "healthy" {
 					require.Len(t, jobs.Items, 1)
 					require.Len(t, pvcs.Items, 1)
+					requested := pvcs.Items[0].Spec.Resources.Requests[corev1.ResourceStorage]
+					require.EqualValues(t, 8<<30, requested.Value())
+					require.Equal(t, "throughput", runs.Items[0].Spec.Profile)
 					require.Equal(t, inventoryv1alpha1.ValidationPhaseRunning, runs.Items[0].Status.Phase)
 				} else {
 					require.Empty(t, jobs.Items)
@@ -1917,6 +1920,8 @@ func TestBenchmarkAdmissionUsesDatastoreIdentityForDirectAndAutoRuns(t *testing.
 				require.Equal(t, "2Gi", runs.Items[0].Spec.Size)
 				require.NoError(t, client.List(ctx, &pvcs))
 				require.Len(t, pvcs.Items, 1)
+				requested := pvcs.Items[0].Spec.Resources.Requests[corev1.ResourceStorage]
+				require.EqualValues(t, 2<<30, requested.Value())
 				bindBenchmarkFixtureClaim(t, provider, client, pvcs.Items[0].Name, 111)
 				require.NoError(t, s.reconcileBenchmarkRuns(ctx, discovered, nil))
 				require.NoError(t, client.List(ctx, &jobs))

@@ -713,7 +713,8 @@ func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
 			syncer, client, provider, _ := statusWriteFixture(t)
 			node, err := syncer.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
 			require.NoError(t, err)
-			node.Labels = map[string]string{topologySystemDSLabel: "104"}
+			conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+			node.Labels = map[string]string{topologySystemDSLabel: "104", conflictKey: "false"}
 			if manager != "" {
 				var fields metav1.FieldsV1
 				require.NoError(t, json.Unmarshal([]byte(`{"f:metadata":{"f:labels":{"f:topology.opennebula.sparkaiur.io/system-ds":{}}}}`), &fields))
@@ -737,11 +738,27 @@ func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
 				require.Equal(t, "0", node.Labels[topologySystemDSLabel])
 				require.Equal(t, "0", node.Annotations[nodeTopologyOwnerAnnotation])
 				require.Equal(t, "0", current.Status.Storage.TopologySystemDatastore)
+				require.NotContains(t, node.Labels, conflictKey)
+				require.NotContains(t, current.Status.Kubernetes.Labels, conflictKey)
 			} else {
 				require.Equal(t, "104", node.Labels[topologySystemDSLabel])
-				require.Equal(t, "true", node.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel])
+				require.Equal(t, "true", node.Labels[conflictKey])
+				require.Equal(t, "true", current.Status.Kubernetes.Labels[conflictKey])
 				require.Empty(t, current.Status.Storage.TopologySystemDatastore)
 				require.Equal(t, "ProviderTopologyConflict", conditionsByType(current.Status.Conditions)["TopologyResolved"].Reason)
+
+				node.Labels[topologySystemDSLabel] = "0"
+				node.Labels[conflictKey] = "false"
+				_, err = syncer.kube.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, syncer.syncNodes(ctx))
+				node, err = syncer.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.NotContains(t, node.Labels, conflictKey)
+				require.Equal(t, "0", node.Labels[topologySystemDSLabel])
+				require.NoError(t, client.Get(ctx, types.NamespacedName{Name: node.Name}, &current))
+				require.NotContains(t, current.Status.Kubernetes.Labels, conflictKey)
+				require.Equal(t, "0", current.Status.Storage.TopologySystemDatastore)
 			}
 		})
 	}

@@ -527,6 +527,10 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 			nextStatus.OpenNebula.SystemDatastoreID = nil
 			nextStatus.OpenNebula.SystemDatastoreName = ""
 			nextStatus.SystemDatastoreDisplay = ""
+		} else if !conflict {
+			delete(nextStatus.Kubernetes.Labels, inventoryv1alpha1.NodeSystemDatastoreConflictLabel)
+		} else if nextStatus.OpenNebula.SystemDatastoreID != nil {
+			nextStatus.Kubernetes.Labels[inventoryv1alpha1.NodeSystemDatastoreConflictLabel] = "true"
 		}
 		nextStatus.Storage.TopologySystemDatastore = label
 		if label == "" {
@@ -890,7 +894,8 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 	label := node.Labels[topologySystemDSLabel]
 	owner := node.Annotations[nodeTopologyOwnerAnnotation]
 	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
-	if systemDSID == nil && owner == "" && node.Labels[conflictKey] != "true" && !rc4ManagedTopologyLabel(node) {
+	_, conflictObserved := node.Labels[conflictKey]
+	if systemDSID == nil && owner == "" && !conflictObserved && !rc4ManagedTopologyLabel(node) {
 		return label, false, nil
 	}
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
@@ -905,7 +910,8 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 	owned := (owner != "" && owner == label) || (owner == "" && rc4ManagedTopologyLabel(*current))
 	labelPatch := map[string]any{}
 	annotationPatch := map[string]any{}
-	conflict := current.Labels[conflictKey] == "true"
+	conflictValue, conflictPresent := current.Labels[conflictKey]
+	conflict := conflictPresent
 	if systemDSID != nil && (label == "" || owned) {
 		desired := strconv.Itoa(*systemDSID)
 		if label != desired {
@@ -929,11 +935,10 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 			conflict = false
 		}
 	}
-	if conflict != (current.Labels[conflictKey] == "true") {
+	if conflict && systemDSID != nil && conflictValue != "true" {
+		labelPatch[conflictKey] = "true"
+	} else if !conflict && conflictPresent {
 		labelPatch[conflictKey] = nil
-		if conflict {
-			labelPatch[conflictKey] = "true"
-		}
 	}
 	if conflict {
 		label = ""

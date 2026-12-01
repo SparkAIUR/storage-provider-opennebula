@@ -87,9 +87,6 @@ func (s *Syncer) expandAutoBenchmarkRun(ctx context.Context, item *inventoryv1al
 	name := autoBenchmarkName(id, origin)
 
 	spec := item.DeepCopy().Spec
-	if strings.TrimSpace(spec.Size) == "" {
-		spec.Size = "1Gi"
-	}
 	child := &inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun{}
 	key := ctrlclient.ObjectKey{Name: name}
 	if err := s.apiReader.Get(ctx, key, child); apierrors.IsNotFound(err) {

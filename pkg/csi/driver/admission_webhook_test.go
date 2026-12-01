@@ -50,7 +50,7 @@ func newBoundWebhookPVAndPVC(handle string, modes []corev1.PersistentVolumeAcces
 	return pv, pvc
 }
 
-func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation, expectedNode string) *corev1.Pod {
+func applyWebhookPatch(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation) *corev1.Pod {
 	t.Helper()
 	original, err := json.Marshal(pod)
 	require.NoError(t, err)
@@ -62,7 +62,12 @@ func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPa
 	require.NoError(t, err)
 	var result corev1.Pod
 	require.NoError(t, json.Unmarshal(patched, &result))
+	return &result
+}
 
+func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPatchOperation, expectedNode string) *corev1.Pod {
+	t.Helper()
+	result := applyWebhookPatch(t, pod, operations)
 	assert.Equal(t, expectedNode, result.Annotations[annotationRequiredNodeInjected])
 	assert.Equal(t, "required", result.Annotations[annotationPlacementDecision])
 	assert.NotEmpty(t, result.Annotations[annotationPlacementSource])
@@ -81,7 +86,13 @@ func requirePatchedPodNodePin(t *testing.T, pod *corev1.Pod, operations []jsonPa
 		}, "required affinity term %d", i)
 	}
 	require.Positive(t, viableTerms)
-	return &result
+	return result
+}
+
+func assertWebhookNodeEligibility(t *testing.T, pod *corev1.Pod, name string, labels map[string]string, want bool) {
+	t.Helper()
+	allowed, reason := podAllowsNodeTarget(pod, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}})
+	assert.Equal(t, want, allowed, "node %s with labels %v: %s", name, labels, reason)
 }
 
 func TestLastNodePreferenceWebhookPinsHistoricalOwner(t *testing.T) {
@@ -138,7 +149,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *
 	})
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -148,18 +159,22 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	require.NotEmpty(t, warnings)
 	assert.Contains(t, warnings[len(warnings)-1], "historical ownership required-node was ignored")
 	require.NotEmpty(t, patch)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationSystemDSInjected))
-	assert.Contains(t, string(raw), topologySystemDSLabel)
-	assert.NotContains(t, string(raw), jsonPointerEscape(annotationRequiredNodeInjected))
-	assert.NotContains(t, string(raw), hostLabel("a"))
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, "true", patched.Annotations[annotationSystemDSInjected])
+	assert.NotContains(t, patched.Annotations, annotationRequiredNodeInjected)
+	require.NotNil(t, patched.Spec.Affinity)
+	require.NotNil(t, patched.Spec.Affinity.NodeAffinity)
+	assert.Empty(t, patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	assertWebhookNodeEligibility(t, patched, "other-104", map[string]string{topologySystemDSLabel: "104"}, true)
+	assertWebhookNodeEligibility(t, patched, "other-106", map[string]string{topologySystemDSLabel: "106"}, true)
+	assertWebhookNodeEligibility(t, patched, "other-100", map[string]string{topologySystemDSLabel: "100"}, false)
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForNotReadyNode(t *testing.T) {
@@ -526,7 +541,7 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 	)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "minio-0",
 			Namespace:   "default",
@@ -540,13 +555,25 @@ func TestLastNodePreferenceWebhookInjectsExplicitPreferredNodeWhenSoftPreference
 				},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationPreferredNodeInjected))
-	assert.Contains(t, string(raw), hostLabel("b"))
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, "node-b", patched.Annotations[annotationPreferredNodeInjected])
+	assert.NotContains(t, patched.Annotations, annotationRequiredNodeInjected)
+	assert.Equal(t, lastNodePreferenceDisabledValue, patched.Annotations[annotationLastNodePref])
+	require.NotNil(t, patched.Spec.Affinity)
+	require.NotNil(t, patched.Spec.Affinity.NodeAffinity)
+	preferred := patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+	require.Len(t, preferred, 1)
+	assert.Positive(t, preferred[0].Weight)
+	assert.Equal(t, corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+		Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"host-b"},
+	}}}, preferred[0].Preference)
+	assertWebhookNodeEligibility(t, patched, node.Name, node.Labels, true)
+	assertWebhookNodeEligibility(t, patched, "node-c", map[string]string{corev1.LabelHostname: "host-c", topologySystemDSLabel: "104"}, true)
+	assertWebhookNodeEligibility(t, patched, "node-d", map[string]string{corev1.LabelHostname: "host-b", topologySystemDSLabel: "106"}, false)
 }
 
 func TestLastNodePreferenceWebhookSkipsMissingHistoricalLastAttachedNode(t *testing.T) {
@@ -727,7 +754,7 @@ func TestLastNodePreferenceWebhookInjectsRequiredSystemDatastoreAffinity(t *test
 	})
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "postgres-1", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -735,19 +762,22 @@ func TestLastNodePreferenceWebhookInjectsRequiredSystemDatastoreAffinity(t *test
 				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}},
 			}},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationSystemDSAffinity))
-	assert.Contains(t, string(raw), jsonPointerEscape(annotationSystemDSInjected))
-	assert.Contains(t, string(raw), topologySystemDSLabel)
-	assert.Contains(t, string(raw), "100")
-	assert.Contains(t, string(raw), "104")
-	assert.Contains(t, string(raw), "requiredDuringSchedulingIgnoredDuringExecution")
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, "100,104", patched.Annotations[annotationSystemDSAffinity])
+	assert.Equal(t, "true", patched.Annotations[annotationSystemDSInjected])
+	assertWebhookNodeEligibility(t, patched, "node-100", map[string]string{topologySystemDSLabel: "100"}, true)
+	assertWebhookNodeEligibility(t, patched, "node-104", map[string]string{topologySystemDSLabel: "104"}, true)
+	assertWebhookNodeEligibility(t, patched, "node-106", map[string]string{topologySystemDSLabel: "106"}, false)
+	assertWebhookNodeEligibility(t, patched, "unlabeled", nil, false)
+	assertWebhookNodeEligibility(t, patched, "conflicted", map[string]string{
+		topologySystemDSLabel: "104", inventoryv1alpha1.NodeSystemDatastoreConflictLabel: "false",
+	}, false)
 }
 
 func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
@@ -804,12 +834,11 @@ func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
 				require.Empty(t, patch)
 				return
 			}
-			annotations := map[string]any{}
-			for _, operation := range patch {
-				annotations[operation.Path] = operation.Value
-			}
-			require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
-			require.Equal(t, "node-a", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+			patched := requirePatchedPodNodePin(t, pod, patch, "node-a")
+			require.Equal(t, "104", patched.Annotations[annotationSystemDSAffinity])
+			assertWebhookNodeEligibility(t, patched, "node-a", node.Labels, true)
+			assertWebhookNodeEligibility(t, patched, "node-a", map[string]string{topologySystemDSLabel: "106"}, false)
+			assertWebhookNodeEligibility(t, patched, "other-node", node.Labels, false)
 		})
 	}
 }
@@ -867,12 +896,11 @@ func TestLastNodePreferenceWebhookRechecksBindingAcrossProjections(t *testing.T)
 				require.Empty(t, patch)
 				return
 			}
-			annotations := map[string]any{}
-			for _, operation := range patch {
-				annotations[operation.Path] = operation.Value
-			}
-			require.Equal(t, "104", annotations["/metadata/annotations/"+jsonPointerEscape(annotationSystemDSAffinity)])
-			require.Equal(t, "node-before", annotations["/metadata/annotations/"+jsonPointerEscape(annotationRequiredNodeInjected)])
+			patched := requirePatchedPodNodePin(t, pod, patch, "node-before")
+			require.Equal(t, "104", patched.Annotations[annotationSystemDSAffinity])
+			assertWebhookNodeEligibility(t, patched, "node-before", node.Labels, true)
+			assertWebhookNodeEligibility(t, patched, "node-before", map[string]string{topologySystemDSLabel: "106"}, false)
+			assertWebhookNodeEligibility(t, patched, "retired-node", node.Labels, false)
 		})
 	}
 }
@@ -982,22 +1010,29 @@ func TestLastNodePreferenceWebhookIntersectsSystemDatastoreAffinity(t *testing.T
 	)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "postgres-1", Namespace: "default"},
 		Spec: corev1.PodSpec{
+			Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpIn, Values: []string{"west"}}},
+				}}},
+			}},
 			Volumes: []corev1.Volume{
 				{Name: "data-a", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc1.Name}}},
 				{Name: "data-b", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc2.Name}}},
 			},
 		},
-	})
+	}
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	raw, err := json.Marshal(patch)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), `"104"`)
-	assert.NotContains(t, string(raw), `"100"`)
-	assert.NotContains(t, string(raw), `"123"`)
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, "104", patched.Annotations[annotationSystemDSAffinity])
+	assertWebhookNodeEligibility(t, patched, "node-west-104", map[string]string{"region": "west", topologySystemDSLabel: "104"}, true)
+	assertWebhookNodeEligibility(t, patched, "node-west-100", map[string]string{"region": "west", topologySystemDSLabel: "100"}, false)
+	assertWebhookNodeEligibility(t, patched, "node-west-123", map[string]string{"region": "west", topologySystemDSLabel: "123"}, false)
+	assertWebhookNodeEligibility(t, patched, "node-east-104", map[string]string{"region": "east", topologySystemDSLabel: "104"}, false)
 }
 
 func TestLastNodePreferenceWebhookRejectsDisjointSystemDatastoreAffinity(t *testing.T) {
