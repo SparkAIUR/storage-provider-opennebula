@@ -1,0 +1,58 @@
+---
+name: Record native qualification
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_json:
+        description: Allowlisted projected candidate for inline qualification
+        type: string
+      qualification_json:
+        description: Allowlisted native projection for inline qualification
+        type: string
+      restricted_evidence_sha256:
+        description: Independently reviewed restricted receipt SHA-256 for inline qualification
+        type: string
+      projection_sha256:
+        description: Independently reviewed public projection SHA-256 for inline qualification
+        type: string
+      attestation_json:
+        description: Canonical compact attestation for an oversized projection
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preflight:
+    if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.ref == 'refs/heads/release/csi-0.6.0' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: "0.13.8"
+      - run: uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py preflight
+  record:
+    needs: preflight
+    environment: csi-native-qualification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: "0.13.8"
+      - name: Verify reviewed qualification and published candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py record
+          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --allow-published-rc1 --evidence qualified-candidate.json --source-commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-qualification-1
+          path: qualification/
+          if-no-files-found: error
+          retention-days: 90
