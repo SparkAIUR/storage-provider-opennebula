@@ -39,8 +39,9 @@ def set_control_pod_images(bundle, images):
 
 
 NODE_ACCOUNT = "opennebula-csi-node-sa"
+STRICT_BINDING_ENV = {"name": "ONE_CSI_CEPHFS_STRICT_NODE_BINDING", "value": "true"}
 NODE_STRICT_ENV = [
-    {"name": "ONE_CSI_CEPHFS_STRICT_NODE_BINDING", "value": "true"},
+    STRICT_BINDING_ENV,
     {"name": "ONE_CSI_NODE_REQUIRE_TOPOLOGY", "value": "true"},
     {"name": "ONE_CSI_FEATURE_GATES", "value": "topologyAccessibility=true"},
     {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
@@ -155,7 +156,8 @@ def rc1_evidence(candidate, bundle):
     release["kind"] = "HelmRelease"
     release["metadata"].update(name="opennebula-csi", namespace="kube-system", uid="helmrelease")
     release["spec"] = {"chartRef": {"kind": "HelmChart", "name": "opennebula-csi-742-rc1", "namespace": "flux-system"},
-                       "values": {"controller": {"replicaCount": 1}, "node": {"requireTopology": True},
+                       "values": {"controller": {"replicaCount": 1},
+                                  "node": {"requireTopology": True, "extraEnv": [copy.deepcopy(STRICT_BINDING_ENV)]},
                                   "inventoryController": {"enabled": True, "namespace": "kube-system"},
                                   "featureGates": {"topologyAccessibility": True},
                                   "driver": {"lastNodePreference": {"webhook": {"enabled": False}},
@@ -631,7 +633,7 @@ class EvidenceTest(unittest.TestCase):
                     evaluate(bundle, candidate)
 
     def test_hpldb_planned_images_match_rendered_workload_pins(self):
-        from upgrade_evidence import require_rc1_desired_release
+        from upgrade_evidence import rc1_node_account, require_rc1_desired_release
 
         for scenario, rejected in (
             ("approved", None),
@@ -639,16 +641,19 @@ class EvidenceTest(unittest.TestCase):
             ("sidecar defaults to tag", "csi-node-driver-registrar"),
             ("liveness repository differs", "liveness-probe"),
             ("default repository with digest", None),
-            ("snapshotter defaults to enabled", "csi-snapshotter"),
-            ("snapshotter direct override differs", "csi-snapshotter"),
-            ("snapshotter direct override matches", None),
-            ("snapshotter sidecar pin matches", None),
+            ("snapshotter defaults to enabled", None),
+            ("snapshotter explicitly enabled with direct pin", None),
         ):
             with self.subTest(scenario=scenario):
                 candidate, bundle = rc1_evidence(self.candidate, self.bundle)
                 release = bundle["helmRelease"]
                 values = release["spec"]["values"]
                 values["credentials"] = {"existingSecret": {"name": "fixture-opennebula"}}
+                snapshotter_pin = "registry/snapshotter@sha256:" + "7" * 64
+                candidate["images"]["csi-snapshotter"] = snapshotter_pin
+                values["sidecarImages"]["snapshotter"] = {
+                    "repository": "registry/snapshotter", "digest": "sha256:" + "7" * 64,
+                }
                 if scenario == "driver repository differs":
                     values["image"]["repository"] = "registry/other"
                 elif scenario == "sidecar defaults to tag":
@@ -660,33 +665,36 @@ class EvidenceTest(unittest.TestCase):
                     candidate["images"]["liveness-probe"] = "registry.k8s.io/sig-storage/livenessprobe@sha256:" + "f" * 64
                 elif scenario == "snapshotter defaults to enabled":
                     del values["snapshotter"]
-                elif scenario.startswith("snapshotter"):
-                    snapshotter_pin = "registry/snapshotter@sha256:" + "7" * 64
-                    candidate["images"]["csi-snapshotter"] = snapshotter_pin
-                    values["snapshotter"]["enabled"] = True
-                    values["sidecarImages"]["snapshotter"] = {"repository": "registry/snapshotter", "digest": "sha256:" + "7" * 64}
-                    if scenario != "snapshotter sidecar pin matches":
-                        values["snapshotter"]["image"] = "registry/snapshotter:mutable" if rejected else snapshotter_pin
+                elif scenario == "snapshotter explicitly enabled with direct pin":
+                    del values["sidecarImages"]["snapshotter"]
+                    values["snapshotter"] = {"enabled": True, "image": snapshotter_pin}
                 rendered = subprocess.run(
                     ["helm", "template", "opennebula-csi", "helm/opennebula-csi", "-n", "kube-system", "-f", "-"],
                     input=json.dumps(values), text=True, capture_output=True, check=True,
                 )
-                workloads = {doc["kind"]: doc["spec"]["template"]["spec"]["containers"]
+                workloads = {doc["kind"]: doc["spec"]["template"]["spec"]
                              for doc in yaml.safe_load_all(rendered.stdout) if doc
                              and doc["kind"] in ("StatefulSet", "DaemonSet", "Deployment")}
-                for containers in workloads.values():
-                    for container in containers:
+                for spec in workloads.values():
+                    for container in spec["containers"]:
                         name, pin = container["name"], container["image"]
                         if name == rejected or (rejected == "opennebula-csi" and name == "inventory-controller"):
                             self.assertNotEqual(pin, candidate["images"].get(name))
                         else:
                             self.assertEqual(pin, candidate["images"][name])
                 if rejected:
-                    self.assertIn(rejected, {container["name"] for pods in workloads.values() for container in pods})
+                    self.assertIn(rejected, {container["name"] for spec in workloads.values() for container in spec["containers"]})
                     with self.assertRaisesRegex(ValueError, f"planned workload image pin differs for {rejected}"):
                         require_rc1_desired_release(release, candidate)
+                elif scenario.startswith("snapshotter"):
+                    self.assertIn({"name": "csi-snapshotter", "image": snapshotter_pin},
+                                  [{"name": c["name"], "image": c["image"]} for c in workloads["StatefulSet"]["containers"]])
+                    with self.assertRaisesRegex(ValueError, "must declare snapshotter.enabled: false"):
+                        require_rc1_desired_release(release, candidate)
                 else:
+                    self.assertNotIn("csi-snapshotter", {c["name"] for c in workloads["StatefulSet"]["containers"]})
                     require_rc1_desired_release(release, candidate)
+                    self.assertEqual(rc1_node_account(workloads["DaemonSet"]), NODE_ACCOUNT)
 
     def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
         for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
@@ -1440,7 +1448,36 @@ class SupervisionTest(unittest.TestCase):
                 (("spec", "values", "sidecarImages", "provisioner", "digest"), "", "planned workload image pin differs for csi-provisioner"),
                 (("spec", "values", "storageClassReconcile"), {"enabled": True}, "must disable the StorageClass reconcile hook"),
                 (("spec", "values", "controller", "replicaCount"), 2, "must declare controller.replicaCount"),
+                (("spec", "values", "snapshotter"), {}, "must declare snapshotter.enabled: false"),
+                (("spec", "values", "snapshotter", "enabled"), "false", "must declare snapshotter.enabled: false"),
                 (("spec", "values", "node", "requireTopology"), False, "must declare node.requireTopology"),
+                (("spec", "values", "node", "extraEnv"), None, "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING"),
+                (("spec", "values", "node", "extraEnv"), [{**STRICT_BINDING_ENV, "value": True}],
+                 "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING"),
+                (("spec", "values", "node", "extraEnv"), [STRICT_BINDING_ENV, STRICT_BINDING_ENV],
+                 "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING"),
+                (("spec", "values", "node", "extraEnv"), [
+                    {"name": STRICT_BINDING_ENV["name"], "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                ], "requires literal ONE_CSI_CEPHFS_STRICT_NODE_BINDING"),
+                (("spec", "values", "driver", "env"), [STRICT_BINDING_ENV], "must set strict node binding in node.extraEnv"),
+                (("spec", "values", "driver", "env"), [
+                    {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "other"},
+                ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
+                (("spec", "values", "node", "extraEnv"), [
+                    STRICT_BINDING_ENV, {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
+                ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
+                (("spec", "values", "driver", "env"), [
+                    {"name": "HTTPS_PROXY", "value": "http://proxy.invalid:3128"},
+                ], "Kubernetes HTTPS proxy routing is unverified"),
+                (("spec", "values", "node", "extraEnv"), [
+                    STRICT_BINDING_ENV, {"name": "https_proxy", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                ], "Kubernetes HTTPS proxy routing is unverified"),
+                (("spec", "values", "driver", "env"), [
+                    {"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"},
+                ], "overrides in-cluster Kubernetes settings"),
+                (("spec", "values", "node", "extraEnv"), [
+                    STRICT_BINDING_ENV, {"name": "KUBERNETES_SERVICE_PORT", "value": "443"},
+                ], "overrides in-cluster Kubernetes settings"),
                 (("spec", "values", "inventoryController"), {}, "must enable inventoryController in kube-system"),
                 (("spec", "values", "inventoryController", "namespace"), "other", "must enable inventoryController in kube-system"),
                 (("spec", "values", "driver", "lastNodePreference", "webhook", "enabled"),
@@ -2004,7 +2041,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "wrong server minor": "unexpected Kubernetes minor",
                 "controller pin drift": "controller workload image pin differs for csi-provisioner",
                 "inventory pin drift": "inventory workload image pin differs for inventory-controller",
-                "missing enabled snapshotter pin": "controller workload image pin differs for csi-snapshotter",
+                "unexpected pinned controller snapshotter": "controller workload must omit csi-snapshotter",
+                "live release enables snapshotter": "must declare snapshotter.enabled: false",
                 "missing required controller sidecar": "required controller containers missing",
             }
             before_delete_errors = {
@@ -2087,7 +2125,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                 "unpinned registrar": "invalid candidate image pin for csi-node-driver-registrar",
             }
             for scenario in (
-                "dry run", "execute", "execute with snapshotter", "replacement readiness counters lag",
+                "dry run", "execute", "replacement readiness counters lag",
                 "no named consumers", "peer metadata changes between censuses", "foreign revision", "wrong approval",
                 "malformed mount namespace", *before_delete_errors, *live_evidence_errors, *post_delete_errors,
                 *post_delete_interruptions, *bad_candidates,
@@ -2097,7 +2135,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                     if scenario == "no named consumers":
                         approved["consumerPods"] = []
                     frozen = copy.deepcopy(candidate)
-                    if scenario == "execute with snapshotter":
+                    if scenario in ("unexpected pinned controller snapshotter", "live release enables snapshotter"):
                         frozen["images"]["csi-snapshotter"] = "registry/snapshotter@sha256:" + "7" * 64
                     if scenario == "mixed driver pins":
                         frozen["images"]["inventory-controller"] = "registry/driver@sha256:" + "1" * 64
@@ -2326,7 +2364,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             return json.dumps({"items": []})
                         if command[5:] == ["-n", "kube-system", "get", "controllerrevisions", "-o", "json"]:
                             observed = copy.deepcopy(bundle["revisions"])
-                            if scenario == "execute with snapshotter":
+                            if scenario == "unexpected pinned controller snapshotter":
                                 observed["items"][1]["data"]["spec"]["template"]["spec"]["containers"].append(
                                     {"name": "csi-snapshotter", "image": frozen["images"]["csi-snapshotter"]}
                                 )
@@ -2344,7 +2382,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                         if combined or "app.kubernetes.io/instance=opennebula-csi,app.kubernetes.io/component in (controller,inventory-controller)" in command:
                             observed = copy.deepcopy(bundle["controlPods"])
                             controller, inventory = observed["items"]
-                            if scenario == "execute with snapshotter":
+                            if scenario == "unexpected pinned controller snapshotter":
                                 image = frozen["images"]["csi-snapshotter"]
                                 controller["spec"]["containers"].append({"name": "csi-snapshotter", "image": image})
                                 controller["status"]["containerStatuses"].append({"name": "csi-snapshotter", "ready": True, "imageID": image})
@@ -2390,8 +2428,8 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                             if scenario == f"{key} pin drift" or (rollout_drift and f" {key} pin drifts " in scenario):
                                 name = "csi-provisioner" if controller else "inventory-controller"
                                 next(container for container in containers if container["name"] == name)["image"] = "registry/other@sha256:" + "8" * 64
-                            if controller and scenario in ("missing enabled snapshotter pin", "execute with snapshotter"):
-                                containers.append({"name": "csi-snapshotter", "image": "registry/snapshotter@sha256:" + "7" * 64})
+                            if controller and scenario == "unexpected pinned controller snapshotter":
+                                containers.append({"name": "csi-snapshotter", "image": frozen["images"]["csi-snapshotter"]})
                             if controller and scenario == "missing required controller sidecar":
                                 containers[:] = [container for container in containers if container["name"] != "csi-resizer"]
                             return json.dumps(workload)
@@ -2413,7 +2451,7 @@ print(json.dumps({"apiVersion": "v1", "kind": "Pod",
                                 ["--request-timeout=15s", "-n", "kube-system", "get", "helmrelease", "opennebula-csi", "-o", "json"],
                             )
                             observed = copy.deepcopy(bundle["helmRelease"])
-                            if scenario == "execute with snapshotter":
+                            if scenario == "live release enables snapshotter":
                                 observed["spec"]["values"]["snapshotter"] = {
                                     "enabled": True, "image": frozen["images"]["csi-snapshotter"],
                                 }

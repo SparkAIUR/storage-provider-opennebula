@@ -161,8 +161,9 @@ def rollout_node_images(ds, revision, expected_revision, images):
     return pins
 
 
+RC1_STRICT_NODE_BINDING = "ONE_CSI_CEPHFS_STRICT_NODE_BINDING"
 RC1_NODE_ENV = {
-    "ONE_CSI_CEPHFS_STRICT_NODE_BINDING": "true",
+    RC1_STRICT_NODE_BINDING: "true",
     "ONE_CSI_NODE_REQUIRE_TOPOLOGY": "true",
     "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE": "kube-system",
 }
@@ -191,11 +192,8 @@ def require_node_automount(spec, account_setting):
     require(effective is not False, "hpldb node ServiceAccount token automount is disabled")
 
 
-def rc1_node_account(spec):
-    driver = containers_by_name(spec["containers"]).get("opennebula-csi")
-    require(driver is not None, "hpldb node driver container is missing")
-    env = driver.get("env", [])
-    require(not driver.get("envFrom") and not any(
+def require_rc1_node_binding_env(env):
+    require(not any(
         entry.get("name") in ("KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT") for entry in env
     ), "hpldb node driver overrides in-cluster Kubernetes settings")
     require(not any(
@@ -206,6 +204,14 @@ def rc1_node_account(spec):
     for name, value in RC1_NODE_ENV.items():
         entries = [entry for entry in env if entry.get("name") == name]
         require(entries == [{"name": name, "value": value}], f"hpldb node driver requires literal {name}={value}")
+
+
+def rc1_node_account(spec):
+    driver = containers_by_name(spec["containers"]).get("opennebula-csi")
+    require(driver is not None, "hpldb node driver container is missing")
+    require(not driver.get("envFrom"), "hpldb node driver overrides in-cluster Kubernetes settings")
+    env = driver.get("env", [])
+    require_rc1_node_binding_env(env)
     gates = [entry for entry in env if entry.get("name") == "ONE_CSI_FEATURE_GATES"]
     require(len(gates) == 1 and isinstance(gates[0].get("value"), str) and "valueFrom" not in gates[0],
             "hpldb node driver feature gates are unverified")
@@ -441,13 +447,16 @@ def require_rollout_minor(version, minor, *, public=False):
     require(kubernetes_minor(version, public=public) == f"v{minor}", "unexpected Kubernetes minor")
 
 
-def control_workload_images(workload, key, images):
+def control_workload_images(workload, key, images, *, rc1=False):
     declared = workload["spec"]["template"]["spec"]["containers"]
     containers = containers_by_name(declared) if declared else {}
     require(
         REQUIRED_CONTROL_CONTAINERS[key] <= containers.keys(),
         f"required {key} containers missing from workload template",
     )
+    if rc1 and key == "controller":
+        require(PACKAGED_SIDECARS["snapshotter"] not in containers,
+                "hpldb controller workload must omit csi-snapshotter")
     pins = {name: container.get("image") for name, container in containers.items()}
     for name, pin in pins.items():
         expected = images.get(name)
@@ -574,7 +583,7 @@ def check_rollout_control_pods(workloads, revisions, replica_sets, pods, candida
             and all(type(status.get(field)) is int and status[field] == replicas for field in ("readyReplicas", "updatedReplicas")),
             f"{key} workload revision is not ready",
         )
-        pins = control_workload_images(workload, key, images)
+        pins = control_workload_images(workload, key, images, rc1=True)
         if key == "controller":
             revision = status.get("updateRevision")
             require(nonempty_text(revision) and status.get("currentRevision") == revision, "controller revision has not converged")
@@ -735,15 +744,12 @@ def require_rc1_workload_images(values, images):
     driver = digest_reference(values.get("image", {}), "nudevco/opennebula-csi")
     pins = {"opennebula-csi": driver, "inventory-controller": driver}
     sidecars = values.get("sidecarImages", {})
-    snapshotter = values.get("snapshotter", {})
-    require(isinstance(sidecars, dict) and isinstance(snapshotter, dict)
-            and type(snapshotter.get("enabled", True)) is bool, "hpldb workload image settings are unverified")
+    require(isinstance(sidecars, dict), "hpldb workload image settings are unverified")
     for key, name in PACKAGED_SIDECARS.items():
-        if key == "snapshotter" and not snapshotter.get("enabled", True):
+        if key == "snapshotter":
             continue
         image_name = "livenessprobe" if key == "liveness" else name
-        override = snapshotter.get("image") if key == "snapshotter" else None
-        pins[name] = override if override not in (None, "") else digest_reference(
+        pins[name] = digest_reference(
             sidecars.get(key, {}), f"registry.k8s.io/sig-storage/{image_name}",
         )
     for name, pin in pins.items():
@@ -790,12 +796,24 @@ def require_rc1_desired_release(release, candidate):
     webhook = preference.get("webhook", {}) if isinstance(preference, dict) else {}
     require(isinstance(webhook, dict) and webhook.get("enabled") is False,
             "hpldb HelmRelease must declare driver.lastNodePreference.webhook.enabled: false")
-    for env in (driver.get("env"), controller.get("extraEnv"), node.get("extraEnv")):
+    snapshotter = values.get("snapshotter")
+    require(isinstance(snapshotter, dict) and snapshotter.get("enabled") is False,
+            "hpldb HelmRelease must declare snapshotter.enabled: false")
+    shared_env, node_env = driver.get("env"), node.get("extraEnv")
+    for env in (shared_env, controller.get("extraEnv"), node_env):
         require(env is None or (isinstance(env, list) and all(
             isinstance(entry, dict) and entry.get("name") not in (
                 "ONE_CSI_CEPH_BRIDGE_IDENTITIES", "ONE_CSI_FEATURE_GATES", "ONE_CSI_NODE_REQUIRE_TOPOLOGY",
             ) for entry in env
         )), "hpldb HelmRelease must use the chart settings for bridge policy and topology")
+    require(not any(entry.get("name") == RC1_STRICT_NODE_BINDING for entry in shared_env or []),
+            "hpldb HelmRelease must set strict node binding in node.extraEnv")
+    require_rc1_node_binding_env([
+        {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": inventory["namespace"]},
+        {"name": "ONE_CSI_NODE_REQUIRE_TOPOLOGY", "value": "true"},
+        *(shared_env or []),
+        *(node_env or []),
+    ])
     require_rc1_preflight(spec, candidate)
     require_rc1_workload_images(values, candidate["images"])
     require_preserving_helm_actions(spec)

@@ -639,7 +639,7 @@ def main():
     def read_lab_authority(expected_ds, phase):
         workloads = {key: get(*query) for key, query in CSI_CONTROL_WORKLOADS.items()}
         for key, workload in workloads.items():
-            control_workload_images(workload, key, candidate["images"])
+            control_workload_images(workload, key, candidate["images"], rc1=True)
         release = get(*CSI_HELM_RELEASE)
         deployment = require_rollout_helm_release(release, candidate, rc1=True)
         source_authority = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
