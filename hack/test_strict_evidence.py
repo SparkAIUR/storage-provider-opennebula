@@ -127,7 +127,9 @@ class HelmInstallerContractTest(unittest.TestCase):
                     if step.get("uses", "").split("@")[0] == "azure/setup-helm":
                         seen.append(path.name)
                         self.assertEqual(step.get("with", {}).get("version"), "v3.21.4", path.name)
-        self.assertCountEqual(seen, ["ci.yaml", "promote-csi.yaml", "release-csi.yaml", "release-csi.yaml", "staging-release-validation.yaml", "staging-cephfs-validation.yaml"])
+        self.assertCountEqual(seen, ["ci.yaml", "promote-csi.yaml", "promote-csi.yaml", "promote-csi.yaml",
+                                     "release-csi.yaml", "release-csi.yaml", "staging-release-validation.yaml",
+                                     "staging-cephfs-validation.yaml"])
 
 
 class CandidatePublicationContractTest(unittest.TestCase):

@@ -55,12 +55,7 @@ def main():
             qualification_projection.validate_public(receipt, candidate)
         else:
             validate_receipt(receipt, candidate, stable=True)
-        images = candidate["images"]
-        driver_pin = images["opennebula-csi"]
-        require(
-            a.version == parse_candidate_chart_version(candidate["chartVersion"]).stable_version,
-            "stable version does not match qualified candidate",
-        )
+        build_chart(candidate, a.version, a.output)
     except EvidenceError as exc:
         p.exit(1, f"{exc}\n")
     except (
@@ -68,15 +63,21 @@ def main():
         OSError, RecursionError, OverflowError,
     ):
         p.exit(1, "malformed qualification evidence\n")
-    require(
-        subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        == candidate["sourceCommit"],
-        "source commit differs",
-    )
-    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+
+def build_chart(candidate, version, output, *, verified_source=None):
+    images = candidate["images"]
+    driver_pin = images["opennebula-csi"]
+    require(version == parse_candidate_chart_version(candidate["chartVersion"]).stable_version,
+            "stable version does not match qualified candidate")
+    commit = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "--verify",
+                                      verified_source or "HEAD"], text=True).strip()
+    require(commit == candidate["sourceCommit"], "source commit differs")
+    tree = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", f"{commit}^{{tree}}"],
+                                   text=True).strip()
     require(tree == candidate["sourceTree"], "source tree differs")
     require(
-        not subprocess.check_output(
+        verified_source is not None or not subprocess.check_output(
             ["git", "status", "--porcelain", "--untracked-files=no"], text=True
         ).strip(),
         "source tree must be clean",
@@ -85,7 +86,7 @@ def main():
         source = Path("helm/opennebula-csi")
         frozen = Path(tmp) / source
         stable = Path(tmp) / "stable"
-        archive = subprocess.check_output(["git", "archive", tree, "--", str(source)])
+        archive = subprocess.check_output(["git", "--no-replace-objects", "archive", tree, "--", str(source)])
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
             require(
                 all(member.isfile() or member.isdir() for member in files.getmembers()),
@@ -104,7 +105,7 @@ def main():
             values["sidecarImages"][key].update(repository=repo, digest=digest)
         (frozen / "values.yaml").write_text(yaml.safe_dump(values, sort_keys=False))
         shutil.copytree(frozen, stable)
-        chart["version"] = a.version
+        chart["version"] = version
         (stable / "Chart.yaml").write_text(yaml.safe_dump(chart, sort_keys=False))
 
         def render(path):
@@ -169,9 +170,9 @@ def main():
             template.write_text(
                 original
             )  # never package the local test key/certificate
-        a.output.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["helm", "package", str(stable), "--destination", str(a.output)], check=True
+            ["helm", "package", str(stable), "--destination", str(output)], check=True
         )
 
 

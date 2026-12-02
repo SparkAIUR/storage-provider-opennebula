@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
 from upgrade_evidence import (
-    IMAGE_REFERENCE, TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text,
+    IMAGE_REFERENCE, TARGETS, SHA256_HEX, check_pod, containers_by_name, nonempty_text, ready,
     pod_containers, resolved_aliases, rollout_node_images,
     validate_rc1_candidate, rc1_binding_authority, rc1_node_account, require_rc1_node_pod,
     CSI_CONTROL_WORKLOADS, CSI_CONTROL_REPLICA_SETS, CSI_REVISIONS, CSI_ROLLOUT_PODS,
@@ -55,12 +55,12 @@ def require_fresh_drain(receipt, now, message):
         raise ExpiredDrainEvidence(message)
 
 
-def validate_inventory_fio_receipt(receipt, candidate, now):
-    proof = receipt.get("rc3InventoryFio")
+def validate_inventory_fio_receipt(receipt, candidate, now, context=RC1_ROLLOUT_CONTEXT):
+    proof = receipt.get("rc3InventoryFio" if context == RC1_ROLLOUT_CONTEXT else "inventoryFio")
     digest = evidence_digest(candidate)
     require(
-        receipt.get("cluster") == RC1_ROLLOUT_CONTEXT
-        and receipt.get("clusterUID") == candidate["clusterUIDs"][RC1_ROLLOUT_CONTEXT]
+        receipt.get("cluster") == context
+        and receipt.get("clusterUID") == candidate["clusterUIDs"][context]
         and receipt.get("candidateSHA256") == digest
         and isinstance(proof, dict)
         and all(proof.get(field) is True for field in (
@@ -480,6 +480,8 @@ def main():
     p.add_argument("--context", choices=TARGETS, required=True)
     p.add_argument("--node")
     p.add_argument("--check-inventory-fio", action="store_true")
+    p.add_argument("--check-target-profile", action="store_true")
+    p.add_argument("--preactivation-evidence", type=Path)
     p.add_argument("--planned-release", type=Path)
     p.add_argument("--candidate", type=Path, required=True)
     p.add_argument("--drain", type=Path, required=True)
@@ -487,17 +489,20 @@ def main():
     args = p.parse_args()
     if args.check_inventory_fio:
         require(args.context == RC1_ROLLOUT_CONTEXT and not args.execute, "inventory fio check is read-only and hpldb-only")
+    elif args.check_target_profile:
+        require(args.context in ("hplsvc", "bravo") and not args.execute, "target profile check is read-only")
     else:
         require(nonempty_text(args.node), "--node is required for node supervision")
     candidate = strict_json_loads(args.candidate.read_bytes())
     rc1 = require_rc1_rollout_scope(candidate, args.context)
     require(not args.check_inventory_fio or rc1, "inventory fio check requires the exact RC1 candidate")
     if rc1:
-        validate_rc1_candidate(candidate)
-    if args.check_inventory_fio:
-        require(args.planned_release is not None, "inventory fio check requires --planned-release")
+        validate_rc1_candidate(candidate, args.context)
+    if args.check_inventory_fio or args.check_target_profile:
+        require(args.planned_release is not None, "preactivation check requires --planned-release")
+        require(rc1, "preactivation check requires exact RC1")
         planned = strict_json_loads(args.planned_release.read_bytes())
-        require_rc1_desired_release(planned, candidate)
+        require_rc1_desired_release(planned, candidate, args.context)
     resolved_aliases(candidate["images"], candidate.get("resolvedImageDigests", {}))
     receipt = strict_json_loads(args.drain.read_bytes())
     def kc(*words):
@@ -516,6 +521,21 @@ def main():
         and ns["metadata"]["uid"] == candidate["clusterUIDs"][args.context],
         "wrong live cluster",
     )
+    profile = None
+    if rc1 and args.context != RC1_ROLLOUT_CONTEXT:
+        profile = candidate["rolloutProfiles"][args.context]
+        require(args.preactivation_evidence is not None, "reviewed preactivation evidence is required")
+        data = args.preactivation_evidence.read_bytes()
+        proof = strict_json_loads(data)
+        require(hashlib.sha256(data).hexdigest() == profile["preactivationSHA256"]
+                and proof.get("clusterUID") == profile["clusterUID"]
+                and proof.get("cluster") == args.context
+                and proof.get("helmSpecSHA256") == profile["helmSpecSHA256"]
+                and proof.get("sourceCommit") == candidate["sourceCommit"]
+                and all(proof.get(key) is True for key in (
+                    "controlPlaneHealthy", "legacyStorageCustodyVerified", "previousWindowPassed"
+                )), "reviewed preactivation evidence differs from the target profile")
+
     def complete_census(resource):
         response = get("get", resource, "-A")
         require(isinstance(response.get("items"), list) and not response.get("metadata", {}).get("continue"),
@@ -531,7 +551,7 @@ def main():
         return uid, release["metadata"]["generation"], release["spec"], deployment
 
     def inventory_fio_quiescent(*, before_activation=False):
-        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc), args.context)
         if before_activation:
             deployment = rc3_deployment()
             workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
@@ -546,7 +566,7 @@ def main():
             require(require_legacy_inventory_stopped(workload, complete_census("pods")) == hold,
                     "RC3 inventory controller hold changed during census")
             require(rc3_deployment() == deployment, "RC3 Helm deployment changed during census")
-        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc), args.context)
 
     selector = (
         "app.kubernetes.io/component=node,app.kubernetes.io/instance=opennebula-csi"
@@ -587,8 +607,38 @@ def main():
         require(current_controller == controller_identity, "RC3 CSI controller changed during census")
         require(require_rc1_chart_source(read_rc1_chart_source(get), candidate) == source_authority,
                 "hpldb staged chart source changed during census")
-        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc))
+        validate_inventory_fio_receipt(receipt, candidate, dt.datetime.now(dt.timezone.utc), args.context)
         print(json.dumps({"rc3InventoryFioQuiescent": True, "executed": False}))
+        return
+
+    if args.check_target_profile:
+        def check_target():
+            release = get(*CSI_HELM_RELEASE)
+            deployment = require_rollout_helm_release(
+                release, {"chartVersion": profile["previousChartVersion"]}, rc1=False,
+            )
+            require(ready(release), "current HelmRelease is not Ready")
+            require_legacy_resolved_chart(release, deployment[0], get)
+            require_rollout_minor(get("version")["serverVersion"]["gitVersion"], TARGETS[args.context][1])
+            ds = get("-n", "kube-system", "get", "ds", "opennebula-csi-node")
+            require_rc1_node_placement(planned["spec"]["values"], ds)
+            pods = get("-n", "kube-system", "get", "pods", "-l", selector)
+            validate_peer_readiness(ds, pods["items"], args.context, rc1=True)
+            names = rc1_node_names({"nodePods": pods}, args.context)
+            require(set(names) == set(profile["nodes"]), "node cohort differs from approved target")
+            nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, context=args.context)
+            require_rc1_storage_classes(planned["spec"]["values"], complete_census("storageclasses"), args.context)
+            source = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
+            return (deployment, ds["metadata"]["uid"], ds["metadata"]["generation"], source,
+                    {name: node["metadata"]["uid"] for name, node in nodes.items()})
+
+        observed = check_target()
+        workload = get(*CSI_CONTROL_WORKLOADS["inventory"])
+        hold = require_legacy_inventory_stopped(workload, complete_census("pods"))
+        inventory_fio_quiescent()
+        require(require_legacy_inventory_stopped(get(*CSI_CONTROL_WORKLOADS["inventory"]), complete_census("pods")) == hold
+                and check_target() == observed, "target authority changed during preactivation census")
+        print(json.dumps({"approvedTargetReady": True, "executed": False}))
         return
 
     revision_hash = candidate["nodeRevisions"][args.context]
@@ -609,11 +659,13 @@ def main():
 
     def read_node_census(names):
         require(args.node in names, "eligible pod coverage differs")
-        nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, selected=args.node, require_topology=True)
+        nodes = require_rc1_ready_nodes(read_rc1_node_census(kc), names, selected=args.node, require_topology=True, context=args.context)
         return nodes[args.node], {name: node["metadata"].get("uid") for name, node in nodes.items()}
 
     def recheck_node_census():
         node, identities = read_node_census(admitted_nodes.keys())
+        if profile is not None:
+            require(set(nodes) == set(profile["nodes"]), "live node cohort differs from approved target")
         validate_approved_node(node, receipt, rc1=True)
         require(identities == admitted_nodes, "peer Node identities changed during supervision")
 
@@ -641,7 +693,7 @@ def main():
         for key, workload in workloads.items():
             control_workload_images(workload, key, candidate["images"], rc1=True)
         release = get(*CSI_HELM_RELEASE)
-        deployment = require_rollout_helm_release(release, candidate, rc1=True)
+        deployment = require_rollout_helm_release(release, candidate, rc1=True, context=args.context)
         source_authority = require_rc1_chart_source(read_rc1_chart_source(get), candidate)
         observed_ds, pins = lab_daemonset_authority(expected_ds, phase)
         inputs = [*workloads.values(), release, observed_ds]

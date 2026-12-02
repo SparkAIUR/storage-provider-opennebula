@@ -3,6 +3,12 @@ name: Promote qualified CSI image
 on:
   workflow_dispatch:
     inputs:
+      qualification_artifact_id:
+        description: Exact qualification artifact ID for the protected RC1 workflow
+        type: string
+      qualification_artifact_digest:
+        description: SHA-256 digest of that qualification artifact archive
+        type: string
       qualification_run:
         description: Successful protected native-qualification workflow run ID at this exact RC source commit
         required: true
@@ -12,10 +18,12 @@ on:
 concurrency:
   group: csi-stable-${{ inputs.stable_tag }}
   cancel-in-progress: false
-permissions: {contents: write, packages: write, actions: read}
+permissions: {}
 jobs:
   promote:
+    if: startsWith(github.ref, 'refs/tags/') && inputs.qualification_artifact_id == '' && inputs.qualification_artifact_digest == ''
     environment: csi-stable-promotion
+    permissions: {contents: write, packages: write, actions: read}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,3 +122,73 @@ jobs:
           git config user.email github-actions@users.noreply.github.com
           git commit -m "Qualified stable chart $STABLE_TAG"
           git push
+
+  verify-rc1:
+    if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.ref == 'refs/heads/release/csi-0.6.0' && inputs.stable_tag == 'v0.6.0'
+    permissions: {contents: read, actions: read}
+    runs-on: ubuntu-latest
+    env:
+      QUALIFICATION_RUN: ${{ inputs.qualification_run }}
+      QUALIFICATION_ARTIFACT: ${{ inputs.qualification_artifact_id }}
+      QUALIFICATION_DIGEST: ${{ inputs.qualification_artifact_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: "0.13.8"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.21.4
+      - name: Verify qualification provenance and render stable chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run --no-project --with PyYAML==6.0.3 python hack/publish_rc1.py prepare
+  publish-rc1:
+    needs: verify-rc1
+    environment: csi-stable-promotion
+    concurrency:
+      group: csi-qualified-pages
+      cancel-in-progress: false
+    permissions: {contents: write, packages: write, actions: read}
+    runs-on: ubuntu-latest
+    env:
+      QUALIFICATION_RUN: ${{ inputs.qualification_run }}
+      QUALIFICATION_ARTIFACT: ${{ inputs.qualification_artifact_id }}
+      QUALIFICATION_DIGEST: ${{ inputs.qualification_artifact_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
+        with:
+          version: "0.13.8"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.21.4
+      - name: Recheck protections and approved qualification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PYTHONPATH=hack uv run --no-project --with PyYAML==6.0.3 python -c 'from release_attestation import require_environment, PROMOTE_ENV; require_environment(PROMOTE_ENV)'
+          uv run --no-project --with PyYAML==6.0.3 python hack/publish_rc1.py prepare
+      - uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run --no-project --with PyYAML==6.0.3 python hack/publish_rc1.py publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-publication-${{ github.run_attempt }}
+          path: stable-output/stable-publication.json
+          if-no-files-found: error

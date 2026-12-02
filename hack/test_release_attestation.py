@@ -1,0 +1,197 @@
+"""Exercise compact validation, authenticated review binding, and promotion continuation."""
+
+import copy
+import io
+import unittest
+import zipfile
+from unittest.mock import patch
+
+import release_attestation as att
+import publish_rc1 as promotion
+from evidence_input import EvidenceError, canonical_json, strict_json_loads
+import test_qualification_projection as fixtures
+
+
+class CompactReleaseTest(unittest.TestCase):
+    def setUp(self):
+        fixture = fixtures.ProjectionTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.realistic_dispatch_fixture(3, snapshotter=False)
+        cb = strict_json_loads((fixture.restricted / "candidate.json").read_bytes())
+        rb = strict_json_loads((fixture.restricted / "native.json").read_bytes())
+        cb.update(sourceCommit=att.ue.RC1_SOURCE_COMMIT, sourceTree=att.RC1_TREE,
+                  chartArchiveSHA256=att.ue.RC1_ARCHIVE_SHA256)
+        rb.update(sourceCommit=cb["sourceCommit"], sourceTree=cb["sourceTree"])
+        image = cb["images"]["opennebula-csi"]
+        for row in rb["clusters"].values():
+            bundle = row["readback"]
+            bundle["chartSource"] = {}
+            bundle["captureCompletedAt"] = bundle["capturedAt"]
+            inv = bundle["inventory"]
+            uid = inv["metadata"]["uid"]
+            replicasets = bundle["replicaSets"]["items"]
+            for rs in replicasets:
+                if any(owner["uid"] == uid for owner in rs["metadata"]["ownerReferences"]):
+                    rs["spec"] = {"template": copy.deepcopy(inv["spec"]["template"])}
+            if not any("spec" in rs for rs in replicasets):
+                replicasets.append({"metadata": {"uid": "current-rs", "ownerReferences": [
+                    {"uid": uid, "controller": True}
+                ]}, "spec": {"template": copy.deepcopy(inv["spec"]["template"])}})
+                for pod in bundle["controlPods"]["items"]:
+                    for owner in pod["metadata"]["ownerReferences"]:
+                        if owner["uid"] == uid:
+                            owner["uid"] = "current-rs"
+        fixture.write_restricted(cb, rb)
+        self.fixture = fixture
+        self.candidate = cb
+        self.receipt = rb
+        # The baseline fixture uses synthetic Flux objects. Exercise the real
+        # receipt, owner, timestamp, sizing, and alias validators.
+        for name, value in (("RC1_IMAGE_REFS", (image,)),
+                            ("RC1_PLATFORM_DIGESTS", set(cb["resolvedImageDigests"][image]))):
+            override = patch.object(att, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+        for name in ("require_rollout_helm_release", "require_rc1_chart_source", "require_rc1_rollout_scope"):
+            override = patch.object(att.ue, name)
+            override.start()
+            self.addCleanup(override.stop)
+
+    def build(self):
+        self.fixture.write_restricted(self.candidate, self.receipt)
+        return att.build((self.fixture.restricted / "native.json").read_bytes(), self.candidate, att.BRANCH)
+
+    def test_compact_only_for_oversized_complete_evidence(self):
+        data = self.build()
+        self.assertEqual(data, self.build())
+        doc = att.load(data)
+        self.assertGreater(doc["inlinePayloadCharacters"], 65535)
+        self.assertLessEqual(len(data), 16 * 1024)
+        self.assertNotIn(b"DUMMY-SECRET", data)
+        self.assertEqual(doc["provenance"]["restrictedEvidenceSHA256"],
+                         att.sha((self.fixture.restricted / "native.json").read_bytes()))
+        path = self.fixture.root / "event.json"
+        path.write_text(canonical_json({"inputs": {"attestation_json": data.decode()}}))
+        files, candidate, digest = att.read_dispatch(path)
+        self.assertEqual(files, {att.FILE: data})
+        self.assertEqual(candidate["sourceCommit"], att.ue.RC1_SOURCE_COMMIT)
+        self.assertEqual(digest, att.sha(data))
+        path.write_text(canonical_json({"inputs": {"attestation_json": data.decode(), "candidate_json": "{}"}}))
+        with self.assertRaisesRegex(EvidenceError, "exactly one"):
+            att.read_dispatch(path)
+        with self.assertRaisesRegex(EvidenceError, "oversized inline payload"):
+            att.load(canonical_json(dict(doc, inlinePayloadCharacters=65535)).encode())
+
+    def test_missing_gate_late_readback_and_old_inventory_owner_are_rejected(self):
+        row = self.receipt["clusters"]["hpldb"]
+        gate = row["tests"]["createDelete"]
+        gate["result"] = "failed"
+        with self.assertRaisesRegex(EvidenceError, "createDelete"):
+            self.build()
+        gate["result"] = "passed"
+        bundle = row["readback"]
+        bundle["captureCompletedAt"] = "2999-01-01T00:00:00Z"
+        with self.assertRaisesRegex(EvidenceError, "completion"):
+            self.build()
+        bundle["captureCompletedAt"] = bundle["capturedAt"]
+        current = next(rs for rs in bundle["replicaSets"]["items"] if "spec" in rs)
+        old = copy.deepcopy(current)
+        old["metadata"]["uid"] = "old-rs"
+        old["spec"]["template"]["metadata"] = {"labels": {"old": "true"}}
+        bundle["replicaSets"]["items"].append(old)
+        for pod in bundle["controlPods"]["items"]:
+            for owner in pod["metadata"]["ownerReferences"]:
+                if owner["uid"] == current["metadata"]["uid"]:
+                    owner["uid"] = "old-rs"
+        with self.assertRaisesRegex(EvidenceError, "old ReplicaSet"):
+            self.build()
+
+    def test_wrong_hash_or_self_approval_fails(self):
+        digest = att.sha(self.build())
+        run = {"id": 20, "actor": {"id": 30}, "triggering_actor": {"id": 30}}
+        review = {"state": "approved", "environments": [{"id": 1}],
+                  "comment": f"attempt=1 qualification-attestation-sha256={digest}",
+                  "user": {"id": 31, "type": "User"}}
+        with patch.object(att, "api_json", return_value=[review]):
+            att.require_review(run, 1, digest)
+            with self.assertRaisesRegex(EvidenceError, "does not bind"):
+                att.require_review(run, 1, "1" * 64)
+            review["user"]["id"] = 30
+            with self.assertRaisesRegex(EvidenceError, "not independent"):
+                att.require_review(run, 1, digest)
+
+    def test_repeated_or_different_workflow_attempt_is_refused(self):
+        run = {"id": 20, "head_sha": "a" * 40, "run_attempt": 1, "head_branch": att.BRANCH,
+               "event": "workflow_dispatch", "path": ".github/workflows/native-qualification.yaml",
+               "repository": {"full_name": att.REPO}, "head_repository": {"full_name": att.REPO},
+               "status": "completed", "conclusion": "success"}
+        with patch.dict("os.environ", GITHUB_SHA=run["head_sha"]):
+            with patch.object(att, "api_json", side_effect=[run, dict(run)]):
+                self.assertEqual(att.require_run(20, successful=True), run)
+            with patch.object(att, "api_json", side_effect=[dict(run, run_attempt=2), run]):
+                with self.assertRaisesRegex(EvidenceError, "fresh first-attempt"):
+                    att.require_run(20, successful=True)
+            with patch.object(att, "api_json", side_effect=[run, dict(run, head_sha="b" * 40)]):
+                with self.assertRaisesRegex(EvidenceError, "protected workflow"):
+                    att.require_run(20, successful=True)
+
+    def test_artifact_digest_and_exact_zip_members(self):
+        data = self.build()
+        def archive(entries):
+            zip_bytes = io.BytesIO()
+            with zipfile.ZipFile(zip_bytes, "w") as output:
+                for name, value in entries:
+                    output.writestr(name, value)
+            return zip_bytes.getvalue()
+        run = {"id": 20, "head_sha": "a" * 40, "repository": {"id": 33}}
+        def verify(blob):
+            digest = "sha256:" + att.sha(blob)
+            metadata = {"id": 44, "name": att.ARTIFACT, "expired": False, "size_in_bytes": len(blob),
+                        "digest": digest, "workflow_run": {"id": 20, "head_repository_id": 33,
+                        "repository_id": 33, "head_sha": run["head_sha"], "head_branch": att.BRANCH}}
+            with patch.object(att, "api_json", return_value=metadata), patch.object(att, "api", return_value=blob):
+                return att.read_artifact(run, 44, digest)
+        self.assertEqual(verify(archive([(att.FILE, data)])), {att.FILE: data})
+        with self.assertRaisesRegex(EvidenceError, "unexpected qualification artifact files"):
+            verify(archive([(att.FILE, data), ("private-receipt.json", b"ignored")]))
+
+
+class PublicationContinuationTest(unittest.TestCase):
+    def test_existing_matching_tag_and_explicit_absence_are_distinct_from_errors(self):
+        image = promotion.RC1_IMAGE_REFS[0]
+        for status, digest, expected in ((200, promotion.RC1_IMAGE_DIGEST, 200), (404, None, 404)):
+            with patch.object(promotion, "manifest_response", return_value=(status, {"Docker-Content-Digest": digest})):
+                self.assertEqual(promotion.registry_state(image, "ghcr.io"), expected)
+        for status, digest in ((200, "sha256:" + "f" * 64), (503, None)):
+            with patch.object(promotion, "manifest_response", return_value=(status, {"Docker-Content-Digest": digest})):
+                with self.assertRaisesRegex(EvidenceError, "conflicts or cannot be verified"):
+                    promotion.registry_state(image, "ghcr.io")
+
+    def test_matching_publication_is_verified_without_rewriting(self):
+        draft = {"id": 1, "draft": False}
+        with (
+            patch.object(promotion.att, "require_environment"),
+            patch.object(promotion, "stable_tag", return_value=True),
+            patch.object(promotion, "releases", return_value=draft),
+            patch.object(promotion, "release_assets", return_value=set()),
+            patch.object(promotion, "registry_state", return_value=200),
+            patch.object(promotion, "update_pages") as pages,
+            patch.object(promotion, "require_served_pages") as served,
+            patch.object(promotion, "command", return_value=canonical_json(
+                {"digest": promotion.RC1_IMAGE_DIGEST}).encode()) as command,
+            patch("pathlib.Path.read_bytes", return_value=b"stable output"),
+            patch("pathlib.Path.write_text") as readback,
+        ):
+            from pathlib import Path
+
+            promotion.publish(Path("fixture"), promotion.att.ue.RC1_SOURCE_COMMIT)
+        self.assertEqual(command.call_count, 2)
+        self.assertTrue(all(call.args[3] == "inspect" for call in command.call_args_list))
+        self.assertEqual([call.kwargs["write"] for call in pages.call_args_list], [False, True])
+        served.assert_called_once()
+        readback.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

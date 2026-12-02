@@ -2,6 +2,7 @@
 """Read-only rollout evidence and offline native receipt validation. Never reads Secrets."""
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -20,6 +21,8 @@ from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 RC1_ROLLOUT_CONTEXT = "hpldb"
 RC1_CHART_VERSION = "0.6.0-rc.1.one.7.4.2"
+RC1_SOURCE_COMMIT = "af215b1d88f7132a7381109815d13fa39c403f40"
+RC1_ARCHIVE_SHA256 = "33e5d9a8eaf2e21ff08648124aa0b2df7bdf67bcdc2f03ba6eb63757efd675b4"
 RC1_CHART_REF = {"kind": "HelmChart", "name": "opennebula-csi-742-rc1", "namespace": "flux-system"}
 RC1_REPOSITORY_NAME = "opennebula-csi-742-rc1-pages"
 RC1_REPOSITORY_URL = "https://github.com/SparkAIUR/storage-provider-opennebula.git"
@@ -291,9 +294,9 @@ def require_rc1_node_template(ds, account_automount):
     require(not credential_mounts(driver), "hpldb node template masks the Kubernetes credential mount")
 
 
-def rc1_node_names(bundle):
+def rc1_node_names(bundle, context=RC1_ROLLOUT_CONTEXT):
     names = [pod["spec"].get("nodeName") for pod in bundle["nodePods"]["items"]]
-    require(len(names) == TARGETS[RC1_ROLLOUT_CONTEXT][0]
+    require(len(names) == TARGETS[context][0]
             and all(nonempty_text(name) for name in names) and len(set(names)) == len(names),
             "eligible node coverage differs")
     return names
@@ -313,8 +316,8 @@ def read_rc1_node_census(kc):
         raise EvidenceError("cannot read Node census") from None
 
 
-def require_rc1_ready_nodes(census, names, *, selected=None, require_topology=False):
-    require(len(names) == TARGETS[RC1_ROLLOUT_CONTEXT][0]
+def require_rc1_ready_nodes(census, names, *, selected=None, require_topology=False, context=RC1_ROLLOUT_CONTEXT):
+    require(len(names) == TARGETS[context][0]
             and all(nonempty_text(name) for name in names), "eligible pod coverage differs")
     require(isinstance(census, dict) and census.get("kind") == "NodeList"
             and isinstance(census.get("items"), list), "incomplete Node census")
@@ -429,7 +432,7 @@ def recorded_quarantine(candidate, cluster):
     return inventories[cluster]
 
 
-def validate_rc1_candidate(candidate):
+def validate_rc1_candidate(candidate, context=RC1_ROLLOUT_CONTEXT):
     for field, pattern in (
         ("sourceCommit", SHA), ("sourceTree", SHA), ("chartPagesCommit", SHA), ("chartArchiveSHA256", SHA256_HEX),
     ):
@@ -439,7 +442,7 @@ def validate_rc1_candidate(candidate):
         candidate.get("chartVersion") == RC1_CHART_VERSION,
         f"invalid candidate chartVersion for hpldb, expected {RC1_CHART_VERSION}",
     )
-    require(nonempty_text(candidate.get("clusterUIDs", {}).get(RC1_ROLLOUT_CONTEXT)),
+    require(nonempty_text(candidate.get("clusterUIDs", {}).get(context)),
             "invalid candidate hpldb cluster UID")
     images = candidate.get("images")
     required = REQUIRED_NODE_CONTAINERS.union(*REQUIRED_CONTROL_CONTAINERS.values())
@@ -448,7 +451,7 @@ def validate_rc1_candidate(candidate):
         pin = images.get(name)
         require(isinstance(pin, str) and IMAGE_REFERENCE.fullmatch(pin), f"invalid candidate image pin for {name}")
     require_shared_driver_image(images)
-    return recorded_quarantine(candidate, RC1_ROLLOUT_CONTEXT)
+    return recorded_quarantine(candidate, context)
 
 
 CSI_HELM_RELEASE = ("-n", "kube-system", "get", "helmrelease", "opennebula-csi")
@@ -685,7 +688,7 @@ def require_legacy_rollout_version(*versions):
             "live OpenNebula 7.4.2 RC1 requires the exact supervised hpldb rollout")
 
 
-def require_rc1_preflight(spec, candidate):
+def require_rc1_preflight(spec, candidate, context=RC1_ROLLOUT_CONTEXT):
     values = spec.get("values", {})
     preflight = values.get("preflight", {}) if isinstance(values, dict) else {}
     require(isinstance(preflight, dict) and preflight.get("enabled") is True
@@ -714,8 +717,15 @@ def require_rc1_preflight(spec, candidate):
             ids.add(value)
         return ids
 
-    audited = datastore_ids(candidate.get("hpldbPreflightDatastores"))
-    require(len(audited) == 6, "private hpldb preflight audit must contain six distinct datastore IDs")
+    profile = candidate.get("rolloutProfiles", {}).get(context, {})
+    if context == RC1_ROLLOUT_CONTEXT:
+        audited = datastore_ids(candidate.get("hpldbPreflightDatastores"))
+        require(len(audited) == 6, "private hpldb preflight audit must contain six distinct datastore IDs")
+        bridge_hash = candidate.get("hpldbBridgePolicySHA256")
+    else:
+        audited = datastore_ids(profile["preflightDatastores"])
+        require(audited and len(audited) == len(profile["preflightDatastores"]), "invalid reviewed datastore audit")
+        bridge_hash = profile["bridgePolicySHA256"]
     require(datastore_ids(preflight.get("datastores")) == audited,
             "hpldb preflight must cover the exact reviewed audit datastore scope")
 
@@ -730,7 +740,7 @@ def require_rc1_preflight(spec, candidate):
     bridge_ids = datastore_ids([entry["datastoreID"] for entry in entries])
     require(bridge_ids and bridge_ids <= audited,
             "hpldb preflight must audit every explicitly bound bridge datastore")
-    require(candidate.get("hpldbBridgePolicySHA256") == hashlib.sha256(canonical_json(policy).encode()).hexdigest(),
+    require(bridge_hash == hashlib.sha256(canonical_json(policy).encode()).hexdigest(),
             "hpldb preflight bridge policy differs from private review")
 
 
@@ -782,10 +792,14 @@ def require_rc1_workload_images(values, images):
                 f"hpldb planned workload image pin differs for {name}")
 
 
-def require_rc1_desired_release(release, candidate):
+def require_rc1_desired_release(release, candidate, context=RC1_ROLLOUT_CONTEXT):
     require_rollout_release_identity(release, rc1=True)
     spec = release.get("spec")
     require(isinstance(spec, dict), "hpldb HelmRelease spec is missing")
+    if context != RC1_ROLLOUT_CONTEXT:
+        profile = candidate["rolloutProfiles"][context]
+        require(hashlib.sha256(canonical_json(spec).encode()).hexdigest() == profile["helmSpecSHA256"],
+                "live or planned HelmRelease spec differs from the approved target")
     require(spec.get("chart") is None and spec.get("chartRef") == RC1_CHART_REF,
             "hpldb HelmRelease must reference the staged RC1 HelmChart")
     target = spec.get("targetNamespace")
@@ -850,7 +864,7 @@ def require_rc1_desired_release(release, candidate):
         require(extra_args is None or isinstance(extra_args, list), "hpldb node driver arguments are unverified")
         node_args.extend(extra_args or [])
     require_rc1_node_identity(node_args, [RC1_NODE_ID_ENV, *effective_node_env])
-    require_rc1_preflight(spec, candidate)
+    require_rc1_preflight(spec, candidate, context)
     require_rc1_workload_images(values, candidate["images"])
     require_preserving_helm_actions(spec)
     require(upgrade["remediation"].get("strategy", "rollback") == "rollback"
@@ -978,9 +992,9 @@ def rc1_storage_class_spec(storage_class, annotations, *, planned):
     return provisioner, reclaim or "Delete", binding or "Immediate", expand is True, parameters, topologies or [], mounts or [], default
 
 
-def require_rc1_storage_classes(values, census):
+def require_rc1_storage_classes(values, census, context=RC1_ROLLOUT_CONTEXT):
     planned = values.get("storageClasses")
-    require(isinstance(planned, list) and len(planned) == 4, "hpldb plan must retain four Helm-owned StorageClasses")
+    require(isinstance(planned, list) and (context != RC1_ROLLOUT_CONTEXT or len(planned) == 4), "hpldb plan must retain four Helm-owned StorageClasses")
     expected = {}
     for storage_class in planned:
         name = storage_class.get("name") if isinstance(storage_class, dict) else None
@@ -1005,9 +1019,9 @@ def require_rc1_storage_classes(values, census):
     require(observed == expected, "hpldb plan changes a Helm-owned StorageClass definition")
 
 
-def require_rollout_helm_release(release, candidate, *, rc1):
+def require_rollout_helm_release(release, candidate, *, rc1, context=RC1_ROLLOUT_CONTEXT):
     if rc1:
-        require_rc1_desired_release(release, candidate)
+        require_rc1_desired_release(release, candidate, context)
         desired_exact = RC1_CHART_VERSION
     else:
         require_rollout_release_identity(release, rc1=False)
@@ -1143,10 +1157,26 @@ def require_legacy_resolved_chart(release, deployed_version, get):
 
 def require_rc1_rollout_scope(candidate, cluster):
     rc1 = candidate.get("chartVersion") == RC1_CHART_VERSION
-    require(
-        not rc1 or cluster == RC1_ROLLOUT_CONTEXT,
-        "OpenNebula 7.4.2 RC1 supervised rollout requires hpldb",
-    )
+    if rc1 and cluster != RC1_ROLLOUT_CONTEXT:
+        from check_committed_chart import RC1_IMAGE_REFS, RC1_TREE
+
+        profile = candidate.get("rolloutProfiles", {}).get(cluster)
+        require(isinstance(profile, dict) and cluster in ("hplsvc", "bravo"),
+                "OpenNebula 7.4.2 RC1 supervised rollout requires hpldb or an approved target profile")
+        require(candidate.get("sourceCommit") == RC1_SOURCE_COMMIT
+                and candidate.get("sourceTree") == RC1_TREE
+                and candidate.get("chartArchiveSHA256") == RC1_ARCHIVE_SHA256
+                and candidate.get("images", {}).get("opennebula-csi") in RC1_IMAGE_REFS,
+                "rollout profile differs from the published RC1")
+        names = profile.get("nodes")
+        require(nonempty_text(profile.get("clusterUID"))
+                and profile["clusterUID"] == candidate.get("clusterUIDs", {}).get(cluster)
+                and isinstance(names, list) and all(nonempty_text(name) for name in names)
+                and len(names) == len(set(names)) == TARGETS[cluster][0]
+                and profile.get("previousChartVersion") == {"hplsvc": "0.6.0-rc.4", "bravo": "0.5.29"}[cluster]
+                and all(isinstance(profile.get(key), str) and SHA256_HEX.fullmatch(profile[key])
+                        for key in ("helmSpecSHA256", "bridgePolicySHA256", "preactivationSHA256")),
+                "rollout profile conflicts with the approved target")
     return rc1
 
 
@@ -1179,7 +1209,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     require(
         bundle["clusterUID"] == candidate["clusterUIDs"][cluster], "cluster UID differs"
     )
-    expected_quarantine = validate_rc1_candidate(candidate) if rc1 else None
+    expected_quarantine = validate_rc1_candidate(candidate, cluster) if rc1 else None
     if not rc1:
         require(SHA.fullmatch(candidate["sourceCommit"]) is not None, "invalid source commit")
     images = candidate["images"]
@@ -1225,8 +1255,11 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
     if rc1:
         node_pins = rollout_node_images(ds, revision, expected_revision, images)
         node_account = rc1_node_account(ds["spec"]["template"]["spec"])
-        names = rc1_node_names(bundle)
-        require_rc1_ready_nodes(bundle.get("nodeCensus"), names, require_topology=True)
+        names = rc1_node_names(bundle, cluster)
+        if cluster != RC1_ROLLOUT_CONTEXT:
+            require(set(names) == set(candidate["rolloutProfiles"][cluster]["nodes"]),
+                    "live node cohort differs from approved target")
+        require_rc1_ready_nodes(bundle.get("nodeCensus"), names, require_topology=True, context=cluster)
         node_automount = require_rc1_binding_readback(bundle, ds, expected_revision, node_account, names)
     else:
         require_not_terminating(revision, "node ControllerRevision")
@@ -1339,7 +1372,7 @@ def evaluate(bundle, candidate, max_age=300, *, stable=False, public=False, rest
         "Flux objects not Ready at current generation",
     )
     if rc1:
-        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
+        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True, context=bundle["cluster"])
         require_rc1_chart_source(bundle.get("chartSource"), candidate)
     else:
         if not (stable or public or restricted):
@@ -1527,6 +1560,46 @@ def is_absolute_uri(value):
     return len(port) <= 5 and int(port) <= 65535
 
 
+def require_rc1_native_readback(bundle, candidate, captured, end, public):
+    completed = dt.datetime.fromisoformat(bundle["captureCompletedAt"])
+    require(completed.tzinfo and captured <= completed <= end,
+            "final readback completion is outside observation window")
+    inventory = bundle["inventory"]
+    uid = inventory["metadata"]["uid"]
+    if public:
+        require(bundle["chartArchiveSHA256"] == RC1_ARCHIVE_SHA256,
+                "deployed chart differs from published RC1")
+        current = bundle["inventoryReplicaSetUID"]
+    else:
+        require_rc1_rollout_scope(candidate, bundle["cluster"])
+        require(candidate["chartArchiveSHA256"] == RC1_ARCHIVE_SHA256,
+                "approved chart differs from published RC1")
+        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True, context=bundle["cluster"])
+        require_rc1_chart_source(bundle["chartSource"], candidate)
+
+        def template(workload):
+            value = copy.deepcopy(workload["spec"]["template"])
+            value.get("metadata", {}).get("labels", {}).pop("pod-template-hash", None)
+            return value
+
+        current_sets = [
+            rs for rs in bundle["replicaSets"]["items"]
+            if not rs["metadata"].get("deletionTimestamp")
+            and any(o.get("uid") == uid and o.get("controller") is True
+                    for o in rs["metadata"].get("ownerReferences", []))
+            and template(rs) == template(inventory)
+        ]
+        require(len(current_sets) == 1, "current inventory ReplicaSet is ambiguous")
+        current = current_sets[0]["metadata"]["uid"]
+    replicasets = {rs["metadata"]["uid"]: rs for rs in bundle["replicaSets"]["items"]}
+    require(current in replicasets and nonempty_text(current), "current inventory ReplicaSet is missing")
+    for pod in bundle["controlPods"]["items"]:
+        if control_pod_workload_uid(pod, replicasets) == uid:
+            owners = [o["uid"] for o in pod["metadata"].get("ownerReferences", []) if o.get("controller") is True]
+            require(owners == [current], "inventory pod belongs to an old ReplicaSet")
+    return current
+
+
 def validate_receipt(receipt, candidate, stable=False, public=False):
     """Validate a restricted receipt, or (public=True) an allowlisted projection.
 
@@ -1618,6 +1691,8 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
         )
         require(result["readback"]["cluster"] == cluster, "readback cluster differs")
         evaluate(result["readback"], candidate, max_age=None, stable=stable, public=public, restricted=not public)
+        if stable and candidate["sourceCommit"] == RC1_SOURCE_COMMIT:
+            require_rc1_native_readback(result["readback"], candidate, captured, end, public)
         for gate in NATIVE_GATES:
             evidence = result["tests"].get(gate, {})
             message = "missing or invalid captured native test evidence: " + gate
@@ -1644,7 +1719,7 @@ def collect(context, candidate=None, *, native=False):
     require(context in TARGETS, "unknown target")
     rc1 = not native and candidate is not None and require_rc1_rollout_scope(candidate, context)
     if rc1:
-        validate_rc1_candidate(candidate)
+        validate_rc1_candidate(candidate, context)
 
     def kc(*args):
         return subprocess.check_output(
@@ -1655,6 +1730,7 @@ def collect(context, candidate=None, *, native=False):
     def get(*args):
         return strict_json_loads(kc(*args, "-o", "json"))
 
+    captured_at = dt.datetime.now(dt.timezone.utc).isoformat()
     ns = get("get", "namespace", "kube-system")
     if rc1:
         uid = ns["metadata"]["uid"]
@@ -1663,7 +1739,7 @@ def collect(context, candidate=None, *, native=False):
             "wrong live cluster",
         )
     bundle = {
-        "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "capturedAt": captured_at,
         "candidateSHA256": hashlib.sha256(canonical_json(candidate).encode()).hexdigest()
         if candidate
         else None,
@@ -1695,7 +1771,7 @@ def collect(context, candidate=None, *, native=False):
     }
     if rc1:
         require_rollout_minor(bundle["kubernetesVersion"], TARGETS[context][1])
-        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True)
+        require_rollout_helm_release(bundle["helmRelease"], candidate, rc1=True, context=bundle["cluster"])
         bundle["chartSource"] = read_rc1_chart_source(get)
         require_rc1_chart_source(bundle["chartSource"], candidate)
         census = bundle["controlPods"]
@@ -1709,14 +1785,17 @@ def collect(context, candidate=None, *, native=False):
         require(len(matches) == 1, "hpldb node ControllerRevision is unverified")
         rollout_node_images(ds, matches[0], revision, candidate["images"])
         account = rc1_node_account(ds["spec"]["template"]["spec"])
-        names = rc1_node_names(bundle)
+        names = rc1_node_names(bundle, context)
         proof = rc1_binding_authority(kc, get, ds, revision, account, names)
         for pod in bundle["nodePods"]["items"]:
             require_rc1_node_pod(pod, account, proof["serviceAccountAutomount"])
         bundle["cephfsNodeBindingAuthority"] = proof
         census = read_rc1_node_census(kc)
-        require_rc1_ready_nodes(census, names, require_topology=True)
+        require_rc1_ready_nodes(census, names, require_topology=True, context=context)
         bundle["nodeCensus"] = census
+    if native and candidate and candidate.get("sourceCommit") == RC1_SOURCE_COMMIT:
+        bundle["chartSource"] = read_rc1_chart_source(get)
+        bundle["captureCompletedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
     return bundle
 
 
@@ -1750,7 +1829,7 @@ def main():
     c.add_argument("--context", choices=TARGETS, required=True)
     c.add_argument("--candidate", type=Path, required=True)
     c.add_argument("--native", action="store_true", help="collect private readback for native qualification")
-    for command in ("check", "qualify", "project", "summary"):
+    for command in ("check", "qualify", "project", "summary", "attest"):
         c = sub.add_parser(command)
         c.add_argument("--candidate", type=Path, required=True)
         c.add_argument("--evidence", type=Path, required=True)
@@ -1768,6 +1847,9 @@ def main():
             c.add_argument("--evidence-output", type=Path, required=True)
         if command == "summary":
             c.add_argument("--qualification-run", required=True)
+        if command == "attest":
+            c.add_argument("--dispatch-ref", required=True)
+            c.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "collect":
         print(
@@ -1776,7 +1858,7 @@ def main():
             )
         )
         return
-    public = args.command in ("project", "summary") or getattr(args, "public", False)
+    public = args.command in ("project", "summary", "attest") or getattr(args, "public", False)
     if not public:
         require(
             getattr(args, "approval_file", None) is None,
@@ -1798,7 +1880,13 @@ def main():
 
     # Publishable path: report only validator messages, never input values.
     try:
-        if args.command == "project":
+        if args.command == "attest":
+            from release_attestation import build
+
+            data = build(args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes()), args.dispatch_ref)
+            write_projection_pair(((args.output, data),))
+            print(hashlib.sha256(data).hexdigest())
+        elif args.command == "project":
             projected_candidate, projected = qp.project(
                 args.evidence.read_bytes(), strict_json_loads(args.candidate.read_bytes())
             )

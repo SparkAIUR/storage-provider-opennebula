@@ -23,7 +23,7 @@ def fetch(url, headers=None):
         return error.code, error.headers, error.read()
 
 
-def assert_manifest_absent(registry, repository, tag, credentials=None):
+def manifest_response(registry, repository, tag, credentials=None):
     endpoint = f"https://{registry}/v2/{repository}/manifests/{urllib.parse.quote(tag, safe='')}"
     headers = {
         "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
@@ -56,7 +56,12 @@ def assert_manifest_absent(registry, repository, tag, credentials=None):
         token = json.loads(body).get("token") or json.loads(body).get("access_token")
         require(bool(token), "missing registry token")
         headers["Authorization"] = "Bearer " + token
-        status, _, _ = fetch(endpoint, headers)
+        status, reply, _ = fetch(endpoint, headers)
+    return status, reply
+
+
+def assert_manifest_absent(registry, repository, tag, credentials=None):
+    status, _ = manifest_response(registry, repository, tag, credentials)
     require(
         status == 404,
         f"refuse candidate replacement or uncertain registry response ({status})",

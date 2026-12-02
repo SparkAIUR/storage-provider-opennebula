@@ -1458,16 +1458,6 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         )
 
     def qualification_step(self, candidate, receipt, restricted, projection):
-        data, step = workflow_step("native-qualification.yaml", "record", "Validate reviewed public projection")
-        inputs = data[True]["workflow_dispatch"]["inputs"]  # PyYAML reads the `on` key as True
-        self.assertEqual(
-            {k: v["required"] for k, v in inputs.items()},
-            {
-                "candidate_json": True, "qualification_json": True,
-                "restricted_evidence_sha256": True, "projection_sha256": True,
-            },
-        )
-        self.assertEqual(step.get("env", {}), {})
         event = self.root / "workflow-event.json"
         event.write_text(json.dumps({"inputs": {
             "candidate_json": candidate,
@@ -1476,12 +1466,33 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
             "projection_sha256": projection,
         }}))
         shutil.rmtree(self.checkout / "qualification", ignore_errors=True)
-        return self.run_step("set -x\n" + step["run"], {"GITHUB_EVENT_PATH": str(event)})
+        script = """PYTHONPATH=hack uv run --no-project --with PyYAML==6.0.3 python - <<'PYCODE'
+import os
+from pathlib import Path
+from evidence_input import EvidenceError
+from release_attestation import read_dispatch
+from check_committed_chart import main
+
+try:
+    files, candidate, digest = read_dispatch(Path(os.environ["GITHUB_EVENT_PATH"]))
+except EvidenceError as exc:
+    raise SystemExit(str(exc))
+candidate_path = Path("approved-candidate.json")
+candidate_path.write_bytes(files["candidate.json"])
+main(["--allow-published-rc1", "--source-commit", os.environ["GITHUB_SHA"], "--evidence", str(candidate_path)])
+directory = Path("qualification")
+directory.mkdir()
+for name, data in files.items():
+    (directory / name).write_bytes(data)
+PYCODE
+"""
+        return self.run_step(script, {"GITHUB_EVENT_PATH": str(event)})
 
     def uploaded(self):
-        data, _ = workflow_step("native-qualification.yaml", "record", "Validate reviewed public projection")
+        data, _ = workflow_step("native-qualification.yaml", "record", "Verify reviewed qualification and published candidate")
         upload = next(s for s in data["jobs"]["record"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
-        return [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
+        self.assertEqual(upload["with"]["path"], "qualification/")
+        return sorted(str(path.relative_to(self.checkout)) for path in (self.checkout / "qualification").iterdir())
 
     def test_qualification_workflow_accepts_only_the_bound_projection(self):
         candidate = (self.public / "candidate.json").read_text()

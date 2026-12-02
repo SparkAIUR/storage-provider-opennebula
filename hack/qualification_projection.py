@@ -302,6 +302,17 @@ def project(receipt_bytes, candidate):
                 for gate in ue.NATIVE_GATES
             },
         }
+        if candidate["sourceCommit"] == ue.RC1_SOURCE_COMMIT:
+            bundle = result["readback"]
+            current = ue.require_rc1_native_readback(
+                bundle, candidate, dt.datetime.fromisoformat(bundle["capturedAt"]),
+                dt.datetime.fromisoformat(result["observationEndedAt"]), False,
+            )
+            projected["clusters"][cluster]["readback"].update(
+                captureCompletedAt=bundle["captureCompletedAt"],
+                chartArchiveSHA256=candidate["chartArchiveSHA256"],
+                inventoryReplicaSetUID=alias("uid", current),
+            )
     validate_public(projected, projected_candidate)
     return projected_candidate, projected
 
@@ -444,6 +455,9 @@ def _flux_spec(with_revision):
 
 READBACK = {
     "capturedAt": TIME,
+    "captureCompletedAt": Optional(TIME),
+    "chartArchiveSHA256": Optional(HASH),
+    "inventoryReplicaSetUID": Optional(_alias("uid")),
     "candidateSHA256": HASH,
     "cluster": CLUSTER,
     "clusterUID": _alias("uid"),
@@ -576,16 +590,29 @@ def load_public(receipt_bytes, candidate_bytes, *, approval_bytes=None):
     return receipt, candidate
 
 
-def checked_dispatch_inputs(ref, candidate_bytes, receipt_bytes, restricted_sha256):
+DISPATCH_LIMIT = 65535
+
+
+def dispatch_input_size(ref, inputs):
+    payload = json.dumps({"ref": ref, "inputs": inputs}, ensure_ascii=False, separators=(",", ":"))
+    payload = payload.translate({ord(char): f"\\u{ord(char):04x}" for char in "<>&\u2028\u2029"})
+    return len(payload)
+
+
+def dispatch_inputs(candidate_bytes, receipt_bytes, restricted_sha256):
     inputs = {
         "candidate_json": candidate_bytes.decode(),
         "qualification_json": receipt_bytes.decode(),
         "restricted_evidence_sha256": restricted_sha256,
         "projection_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
     }
-    payload = json.dumps({"ref": ref, "inputs": inputs}, ensure_ascii=False, separators=(",", ":"))
-    payload = payload.translate({ord(char): f"\\u{ord(char):04x}" for char in "<>&\u2028\u2029"})
-    ue.require(len(payload) <= 65535, "release-workflow blocker: dispatch payload exceeds 65535")
+    return inputs
+
+
+def checked_dispatch_inputs(ref, candidate_bytes, receipt_bytes, restricted_sha256):
+    inputs = dispatch_inputs(candidate_bytes, receipt_bytes, restricted_sha256)
+    ue.require(dispatch_input_size(ref, inputs) <= DISPATCH_LIMIT,
+               "release-workflow blocker: dispatch payload exceeds 65535")
     return inputs
 
 
