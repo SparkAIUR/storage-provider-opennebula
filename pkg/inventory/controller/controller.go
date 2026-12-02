@@ -2061,7 +2061,7 @@ func (s *Syncer) validationJobLogs(ctx context.Context, attempt *corev1.Pod, cla
 	stream, logErr := req.Stream(ctx)
 	if logErr == nil {
 		body, logErr = io.ReadAll(stream)
-		stream.Close()
+		_ = stream.Close()
 	}
 	if err := s.recheckValidationResultPod(ctx, attempt, claimName); err != nil {
 		return nil, nil, err
@@ -2606,7 +2606,7 @@ func benchmarkCompletedAfter(left, right *metav1.Time) bool {
 	if right == nil {
 		return true
 	}
-	return left.Time.After(right.Time)
+	return left.After(right.Time)
 }
 
 func (s *Syncer) defaultBenchmarkStorageClass(scs []storagev1.StorageClass, datastore opennebula.Datastore) *storagev1.StorageClass {

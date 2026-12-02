@@ -484,9 +484,11 @@ When `topologyAccessibility=true`:
 Operational requirements:
 
 - when enabled, the inventory controller maintains `topology.opennebula.sparkaiur.io/system-ds` from each node VM's system datastore; otherwise maintain this label yourself
-- when verified provider topology conflicts with a label whose ownership cannot be established, inventory preserves the label and sets `topology.opennebula.sparkaiur.io/system-ds-conflict`. CSI returns retryable `Unavailable` from `NodeGetInfo` and rejects the node for topology-dependent placement until the conflict is reconciled
+- when verified provider topology conflicts with a label whose ownership cannot be established, inventory preserves the label and sets `topology.opennebula.sparkaiur.io/system-ds-conflict` to `true`. CSI returns retryable `Unavailable` from `NodeGetInfo` and rejects the node for topology-dependent placement whenever the conflict key is present, regardless of its value. Inventory removes the key when it verifies that the topology label agrees with the provider
 - ensure the node DaemonSet service account can `get` `nodes`
 - for standalone tests without a Kubernetes runtime or selected PVCs, `ONE_CSI_NODE_TOPOLOGY_SYSTEM_DS` can supply a canonical datastore ID. In-cluster tests should set the Node label
+
+Inventory reports `TopologyResolved=True` only when its Node observation has a valid system datastore label, no conflict key, and no deletion timestamp, and topology reconciliation succeeded. The raw labels in `status.kubernetes.labels` can still show the observed conflict or invalid value when `status.storage.topologySystemDatastore` is empty.
 
 Example objects:
 
@@ -839,7 +841,7 @@ These suites are disabled by default because they require real infrastructure:
 
 ## Release flow
 
-The [OpenNebula 7.4 upgrade runbook](docs/opennebula-74-upgrade.md) owns candidate publication, native qualification, immutable stable promotion, protected-environment approvals and supervised node replacement. Follow it before publishing or activating this candidate.
+Follow the [OpenNebula 7.4 upgrade runbook](docs/opennebula-74-upgrade.md) for protected candidate publication, native qualification, and stable promotion. Use the [supervised hpldb procedure](docs/opennebula-742-candidate.md#supervised-hpldb-rollout) for 7.4.2 RC1 activation.
 
 The [CephFS recovery](docs/cephfs-recovery.md) and [node expansion](docs/node-expansion.md) guides retain earlier release evidence and feature-specific checks. They do not replace the current qualification gates.
 
@@ -875,6 +877,7 @@ The binary now includes operator-oriented modes in addition to the CSI and inven
 
 - `inventory-validate`
   - creates a datastore benchmark run, waits for completion, and prints a compact JSON summary
+  - requires `--datastore-id` and `--storage-class`. Pass `--datastore-id=0` explicitly to select datastore zero
   - example:
 
 ```bash

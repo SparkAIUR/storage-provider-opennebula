@@ -2042,7 +2042,8 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 			invalid := func() error {
 				return fmt.Errorf("%w: required image field %s is invalid", ErrConflictingAttachmentEvidence, key)
 			}
-			if key == "VMS" {
+			switch key {
+			case "VMS":
 				if strings.TrimSpace(field.Value) != "" {
 					return invalid()
 				}
@@ -2052,11 +2053,11 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 						return invalid()
 					}
 				}
-			} else if key == "NAME" {
+			case "NAME":
 				if len(field.Children) != 0 || strings.TrimSpace(field.Value) == "" {
 					return invalid()
 				}
-			} else {
+			default:
 				value, err := strconv.Atoi(strings.TrimSpace(field.Value))
 				if len(field.Children) != 0 || err != nil || value < 0 || (key == "PERSISTENT" && value > 1) {
 					return invalid()
@@ -3235,7 +3236,7 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 		}
 	}
 	state, err := image.State()
-	if err != nil || (state != img.Ready && !(expected == nil && state == img.UsedPers)) {
+	if err != nil || (state != img.Ready && (expected != nil || state != img.UsedPers)) {
 		return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 	}
 	if *image.DatastoreID != datastore.ID {
