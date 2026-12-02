@@ -974,7 +974,7 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 			second, claim2 := newBoundWebhookPVAndPVC("volume-2", modes, map[string]string{annotationDatastoreID: "112"})
 			first.Annotations[annotationLastAttachedNode] = "node-a"
 			node := newReadyNode("node-a", true)
-			node.Labels = map[string]string{topologySystemDSLabel: tc.nodeDatastore, "region": "east"}
+			node.Labels = map[string]string{topologySystemDSLabel: tc.nodeDatastore, "region": "east", "zone": "zone-a"}
 			if tc.sharedHostname {
 				node.Labels[corev1.LabelHostname] = "shared-host"
 			}
@@ -993,8 +993,8 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 					Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
 							{},
-							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpExists}}},
-							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpIn, Values: []string{"east"}}}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"}}}},
+							{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-b"}}}},
 						}},
 					}},
 				},
@@ -1022,6 +1022,11 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 				}}, term.MatchFields)
 			}
 			assertWebhookNodeEligibility(t, patched, other.Name, other.Labels, false)
+			alternate := node.DeepCopy()
+			alternate.Labels["zone"] = "zone-b"
+			assertWebhookNodeEligibility(t, patched, alternate.Name, alternate.Labels, true)
+			alternate.Labels["zone"] = "zone-c"
+			assertWebhookNodeEligibility(t, patched, alternate.Name, alternate.Labels, false)
 		})
 	}
 }

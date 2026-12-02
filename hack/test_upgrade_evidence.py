@@ -40,11 +40,13 @@ def set_control_pod_images(bundle, images):
 
 NODE_ACCOUNT = "opennebula-csi-node-sa"
 STRICT_BINDING_ENV = {"name": "ONE_CSI_CEPHFS_STRICT_NODE_BINDING", "value": "true"}
+INVENTORY_NAMESPACE_ENV = {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"}
 NODE_STRICT_ENV = [
     STRICT_BINDING_ENV,
     {"name": "ONE_CSI_NODE_REQUIRE_TOPOLOGY", "value": "true"},
     {"name": "ONE_CSI_FEATURE_GATES", "value": "topologyAccessibility=true"},
-    {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
+    INVENTORY_NAMESPACE_ENV,
+    {"name": "NODE_ID", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "spec.nodeName"}}},
 ]
 NODE_ACCOUNT_QUERY = ("-n", "kube-system", "get", "serviceaccount", NODE_ACCOUNT)
 NODE_ACCOUNT_RESPONSE = {
@@ -123,6 +125,9 @@ def rc1_evidence(candidate, bundle):
     for name, digest in (("csi-provisioner", "b"), ("csi-attacher", "c"), ("csi-resizer", "d")):
         candidate["images"][name] = f"registry/{name}@sha256:" + digest * 64
     set_control_pod_images(bundle, candidate["images"])
+    for key, pod in zip(("controller", "inventory"), bundle["controlPods"]["items"]):
+        pod["spec"]["containers"][0]["env"] = [copy.deepcopy(INVENTORY_NAMESPACE_ENV)]
+        bundle[key]["spec"]["template"]["spec"]["containers"][0]["env"] = [copy.deepcopy(INVENTORY_NAMESPACE_ENV)]
     bundle.update(cluster="hpldb", clusterUID="fixture-lab-uid", kubernetesVersion="v1.36.6")
     bundle["nodeCensus"] = ready_node_census()
     artifact_path = f"helmchart/flux-system/opennebula-csi-742-rc1/opennebula-csi-{candidate['chartVersion']}.tgz"
@@ -192,6 +197,7 @@ def rc1_evidence(candidate, bundle):
     bundle["helmRelease"] = release
     containers = [{"name": name, "image": pin} for name, pin in node_pins.items()]
     containers[0]["env"] = copy.deepcopy(NODE_STRICT_ENV)
+    containers[0]["args"] = ["--endpoint=$(CSI_ENDPOINT)", "--nodeid=$(NODE_ID)", "--v=3", "--vmodule=leaderelection=0"]
     template = {"spec": {"containers": containers, "serviceAccountName": NODE_ACCOUNT,
                          "tolerations": [{"operator": "Exists"}]}}
     bundle["daemonset"]["metadata"].update(name="opennebula-csi-node", namespace="kube-system")
@@ -633,14 +639,15 @@ class EvidenceTest(unittest.TestCase):
                     evaluate(bundle, candidate)
 
     def test_hpldb_planned_images_match_rendered_workload_pins(self):
-        from upgrade_evidence import rc1_node_account, require_rc1_desired_release
+        from upgrade_evidence import control_workload_images, rc1_node_account, require_rc1_desired_release
 
         for scenario, rejected in (
             ("approved", None),
             ("driver repository differs", "opennebula-csi"),
             ("sidecar defaults to tag", "csi-node-driver-registrar"),
             ("liveness repository differs", "liveness-probe"),
-            ("default repository with digest", None),
+            ("missing explicit liveness repository", None),
+            ("missing explicit driver repository", None),
             ("snapshotter defaults to enabled", None),
             ("snapshotter explicitly enabled with direct pin", None),
         ):
@@ -660,9 +667,13 @@ class EvidenceTest(unittest.TestCase):
                     del values["sidecarImages"]["registrar"]
                 elif scenario == "liveness repository differs":
                     values["sidecarImages"]["liveness"]["repository"] = "registry/other"
-                elif scenario == "default repository with digest":
+                elif scenario == "missing explicit liveness repository":
                     del values["sidecarImages"]["liveness"]["repository"]
                     candidate["images"]["liveness-probe"] = "registry.k8s.io/sig-storage/livenessprobe@sha256:" + "f" * 64
+                elif scenario == "missing explicit driver repository":
+                    del values["image"]["repository"]
+                    for name in ("opennebula-csi", "inventory-controller"):
+                        candidate["images"][name] = "nudevco/opennebula-csi@sha256:" + "a" * 64
                 elif scenario == "snapshotter defaults to enabled":
                     del values["snapshotter"]
                 elif scenario == "snapshotter explicitly enabled with direct pin":
@@ -691,10 +702,17 @@ class EvidenceTest(unittest.TestCase):
                                   [{"name": c["name"], "image": c["image"]} for c in workloads["StatefulSet"]["containers"]])
                     with self.assertRaisesRegex(ValueError, "must declare snapshotter.enabled: false"):
                         require_rc1_desired_release(release, candidate)
+                elif scenario.startswith("missing explicit"):
+                    name = "liveness-probe" if "liveness" in scenario else "opennebula-csi"
+                    with self.assertRaisesRegex(ValueError, f"planned workload image pin differs for {name}"):
+                        require_rc1_desired_release(release, candidate)
                 else:
                     self.assertNotIn("csi-snapshotter", {c["name"] for c in workloads["StatefulSet"]["containers"]})
                     require_rc1_desired_release(release, candidate)
                     self.assertEqual(rc1_node_account(workloads["DaemonSet"]), NODE_ACCOUNT)
+                    for key, kind in (("controller", "StatefulSet"), ("inventory", "Deployment")):
+                        control_workload_images({"spec": {"template": {"spec": workloads[kind]}}},
+                                                key, candidate["images"], rc1=True)
 
     def test_hpldb_readback_requires_six_distinct_audit_ids_in_both_inputs(self):
         for audited in ([42], [21, 42, 63, 84, 105, "42"], [21, 42, 63, 84, 105, 126, 147]):
@@ -846,6 +864,45 @@ class EvidenceTest(unittest.TestCase):
                         evaluate(bundle, candidate)
                 else:
                     self.assertTrue(evaluate(bundle, candidate)["ready"])
+
+    def test_hpldb_readback_binds_node_identity_to_its_own_node_name(self):
+        for location in ("template", "pod"):
+            for field, override, error in (
+                ("args", ["--nodeid=1"], "chart-generated --nodeid argument"),
+                ("args", ["-nodeid", "1"], "chart-generated --nodeid argument"),
+                ("env", [{"name": "NODE_ID", "value": "1"}], "one NODE_ID from spec.nodeName"),
+                ("env", [{"name": "NODE_ID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}],
+                 "one NODE_ID from spec.nodeName"),
+            ):
+                with self.subTest(location=location, field=field, override=override):
+                    candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                    if location == "template":
+                        template = bundle["daemonset"]["spec"]["template"]
+                        driver = template["spec"]["containers"][0]
+                    else:
+                        driver = bundle["nodePods"]["items"][0]["spec"]["containers"][0]
+                    if field == "env":
+                        driver[field] = [entry for entry in driver[field] if entry["name"] != "NODE_ID"]
+                    driver[field].extend(override)
+                    if location == "template":
+                        bundle["revisions"]["items"][0]["data"]["spec"]["template"] = {
+                            "$patch": "replace", **copy.deepcopy(template),
+                        }
+                    with self.assertRaisesRegex(ValueError, error):
+                        evaluate(bundle, candidate)
+
+    def test_hpldb_readback_requires_inventory_namespace_across_control_workloads(self):
+        for index, key in enumerate(("controller", "inventory")):
+            for location in ("template", "pod"):
+                with self.subTest(workload=key, location=location):
+                    candidate, bundle = rc1_evidence(self.candidate, self.bundle)
+                    if location == "template":
+                        spec = bundle[key]["spec"]["template"]["spec"]
+                    else:
+                        spec = bundle["controlPods"]["items"][index]["spec"]
+                    spec["containers"][0]["env"][0]["value"] = "other"
+                    with self.assertRaisesRegex(ValueError, "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE=kube-system"):
+                        evaluate(bundle, candidate)
 
     def test_hpldb_readback_rejects_unverified_https_proxy_routing(self):
         for name in ("HTTPS_PROXY", "https_proxy"):
@@ -1463,9 +1520,22 @@ class SupervisionTest(unittest.TestCase):
                 (("spec", "values", "driver", "env"), [
                     {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "other"},
                 ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
+                (("spec", "values", "controller", "extraEnv"), [
+                    {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "other"},
+                ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
+                (("spec", "values", "inventoryController", "extraEnv"), [
+                    {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "other"},
+                ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
                 (("spec", "values", "node", "extraEnv"), [
                     STRICT_BINDING_ENV, {"name": "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE", "value": "kube-system"},
                 ], "requires literal ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"),
+                (("spec", "values", "driver", "extraArgs"), ["-nodeid", "1"], "chart-generated --nodeid argument"),
+                (("spec", "values", "node", "extraArgs"), ["--nodeid=1"], "chart-generated --nodeid argument"),
+                (("spec", "values", "node", "extraArgs"), ["$(EXTRA_ARG)"], "chart-generated --nodeid argument"),
+                (("spec", "values", "driver", "env"), [{"name": "NODE_ID", "value": "1"}], "one NODE_ID from spec.nodeName"),
+                (("spec", "values", "node", "extraEnv"), [
+                    STRICT_BINDING_ENV, {"name": "NODE_ID", "value": "1"},
+                ], "one NODE_ID from spec.nodeName"),
                 (("spec", "values", "driver", "env"), [
                     {"name": "HTTPS_PROXY", "value": "http://proxy.invalid:3128"},
                 ], "Kubernetes HTTPS proxy routing is unverified"),

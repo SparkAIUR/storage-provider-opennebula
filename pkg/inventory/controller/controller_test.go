@@ -838,9 +838,9 @@ func TestSyncNodeTopologyLabelRetainsConflictWithoutProviderEvidence(t *testing.
 		Labels: map[string]string{topologySystemDSLabel: "104", key: "false"},
 	}}
 	s := &Syncer{kube: fake.NewSimpleClientset(node)}
-	labels, err := s.syncNodeTopologyLabel(ctx, *node, nil)
+	observed, err := s.syncNodeTopologyLabel(ctx, *node, nil)
 	require.NoError(t, err)
-	require.Equal(t, node.Labels, labels)
+	require.Equal(t, node.Labels, observed.Labels)
 	live, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, node.Labels, live.Labels)

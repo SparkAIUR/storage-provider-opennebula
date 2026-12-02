@@ -767,18 +767,22 @@ func TestNodeSyncReconcilesOnlyProvenRC4TopologyLabels(t *testing.T) {
 func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
 	for _, tc := range []struct {
-		name     string
-		listed   *string
-		current  *string
-		status   metav1.ConditionStatus
-		reason   string
-		label    string
-		resolved string
+		name        string
+		listed      *string
+		current     *string
+		status      metav1.ConditionStatus
+		reason      string
+		label       string
+		resolved    string
+		terminating bool
+		owned       bool
 	}{
-		{"added conflict", nil, ptr.To("false"), metav1.ConditionFalse, "TopologyConflictRetained", "106", ""},
-		{"changed conflict value", ptr.To("true"), ptr.To(""), metav1.ConditionFalse, "TopologyConflictRetained", "106", ""},
-		{"removed conflict", ptr.To("true"), nil, metav1.ConditionTrue, "TopologyEvaluated", "106", "106"},
-		{"removed conflict with malformed label", ptr.To("true"), nil, metav1.ConditionFalse, "TopologyEvaluated", "0106", ""},
+		{"added conflict", nil, ptr.To("false"), metav1.ConditionFalse, "TopologyConflictRetained", "106", "", false, false},
+		{"changed conflict value", ptr.To("true"), ptr.To(""), metav1.ConditionFalse, "TopologyConflictRetained", "106", "", false, false},
+		{"removed conflict", ptr.To("true"), nil, metav1.ConditionTrue, "TopologyEvaluated", "106", "106", false, false},
+		{"removed conflict with malformed label", ptr.To("true"), nil, metav1.ConditionFalse, "TopologyEvaluated", "0106", "", false, false},
+		{"terminating with valid label", nil, nil, metav1.ConditionFalse, "NodeTerminating", "106", "", true, false},
+		{"terminating with owned label", nil, nil, metav1.ConditionFalse, "NodeTerminating", "106", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -798,6 +802,12 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 				current := listed.DeepCopy()
 				current.Annotations = nil
 				current.Labels = map[string]string{topologySystemDSLabel: tc.label}
+				if tc.terminating {
+					current.DeletionTimestamp = ptr.To(metav1.Now())
+				}
+				if tc.owned {
+					current.Annotations = map[string]string{nodeTopologyOwnerAnnotation: tc.label}
+				}
 				if tc.current != nil {
 					current.Labels[conflictKey] = *tc.current
 				}
@@ -820,17 +830,25 @@ func TestNodeSyncReportsTopologyAndConflictFromTheSameNodeRead(t *testing.T) {
 			condition := conditionsByType(observed.Status.Conditions)["TopologyResolved"]
 			require.Equal(t, tc.status, condition.Status)
 			require.Equal(t, tc.reason, condition.Reason)
+			if tc.owned {
+				live, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, tc.label, live.Labels[topologySystemDSLabel])
+				require.Equal(t, tc.label, live.Annotations[nodeTopologyOwnerAnnotation])
+			}
 		})
 	}
 }
 
 func TestNodeSyncValidatesListedTopologyWhenVMLookupFails(t *testing.T) {
 	for _, tc := range []struct {
-		label, resolved string
-		status          metav1.ConditionStatus
+		label, resolved, reason string
+		status                  metav1.ConditionStatus
+		terminating             bool
 	}{
-		{"0104", "", metav1.ConditionFalse},
-		{"0", "0", metav1.ConditionTrue},
+		{"0104", "", "TopologyEvaluated", metav1.ConditionFalse, false},
+		{"0", "0", "TopologyEvaluated", metav1.ConditionTrue, false},
+		{"104", "", "NodeTerminating", metav1.ConditionFalse, true},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			ctx := context.Background()
@@ -840,6 +858,9 @@ func TestNodeSyncValidatesListedTopologyWhenVMLookupFails(t *testing.T) {
 			node, err := nodes.Get(ctx, "node-test", metav1.GetOptions{})
 			require.NoError(t, err)
 			node.Labels = map[string]string{topologySystemDSLabel: tc.label}
+			if tc.terminating {
+				node.DeletionTimestamp = ptr.To(metav1.Now())
+			}
 			_, err = nodes.Update(ctx, node, metav1.UpdateOptions{})
 			require.NoError(t, err)
 
@@ -849,7 +870,9 @@ func TestNodeSyncValidatesListedTopologyWhenVMLookupFails(t *testing.T) {
 			require.Equal(t, "VMNotReady", observed.Status.DisplayState)
 			require.Equal(t, tc.label, observed.Status.Kubernetes.Labels[topologySystemDSLabel])
 			require.Equal(t, tc.resolved, observed.Status.Storage.TopologySystemDatastore)
-			require.Equal(t, tc.status, conditionsByType(observed.Status.Conditions)["TopologyResolved"].Status)
+			condition := conditionsByType(observed.Status.Conditions)["TopologyResolved"]
+			require.Equal(t, tc.status, condition.Status)
+			require.Equal(t, tc.reason, condition.Reason)
 		})
 	}
 }

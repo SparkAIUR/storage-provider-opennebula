@@ -522,13 +522,15 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 		}
 		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, systemDatastore, hotplugStates, hotplugObservations)
 		systemDSID := nextStatus.OpenNebula.SystemDatastoreID
-		labels, err := s.syncNodeTopologyLabel(ctx, node, systemDSID)
+		topologyNode, err := s.syncNodeTopologyLabel(ctx, node, systemDSID)
 		if err != nil {
 			log.Error(err, "failed to sync node topology label", "node", node.Name)
 			nextStatus.OpenNebula.SystemDatastoreID = nil
 			nextStatus.OpenNebula.SystemDatastoreName = ""
 			nextStatus.SystemDatastoreDisplay = ""
 		}
+		labels := topologyNode.Labels
+		terminating := !topologyNode.DeletionTimestamp.IsZero()
 		conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
 		for _, key := range []string{topologySystemDSLabel, conflictKey} {
 			if value, present := labels[key]; present {
@@ -539,12 +541,15 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 		}
 		label := labels[topologySystemDSLabel]
 		_, conflict := labels[conflictKey]
-		if _, valid := opennebula.ParseSystemDatastoreTopologyID(label); err == nil && !conflict && valid {
+		if _, valid := opennebula.ParseSystemDatastoreTopologyID(label); err == nil && !terminating && !conflict && valid {
 			nextStatus.Storage.TopologySystemDatastore = label
 		}
 		condition := newCondition("TopologyResolved", boolCondition(nextStatus.Storage.TopologySystemDatastore != ""),
 			"TopologyEvaluated", "Topology label evaluated")
-		if conflict && err == nil && systemDSID != nil && label != strconv.Itoa(*systemDSID) {
+		if terminating {
+			condition.Reason = "NodeTerminating"
+			condition.Message = "Kubernetes Node is terminating"
+		} else if conflict && err == nil && systemDSID != nil && label != strconv.Itoa(*systemDSID) {
 			condition.Reason = "ProviderTopologyConflict"
 			condition.Message = "Node label conflicts with verified OpenNebula system datastore"
 		} else if conflict {
@@ -891,18 +896,22 @@ func recordNodeVolumeAttachmentStatus(status *inventoryv1alpha1.OpenNebulaNodeSt
 	status.Storage.AttachedPersistentDisks = append(status.Storage.AttachedPersistentDisks, summary)
 }
 
-func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (map[string]string, error) {
+func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (*corev1.Node, error) {
 	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
 	_, conflictObserved := node.Labels[conflictKey]
-	if systemDSID == nil && node.Annotations[nodeTopologyOwnerAnnotation] == "" && !conflictObserved && !rc4ManagedTopologyLabel(node) {
-		return node.Labels, nil
+	if !node.DeletionTimestamp.IsZero() ||
+		(systemDSID == nil && node.Annotations[nodeTopologyOwnerAnnotation] == "" && !conflictObserved && !rc4ManagedTopologyLabel(node)) {
+		return &node, nil
 	}
 	current, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return node.Labels, err
+		return &node, err
 	}
 	if node.UID == "" || current.UID != node.UID || current.ResourceVersion == "" {
-		return node.Labels, fmt.Errorf("node %s identity changed during topology observation", node.Name)
+		return &node, fmt.Errorf("node %s identity changed during topology observation", node.Name)
+	}
+	if !current.DeletionTimestamp.IsZero() {
+		return current, nil
 	}
 	label := current.Labels[topologySystemDSLabel]
 	owner := current.Annotations[nodeTopologyOwnerAnnotation]
@@ -940,7 +949,7 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 		labelPatch[conflictKey] = nil
 	}
 	if len(labelPatch) == 0 && len(annotationPatch) == 0 {
-		return current.Labels, nil
+		return current, nil
 	}
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
@@ -949,13 +958,13 @@ func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, sy
 		},
 	})
 	if err != nil {
-		return current.Labels, err
+		return current, err
 	}
 	updated, err := s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{FieldManager: "opennebula-csi"})
 	if err != nil {
-		return current.Labels, err
+		return current, err
 	}
-	return updated.Labels, nil
+	return updated, nil
 }
 
 func rc4ManagedTopologyLabel(node corev1.Node) bool {

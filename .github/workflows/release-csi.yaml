@@ -6,14 +6,15 @@ on:
 concurrency:
   group: csi-candidate-${{ github.ref_name }}
   cancel-in-progress: false
-permissions:
-  contents: write
-  packages: write
 jobs:
   verify:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with: {go-version-file: go.mod}
       - uses: azure/setup-helm@v4
@@ -33,6 +34,9 @@ jobs:
   candidate:
     needs: verify
     environment: csi-candidate-publication
+    permissions:
+      contents: write
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

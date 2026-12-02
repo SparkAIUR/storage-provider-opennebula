@@ -130,5 +130,25 @@ class HelmInstallerContractTest(unittest.TestCase):
         self.assertCountEqual(seen, ["ci.yaml", "promote-csi.yaml", "release-csi.yaml", "release-csi.yaml", "staging-release-validation.yaml", "staging-cephfs-validation.yaml"])
 
 
+class CandidatePublicationContractTest(unittest.TestCase):
+    def test_write_permissions_require_the_protected_publication_job(self):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/release-csi.yaml"
+        workflow = yaml.safe_load(path.read_text())
+        jobs = workflow["jobs"]
+        verify = jobs["verify"]
+        self.assertEqual(verify.get("permissions", workflow.get("permissions")), {"contents": "read"})
+        checkouts = [step for step in verify["steps"] if step.get("uses", "").split("@")[0] == "actions/checkout"]
+        self.assertTrue(checkouts)
+        for step in checkouts:
+            self.assertIs(step.get("with", {}).get("persist-credentials"), False)
+        candidate = jobs["candidate"]
+        self.assertEqual(candidate["needs"], "verify")
+        self.assertEqual(candidate["environment"], "csi-candidate-publication")
+        self.assertEqual(candidate["permissions"], {"contents": "write", "packages": "write"})
+        writers = {name for name, job in jobs.items()
+                   if "write" in job.get("permissions", workflow.get("permissions", {})).values()}
+        self.assertEqual(writers, {"candidate"})
+
+
 if __name__ == "__main__":
     unittest.main()
