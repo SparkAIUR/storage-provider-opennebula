@@ -11,6 +11,7 @@
 
 ## OpenNebula 7.4.2 candidate safety fixes
 
+- HUMAN: Allow a protected workflow at a separate commit to qualify the existing OpenNebula 7.4.2 RC1 artifacts. Keep the release tag, source and published digest identities fixed. Stable publication remains gated.
 - AI chose a reserved namespace for new CephFS clone seeds. Retain ambiguous legacy snapshots without moving or deleting them.
 - AI retained observed Ceph attachment identity through a static PV rebind until image-wide evidence proves release.
 - AI required exact VM and disk identity when checking resize completion before updating verified capacity.

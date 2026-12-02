@@ -69,8 +69,8 @@ class RestrictedFixture:
     def write_receipt(self):
         pass  # stable_assets calls this; restricted bytes are written by restricted()
 
-    def build_restricted(self, source_commit=None, source_tree=None):
-        self.stable_assets("0.6.0-rc.1.one.7.4.2", provider="7.4.2")
+    def build_restricted(self, source_commit=None, source_tree=None, version="0.6.0-rc.1.one.7.4.2"):
+        self.stable_assets(version, provider="7.4.2")
         candidate, receipt = self.candidate, self.receipt
         if source_commit:
             candidate["sourceCommit"] = receipt["sourceCommit"] = source_commit
@@ -674,7 +674,7 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         def dispatch():
             return subprocess.run(
                 ["bash", "-c", script], cwd=workspace, stdin=subprocess.DEVNULL,
-                env=dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", candidate_ref=ref),
+                env=dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", workflow_ref=ref),
                 capture_output=True, text=True,
             )
 
@@ -1426,6 +1426,8 @@ def workflow_step(workflow, job, name):
 class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
     """Run the real workflow steps against a local checkout; no GitHub access."""
 
+    chart_version = "0.6.0-rc.2.one.7.4.2"
+
     def setUp(self):
         compat.ReleaseCompatibilityTest.setUp(self)
         self.checkout = self.root / "checkout"
@@ -1434,14 +1436,14 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         self.chart.parent.mkdir(parents=True)
         self.chart.write_text(yaml.safe_dump({
             "apiVersion": "v2", "name": "opennebula-csi",
-            "version": "0.6.0-rc.1.one.7.4.2", "appVersion": "v0.6.0-rc.1.one.7.4.2",
+            "version": self.chart_version, "appVersion": f"v{self.chart_version}",
         }))
         git(self.checkout, "init", "-q")
         git(self.checkout, "add", "hack", "helm")
         git(self.checkout, "commit", "-qm", "fixture")
         self.sha = git(self.checkout, "rev-parse", "HEAD")
         tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.restricted_candidate, self.restricted_receipt = self.build_restricted(self.sha, tree)
+        self.restricted_candidate, self.restricted_receipt = self.build_restricted(self.sha, tree, self.chart_version)
         self.approval = self.project_files(self.root / "public")
         self.restricted_hash = self.approval["restricted_evidence_sha256"]
         self.public = self.root / "public"
@@ -1590,14 +1592,24 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
                 self.assertEqual((self.checkout / "qualification").exists(), accepted)
                 self.assertEqual((self.checkout / "qualification-summary.json").exists(), accepted)
 
-    def test_valid_small_rc1_qualification_cannot_reach_stable_publication(self):
+    def test_unpublished_rc1_qualification_and_stable_publication_are_refused(self):
+        chart = yaml.safe_load(self.chart.read_text())
+        chart.update(version="0.6.0-rc.1.one.7.4.2", appVersion="v0.6.0-rc.1.one.7.4.2")
+        self.chart.write_text(yaml.safe_dump(chart))
+        git(self.checkout, "add", "helm")
+        git(self.checkout, "commit", "-qm", "alternate commit with RC1 chart metadata")
+        self.sha = git(self.checkout, "rev-parse", "HEAD")
+        tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
+        self.restricted_candidate, self.restricted_receipt = self.build_restricted(self.sha, tree)
         workspace, payload = ProjectionTest.realistic_dispatch_fixture(self, 1, snapshotter=False)
         self.assertLessEqual(len(json.dumps(payload, separators=(",", ":"))), 65535)
         result = self.qualification_step(
             payload["inputs"]["candidate_json"], payload["inputs"]["qualification_json"],
             payload["inputs"]["restricted_evidence_sha256"], payload["inputs"]["projection_sha256"],
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("qualification is limited to the published OpenNebula 7.4.2 RC1 source", result.stderr)
+        self.assertFalse((self.checkout / "qualification").exists())
         result = self.promotion_download({
             name: (workspace / "public" / name).read_bytes()
             for name in ("candidate.json", "native-projection.json")
@@ -1635,7 +1647,7 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
                 git(self.checkout, "add", "helm")
                 git(self.checkout, "commit", "-qm", "mismatched chart identity")
                 self.sha = git(self.checkout, "rev-parse", "HEAD")
-                self.build_restricted(self.sha, git(self.checkout, "rev-parse", "HEAD^{tree}"))
+                self.build_restricted(self.sha, git(self.checkout, "rev-parse", "HEAD^{tree}"), self.chart_version)
                 public = self.root / field
                 approval = self.project_files(public)
                 candidate = (public / "candidate.json").read_bytes()

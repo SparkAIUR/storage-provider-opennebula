@@ -1,15 +1,19 @@
 """The promoted package takes its files and appVersion from the qualified commit."""
 
 import copy
+import hashlib
+import io
 import json
 import shutil
 import subprocess
 import sys
 import tarfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
+import check_committed_chart as committed
 from qualification_projection import project
 from test_qualification_projection import HACK, ROOT, RestrictedFixture, compat, git
 
@@ -45,6 +49,67 @@ class CommittedChartPromotionTest(RestrictedFixture, unittest.TestCase):
             "--candidate", str(candidate), "--receipt", str(receipt),
             "--version", "0.6.0", "--output", str(output),
         ], cwd=self.checkout, text=True, capture_output=True)
+
+    def test_qualification_binds_a_separate_workflow_commit_to_published_rc1(self):
+        original_tree = self.commit_chart()
+        original = git(self.checkout, "rev-parse", "HEAD")
+        tag = "v0.6.0-rc.1.one.7.4.2"
+        git(self.checkout, "tag", "-am", "fixture candidate", tag)
+        evidence = dict(self.candidate, images={"opennebula-csi": committed.RC1_IMAGE_REFS[1]})
+        self.commit_chart(version="0.6.0-rc.2.one.7.4.2", appVersion="v0.6.0-rc.2.one.7.4.2")
+        trusted = git(self.checkout, "rev-parse", "HEAD")
+        origin = self.root / "origin.git"
+        git(self.checkout, "clone", "--quiet", "--bare", ".", str(origin))
+        git(self.checkout, "remote", "add", "origin", str(origin))
+
+        path = self.root / "candidate.json"
+        chart_asset = b"published chart archive fixture"
+        reads = []
+
+        def verify(candidate, *, mode="--allow-published-rc1", chart=chart_asset, digest=committed.RC1_IMAGE_DIGEST):
+            path.write_text(json.dumps(candidate))
+            actual_check_output = subprocess.check_output
+
+            def read_command(command, **kwargs):
+                if command[0] == "git":
+                    return actual_check_output(command, cwd=self.checkout, **kwargs)
+                self.assertEqual(command[:4], ["docker", "buildx", "imagetools", "inspect"])
+                reads.append(command[4])
+                return json.dumps({"digest": digest}).encode()
+
+            with (
+                patch.object(committed, "RC1_COMMIT", original),
+                patch.object(committed, "RC1_TREE", original_tree),
+                patch.object(committed, "RC1_CHART_SHA256", hashlib.sha256(chart_asset).hexdigest()),
+                patch.object(committed, "urlopen", return_value=io.BytesIO(chart)),
+                patch.object(committed.subprocess, "check_output", side_effect=read_command),
+            ):
+                committed.main([mode, "--source-commit", trusted, "--evidence", str(path)])
+
+        verify(evidence)
+        self.assertCountEqual(reads, committed.RC1_IMAGE_REFS)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), trusted)
+
+        for label, candidate, kwargs, message in (
+            ("wrong tree", dict(evidence, sourceTree="0" * 40), {}, "limited to the published"),
+            ("wrong index", dict(evidence, images={"opennebula-csi": "other@sha256:" + "0" * 64}), {}, "driver differs"),
+            ("wrong platform", dict(evidence, resolvedImageDigests={committed.RC1_IMAGE_REFS[1]: ["sha256:" + "0" * 64]}), {}, "platform differs"),
+            ("wrong chart asset", evidence, {"chart": b"substituted chart archive"}, "chart SHA-256 differs"),
+            ("wrong registry digest", evidence, {"digest": "sha256:" + "0" * 64}, "could not verify the published RC1 image index"),
+            ("stable source remains bound", evidence, {"mode": "--stable"}, "qualified candidate differs from the verified source"),
+        ):
+            with self.subTest(label=label), patch("sys.stderr", new_callable=io.StringIO) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    verify(candidate, **kwargs)
+                self.assertEqual(failure.exception.code, 1)
+                self.assertIn(message, errors.getvalue())
+
+        git(origin, "update-ref", f"refs/tags/{tag}", trusted)
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            with self.assertRaises(SystemExit) as failure:
+                verify(evidence)
+            self.assertEqual(failure.exception.code, 1)
+            self.assertIn("published RC1 tag differs from the approved commit", errors.getvalue())
 
     def test_packages_only_files_from_the_qualified_tree(self):
         tree = self.commit_chart()

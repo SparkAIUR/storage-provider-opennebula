@@ -61,7 +61,7 @@ jobs:
               sys.exit("malformed qualification dispatch inputs")
           PYCODE
           python3 hack/upgrade_evidence.py qualify --public --approval-file "$stage/reviewed-hashes.json" --candidate "$stage/candidate.json" --evidence "$stage/native-projection.json"
-          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --evidence "$stage/candidate.json" --source-commit "$GITHUB_SHA"
+          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --allow-published-rc1 --evidence "$stage/candidate.json" --source-commit "$GITHUB_SHA"
           mkdir qualification
           mv "$stage/candidate.json" "$stage/native-projection.json" qualification/
       - uses: actions/upload-artifact@v4
