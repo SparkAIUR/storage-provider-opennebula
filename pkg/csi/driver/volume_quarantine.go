@@ -2,15 +2,9 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/klog/v2"
 )
 
 const volumeQuarantineStateConfigMapName = "opennebula-csi-volume-quarantine-state"
@@ -29,56 +23,31 @@ type VolumeQuarantineState struct {
 }
 
 type VolumeQuarantineManager struct {
-	mu        sync.RWMutex
-	runtime   *KubeRuntime
-	namespace string
-	entries   map[string]VolumeQuarantineState
+	ConfigMapJSONStore[VolumeQuarantineState]
 }
 
 func NewVolumeQuarantineManager(runtime *KubeRuntime, namespace string) *VolumeQuarantineManager {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespaceFromServiceAccount()
-	}
-	return &VolumeQuarantineManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]VolumeQuarantineState{},
-	}
+	m := &VolumeQuarantineManager{}
+	m.init(runtime, namespace, volumeQuarantineStateConfigMapName, ConfigMapJSONStoreOptions[VolumeQuarantineState]{
+		DefaultNamespace: true,
+		UseAuthorityJSON: true,
+		StateLabel:       "volume quarantine state",
+		DecodeEntry: func(key, _ string, state *VolumeQuarantineState) (string, bool) {
+			if strings.TrimSpace(state.VolumeID) == "" {
+				state.VolumeID = key
+			}
+			now := time.Now().UTC()
+			return state.VolumeID, state.ExpiresAt.IsZero() || state.ExpiresAt.After(now)
+		},
+	})
+	return m
 }
 
 func (m *VolumeQuarantineManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeQuarantineStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]VolumeQuarantineState{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	loaded := map[string]VolumeQuarantineState{}
-	now := time.Now().UTC()
-	for key, raw := range cm.Data {
-		var state VolumeQuarantineState
-		if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-			klog.Warningf("failed to decode volume quarantine state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.VolumeID) == "" {
-			state.VolumeID = key
-		}
-		if state.ExpiresAt.IsZero() || state.ExpiresAt.After(now) {
-			loaded[state.VolumeID] = state
-		}
-	}
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *VolumeQuarantineManager) GetActive(volumeID string, now time.Time) (VolumeQuarantineState, bool) {
@@ -88,9 +57,7 @@ func (m *VolumeQuarantineManager) GetActive(volumeID string, now time.Time) (Vol
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	m.mu.RLock()
-	state, ok := m.entries[volumeID]
-	m.mu.RUnlock()
+	state, ok := m.Get(volumeID)
 	if !ok || state.ExpiresAt.IsZero() || !state.ExpiresAt.After(now) {
 		return VolumeQuarantineState{}, false
 	}
@@ -98,44 +65,27 @@ func (m *VolumeQuarantineManager) GetActive(volumeID string, now time.Time) (Vol
 }
 
 func (m *VolumeQuarantineManager) RefreshEntry(ctx context.Context, volumeID string) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled || strings.TrimSpace(volumeID) == "" {
+	if m == nil {
 		return nil
 	}
-	volumeID = strings.TrimSpace(volumeID)
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeQuarantineStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			delete(m.entries, volumeID)
-			m.mu.Unlock()
-			return nil
+	trimmed := strings.TrimSpace(volumeID)
+	return m.RefreshKey(ctx, trimmed, func(raw string, _ bool) (VolumeQuarantineState, bool, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return VolumeQuarantineState{}, false, nil
 		}
-		return err
-	}
-	raw := strings.TrimSpace(cm.Data[volumeID])
-	if raw == "" {
-		m.mu.Lock()
-		delete(m.entries, volumeID)
-		m.mu.Unlock()
-		return nil
-	}
-	var state VolumeQuarantineState
-	if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-		return err
-	}
-	if strings.TrimSpace(state.VolumeID) == "" {
-		state.VolumeID = volumeID
-	}
-	if !state.ExpiresAt.IsZero() && !state.ExpiresAt.After(time.Now().UTC()) {
-		m.mu.Lock()
-		delete(m.entries, volumeID)
-		m.mu.Unlock()
-		return nil
-	}
-	m.mu.Lock()
-	m.entries[volumeID] = state
-	m.mu.Unlock()
-	return nil
+		var state VolumeQuarantineState
+		if err := unmarshalAuthorityJSON(raw, &state); err != nil {
+			return VolumeQuarantineState{}, false, err
+		}
+		if strings.TrimSpace(state.VolumeID) == "" {
+			state.VolumeID = trimmed
+		}
+		if !state.ExpiresAt.IsZero() && !state.ExpiresAt.After(time.Now().UTC()) {
+			return VolumeQuarantineState{}, false, nil
+		}
+		return state, true, nil
+	})
 }
 
 func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQuarantineState, threshold int, ttl time.Duration) (VolumeQuarantineState, bool, error) {
@@ -156,9 +106,7 @@ func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQ
 	sort.Ints(state.OwnerVMIDs)
 	state.LastObservedAt = now
 
-	m.mu.RLock()
-	previous, hadPrevious := m.entries[state.VolumeID]
-	m.mu.RUnlock()
+	previous, hadPrevious := m.Get(state.VolumeID)
 	if hadPrevious && sameQuarantineSeries(previous, state) {
 		state.FirstObservedAt = previous.FirstObservedAt
 		state.FailureCount = previous.FailureCount + 1
@@ -173,12 +121,9 @@ func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQ
 		state.ExpiresAt = time.Time{}
 	}
 
-	if err := m.persistEntry(ctx, state); err != nil {
+	if err := m.Set(ctx, state.VolumeID, state); err != nil {
 		return state, active, err
 	}
-	m.mu.Lock()
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
 	return state, active, nil
 }
 
@@ -192,40 +137,12 @@ func (m *VolumeQuarantineManager) Clear(ctx context.Context, volumeID string) er
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
-	volumeID = strings.TrimSpace(volumeID)
-	if m.runtime != nil && m.runtime.enabled {
-		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeQuarantineStateConfigMapName, volumeID); err != nil {
-			return err
-		}
-	}
-	m.mu.Lock()
-	delete(m.entries, volumeID)
-	m.mu.Unlock()
-	return nil
+	return m.Delete(ctx, strings.TrimSpace(volumeID))
 }
 
 func (m *VolumeQuarantineManager) Snapshot() map[string]VolumeQuarantineState {
 	if m == nil {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]VolumeQuarantineState, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
-}
-
-func (m *VolumeQuarantineManager) persistEntry(ctx context.Context, state VolumeQuarantineState) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("failed to marshal volume quarantine state: %w", err)
-	}
-	return m.runtime.UpsertConfigMapData(ctx, m.namespace, volumeQuarantineStateConfigMapName, map[string]string{
-		state.VolumeID: string(payload),
-	})
+	return m.ConfigMapJSONStore.Snapshot()
 }
