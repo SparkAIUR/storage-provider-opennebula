@@ -8,14 +8,12 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -108,77 +106,45 @@ func (s VolumeRecoveryControlState) QueueBlockMessage(volumeID, node, operation 
 }
 
 type VolumeRecoveryControlManager struct {
-	mu        sync.RWMutex
-	runtime   *KubeRuntime
-	namespace string
-	entries   map[string]VolumeRecoveryControlState
+	ConfigMapJSONStore[VolumeRecoveryControlState]
 }
 
 func NewVolumeRecoveryControlManager(runtime *KubeRuntime, namespace string) *VolumeRecoveryControlManager {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespaceFromServiceAccount()
-	}
-	return &VolumeRecoveryControlManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]VolumeRecoveryControlState{},
-	}
+	m := &VolumeRecoveryControlManager{}
+	m.init(runtime, namespace, volumeRecoveryControlStateConfigMapName, ConfigMapJSONStoreOptions[VolumeRecoveryControlState]{
+		DefaultNamespace: true,
+		UseAuthorityJSON: false,
+		StateLabel:       "volume recovery control state",
+		DecodeEntry: func(key, _ string, state *VolumeRecoveryControlState) (string, bool) {
+			if strings.TrimSpace(state.VolumeID) == "" {
+				state.VolumeID = key
+			}
+			state.Version = stateObjectVersion
+			return state.VolumeID, true
+		},
+	})
+	return m
 }
 
 func (m *VolumeRecoveryControlManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRecoveryControlStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]VolumeRecoveryControlState{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	loaded := map[string]VolumeRecoveryControlState{}
-	for key, raw := range cm.Data {
-		var state VolumeRecoveryControlState
-		if err := json.Unmarshal([]byte(raw), &state); err != nil {
-			klog.Warningf("failed to decode volume recovery control state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.VolumeID) == "" {
-			state.VolumeID = key
-		}
-		state.Version = stateObjectVersion
-		loaded[state.VolumeID] = state
-	}
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *VolumeRecoveryControlManager) Get(volumeID string) (VolumeRecoveryControlState, bool) {
-	if m == nil || strings.TrimSpace(volumeID) == "" {
+	if m == nil {
 		return VolumeRecoveryControlState{}, false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	state, ok := m.entries[strings.TrimSpace(volumeID)]
-	return state, ok
+	return m.GetTrimmed(volumeID)
 }
 
 func (m *VolumeRecoveryControlManager) Snapshot() map[string]VolumeRecoveryControlState {
 	if m == nil {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]VolumeRecoveryControlState, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
+	return m.ConfigMapJSONStore.Snapshot()
 }
 
 func (m *VolumeRecoveryControlManager) updateEntry(ctx context.Context, volumeID string, change func(VolumeRecoveryControlState) (*VolumeRecoveryControlState, error)) (VolumeRecoveryControlState, error) {
@@ -334,7 +300,7 @@ func (m *VolumeRecoveryControlManager) SyncFromRuntimeContext(ctx context.Contex
 
 func (m *VolumeRecoveryControlManager) readAdoption(ctx context.Context, volume string) (VolumeRecoveryControlState, error) {
 	var adoption VolumeRecoveryControlState
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRecoveryControlStateConfigMapName)
+	cm, err := m.GetConfigMap(ctx)
 	if err != nil {
 		return adoption, err
 	}

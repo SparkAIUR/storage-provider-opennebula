@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -44,56 +42,31 @@ type HostArtifactQuarantineState struct {
 }
 
 type HostArtifactQuarantineManager struct {
-	mu        sync.RWMutex
-	runtime   *KubeRuntime
-	namespace string
-	entries   map[string]HostArtifactQuarantineState
+	ConfigMapJSONStore[HostArtifactQuarantineState]
 }
 
 func NewHostArtifactQuarantineManager(runtime *KubeRuntime, namespace string) *HostArtifactQuarantineManager {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespaceFromServiceAccount()
-	}
-	return &HostArtifactQuarantineManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]HostArtifactQuarantineState{},
-	}
+	m := &HostArtifactQuarantineManager{}
+	m.init(runtime, namespace, hostArtifactStateConfigMapName, ConfigMapJSONStoreOptions[HostArtifactQuarantineState]{
+		DefaultNamespace: true,
+		UseAuthorityJSON: true,
+		StateLabel:       "host artifact quarantine state",
+		DecodeEntry: func(key, _ string, state *HostArtifactQuarantineState) (string, bool) {
+			if strings.TrimSpace(state.Key) == "" {
+				state.Key = key
+			}
+			now := time.Now().UTC()
+			return state.Key, state.ExpiresAt.IsZero() || state.ExpiresAt.After(now)
+		},
+	})
+	return m
 }
 
 func (m *HostArtifactQuarantineManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, hostArtifactStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]HostArtifactQuarantineState{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	loaded := map[string]HostArtifactQuarantineState{}
-	now := time.Now().UTC()
-	for key, raw := range cm.Data {
-		var state HostArtifactQuarantineState
-		if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-			klog.Warningf("failed to decode host artifact quarantine state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.Key) == "" {
-			state.Key = key
-		}
-		if state.ExpiresAt.IsZero() || state.ExpiresAt.After(now) {
-			loaded[state.Key] = state
-		}
-	}
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *HostArtifactQuarantineManager) GetActive(key string, now time.Time) (HostArtifactQuarantineState, bool) {
@@ -103,9 +76,7 @@ func (m *HostArtifactQuarantineManager) GetActive(key string, now time.Time) (Ho
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	m.mu.RLock()
-	state, ok := m.entries[strings.TrimSpace(key)]
-	m.mu.RUnlock()
+	state, ok := m.GetTrimmed(key)
 	if !ok || state.ExpiresAt.IsZero() || !state.ExpiresAt.After(now) {
 		return HostArtifactQuarantineState{}, false
 	}
@@ -158,11 +129,11 @@ func (m *HostArtifactQuarantineManager) activeForTarget(target opennebula.HostAr
 }
 
 func (m *HostArtifactQuarantineManager) RefreshVolume(ctx context.Context, volumeID string) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled || strings.TrimSpace(volumeID) == "" {
+	if m == nil || !m.Enabled() || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
 	volumeID = strings.TrimSpace(volumeID)
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, hostArtifactStateConfigMapName)
+	cm, err := m.GetConfigMap(ctx)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			m.mu.Lock()
@@ -309,9 +280,7 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 	}
 	state.LastObservedAt = now
 
-	m.mu.RLock()
-	previous, hadPrevious := m.entries[state.Key]
-	m.mu.RUnlock()
+	previous, hadPrevious := m.Get(state.Key)
 	if hadPrevious && sameHostArtifactSeries(previous, state) {
 		state.FirstObservedAt = previous.FirstObservedAt
 		state.FailureCount = previous.FailureCount + 1
@@ -326,12 +295,9 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 		state.ExpiresAt = time.Time{}
 	}
 
-	if err := m.persistEntry(ctx, state); err != nil {
+	if err := m.Set(ctx, state.Key, state); err != nil {
 		return state, active, err
 	}
-	m.mu.Lock()
-	m.entries[state.Key] = state
-	m.mu.Unlock()
 	return state, active, nil
 }
 
@@ -346,16 +312,7 @@ func (m *HostArtifactQuarantineManager) Clear(ctx context.Context, key string) e
 	if m == nil || strings.TrimSpace(key) == "" {
 		return nil
 	}
-	key = strings.TrimSpace(key)
-	if m.runtime != nil && m.runtime.enabled {
-		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, hostArtifactStateConfigMapName, key); err != nil {
-			return err
-		}
-	}
-	m.mu.Lock()
-	delete(m.entries, key)
-	m.mu.Unlock()
-	return nil
+	return m.Delete(ctx, strings.TrimSpace(key))
 }
 
 func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volumeID string) error {
@@ -369,8 +326,8 @@ func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volum
 			keys[key] = struct{}{}
 		}
 	}
-	if m.runtime != nil && m.runtime.enabled {
-		cm, err := m.runtime.GetConfigMap(ctx, m.namespace, hostArtifactStateConfigMapName)
+	if m.Enabled() {
+		cm, err := m.GetConfigMap(ctx)
 		if err != nil && !errors.IsNotFound(err) {
 			return err
 		}
@@ -400,26 +357,7 @@ func (m *HostArtifactQuarantineManager) Snapshot() map[string]HostArtifactQuaran
 	if m == nil {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]HostArtifactQuarantineState, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
-}
-
-func (m *HostArtifactQuarantineManager) persistEntry(ctx context.Context, state HostArtifactQuarantineState) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("failed to marshal host artifact quarantine state: %w", err)
-	}
-	return m.runtime.UpsertConfigMapData(ctx, m.namespace, hostArtifactStateConfigMapName, map[string]string{
-		state.Key: string(payload),
-	})
+	return m.ConfigMapJSONStore.Snapshot()
 }
 
 func hostArtifactQuarantineMessage(state HostArtifactQuarantineState) string {

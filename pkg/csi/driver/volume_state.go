@@ -8,13 +8,11 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
@@ -131,65 +129,39 @@ type volumeWriteLock struct {
 }
 
 type VolumeHistoryManager struct {
-	mu         sync.RWMutex
-	runtime    *KubeRuntime
-	namespace  string
-	entries    map[string]VolumeHistoryRecord
+	ConfigMapJSONStore[VolumeHistoryRecord]
 	writeLocks map[string]*volumeWriteLock
 }
 
 func NewVolumeHistoryManager(runtime *KubeRuntime, namespace string) *VolumeHistoryManager {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespaceFromServiceAccount()
-	}
-	return &VolumeHistoryManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]VolumeHistoryRecord{},
-	}
+	m := &VolumeHistoryManager{}
+	m.init(runtime, namespace, volumeHistoryStateConfigMapName, ConfigMapJSONStoreOptions[VolumeHistoryRecord]{
+		DefaultNamespace: true,
+		UseAuthorityJSON: true,
+		StateLabel:       "volume history state",
+		DecodeEntry: func(key, _ string, state *VolumeHistoryRecord) (string, bool) {
+			if strings.TrimSpace(state.VolumeID) == "" {
+				state.VolumeID = key
+			}
+			normalizeVolumeHistoryRecord(state)
+			return state.VolumeID, true
+		},
+	})
+	return m
 }
 
 func (m *VolumeHistoryManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeHistoryStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]VolumeHistoryRecord{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	loaded := map[string]VolumeHistoryRecord{}
-	for key, raw := range cm.Data {
-		var state VolumeHistoryRecord
-		if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-			klog.Warningf("failed to decode volume history state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.VolumeID) == "" {
-			state.VolumeID = key
-		}
-		normalizeVolumeHistoryRecord(&state)
-		loaded[state.VolumeID] = state
-	}
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *VolumeHistoryManager) Get(volumeID string) (VolumeHistoryRecord, bool) {
-	if m == nil || strings.TrimSpace(volumeID) == "" {
+	if m == nil {
 		return VolumeHistoryRecord{}, false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	state, ok := m.entries[strings.TrimSpace(volumeID)]
-	return state, ok
+	return m.GetTrimmed(volumeID)
 }
 
 func (m *VolumeHistoryManager) Upsert(ctx context.Context, volumeID string, mutate func(*VolumeHistoryRecord)) (VolumeHistoryRecord, error) {
@@ -223,73 +195,24 @@ func (m *VolumeHistoryManager) updateHistory(ctx context.Context, volumeID strin
 		normalizeVolumeHistoryRecord(state)
 		return nil
 	}
-	state, _ := m.Get(volumeID)
-	if m.runtime == nil || !m.runtime.enabled {
-		if err := apply(&state); err != nil {
-			return state, err
-		}
-		m.mu.Lock()
-		m.entries[volumeID] = state
-		m.mu.Unlock()
-		return state, nil
-	}
-	cmClient := m.runtime.client.CoreV1().ConfigMaps(m.namespace)
-	update := func() error {
-		cm, err := cmClient.Get(ctx, volumeHistoryStateConfigMapName, metav1.GetOptions{})
-		missing := errors.IsNotFound(err)
-		if err != nil && !missing {
-			return err
-		}
-		if missing {
-			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: volumeHistoryStateConfigMapName, Namespace: m.namespace}}
-		}
-		state = VolumeHistoryRecord{}
-		if conditional {
-			if missing || cm.ResourceVersion == "" {
-				return fmt.Errorf("conditional volume history resource version is unavailable")
+	return m.UpdateConfigMapKey(ctx, volumeID, !conditional,
+		func(cm *corev1.ConfigMap, missing bool) (VolumeHistoryRecord, error) {
+			var state VolumeHistoryRecord
+			if conditional {
+				if missing || cm.ResourceVersion == "" {
+					return state, fmt.Errorf("conditional volume history resource version is unavailable")
+				}
+				return decodeAttachmentHistory(cm.Data[volumeID], volumeID)
 			}
-			state, err = decodeAttachmentHistory(cm.Data[volumeID], volumeID)
-			if err != nil {
-				return err
+			if raw := strings.TrimSpace(cm.Data[volumeID]); raw != "" {
+				if err := unmarshalAuthorityJSON(raw, &state); err != nil {
+					return state, err
+				}
 			}
-		} else if raw := strings.TrimSpace(cm.Data[volumeID]); raw != "" {
-			if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-				return err
-			}
-		}
-		if err := apply(&state); err != nil {
-			return err
-		}
-		payload, err := json.Marshal(state)
-		if err != nil {
-			return err
-		}
-		if cm.Data == nil {
-			cm.Data = map[string]string{}
-		}
-		cm.Data[volumeID] = string(payload)
-		if missing {
-			_, err = cmClient.Create(ctx, cm, metav1.CreateOptions{})
-			if errors.IsAlreadyExists(err) {
-				return errors.NewConflict(corev1.Resource("configmaps"), volumeHistoryStateConfigMapName, err)
-			}
-		} else {
-			_, err = cmClient.Update(ctx, cm, metav1.UpdateOptions{})
-		}
-		return err
-	}
-	if conditional {
-		err = update()
-	} else {
-		err = retryOnConflict(retry.DefaultRetry, update)
-	}
-	if err != nil {
-		return state, err
-	}
-	m.mu.Lock()
-	m.entries[volumeID] = state
-	m.mu.Unlock()
-	return state, nil
+			return state, nil
+		},
+		apply,
+	)
 }
 
 func (m *VolumeHistoryManager) lockWrite(ctx context.Context, volumeID string) (func(), error) {
@@ -346,8 +269,8 @@ func (m *VolumeHistoryManager) clearUnlessRetained(ctx context.Context, volumeID
 		return err
 	}
 	defer release()
-	if m.runtime != nil && m.runtime.enabled {
-		cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeHistoryStateConfigMapName)
+	if m.Enabled() {
+		cm, err := m.GetConfigMap(ctx)
 		if err != nil && !errors.IsNotFound(err) {
 			return err
 		}
@@ -376,7 +299,7 @@ func (m *VolumeHistoryManager) clearUnlessRetained(ctx context.Context, volumeID
 }
 
 func (m *VolumeHistoryManager) RefreshEntry(ctx context.Context, volumeID string) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled || strings.TrimSpace(volumeID) == "" {
+	if m == nil || !m.Enabled() || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
 	volumeID = strings.TrimSpace(volumeID)
@@ -385,32 +308,17 @@ func (m *VolumeHistoryManager) RefreshEntry(ctx context.Context, volumeID string
 		return err
 	}
 	defer release()
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeHistoryStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			delete(m.entries, volumeID)
-			m.mu.Unlock()
-			return nil
+	return m.RefreshKey(ctx, volumeID, func(raw string, present bool) (VolumeHistoryRecord, bool, error) {
+		if !present {
+			return VolumeHistoryRecord{}, false, nil
 		}
-		return err
-	}
-	raw, present := cm.Data[volumeID]
-	if !present {
-		m.mu.Lock()
-		delete(m.entries, volumeID)
-		m.mu.Unlock()
-		return nil
-	}
-	state, err := decodeAttachmentHistory(raw, volumeID)
-	if err != nil {
-		return err
-	}
-	normalizeVolumeHistoryRecord(&state)
-	m.mu.Lock()
-	m.entries[volumeID] = state
-	m.mu.Unlock()
-	return nil
+		state, err := decodeAttachmentHistory(raw, volumeID)
+		if err != nil {
+			return VolumeHistoryRecord{}, false, err
+		}
+		normalizeVolumeHistoryRecord(&state)
+		return state, true, nil
+	})
 }
 
 func (m *VolumeHistoryManager) SeedFromRuntimeContext(ctx context.Context, volumeID string, runtimeCtx *VolumeRuntimeContext) (VolumeHistoryRecord, bool, error) {
@@ -442,79 +350,47 @@ func (m *VolumeHistoryManager) Snapshot() map[string]VolumeHistoryRecord {
 	if m == nil {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]VolumeHistoryRecord, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
+	return m.ConfigMapJSONStore.Snapshot()
 }
 
 type VolumeRepairStateManager struct {
-	mu        sync.RWMutex
-	runtime   *KubeRuntime
-	namespace string
-	entries   map[string]VolumeRepairState
+	ConfigMapJSONStore[VolumeRepairState]
 }
 
 func NewVolumeRepairStateManager(runtime *KubeRuntime, namespace string) *VolumeRepairStateManager {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespaceFromServiceAccount()
-	}
-	return &VolumeRepairStateManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]VolumeRepairState{},
-	}
+	m := &VolumeRepairStateManager{}
+	m.init(runtime, namespace, volumeRepairStateConfigMapName, ConfigMapJSONStoreOptions[VolumeRepairState]{
+		DefaultNamespace: true,
+		UseAuthorityJSON: true,
+		StateLabel:       "volume repair state",
+		DecodeEntry: func(key, raw string, state *VolumeRepairState) (string, bool) {
+			if strings.TrimSpace(state.VolumeID) == "" {
+				state.VolumeID = key
+			}
+			if state.Classification == repairClassificationRuntimeAttachUnconfirmed {
+				state.persistedRuntimeMarker = raw
+			}
+			state.Version = stateObjectVersion
+			normalizeLocalDiskIdentity(state.LastObservedIdentity)
+			normalizeLocalDiskIdentity(state.LastHealthyIdentity)
+			return state.VolumeID, true
+		},
+	})
+	return m
 }
 
 func (m *VolumeRepairStateManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRepairStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]VolumeRepairState{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	loaded := map[string]VolumeRepairState{}
-	for key, raw := range cm.Data {
-		var state VolumeRepairState
-		if err := unmarshalAuthorityJSON(raw, &state); err != nil {
-			klog.Warningf("failed to decode volume repair state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.VolumeID) == "" {
-			state.VolumeID = key
-		}
-		if state.Classification == repairClassificationRuntimeAttachUnconfirmed {
-			state.persistedRuntimeMarker = raw
-		}
-		state.Version = stateObjectVersion
-		normalizeLocalDiskIdentity(state.LastObservedIdentity)
-		normalizeLocalDiskIdentity(state.LastHealthyIdentity)
-		loaded[state.VolumeID] = state
-	}
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *VolumeRepairStateManager) Get(volumeID string) (VolumeRepairState, bool) {
-	if m == nil || strings.TrimSpace(volumeID) == "" {
+	if m == nil {
 		return VolumeRepairState{}, false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	state, ok := m.entries[strings.TrimSpace(volumeID)]
-	return state, ok
+	return m.GetTrimmed(volumeID)
 }
 
 func localDeviceReportKeyNode(key, volumeID string) (string, bool) {
@@ -601,11 +477,11 @@ func (m *VolumeRepairStateManager) GetCurrent(ctx context.Context, volumeID stri
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return VolumeRepairState{}, false, nil
 	}
-	if m.runtime == nil || !m.runtime.enabled {
+	if !m.Enabled() {
 		state, ok := m.Get(volumeID)
 		return state, ok, nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRepairStateConfigMapName)
+	cm, err := m.GetConfigMap(ctx)
 	if err != nil && !errors.IsNotFound(err) {
 		return VolumeRepairState{}, false, err
 	}
@@ -743,8 +619,7 @@ func (m *VolumeRepairStateManager) Mark(ctx context.Context, state VolumeRepairS
 	now := time.Now().UTC()
 	state.LastObservedAt = now
 
-	m.mu.Lock()
-	previous, hadPrevious := m.entries[state.VolumeID]
+	previous, hadPrevious := m.Get(state.VolumeID)
 	if hadPrevious && sameRepairStateSeries(previous, state) {
 		state.FirstObservedAt = previous.FirstObservedAt
 		state.FailureCount = previous.FailureCount + 1
@@ -752,14 +627,10 @@ func (m *VolumeRepairStateManager) Mark(ctx context.Context, state VolumeRepairS
 		state.FirstObservedAt = now
 		state.FailureCount = 1
 	}
-	m.mu.Unlock()
 
-	if err := m.persistEntry(ctx, state); err != nil {
+	if err := m.Set(ctx, state.VolumeID, state); err != nil {
 		return state, err
 	}
-	m.mu.Lock()
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
 	return state, nil
 }
 
@@ -803,7 +674,7 @@ func (m *VolumeRepairStateManager) persistWrongDeviceObservation(ctx context.Con
 		current.FailureCount = 1
 		return current, true
 	}
-	if m.runtime == nil || !m.runtime.enabled {
+	if !m.Enabled() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		current, _ := merge(m.entries[observed.VolumeID])
@@ -811,103 +682,40 @@ func (m *VolumeRepairStateManager) persistWrongDeviceObservation(ctx context.Con
 		return current, nil
 	}
 
-	client := m.runtime.client.CoreV1().ConfigMaps(m.namespace)
-	var current VolumeRepairState
-	err := retryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := client.Get(ctx, volumeRepairStateConfigMapName, metav1.GetOptions{})
-		missing := errors.IsNotFound(err)
-		if err != nil && !missing {
-			return err
-		}
-		var previous VolumeRepairState
-		if !missing {
-			if raw, present := cm.Data[observed.VolumeID]; present {
-				if err := decodeCephRetentionProtection(raw, &previous); err != nil {
-					return err
-				}
-				if previous.VolumeID != observed.VolumeID {
-					return fmt.Errorf("wrong-device repair record identity changed")
+	return m.PatchConfigMapKeyWithRetry(ctx, observed.VolumeID,
+		func(cm *corev1.ConfigMap, missing bool) (VolumeRepairState, bool, error) {
+			var previous VolumeRepairState
+			if !missing {
+				if raw, present := cm.Data[observed.VolumeID]; present {
+					if err := decodeCephRetentionProtection(raw, &previous); err != nil {
+						return VolumeRepairState{}, false, err
+					}
+					if previous.VolumeID != observed.VolumeID {
+						return VolumeRepairState{}, false, fmt.Errorf("wrong-device repair record identity changed")
+					}
 				}
 			}
-		}
-		var accepted bool
-		current, accepted = merge(previous)
-		if !accepted {
-			return nil
-		}
-		payload, err := json.Marshal(current)
-		if err != nil {
-			return err
-		}
-		data := map[string]string{current.VolumeID: string(payload)}
-		if missing {
-			_, err := client.Create(ctx, &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: volumeRepairStateConfigMapName, Namespace: m.namespace},
-				Data:       data,
-			}, metav1.CreateOptions{})
-			if errors.IsAlreadyExists(err) {
-				return errors.NewConflict(corev1.Resource("configmaps"), volumeRepairStateConfigMapName, err)
-			}
-			return err
-		}
-		patch, err := json.Marshal(map[string]any{"metadata": map[string]string{"resourceVersion": cm.ResourceVersion}, "data": data})
-		if err != nil {
-			return err
-		}
-		_, err = client.Patch(ctx, cm.Name, types.MergePatchType, patch, metav1.PatchOptions{})
-		return err
-	})
-	if err != nil {
-		return current, err
-	}
-	m.mu.Lock()
-	if !m.entries[current.VolumeID].LastObservedAt.After(current.LastObservedAt) {
-		m.entries[current.VolumeID] = current
-	}
-	m.mu.Unlock()
-	return current, nil
+			current, accepted := merge(previous)
+			return current, accepted, nil
+		},
+		func(cached, next VolumeRepairState) bool {
+			return !cached.LastObservedAt.After(next.LastObservedAt)
+		},
+	)
 }
 
 func (m *VolumeRepairStateManager) Clear(ctx context.Context, volumeID string) error {
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
-	volumeID = strings.TrimSpace(volumeID)
-	if m.runtime != nil && m.runtime.enabled {
-		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeRepairStateConfigMapName, volumeID); err != nil {
-			return err
-		}
-	}
-	m.mu.Lock()
-	delete(m.entries, volumeID)
-	m.mu.Unlock()
-	return nil
+	return m.Delete(ctx, strings.TrimSpace(volumeID))
 }
 
 func (m *VolumeRepairStateManager) Snapshot() map[string]VolumeRepairState {
 	if m == nil {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]VolumeRepairState, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
-}
-
-func (m *VolumeRepairStateManager) persistEntry(ctx context.Context, state VolumeRepairState) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("failed to marshal volume repair state: %w", err)
-	}
-	return m.runtime.UpsertConfigMapData(ctx, m.namespace, volumeRepairStateConfigMapName, map[string]string{
-		state.VolumeID: string(payload),
-	})
+	return m.ConfigMapJSONStore.Snapshot()
 }
 
 func sameRepairStateSeries(previous, next VolumeRepairState) bool {

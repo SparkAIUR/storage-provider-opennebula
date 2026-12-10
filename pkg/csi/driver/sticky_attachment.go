@@ -2,19 +2,14 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 )
 
 const stickyAttachmentStateConfigMapName = "opennebula-csi-sticky-attachment-state"
@@ -42,18 +37,23 @@ func (s StickyAttachmentState) pvcEventContext() *VolumeRuntimeContext {
 }
 
 type StickyAttachmentManager struct {
-	mu        sync.RWMutex
-	runtime   *KubeRuntime
-	namespace string
-	entries   map[string]StickyAttachmentState
+	ConfigMapJSONStore[StickyAttachmentState]
 }
 
 func NewStickyAttachmentManager(runtime *KubeRuntime, namespace string) *StickyAttachmentManager {
-	return &StickyAttachmentManager{
-		runtime:   runtime,
-		namespace: namespace,
-		entries:   map[string]StickyAttachmentState{},
-	}
+	m := &StickyAttachmentManager{}
+	m.init(runtime, namespace, stickyAttachmentStateConfigMapName, ConfigMapJSONStoreOptions[StickyAttachmentState]{
+		DefaultNamespace: false,
+		UseAuthorityJSON: false,
+		StateLabel:       "sticky attachment state",
+		DecodeEntry: func(key, _ string, state *StickyAttachmentState) (string, bool) {
+			if strings.TrimSpace(state.VolumeID) == "" {
+				state.VolumeID = key
+			}
+			return state.VolumeID, true
+		},
+	})
+	return m
 }
 
 func (m *StickyAttachmentManager) StartGrace(ctx context.Context, state StickyAttachmentState) error {
@@ -63,49 +63,28 @@ func (m *StickyAttachmentManager) StartGrace(ctx context.Context, state StickyAt
 	if strings.TrimSpace(state.VolumeID) == "" {
 		return fmt.Errorf("volumeID is required")
 	}
-	if err := m.persistEntry(ctx, state); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
-	return nil
+	return m.Set(ctx, state.VolumeID, state)
 }
 
 func (m *StickyAttachmentManager) Get(volumeID string) (StickyAttachmentState, bool) {
 	if m == nil {
 		return StickyAttachmentState{}, false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	state, ok := m.entries[volumeID]
-	return state, ok
+	return m.ConfigMapJSONStore.Get(volumeID)
 }
 
 func (m *StickyAttachmentManager) Snapshot() map[string]StickyAttachmentState {
 	if m == nil {
 		return map[string]StickyAttachmentState{}
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make(map[string]StickyAttachmentState, len(m.entries))
-	for key, state := range m.entries {
-		snapshot[key] = state
-	}
-	return snapshot
+	return m.ConfigMapJSONStore.Snapshot()
 }
 
 func (m *StickyAttachmentManager) Clear(ctx context.Context, volumeID string) error {
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
-	if err := m.deleteEntry(ctx, volumeID); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	delete(m.entries, volumeID)
-	m.mu.Unlock()
-	return nil
+	return m.Delete(ctx, volumeID)
 }
 
 func (state StickyAttachmentState) maintenanceHold() bool {
@@ -120,7 +99,7 @@ func (state StickyAttachmentState) matchesExpiredPublishMoveGrace(volume, node s
 
 func (m *StickyAttachmentManager) recheckReleasedPublishMoveGrace(ctx context.Context, volume, node string, binding *VolumeRuntimeContext, expected StickyAttachmentState) error {
 	deny := attachmentEvidenceUnavailable("pending Publish destination detach custody is unverified", nil)
-	if m == nil || m.runtime == nil || !m.runtime.enabled || expected.Reason != maintenanceReleaseReason || !expected.LastKnownNodeReady ||
+	if m == nil || !m.Enabled() || expected.Reason != maintenanceReleaseReason || !expected.LastKnownNodeReady ||
 		!expected.matchesExpiredPublishMoveGrace(volume, node, binding) || expected.DatastoreID != binding.DatastoreID ||
 		expected.GraceSeconds < 0 || expected.ExpiresAt.Sub(expected.StartedAt) != time.Duration(expected.GraceSeconds)*time.Second {
 		return deny
@@ -128,7 +107,7 @@ func (m *StickyAttachmentManager) recheckReleasedPublishMoveGrace(ctx context.Co
 	if !m.publishMoveMaintenanceInactive(ctx) {
 		return deny
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, stickyAttachmentStateConfigMapName)
+	cm, err := m.GetConfigMap(ctx)
 	var current StickyAttachmentState
 	if err != nil || unmarshalAuthorityJSON(cm.Data[volume], &current) != nil || current != expected {
 		return deny
@@ -147,7 +126,7 @@ func (m *StickyAttachmentManager) publishMoveMaintenanceInactive(ctx context.Con
 
 func (m *StickyAttachmentManager) clearReleasedPublishMoveGrace(ctx context.Context, volume, node string, binding *VolumeRuntimeContext, maintenanceRelease string) error {
 	deny := attachmentEvidenceUnavailable("pending Publish destination detach grace is unverified", nil)
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil || !m.Enabled() {
 		if maintenanceRelease != "" {
 			return deny
 		}
@@ -163,7 +142,7 @@ func (m *StickyAttachmentManager) clearReleasedPublishMoveGrace(ctx context.Cont
 			(maintenanceRelease == "" || publishMoveDigest(state) == maintenanceRelease)
 	}
 	read := func() (*corev1.ConfigMap, string, error) {
-		cm, err := m.runtime.GetConfigMap(ctx, m.namespace, stickyAttachmentStateConfigMapName)
+		cm, err := m.GetConfigMap(ctx)
 		if errors.IsNotFound(err) {
 			return nil, "", nil
 		}
@@ -213,13 +192,7 @@ func (m *StickyAttachmentManager) Update(ctx context.Context, state StickyAttach
 	if strings.TrimSpace(state.VolumeID) == "" {
 		return fmt.Errorf("volumeID is required")
 	}
-	if err := m.persistEntry(ctx, state); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
-	return nil
+	return m.Set(ctx, state.VolumeID, state)
 }
 
 func (m *StickyAttachmentManager) ListExpired(now time.Time) []StickyAttachmentState {
@@ -257,101 +230,15 @@ func (m *StickyAttachmentManager) ListByReason(reason string) []StickyAttachment
 }
 
 func (m *StickyAttachmentManager) LoadFromConfigMap(ctx context.Context) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return nil
 	}
-	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, stickyAttachmentStateConfigMapName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			m.mu.Lock()
-			m.entries = map[string]StickyAttachmentState{}
-			m.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-
-	loaded := map[string]StickyAttachmentState{}
-	for key, raw := range cm.Data {
-		var state StickyAttachmentState
-		if err := json.Unmarshal([]byte(raw), &state); err != nil {
-			klog.Warningf("failed to decode sticky attachment state %s: %v", key, err)
-			continue
-		}
-		if strings.TrimSpace(state.VolumeID) == "" {
-			state.VolumeID = key
-		}
-		loaded[state.VolumeID] = state
-	}
-
-	m.mu.Lock()
-	m.entries = loaded
-	m.mu.Unlock()
-	return nil
+	return m.Load(ctx)
 }
 
 func (m *StickyAttachmentManager) RunConfigMapSync(ctx context.Context) {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
+	if m == nil {
 		return
 	}
-	_ = m.LoadFromConfigMap(ctx)
-	for {
-		if err := m.watchOnce(ctx); err != nil && ctx.Err() == nil {
-			klog.V(2).InfoS("Sticky attachment state watch failed", "err", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(stickyAttachmentWatchRetryWait):
-		}
-	}
-}
-
-func (m *StickyAttachmentManager) watchOnce(ctx context.Context) error {
-	timeout := int64(stickyAttachmentWatchTimeout.Seconds())
-	watcher, err := m.runtime.client.CoreV1().ConfigMaps(m.namespace).Watch(ctx, metav1.ListOptions{
-		FieldSelector:  fields.OneTermEqualSelector("metadata.name", stickyAttachmentStateConfigMapName).String(),
-		TimeoutSeconds: &timeout,
-	})
-	if err != nil {
-		return err
-	}
-	defer watcher.Stop()
-
-	ticker := time.NewTicker(stickyAttachmentWatchResync)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case _, ok := <-watcher.ResultChan():
-			if !ok {
-				return nil
-			}
-			_ = m.LoadFromConfigMap(ctx)
-		case <-ticker.C:
-			_ = m.LoadFromConfigMap(ctx)
-		}
-	}
-}
-
-func (m *StickyAttachmentManager) persistEntry(ctx context.Context, state StickyAttachmentState) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	return m.runtime.UpsertConfigMapData(ctx, m.namespace, stickyAttachmentStateConfigMapName, map[string]string{
-		state.VolumeID: string(payload),
-	})
-}
-
-func (m *StickyAttachmentManager) deleteEntry(ctx context.Context, volumeID string) error {
-	if m == nil || m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	return m.runtime.DeleteConfigMapKey(ctx, m.namespace, stickyAttachmentStateConfigMapName, volumeID)
+	m.WatchSync(ctx, stickyAttachmentWatchTimeout, stickyAttachmentWatchResync, stickyAttachmentWatchRetryWait, "Sticky attachment state")
 }
