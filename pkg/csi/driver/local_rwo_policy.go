@@ -1351,10 +1351,6 @@ func lookupProvesImageZero(result *opennebula.VolumeLookupResult, volumeID strin
 		metadata.VolumeHandle == volumeID && metadata.ImageName == volumeID
 }
 
-func (s *ControllerServer) lookupVolumeForAttachment(ctx context.Context, volumeID, requestedNode string) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
-	return s.lookupVolumeForAttachmentWithContext(ctx, volumeID, requestedNode, nil)
-}
-
 func (s *ControllerServer) lookupVolumeForAttachmentWithContext(ctx context.Context, volumeID, requestedNode string, runtimeCtx *VolumeRuntimeContext) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
 	history := s.currentVolumeHistory(volumeID)
 	if runtimeCtx == nil {

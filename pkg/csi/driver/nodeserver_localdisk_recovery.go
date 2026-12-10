@@ -800,7 +800,7 @@ func (ns *NodeServer) podUIDExistsKnown(ctx context.Context, uid string) (bool, 
 	if ns == nil || ns.Driver == nil || ns.Driver.kubeRuntime == nil {
 		return false, false
 	}
-	exists, err := ns.Driver.kubeRuntime.PodUIDExists(ctx, uid)
+	exists, err := ns.Driver.kubeRuntime.PodUIDExistsOnNode(ctx, ns.Driver.nodeID, uid)
 	if err != nil {
 		klog.V(2).InfoS("Failed to confirm pod UID liveness", "podUID", uid, "err", err)
 		return false, false

@@ -2160,12 +2160,13 @@ func TestCephRestartCleanupUsesVerifiedVMMapping(t *testing.T) {
 				require.NoError(t, err)
 			}
 			var poolReads atomic.Int32
+			var dissentApplied atomic.Bool
 			var protocol *nodeAttachmentProtocol
 			provider, state := nodeAttachmentProvider(t, func(method string, _ context.Context) {
 				if method == "one.vmpool.info" || method == "one.vmpool.infoextended" {
 					poolReads.Add(1)
 				}
-				if mode == "dissent" && method == "one.image.info" && poolReads.Load() == 2 {
+				if mode == "dissent" && (method == "one.imagepool.info" || method == "one.image.info") && poolReads.Load() == 2 && dissentApplied.CompareAndSwap(false, true) {
 					protocol.mu.Lock()
 					protocol.vmNames[41], protocol.vmNames[42] = "other-vm", "node-old"
 					protocol.mu.Unlock()
@@ -9421,7 +9422,7 @@ func TestControllerPublishRechecksQuarantineForActualAttach(t *testing.T) {
 				if method == "one.datastorepool.info" && mode == "during-inspection" && later.CompareAndSwap(false, true) {
 					persist(41, 1)
 				}
-				if method == "one.vmpool.infoextended" && attempts == 1 && mode != "during-inspection" && !later.Load() {
+				if (method == "one.vmpool.infoextended" || method == "one.vmpool.info") && attempts == 1 && mode != "during-inspection" && !later.Load() {
 					persist(41, 1)
 					later.Store(true)
 				}

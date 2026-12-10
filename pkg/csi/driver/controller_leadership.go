@@ -37,6 +37,12 @@ func (l *ControllerLeadership) SetOnStartedLeading(fn func(context.Context)) {
 	l.mu.Lock()
 	l.onStartedLeading = fn
 	l.mu.Unlock()
+	// If leader election already completed before the hook was registered, run reload immediately.
+	if fn != nil && l.enabled && l.isLeader.Load() {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		fn(reloadCtx)
+	}
 }
 
 func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) {

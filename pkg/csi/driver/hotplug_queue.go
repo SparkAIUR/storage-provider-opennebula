@@ -540,7 +540,7 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 				Message:   validation.Message,
 			}
 		case HotplugQueueValidationPaused:
-			if !(req.allowPauseRescue && validation.PauseRescueEligible) {
+			if !req.allowPauseRescue || !validation.PauseRescueEligible {
 				m.metrics.RecordHotplugQueueDispatch(req.operation, string(req.priority), "paused")
 				return &HotplugQueuePausedError{
 					Node:      req.node,

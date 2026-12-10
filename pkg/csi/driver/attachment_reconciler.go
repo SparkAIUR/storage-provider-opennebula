@@ -661,10 +661,6 @@ func (r *AttachmentReconciler) skipDiskAttachmentReconcile(ctx context.Context, 
 	return false
 }
 
-func (r *AttachmentReconciler) skipVolume(ctx context.Context, volumeHandle, cleanupNode string) bool {
-	return r.skipVolumeForPV(ctx, nil, volumeHandle, cleanupNode)
-}
-
 func (r *AttachmentReconciler) skipVolumeForPV(ctx context.Context, pv *corev1.PersistentVolume, volumeHandle, cleanupNode string) bool {
 	if r == nil || r.server == nil || r.server.driver == nil {
 		return true

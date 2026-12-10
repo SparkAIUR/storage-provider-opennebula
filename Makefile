@@ -69,10 +69,10 @@ clean: tilt-clean
 .PHONY: lint lint-fix fmt vet test
 
 lint: $(GOLANGCI_LINT)
-	$(GOLANGCI_LINT) run
+	$(GOLANGCI_LINT) run ./cmd/... ./pkg/...
 
 lint-fix: $(GOLANGCI_LINT)
-	$(GOLANGCI_LINT) run --fix
+	$(GOLANGCI_LINT) run --fix ./cmd/... ./pkg/...
 
 fmt:
 	go fmt ./...

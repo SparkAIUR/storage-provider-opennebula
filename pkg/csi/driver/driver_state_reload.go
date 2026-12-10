@@ -47,9 +47,13 @@ func (d *Driver) reloadLeaderState(ctx context.Context) {
 		for node := range d.hotplugGuard.Snapshot() {
 			d.hotplugGuard.Clear(node)
 		}
-		d.loadHotplugGuardState(ctx)
+		if err := d.loadHotplugGuardState(ctx); err != nil {
+			klog.V(1).InfoS("Failed to reload hotplug guard state on leadership start", "err", err)
+		}
 	}
 	if d.adaptiveTimeouts != nil {
-		d.loadAdaptiveTimeoutObservations(ctx)
+		if err := d.loadAdaptiveTimeoutObservations(ctx); err != nil {
+			klog.V(1).InfoS("Failed to reload adaptive timeout observations on leadership start", "err", err)
+		}
 	}
 }
