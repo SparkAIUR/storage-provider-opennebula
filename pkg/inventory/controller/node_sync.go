@@ -1,0 +1,796 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
+	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
+	vmSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	crlog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (s *Syncer) syncNodes(ctx context.Context) error {
+	log := crlog.FromContext(ctx).WithName("inventory-nodes")
+	nodes, err := s.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	vas, err := s.kube.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	pvs, err := s.kube.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+
+	pvByName := make(map[string]corev1.PersistentVolume, len(pvs.Items))
+	for _, pv := range pvs.Items {
+		pvByName[pv.Name] = pv
+	}
+	vasByNode := make(map[string][]storagev1.VolumeAttachment, len(nodes.Items))
+	for _, va := range vas.Items {
+		if va.Spec.NodeName != "" {
+			vasByNode[va.Spec.NodeName] = append(vasByNode[va.Spec.NodeName], va)
+		}
+	}
+
+	var syncErr error
+	for _, node := range nodes.Items {
+		if err := s.ensureNodeObject(ctx, node); err != nil {
+			log.Error(err, "failed ensuring node inventory object", "node", node.Name)
+			syncErr = errors.Join(syncErr, err)
+			continue
+		}
+	}
+
+	var nodeList inventoryv1alpha1.OpenNebulaNodeList
+	if err := s.client.List(ctx, &nodeList); err != nil {
+		return errors.Join(syncErr, err)
+	}
+	log.Info("reconciling node inventory", "kubernetesNodeCount", len(nodes.Items), "objectCount", len(nodeList.Items))
+
+	systemDatastore, err := opennebula.ReadSystemDatastoreResolver(ctx, s.ctrl)
+	if err != nil {
+		log.Error(err, "failed to list OpenNebula datastores for node inventory")
+	}
+	hotplugStates, err := s.loadHotplugStateMap(ctx)
+	if err != nil {
+		log.Error(err, "failed to load hotplug cooldown state")
+	}
+	hotplugObservations, err := s.loadHotplugObservationMap(ctx)
+	if err != nil {
+		log.Error(err, "failed to load hotplug diagnostics observations")
+	}
+
+	nodeByName := make(map[string]corev1.Node, len(nodes.Items))
+	for _, node := range nodes.Items {
+		nodeByName[node.Name] = node
+	}
+
+	vmResolver := &vmPoolResolver{ctrl: s.ctrl}
+	pendingObservations := make(map[string]opennebula.HotplugObservation)
+	for _, item := range nodeList.Items {
+		base := item.DeepCopy()
+		status := item.DeepCopy()
+		node, ok := nodeByName[item.Name]
+		if !ok {
+			status.Status = inventoryv1alpha1.OpenNebulaNodeStatus{
+				ObservedGeneration: item.Generation,
+				Phase:              inventoryv1alpha1.NodePhaseNotFound,
+				DisplayState:       "NodeMissing",
+				Conditions: []metav1.Condition{
+					newCondition("KubernetesNodeFound", metav1.ConditionFalse, "NodeMissing", "Kubernetes node was not found"),
+				},
+			}
+			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
+			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
+				continue
+			}
+			if err := s.patchStatusMerge(ctx, status, base); err != nil {
+				log.Error(err, "failed to patch missing node status", "node", item.Name)
+				syncErr = errors.Join(syncErr, err)
+				continue
+			}
+			continue
+		}
+		nextStatus, observation := s.buildNodeStatusWithResolver(ctx, item, node, vasByNode[node.Name], pvByName, systemDatastore, hotplugStates, hotplugObservations, vmResolver)
+		if observation != nil {
+			if prev, exists := hotplugObservations[observation.Node]; !exists || prev != *observation {
+				pendingObservations[observation.Node] = *observation
+			}
+		}
+		systemDSID := nextStatus.OpenNebula.SystemDatastoreID
+		topologyNode, err := s.syncNodeTopologyLabel(ctx, node, systemDSID)
+		if err != nil {
+			log.Error(err, "failed to sync node topology label", "node", node.Name)
+			nextStatus.OpenNebula.SystemDatastoreID = nil
+			nextStatus.OpenNebula.SystemDatastoreName = ""
+			nextStatus.SystemDatastoreDisplay = ""
+		}
+		labels := topologyNode.Labels
+		terminating := !topologyNode.DeletionTimestamp.IsZero()
+		conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+		for _, key := range []string{topologySystemDSLabel, conflictKey} {
+			if value, present := labels[key]; present {
+				nextStatus.Kubernetes.Labels[key] = value
+			} else {
+				delete(nextStatus.Kubernetes.Labels, key)
+			}
+		}
+		label := labels[topologySystemDSLabel]
+		_, conflict := labels[conflictKey]
+		if _, valid := opennebula.ParseSystemDatastoreTopologyID(label); err == nil && !terminating && !conflict && valid {
+			nextStatus.Storage.TopologySystemDatastore = label
+		}
+		condition := newCondition("TopologyResolved", boolCondition(nextStatus.Storage.TopologySystemDatastore != ""),
+			"TopologyEvaluated", "Topology label evaluated")
+		if terminating {
+			condition.Reason = "NodeTerminating"
+			condition.Message = "Kubernetes Node is terminating"
+		} else if conflict && err == nil && systemDSID != nil && label != strconv.Itoa(*systemDSID) {
+			condition.Reason = "ProviderTopologyConflict"
+			condition.Message = "Node label conflicts with verified OpenNebula system datastore"
+		} else if conflict {
+			condition.Reason = "TopologyConflictRetained"
+			condition.Message = "Node topology conflict label remains present"
+		}
+		nextStatus.Conditions = append(nextStatus.Conditions, condition)
+		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
+		status.Status = nextStatus
+		if apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
+			continue
+		}
+		if err := s.patchStatusMerge(ctx, status, base); err != nil {
+			log.Error(err, "failed to patch node status", "node", item.Name)
+			syncErr = errors.Join(syncErr, err)
+			continue
+		}
+	}
+
+	if len(pendingObservations) > 0 {
+		if err := s.persistHotplugObservations(ctx, pendingObservations); err != nil {
+			log.Error(err, "failed to persist hotplug diagnostics observations")
+			syncErr = errors.Join(syncErr, err)
+		}
+	}
+
+	return syncErr
+}
+
+func (s *Syncer) ensureNodeObject(ctx context.Context, node corev1.Node) error {
+	current := &inventoryv1alpha1.OpenNebulaNode{}
+	err := s.client.Get(ctx, types.NamespacedName{Name: node.Name}, current)
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	obj := &inventoryv1alpha1.OpenNebulaNode{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: inventoryv1alpha1.SchemeGroupVersion.String(),
+			Kind:       "OpenNebulaNode",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+		Spec: inventoryv1alpha1.OpenNebulaNodeSpec{
+			OpenNebulaVMName: node.Name,
+			Enabled:          true,
+		},
+	}
+	return s.client.Create(ctx, obj)
+}
+
+type vmPoolRow struct {
+	IDs   []string `xml:"ID"`
+	Names []string `xml:"NAME"`
+}
+
+type vmPoolResolver struct {
+	ctrl         *goca.Controller
+	loaded       bool
+	err          error
+	byExactName  map[string][]int
+	byLowerName  map[string][]int
+	invalidNames map[string]error
+	idCounts     map[int]int
+}
+
+func (r *vmPoolResolver) load(ctx context.Context) error {
+	if r.loaded {
+		return r.err
+	}
+	r.loaded = true
+	if r.ctrl == nil {
+		r.err = errors.New("opennebula controller is nil")
+		return r.err
+	}
+	response, err := r.ctrl.Client.VMPoolInfo(ctx, parameters.PoolWhoAll, -1, -1, -1, "")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		r.err = ctxErr
+		return r.err
+	}
+	if err != nil {
+		r.err = fmt.Errorf("failed to list OpenNebula VMs: %w", err)
+		return r.err
+	}
+	var pool struct {
+		XMLName xml.Name    `xml:"VM_POOL"`
+		VMs     []vmPoolRow `xml:"VM"`
+	}
+	if err := xml.Unmarshal([]byte(response.Body()), &pool); err != nil {
+		r.err = err
+		return r.err
+	}
+	r.byExactName = make(map[string][]int, len(pool.VMs))
+	r.byLowerName = make(map[string][]int, len(pool.VMs))
+	r.invalidNames = make(map[string]error)
+	r.idCounts = make(map[int]int, len(pool.VMs))
+	for _, row := range pool.VMs {
+		for _, rawID := range row.IDs {
+			if id, convErr := strconv.Atoi(strings.TrimSpace(rawID)); convErr == nil && id >= 0 {
+				r.idCounts[id]++
+			}
+		}
+		var rowErr error
+		var id int
+		if len(row.IDs) != 1 {
+			rowErr = fmt.Errorf("%w: invalid multiplicity of VM ID", opennebula.ErrConflictingAttachmentEvidence)
+		} else {
+			parsed, convErr := strconv.Atoi(strings.TrimSpace(row.IDs[0]))
+			if convErr != nil || parsed < 0 {
+				rowErr = fmt.Errorf("%w: invalid VM ID", opennebula.ErrConflictingAttachmentEvidence)
+			} else {
+				id = parsed
+			}
+		}
+		if rowErr == nil && (len(row.Names) != 1 || strings.TrimSpace(row.Names[0]) == "") {
+			rowErr = fmt.Errorf("%w: invalid VM NAME", opennebula.ErrConflictingAttachmentEvidence)
+		}
+		if rowErr != nil {
+			for _, name := range row.Names {
+				key := strings.ToLower(name)
+				if _, exists := r.invalidNames[key]; !exists {
+					r.invalidNames[key] = rowErr
+				}
+			}
+			continue
+		}
+		name := row.Names[0]
+		r.byExactName[name] = append(r.byExactName[name], id)
+		lower := strings.ToLower(name)
+		r.byLowerName[lower] = append(r.byLowerName[lower], id)
+	}
+	return nil
+}
+
+func (r *vmPoolResolver) resolve(ctx context.Context, vmName string) (int, string, error) {
+	if err := r.load(ctx); err != nil {
+		return -1, opennebula.VMResolutionNotFound, err
+	}
+	if rowErr, bad := r.invalidNames[strings.ToLower(vmName)]; bad {
+		return -1, opennebula.VMResolutionNotFound, rowErr
+	}
+	path := opennebula.VMResolutionByName
+	matches := r.byExactName[vmName]
+	if len(matches) == 0 {
+		path = opennebula.VMResolutionPoolExactMatch
+		matches = r.byLowerName[strings.ToLower(vmName)]
+	}
+	switch len(matches) {
+	case 0:
+		return -1, opennebula.VMResolutionNotFound, &opennebula.VMNotFoundError{Name: vmName}
+	case 1:
+		id := matches[0]
+		if r.idCounts[id] > 1 {
+			return -1, opennebula.VMResolutionNotFound, fmt.Errorf("%w: VM %d occurs under more than one identity", opennebula.ErrConflictingAttachmentEvidence, id)
+		}
+		return id, path, nil
+	default:
+		return -1, opennebula.VMResolutionDuplicateMatch, &opennebula.VMDuplicateNameError{Name: vmName, Match: append([]int(nil), matches...)}
+	}
+}
+
+func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, systemDatastore func(int) (datastoreSchema.Datastore, error), hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation) inventoryv1alpha1.OpenNebulaNodeStatus {
+	status, _ := s.buildNodeStatusWithResolver(ctx, item, node, vas, pvByName, systemDatastore, hotplugStates, hotplugObservations, nil)
+	return status
+}
+
+func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, systemDatastore func(int) (datastoreSchema.Datastore, error), hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation, vmResolver *vmPoolResolver) (inventoryv1alpha1.OpenNebulaNodeStatus, *opennebula.HotplugObservation) {
+	log := crlog.FromContext(ctx).WithName("inventory-node-status")
+	status := inventoryv1alpha1.OpenNebulaNodeStatus{
+		ObservedGeneration: item.Generation,
+		Kubernetes: inventoryv1alpha1.OpenNebulaNodeKubernetesStatus{
+			Name:       node.Name,
+			UID:        string(node.UID),
+			ProviderID: node.Spec.ProviderID,
+			Labels:     filteredNodeLabels(node.Labels),
+			Taints:     append([]corev1.Taint(nil), node.Spec.Taints...),
+			Addresses:  append([]corev1.NodeAddress(nil), node.Status.Addresses...),
+			Conditions: convertNodeConditions(node.Status.Conditions),
+		},
+	}
+
+	vmName := item.Spec.OpenNebulaVMName
+	if strings.TrimSpace(vmName) == "" {
+		vmName = node.Name
+	}
+	var (
+		vmID           int
+		resolutionPath string
+		err            error
+	)
+	if vmResolver != nil {
+		vmID, resolutionPath, err = vmResolver.resolve(ctx, vmName)
+	} else {
+		vmID, resolutionPath, err = opennebula.ResolveNodeVMID(ctx, s.ctrl, vmName)
+	}
+	if err != nil {
+		log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", -1, "error", err.Error())
+		status.Phase = inventoryv1alpha1.NodePhaseNotFound
+		if _, ok := err.(*opennebula.VMDuplicateNameError); ok {
+			status.DisplayState = "VMNotFound"
+			status.Conditions = []metav1.Condition{
+				newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
+				newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMDuplicateMatch", "Multiple OpenNebula VMs matched the node name"),
+			}
+			return status, nil
+		}
+		status.DisplayState = "VMNotFound"
+		status.Conditions = []metav1.Condition{
+			newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
+			newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMNotFound", "OpenNebula VM was not found"),
+		}
+		return status, nil
+	}
+	log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", vmID)
+	response, err := s.ctrl.Client.VMInfo(ctx, vmID, true)
+	var vmInfo *vmSchema.VM
+	if err == nil {
+		vmInfo, err = opennebula.DecodeVMObservation([]byte(response.Body()), vmID, vmName)
+	}
+	if err != nil {
+		status.Phase = inventoryv1alpha1.NodePhaseDegraded
+		status.DisplayState = "VMNotReady"
+		status.Conditions = []metav1.Condition{
+			newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
+			newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMLookupFailed", "OpenNebula VM lookup failed"),
+		}
+		return status, nil
+	}
+	vmState, vmLCM, _ := vmInfo.State()
+	systemHistory, systemHistoryErr := opennebula.DecodeVMSystemDatastoreHistory([]byte(response.Body()))
+	hostID := 0
+	hostName := ""
+	if systemHistoryErr == nil {
+		hostID = systemHistory.HID
+		hostName = systemHistory.Hostname
+	}
+	status.OpenNebula = inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{
+		VMID:     vmInfo.ID,
+		VMName:   vmInfo.Name,
+		State:    vmState.String(),
+		LCMState: vmLCM.String(),
+		HostID:   hostID,
+		HostName: hostName,
+	}
+	status.Hotplug.Ready = vmLCM == vmSchema.Running
+	status.Hotplug.InCooldown = false
+	diagnosis, observation := opennebula.ClassifyHotplugObservation(
+		opennebula.BuildHotplugObservation(node.Name, vmInfo, nil),
+		hotplugObservationPtr(hotplugObservations, node.Name),
+		s.hotplugDiagnosisConfig,
+	)
+	status.Hotplug.Diagnosis = convertHotplugDiagnosisStatus(diagnosis)
+	if systemHistoryErr == nil && systemDatastore != nil {
+		if ds, err := systemDatastore(systemHistory.DSID); err == nil {
+			status.OpenNebula.SystemDatastoreID = ptr.To(ds.ID)
+			status.OpenNebula.SystemDatastoreName = ds.Name
+			status.SystemDatastoreDisplay = fmt.Sprintf("%d:%s", ds.ID, ds.Name)
+		}
+	}
+	if state, ok := hotplugStates[node.Name]; ok {
+		status.Hotplug.InCooldown = state.PauseUntilReady || state.FailureCount == 0
+		if !state.ExpiresAt.IsZero() {
+			expires := metav1.NewTime(state.ExpiresAt)
+			status.Hotplug.CooldownExpiresAt = &expires
+		}
+		status.Hotplug.LastCooldownOperation = state.Operation
+		status.Hotplug.LastCooldownVolume = state.Volume
+		attached := state.LastObservedAttached
+		ready := state.LastObservedReady
+		status.Hotplug.LastObservedAttached = &attached
+		status.Hotplug.LastObservedReady = &ready
+		status.Hotplug.FailureCount = state.FailureCount
+		status.Hotplug.Reason = state.Reason
+		status.Hotplug.PauseUntilReady = state.PauseUntilReady
+		kubernetesReady := state.KubernetesReady
+		openNebulaReady := state.OpenNebulaReady
+		unschedulable := state.Unschedulable
+		status.Hotplug.KubernetesReady = &kubernetesReady
+		status.Hotplug.OpenNebulaReady = &openNebulaReady
+		status.Hotplug.Unschedulable = &unschedulable
+	}
+
+	for _, va := range vas {
+		if va.Spec.NodeName != node.Name || va.Spec.Source.PersistentVolumeName == nil {
+			continue
+		}
+		recordNodeVolumeAttachmentStatus(&status, va, pvByName, vmInfo)
+	}
+	sort.Strings(status.Storage.AttachedVolumeIDs)
+	status.AttachedVolumeHandlesDisplay = attachedVolumeHandlesDisplay(status.Storage.AttachedVolumeIDs)
+
+	phase := inventoryv1alpha1.NodePhaseReady
+	if !item.Spec.Enabled {
+		phase = inventoryv1alpha1.NodePhaseDisabled
+	} else if !status.Hotplug.Ready {
+		phase = inventoryv1alpha1.NodePhaseDegraded
+	} else if status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck {
+		phase = inventoryv1alpha1.NodePhaseDegraded
+	}
+	status.Phase = phase
+	status.DisplayState = nodeDisplayState(item.Spec.Enabled, status.Hotplug.InCooldown, status.Hotplug.Ready)
+	switch status.Hotplug.Diagnosis.Classification {
+	case opennebula.HotplugClassificationStuck:
+		status.DisplayState = "HotplugStuck"
+	case opennebula.HotplugClassificationProgressing:
+		status.DisplayState = "HotplugProgressing"
+	}
+	status.Conditions = []metav1.Condition{
+		newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
+		newCondition("OpenNebulaVMFound", metav1.ConditionTrue, "VMFound", "OpenNebula VM was found"),
+		newCondition("VMReady", boolCondition(status.Hotplug.Ready), "VMReadinessEvaluated", "OpenNebula VM readiness evaluated"),
+		newCondition("HotplugCooldown", boolCondition(status.Hotplug.InCooldown), boolReason(status.Hotplug.InCooldown, "CooldownActive", "CooldownClear"), "Controller hotplug cooldown state evaluated"),
+		newCondition("HotplugProgressing", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing, "HotplugProgressing", "HotplugNotProgressing"), status.Hotplug.Diagnosis.Message),
+		newCondition("HotplugStuck", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck, "HotplugStuck", "HotplugNotStuck"), status.Hotplug.Diagnosis.Message),
+		newCondition("HotplugPressureAcceptable", boolCondition(status.ActiveHotplugPressure < 8), boolReason(status.ActiveHotplugPressure < 8, "HotplugPressureNormal", "HotplugPressureHigh"), fmt.Sprintf("Node has %d active CSI attachment(s)", status.ActiveHotplugPressure)),
+	}
+	return status, &observation
+}
+
+func recordNodeVolumeAttachmentStatus(status *inventoryv1alpha1.OpenNebulaNodeStatus, va storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, vmInfo *vmSchema.VM) {
+	if status == nil {
+		return
+	}
+	status.ActiveHotplugPressure++
+	if !va.Status.Attached || va.Spec.Source.PersistentVolumeName == nil {
+		return
+	}
+	pv, ok := pvByName[*va.Spec.Source.PersistentVolumeName]
+	if !ok || pv.Spec.CSI == nil {
+		return
+	}
+	status.Storage.AttachedVolumeCount++
+	status.Storage.AttachedVolumeIDs = append(status.Storage.AttachedVolumeIDs, pv.Spec.CSI.VolumeHandle)
+	summary := inventoryv1alpha1.AttachedDiskSummary{
+		VolumeHandle:     pv.Spec.CSI.VolumeHandle,
+		PersistentDiskID: persistentDiskIDFromVM(vmInfo, pv.Spec.CSI.VolumeHandle),
+	}
+	if pv.Spec.ClaimRef != nil {
+		summary.ClaimNamespace = pv.Spec.ClaimRef.Namespace
+		summary.ClaimName = pv.Spec.ClaimRef.Name
+	}
+	status.Storage.AttachedPersistentDisks = append(status.Storage.AttachedPersistentDisks, summary)
+}
+
+func (s *Syncer) syncNodeTopologyLabel(ctx context.Context, node corev1.Node, systemDSID *int) (*corev1.Node, error) {
+	conflictKey := inventoryv1alpha1.NodeSystemDatastoreConflictLabel
+	_, conflictObserved := node.Labels[conflictKey]
+	if !node.DeletionTimestamp.IsZero() ||
+		(systemDSID == nil && node.Annotations[nodeTopologyOwnerAnnotation] == "" && !conflictObserved && !rc4ManagedTopologyLabel(node)) {
+		return &node, nil
+	}
+	current, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	if err != nil {
+		return &node, err
+	}
+	if node.UID == "" || current.UID != node.UID || current.ResourceVersion == "" {
+		return &node, fmt.Errorf("node %s identity changed during topology observation", node.Name)
+	}
+	if !current.DeletionTimestamp.IsZero() {
+		return current, nil
+	}
+	label := current.Labels[topologySystemDSLabel]
+	owner := current.Annotations[nodeTopologyOwnerAnnotation]
+	owned := (owner != "" && owner == label) || (owner == "" && rc4ManagedTopologyLabel(*current))
+	labelPatch := map[string]any{}
+	annotationPatch := map[string]any{}
+	conflictValue, conflictPresent := current.Labels[conflictKey]
+	conflict := conflictPresent
+	if systemDSID != nil && (label == "" || owned) {
+		desired := strconv.Itoa(*systemDSID)
+		if label != desired {
+			labelPatch[topologySystemDSLabel] = desired
+		}
+		if owner != desired {
+			annotationPatch[nodeTopologyOwnerAnnotation] = desired
+		}
+		conflict = false
+	} else {
+		if owner != "" {
+			annotationPatch[nodeTopologyOwnerAnnotation] = nil
+		}
+		switch {
+		case owned:
+			labelPatch[topologySystemDSLabel] = nil
+			conflict = false
+		case systemDSID != nil:
+			conflict = label != strconv.Itoa(*systemDSID)
+		case label == "":
+			conflict = false
+		}
+	}
+	if conflict && systemDSID != nil && conflictValue != "true" {
+		labelPatch[conflictKey] = "true"
+	} else if !conflict && conflictPresent {
+		labelPatch[conflictKey] = nil
+	}
+	if len(labelPatch) == 0 && len(annotationPatch) == 0 {
+		return current, nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"uid": current.UID, "resourceVersion": current.ResourceVersion,
+			"labels": labelPatch, "annotations": annotationPatch,
+		},
+	})
+	if err != nil {
+		return current, err
+	}
+	updated, err := s.kube.CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, payload, metav1.PatchOptions{FieldManager: "opennebula-csi"})
+	if err != nil {
+		return current, err
+	}
+	return updated, nil
+}
+
+func rc4ManagedTopologyLabel(node corev1.Node) bool {
+	value := node.Labels[topologySystemDSLabel]
+	if id, err := strconv.Atoi(value); err != nil || id <= 0 || strconv.Itoa(id) != value {
+		return false
+	}
+	owned := false
+	for _, field := range node.ManagedFields {
+		if field.FieldsType != "FieldsV1" || field.FieldsV1 == nil {
+			continue
+		}
+		raw, err := json.Marshal(field.FieldsV1)
+		var fields map[string]map[string]map[string]json.RawMessage
+		if err != nil || json.Unmarshal(raw, &fields) != nil {
+			return false
+		}
+		if _, ok := fields["f:metadata"]["f:labels"]["f:"+topologySystemDSLabel]; !ok {
+			continue
+		}
+		if owned || field.Manager != "opennebula-csi" || field.Operation != metav1.ManagedFieldsOperationUpdate ||
+			field.APIVersion != "v1" || field.Subresource != "" {
+			return false
+		}
+		owned = true
+	}
+	return owned
+}
+
+func nodeDisplayState(enabled, inCooldown, ready bool) string {
+	switch {
+	case !enabled:
+		return "Disabled"
+	case inCooldown:
+		return "HotplugCooldown"
+	case !ready:
+		return "VMNotReady"
+	default:
+		return "Ready"
+	}
+}
+
+func attachedVolumeHandlesDisplay(handles []string) string {
+	if len(handles) == 0 {
+		return "-"
+	}
+	if len(handles) <= 3 {
+		return strings.Join(handles, ",")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(handles[:3], ","), len(handles)-3)
+}
+
+func filteredNodeLabels(labels map[string]string) map[string]string {
+	filtered := make(map[string]string)
+	for key, value := range labels {
+		switch {
+		case strings.HasPrefix(key, "kubernetes.io/"),
+			strings.HasPrefix(key, "node.kubernetes.io/"),
+			strings.HasPrefix(key, "topology.kubernetes.io/"),
+			strings.HasPrefix(key, "topology.opennebula.sparkaiur.io/"):
+			filtered[key] = value
+		}
+	}
+	return filtered
+}
+
+func convertNodeConditions(conditions []corev1.NodeCondition) []inventoryv1alpha1.NodeConditionSummary {
+	converted := make([]inventoryv1alpha1.NodeConditionSummary, 0, len(conditions))
+	for _, condition := range conditions {
+		converted = append(converted, inventoryv1alpha1.NodeConditionSummary{
+			Type:               string(condition.Type),
+			Status:             string(condition.Status),
+			Reason:             condition.Reason,
+			Message:            condition.Message,
+			LastTransitionTime: condition.LastTransitionTime,
+		})
+	}
+	return converted
+}
+
+func persistentDiskIDFromVM(vmInfo *vmSchema.VM, volumeHandle string) int {
+	if vmInfo == nil {
+		return 0
+	}
+	target := strings.TrimSpace(volumeHandle)
+	if target == "" {
+		return 0
+	}
+	for _, disk := range vmInfo.Template.GetDisks() {
+		imageName, err := disk.Get("IMAGE")
+		if err != nil || strings.TrimSpace(imageName) != target {
+			continue
+		}
+		imageID, err := disk.GetI(shared.ImageID)
+		if err != nil {
+			continue
+		}
+		return imageID
+	}
+	return 0
+}
+
+func (s *Syncer) loadHotplugStateMap(ctx context.Context) (map[string]opennebula.HotplugCooldownState, error) {
+	cm, err := s.kube.CoreV1().ConfigMaps(s.namespace).Get(ctx, hotplugStateConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return map[string]opennebula.HotplugCooldownState{}, nil
+		}
+		return nil, err
+	}
+	result := make(map[string]opennebula.HotplugCooldownState, len(cm.Data))
+	for node, raw := range cm.Data {
+		if node == "maintainenceMode" || node == "maintenanceMode" || node == "maintainenceReady" || node == "maintenanceReady" {
+			continue
+		}
+		var state opennebula.HotplugCooldownState
+		if err := json.Unmarshal([]byte(raw), &state); err != nil {
+			continue
+		}
+		if !state.PauseUntilReady && !state.ExpiresAt.IsZero() && time.Now().After(state.ExpiresAt) {
+			continue
+		}
+		result[node] = state
+	}
+	return result, nil
+}
+
+func (s *Syncer) loadHotplugObservationMap(ctx context.Context) (map[string]opennebula.HotplugObservation, error) {
+	cm, err := s.kube.CoreV1().ConfigMaps(s.namespace).Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return map[string]opennebula.HotplugObservation{}, nil
+		}
+		return nil, err
+	}
+	result := make(map[string]opennebula.HotplugObservation, len(cm.Data))
+	for node, raw := range cm.Data {
+		var observation opennebula.HotplugObservation
+		if err := json.Unmarshal([]byte(raw), &observation); err != nil {
+			continue
+		}
+		result[node] = observation
+	}
+	return result, nil
+}
+
+func (s *Syncer) persistHotplugObservations(ctx context.Context, observations map[string]opennebula.HotplugObservation) error {
+	if s == nil || s.kube == nil || len(observations) == 0 {
+		return nil
+	}
+	encoded := make(map[string]string, len(observations))
+	for node, observation := range observations {
+		if strings.TrimSpace(node) == "" {
+			continue
+		}
+		payload, err := json.Marshal(observation)
+		if err != nil {
+			return fmt.Errorf("marshal hotplug observation for node %s: %w", node, err)
+		}
+		encoded[node] = string(payload)
+	}
+	if len(encoded) == 0 {
+		return nil
+	}
+	cmClient := s.kube.CoreV1().ConfigMaps(s.namespace)
+	current, err := cmClient.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		_, createErr := cmClient.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: hotplugDiagnosticsConfigMapName, Namespace: s.namespace},
+			Data:       encoded,
+		}, metav1.CreateOptions{})
+		return createErr
+	}
+	if current.Data == nil {
+		current.Data = make(map[string]string, len(encoded))
+	}
+	changed := false
+	for node, payload := range encoded {
+		if current.Data[node] != payload {
+			current.Data[node] = payload
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	_, updateErr := cmClient.Update(ctx, current, metav1.UpdateOptions{})
+	return updateErr
+}
+
+func hotplugObservationPtr(values map[string]opennebula.HotplugObservation, node string) *opennebula.HotplugObservation {
+	if len(values) == 0 {
+		return nil
+	}
+	value, ok := values[node]
+	if !ok {
+		return nil
+	}
+	return &value
+}
+
+func convertHotplugDiagnosisStatus(diagnosis opennebula.HotplugDiagnosis) inventoryv1alpha1.OpenNebulaNodeHotplugDiagnosisStatus {
+	status := inventoryv1alpha1.OpenNebulaNodeHotplugDiagnosisStatus{
+		Classification:    diagnosis.Classification,
+		Operation:         diagnosis.Operation,
+		VolumeHandle:      diagnosis.VolumeHandle,
+		PersistentDiskID:  diagnosis.PersistentDiskID,
+		VMDiskID:          diagnosis.VMDiskID,
+		DiskTarget:        diagnosis.DiskTarget,
+		DiskAttachFlag:    diagnosis.DiskAttachFlag,
+		AgeSeconds:        diagnosis.AgeSeconds,
+		StuckAfterSeconds: diagnosis.StuckAfterSeconds,
+		Reason:            diagnosis.Reason,
+		Message:           diagnosis.Message,
+		RecommendedAction: diagnosis.RecommendedAction,
+	}
+	if !diagnosis.FirstObservedAt.IsZero() {
+		value := metav1.NewTime(diagnosis.FirstObservedAt)
+		status.FirstObservedAt = &value
+	}
+	if !diagnosis.LastObservedAt.IsZero() {
+		value := metav1.NewTime(diagnosis.LastObservedAt)
+		status.LastObservedAt = &value
+	}
+	if !diagnosis.LastChangedAt.IsZero() {
+		value := metav1.NewTime(diagnosis.LastChangedAt)
+		status.LastChangedAt = &value
+	}
+	return status
+}
