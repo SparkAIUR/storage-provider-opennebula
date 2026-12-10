@@ -20,19 +20,22 @@ type SelectionScore struct {
 }
 
 type datastoreSelectionRuntime struct {
-	mu        sync.Mutex
-	failures  map[int][]time.Time
-	inFlight  map[int]int
-	lastScore map[int]SelectionScore
+	mu       sync.Mutex
+	failures map[int][]time.Time
+	inFlight map[int]int
 }
 
-var globalDatastoreSelectionRuntime = &datastoreSelectionRuntime{
-	failures:  map[int][]time.Time{},
-	inFlight:  map[int]int{},
-	lastScore: map[int]SelectionScore{},
+func newDatastoreSelectionRuntime() *datastoreSelectionRuntime {
+	return &datastoreSelectionRuntime{
+		failures: map[int][]time.Time{},
+		inFlight: map[int]int{},
+	}
 }
 
 func (r *datastoreSelectionRuntime) beginAttempt(datastoreID int) func() {
+	if r == nil {
+		return func() {}
+	}
 	r.mu.Lock()
 	r.inFlight[datastoreID]++
 	r.mu.Unlock()
@@ -49,6 +52,9 @@ func (r *datastoreSelectionRuntime) beginAttempt(datastoreID int) func() {
 }
 
 func (r *datastoreSelectionRuntime) recordResult(datastoreID int, success bool) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -62,6 +68,9 @@ func (r *datastoreSelectionRuntime) recordResult(datastoreID int, success bool) 
 }
 
 func (r *datastoreSelectionRuntime) snapshot(now time.Time) (map[int]int, map[int]int) {
+	if r == nil {
+		return nil, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -78,16 +87,6 @@ func (r *datastoreSelectionRuntime) snapshot(now time.Time) (map[int]int, map[in
 	}
 
 	return failures, inFlight
-}
-
-func (r *datastoreSelectionRuntime) rememberScores(scores []SelectionScore) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.lastScore = make(map[int]SelectionScore, len(scores))
-	for _, score := range scores {
-		r.lastScore[score.DatastoreID] = score
-	}
 }
 
 func (r *datastoreSelectionRuntime) pruneLocked(now time.Time) {
@@ -107,32 +106,18 @@ func (r *datastoreSelectionRuntime) pruneLocked(now time.Time) {
 	}
 }
 
-func beginDatastoreAttempt(datastoreID int) func() {
-	return globalDatastoreSelectionRuntime.beginAttempt(datastoreID)
+type autopilotDatastoreSelector struct {
+	runtime *datastoreSelectionRuntime
 }
 
-func recordDatastoreProvisioningResult(datastoreID int, success bool) {
-	globalDatastoreSelectionRuntime.recordResult(datastoreID, success)
-}
-
-func resetDatastoreSelectionRuntime() {
-	globalDatastoreSelectionRuntime = &datastoreSelectionRuntime{
-		failures:  map[int][]time.Time{},
-		inFlight:  map[int]int{},
-		lastScore: map[int]SelectionScore{},
-	}
-}
-
-type autopilotDatastoreSelector struct{}
-
-func (autopilotDatastoreSelector) Sort(candidates []Datastore) []Datastore {
+func (s autopilotDatastoreSelector) Sort(candidates []Datastore) []Datastore {
 	sorted := append([]Datastore(nil), candidates...)
 	if len(sorted) < 2 {
 		return sorted
 	}
 
 	now := time.Now()
-	failures, inFlight := globalDatastoreSelectionRuntime.snapshot(now)
+	failures, inFlight := s.runtime.snapshot(now)
 
 	var maxFreeBytes float64
 	var maxFailures float64
@@ -149,7 +134,6 @@ func (autopilotDatastoreSelector) Sort(candidates []Datastore) []Datastore {
 		}
 	}
 
-	scores := make([]SelectionScore, 0, len(sorted))
 	scoreByID := make(map[int]SelectionScore, len(sorted))
 	for _, candidate := range sorted {
 		freeRatio := 0.0
@@ -180,10 +164,7 @@ func (autopilotDatastoreSelector) Sort(candidates []Datastore) []Datastore {
 		}
 		score.TotalScore = score.FreeRatioScore + score.AbsoluteFreeScore - score.FailurePenalty - score.InFlightPenalty
 		scoreByID[candidate.ID] = score
-		scores = append(scores, score)
 	}
-
-	globalDatastoreSelectionRuntime.rememberScores(scores)
 
 	sort.SliceStable(sorted, func(i, j int) bool {
 		left := scoreByID[sorted[i].ID]

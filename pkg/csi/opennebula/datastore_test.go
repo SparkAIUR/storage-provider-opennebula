@@ -398,19 +398,68 @@ func TestOrderDatastoresOrderedPreservesConfiguredOrder(t *testing.T) {
 }
 
 func TestOrderDatastoresAutopilotPrefersHealthierDatastore(t *testing.T) {
-	resetDatastoreSelectionRuntime()
-	recordDatastoreProvisioningResult(100, false)
-	recordDatastoreProvisioningResult(100, false)
-	finish := beginDatastoreAttempt(101)
+	runtimeA := newDatastoreSelectionRuntime()
+	runtimeA.recordResult(100, false)
+	runtimeA.recordResult(100, false)
+	finish := runtimeA.beginAttempt(101)
 	defer finish()
 
-	ordered, err := OrderDatastores([]Datastore{
+	candidates := []Datastore{
 		{ID: 100, FreeBytes: 90, TotalBytes: 100},
 		{ID: 101, FreeBytes: 80, TotalBytes: 100},
 		{ID: 102, FreeBytes: 70, TotalBytes: 100},
-	}, DatastoreSelectionPolicyAutopilot)
+	}
+
+	ordered, err := orderDatastores(candidates, DatastoreSelectionPolicyAutopilot, runtimeA)
 	require.NoError(t, err)
 	assert.Equal(t, []int{102, 101, 100}, []int{ordered[0].ID, ordered[1].ID, ordered[2].ID})
+
+	// A separate runtime (or nil compatibility wrapper) does not inherit runtimeA's failures.
+	runtimeB := newDatastoreSelectionRuntime()
+	isolated, err := orderDatastores(candidates, DatastoreSelectionPolicyAutopilot, runtimeB)
+	require.NoError(t, err)
+	assert.Equal(t, []int{100, 101, 102}, []int{isolated[0].ID, isolated[1].ID, isolated[2].ID})
+
+	compat, err := OrderDatastores(candidates, DatastoreSelectionPolicyAutopilot)
+	require.NoError(t, err)
+	assert.Equal(t, []int{100, 101, 102}, []int{compat[0].ID, compat[1].ID, compat[2].ID})
+}
+
+func TestResolveDatastoresSkipsDisabledAndAggregatesWhenNoneEnabled(t *testing.T) {
+	disabled := newTypedTestDatastore(100, "disabled-ds", "fs", "local", "IMAGE", nil)
+	disabled.StateRaw = 1
+	enabled := newTypedTestDatastore(101, "enabled-ds", "fs", "local", "IMAGE", nil)
+
+	resolved, err := ResolveDatastores([]datastoreSchema.Datastore{disabled, enabled}, DatastoreSelectionConfig{
+		Identifiers:  []string{"100", "101"},
+		AllowedTypes: []string{"local"},
+	})
+	require.NoError(t, err)
+	require.Len(t, resolved, 1)
+	assert.Equal(t, 101, resolved[0].ID)
+
+	disabled2 := newTypedTestDatastore(102, "disabled-ds-2", "fs", "local", "IMAGE", nil)
+	disabled2.StateRaw = 1
+	_, err = ResolveDatastores([]datastoreSchema.Datastore{disabled, disabled2}, DatastoreSelectionConfig{
+		Identifiers:  []string{"100", "102"},
+		AllowedTypes: []string{"local"},
+	})
+	require.Error(t, err)
+	assert.True(t, IsDatastoreConfigError(err))
+	assert.Contains(t, err.Error(), `"100"`)
+	assert.Contains(t, err.Error(), `"102"`)
+}
+
+func TestDatastoreCanonicalHelpers(t *testing.T) {
+	assert.Equal(t, "IMAGE", Datastore{Category: "0"}.CanonicalCategory())
+	assert.Equal(t, "SYSTEM", Datastore{Category: "SYSTEM_DS"}.CanonicalCategory())
+	assert.Equal(t, "FILE", Datastore{Category: "FILE_DS"}.CanonicalCategory())
+	assert.Equal(t, "UNKNOWN", Datastore{}.CanonicalCategory())
+
+	assert.Equal(t, "ceph-rbd", Datastore{Backend: "ceph"}.CanonicalBackend())
+	assert.Equal(t, "ceph-rbd", Datastore{Type: "ceph-rbd"}.CanonicalBackend())
+	assert.Equal(t, "cephfs", Datastore{Backend: "cephfs"}.CanonicalBackend())
+	assert.Equal(t, "local", Datastore{Backend: "local"}.CanonicalBackend())
 }
 
 func TestValidateCompatibleSystemDatastore(t *testing.T) {

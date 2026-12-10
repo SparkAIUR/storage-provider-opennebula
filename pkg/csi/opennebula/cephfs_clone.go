@@ -301,13 +301,16 @@ func planCephFSCloneTarget(name string, datastore Datastore, overrideGroup strin
 	return metadata, nil
 }
 
-func noCephFSCloneTargetError(name string, insufficientCapacity []string) error {
-	if len(insufficientCapacity) > 0 {
-		return &datastoreCapacityError{
-			message: fmt.Sprintf("none of the configured CephFS datastores had enough free capacity for clone target %q; attempted datastores: %s", name, strings.Join(insufficientCapacity, ",")),
-		}
+func noCephFSCloneTargetError(name string, candidateErrors []error, insufficientCapacity []string) error {
+	if len(candidateErrors) == 0 && len(insufficientCapacity) == 0 {
+		return &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem clone provisioning"}
 	}
-	return &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem clone provisioning"}
+	return aggregateCandidateErrors(
+		"clone shared volume",
+		candidateErrors,
+		insufficientCapacity,
+		fmt.Sprintf("none of the configured CephFS datastores had enough free capacity for clone target %q; attempted datastores: %s", name, strings.Join(insufficientCapacity, ",")),
+	)
 }
 
 // cloneIntoCandidates admits a destination, binds or starts the clone, and
@@ -317,6 +320,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 	var release cephFSSeedRelease
 	attemptedDatastores := make([]int, 0, len(candidates))
 	insufficientCapacity := make([]string, 0)
+	var candidateErrors []error
 
 	for _, datastore := range candidates {
 		attemptedDatastores = append(attemptedDatastores, datastore.ID)
@@ -325,11 +329,18 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 		metadata, err := planCephFSCloneTarget(req.Name, datastore, overrideGroup)
 		if err != nil {
-			return nil, release, err
+			candidateErrors = append(candidateErrors, err)
+			continue
 		}
 
 		// Admission runs before any backend access for this destination.
 		if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore, sourceDatastore); err != nil {
+			var authErr *candidateAuthorizationError
+			if errors.As(err, &authErr) && ctx.Err() == nil {
+				p.selectionRuntime.recordResult(datastore.ID, false)
+				candidateErrors = append(candidateErrors, authErr.cause)
+				continue
+			}
 			return nil, release, err
 		}
 		snapshot, seed, bound := plan.forTarget(req, metadata)
@@ -354,14 +365,14 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}
 
 		if !exists && datastore.FreeBytes > 0 && req.SizeBytes > datastore.FreeBytes {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
 			continue
 		}
 
 		var outcome cephFSCloneOutcome
 		var acknowledged bool
-		finishAttempt := beginDatastoreAttempt(datastore.ID)
+		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		if !exists && seed != nil {
 			plan.seed = seed
 			admit := func() error {
@@ -435,10 +446,10 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 			}
 		}
 		if err != nil {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			return nil, release, err
 		}
-		recordDatastoreProvisioningResult(datastore.ID, true)
+		p.selectionRuntime.recordResult(datastore.ID, true)
 
 		reused := exists || !acknowledged
 		capacityBytes, err := p.readSubvolumeQuota(ctx, datastore, metadata, req.Secrets)
@@ -508,7 +519,7 @@ func (p *CephFSVolumeProvider) cloneIntoCandidates(ctx context.Context, req Shar
 		}, release, nil
 	}
 
-	return nil, release, noCephFSCloneTargetError(req.Name, insufficientCapacity)
+	return nil, release, noCephFSCloneTargetError(req.Name, candidateErrors, insufficientCapacity)
 }
 
 // cephFSCloneSourceVerifier checks the source Ceph reports for a clone. Ceph

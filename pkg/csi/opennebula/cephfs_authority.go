@@ -69,13 +69,25 @@ func (p *CephFSVolumeProvider) authorizeCephFSWrite(ctx context.Context, authori
 	return ctx.Err()
 }
 
+type candidateAuthorizationError struct {
+	cause error
+}
+
+func (e *candidateAuthorizationError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *candidateAuthorizationError) Unwrap() error {
+	return e.cause
+}
+
 func (p *CephFSVolumeProvider) authorizeCephFSProvisioning(ctx context.Context, selection DatastoreSelectionConfig, target Datastore, related ...Datastore) error {
 	if err := p.verifyCephFSBacking(ctx, &selection, target, related...); err != nil {
 		return err
 	}
 	if selection.Authorize != nil {
 		if err := selection.Authorize(ctx, target.ID); err != nil {
-			return err
+			return &candidateAuthorizationError{cause: err}
 		}
 	}
 	if err := ctx.Err(); err != nil {

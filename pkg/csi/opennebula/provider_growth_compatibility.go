@@ -13,7 +13,7 @@ import (
 	vm "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 )
 
-var supportedGrowthVersion = regexp.MustCompile(`^7\.4\.(0|[1-9][0-9]*)$`)
+var supportedGrowthVersion = regexp.MustCompile(`^7\.4\.(0|[1-9][0-9]*)(?:-([1-9][0-9]*))?$`)
 
 // authorizePersistentDiskGrowth is operation-specific. Probe and satisfied-capacity
 // retries retain 7.4.0 support. No result is cached across growth attempts.
@@ -53,12 +53,18 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 	if err != nil {
 		return deny(fmt.Sprintf("cannot authenticate provider version: %v", err))
 	}
-	if !supportedGrowthVersion.MatchString(version) {
+	matches := supportedGrowthVersion.FindStringSubmatch(version)
+	if matches == nil {
 		return deny(fmt.Sprintf("unqualified provider version %q; require canonical 7.4.patch", version))
 	}
-	patch, err := strconv.ParseUint(strings.TrimPrefix(version, "7.4."), 10, 64)
+	patch, err := strconv.ParseUint(matches[1], 10, 64)
 	if err != nil {
 		return deny("provider patch version is out of range")
+	}
+	if matches[2] != "" {
+		if _, err := strconv.ParseUint(matches[2], 10, 64); err != nil {
+			return deny("provider revision version is out of range")
+		}
 	}
 	if target != "NONE" && patch < 1 {
 		return deny(fmt.Sprintf("provider %s lacks persistent %s-target detach metadata support", version, target))

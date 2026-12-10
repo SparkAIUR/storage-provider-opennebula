@@ -268,14 +268,14 @@ func ReadDatastoreInventory(ctx context.Context, ctrl *goca.Controller) (Datasto
 }
 
 func ReadProvisioningDatastoreResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
-	return readDatastoreResolver(ctx, ctrl, true)
+	return readDatastoreResolverWithRuntime(ctx, ctrl, true, nil)
 }
 
 func ReadDatastoreAuditResolver(ctx context.Context, ctrl *goca.Controller) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
-	return readDatastoreResolver(ctx, ctrl, false)
+	return readDatastoreResolverWithRuntime(ctx, ctrl, false, nil)
 }
 
-func readDatastoreResolver(ctx context.Context, ctrl *goca.Controller, forProvisioning bool) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
+func readDatastoreResolverWithRuntime(ctx context.Context, ctrl *goca.Controller, forProvisioning bool, runtime *datastoreSelectionRuntime) (func(DatastoreSelectionConfig) ([]Datastore, error), error) {
 	rows, err := readDatastoreAuthorityPool(ctx, ctrl)
 	if err != nil {
 		return nil, err
@@ -288,7 +288,7 @@ func readDatastoreResolver(ctx context.Context, ctrl *goca.Controller, forProvis
 		if err != nil {
 			return nil, err
 		}
-		ordered, err := OrderDatastores(resolved, selection.Policy)
+		ordered, err := orderDatastores(resolved, selection.Policy, runtime)
 		if err != nil {
 			return nil, err
 		}
@@ -310,7 +310,11 @@ func readDatastoreResolver(ctx context.Context, ctrl *goca.Controller, forProvis
 }
 
 func resolveProvisioningDatastores(ctx context.Context, ctrl *goca.Controller, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	resolve, err := ReadProvisioningDatastoreResolver(ctx, ctrl)
+	return resolveProvisioningDatastoresWithRuntime(ctx, ctrl, selection, nil)
+}
+
+func resolveProvisioningDatastoresWithRuntime(ctx context.Context, ctrl *goca.Controller, selection DatastoreSelectionConfig, runtime *datastoreSelectionRuntime) ([]Datastore, error) {
+	resolve, err := readDatastoreResolverWithRuntime(ctx, ctrl, true, runtime)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get datastores info: %w", err)
 	}

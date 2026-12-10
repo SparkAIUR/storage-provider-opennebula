@@ -135,6 +135,35 @@ func completedSelectedDiskSize(info *vm.VM, disk shared.Disk) (int64, error) {
 	return diskSizeBytesFromTemplate(disk)
 }
 
+// resolveDetachVolumeSizeBytes verifies disk capacity for detach. It fails closed
+// whenever an active resize is observed (RESIZE/SIZE_PREV or a *RESIZE* LCM state),
+// while distinguishing non-resize ACTIVE/HOTPLUG so waitForDetachState can wait
+// for the VM to return to RUNNING.
+func resolveDetachVolumeSizeBytes(info *vm.VM, disk shared.Disk) (int64, bool, error) {
+	if prev, e := disk.Get("SIZE_PREV"); e == nil && strings.TrimSpace(prev) != "" {
+		return 0, false, fmt.Errorf("disk resize remains pending")
+	}
+	if marker, e := disk.Get("RESIZE"); e == nil && marker != "" && marker != "NO" && marker != "0" && marker != "false" {
+		return 0, false, fmt.Errorf("disk resize remains pending")
+	}
+	state, lcm, err := info.State()
+	if err != nil {
+		return 0, false, err
+	}
+	if strings.Contains(lcm.String(), "RESIZE") {
+		return 0, false, fmt.Errorf("VM disk resize in progress: %s/%s", state, lcm)
+	}
+	if (state == vm.Active && lcm == vm.Running) || (state == vm.Poweroff && lcm == vm.LcmInit) {
+		size, err := diskSizeBytesFromTemplate(disk)
+		return size, false, err
+	}
+	if state == vm.Active && lcm == vm.Hotplug {
+		size, err := diskSizeBytesFromTemplate(disk)
+		return size, true, err
+	}
+	return 0, false, fmt.Errorf("VM is not in an eligible detach state: %s/%s", state, lcm)
+}
+
 func (p *PersistentDiskVolumeProvider) persistVerifiedSize(ctx context.Context, volume string, identity attachmentVMIdentity, diskID, id int, completed int64) error {
 	var size int64
 	err := p.verifyGrowthMutation(ctx, identity, id, func() error {

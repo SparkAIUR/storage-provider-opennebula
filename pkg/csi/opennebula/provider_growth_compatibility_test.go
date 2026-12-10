@@ -201,7 +201,9 @@ func TestProviderGrowthCompatibilityVersions(t *testing.T) {
 		version string
 		allowed bool
 	}{
-		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
+		{"7.4.0", false}, {"7.4.1", true}, {"7.4.10", true}, {"7.4.1-1", true}, {"7.4.2-1", true}, {"7.4.2-2", true}, {"7.4.10-12", true},
+		{"7.4.0-1", false}, {"7.4.2-0", false}, {"7.4.2-01", false}, {"7.4.2-", false}, {"7.4.2-1-2", false}, {" 7.4.2-1", false}, {"7.4.2-1 ", false}, {"7.4.2-1\n", false}, {"7.4.2-1rc1", false}, {"7.4.2-1+vendor", false}, {"7.4.2-18446744073709551616", false},
+		{"7.4.01", false}, {"7.4.02", false}, {"7.4.2-ee", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false}, {"OpenNebula 7.4.2", false}, {" 7.4.2", false}, {"7.4.2 ", false}, {"7.4.2\n", false}, {"7.4.2.0", false}, {"7.4.00", false}, {"7.4", false}, {"7.5.1", false}, {"8.0.1", false}, {"7.3.99", false}, {"7.4.1-rc.1", false}, {"7.4.1+vendor", false}, {"OpenNebula 7.4.1", false}, {"7.4.1 (vendor)", false}, {" 7.4.1", false}, {"7.4.1\n", false}, {"7.4.-1", false}, {"7.4.18446744073709551616", false}, {"", false},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			p, st := growthCompatibilityFixture(t, tc.version, false)
@@ -259,6 +261,51 @@ func TestProviderGrowthCompatibility742AdmitsAffectedTargets(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestProviderGrowthCompatibility742RevisionAnd740Revision(t *testing.T) {
+	for _, target := range []string{"SYSTEM", "SELF", "NONE"} {
+		for _, restoring := range []bool{false, true} {
+			t.Run(fmt.Sprintf("7.4.2-1/%s/restoration=%t", target, restoring), func(t *testing.T) {
+				p, st := growthCompatibilityFixture(t, "7.4.2-1", restoring, func(c *growthFixtureConfig) {
+					c.diskFacts = strings.ReplaceAll(persistentSystemDiskFacts, "<LN_TARGET>SYSTEM</LN_TARGET>", "<LN_TARGET>"+target+"</LN_TARGET>")
+					if target == "NONE" {
+						c.diskFacts = persistentNoneDiskFacts
+					}
+				})
+				ctx := context.Background()
+				if restoring {
+					require.NoError(t, p.RestoreVolumeCapacity(ctx, "volume-test", 11, 7))
+				} else {
+					size, err := p.ExpandVolume(ctx, "volume-test", 256*sizeConversion, false)
+					require.NoError(t, err)
+					require.EqualValues(t, 256*sizeConversion, size)
+				}
+				require.EqualValues(t, 1, st.versionCalls.Load())
+				require.EqualValues(t, 1, st.resizeCalls.Load())
+				require.EqualValues(t, 1, st.metadataWrites.Load())
+			})
+		}
+	}
+
+	t.Run("7.4.0-1/NONE allowed", func(t *testing.T) {
+		p, st := growthCompatibilityFixture(t, "7.4.0-1", false, func(c *growthFixtureConfig) {
+			c.diskFacts = persistentNoneDiskFacts
+		})
+		size, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+		require.NoError(t, err)
+		require.EqualValues(t, 256*sizeConversion, size)
+		require.EqualValues(t, 1, st.resizeCalls.Load())
+	})
+
+	t.Run("7.4.0-1/SYSTEM rejected", func(t *testing.T) {
+		p, st := growthCompatibilityFixture(t, "7.4.0-1", false)
+		_, err := p.ExpandVolume(context.Background(), "volume-test", 256*sizeConversion, false)
+		require.Error(t, err)
+		require.True(t, IsDatastoreConfigError(err))
+		require.Zero(t, st.resizeCalls.Load())
+		require.Zero(t, st.metadataWrites.Load())
+	})
 }
 
 func TestProviderGrowthCompatibility742RejectsUnverifiedImageReadback(t *testing.T) {
