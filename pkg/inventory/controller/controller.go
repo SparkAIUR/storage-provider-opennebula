@@ -4,18 +4,23 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	hostSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/host"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
 	vmSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -73,6 +78,7 @@ const (
 	hotplugDiagnosticsConfigMapName                          = "opennebula-csi-hotplug-diagnostics"
 	sharedBackendAttr                                        = "SPARKAI_CSI_SHARE_BACKEND"
 	defaultValidationImagePullPolicy       corev1.PullPolicy = corev1.PullIfNotPresent
+	defaultSyncTickTimeout                                   = 60 * time.Second
 )
 
 type latestBenchmarkResult struct {
@@ -96,6 +102,8 @@ type Syncer struct {
 	namespace                    string
 	resyncDatastores             time.Duration
 	resyncNodes                  time.Duration
+	syncTimeout                  time.Duration
+	nowFn                        func() time.Time
 	validationEnabled            bool
 	defaultValidationImage       string
 	validationAllowedTypes       []string
@@ -105,6 +113,11 @@ type Syncer struct {
 	hotplugDiagnosisConfig       opennebula.HotplugDiagnosisConfig
 	syncDatastoresFn             func(context.Context) error
 	syncNodesFn                  func(context.Context) error
+
+	healthMu          sync.RWMutex
+	startedAt         time.Time
+	lastDatastoreSync time.Time
+	lastNodeSync      time.Time
 }
 
 func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error {
@@ -192,7 +205,7 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	if err := mgr.Add(syncer); err != nil {
 		return err
 	}
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+	if err := mgr.AddHealthzCheck("healthz", syncer.CheckHealthz); err != nil {
 		return err
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
@@ -206,6 +219,93 @@ func (s *Syncer) NeedLeaderElection() bool {
 	return true
 }
 
+func (s *Syncer) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Syncer) syncTickTimeout() time.Duration {
+	if s != nil && s.syncTimeout > 0 {
+		return s.syncTimeout
+	}
+	return defaultSyncTickTimeout
+}
+
+func (s *Syncer) markStarted() {
+	if s == nil {
+		return
+	}
+	s.healthMu.Lock()
+	s.startedAt = s.now()
+	s.healthMu.Unlock()
+}
+
+func (s *Syncer) recordDatastoreSyncSuccess() {
+	if s == nil {
+		return
+	}
+	s.healthMu.Lock()
+	s.lastDatastoreSync = s.now()
+	s.healthMu.Unlock()
+}
+
+func (s *Syncer) recordNodeSyncSuccess() {
+	if s == nil {
+		return
+	}
+	s.healthMu.Lock()
+	s.lastNodeSync = s.now()
+	s.healthMu.Unlock()
+}
+
+// CheckHealthz reports unhealthy once the sync loops have started and either
+// datastore or node sync has failed to succeed within its freshness window.
+func (s *Syncer) CheckHealthz(_ *http.Request) error {
+	if s == nil {
+		return nil
+	}
+	s.healthMu.RLock()
+	startedAt := s.startedAt
+	lastDS := s.lastDatastoreSync
+	lastNode := s.lastNodeSync
+	s.healthMu.RUnlock()
+
+	if startedAt.IsZero() {
+		return nil
+	}
+	now := s.now()
+	dsInterval := s.resyncDatastores
+	if dsInterval <= 0 {
+		dsInterval = 60 * time.Second
+	}
+	nodeInterval := s.resyncNodes
+	if nodeInterval <= 0 {
+		nodeInterval = 30 * time.Second
+	}
+	timeout := s.syncTickTimeout()
+	dsMaxStale := max(3*dsInterval, 2*timeout)
+	nodeMaxStale := max(3*nodeInterval, 2*timeout)
+
+	if lastDS.IsZero() {
+		if age := now.Sub(startedAt); age > dsMaxStale {
+			return fmt.Errorf("datastore inventory sync has not succeeded since startup (%s elapsed)", age.Round(time.Second))
+		}
+	} else if age := now.Sub(lastDS); age > dsMaxStale {
+		return fmt.Errorf("datastore inventory sync is stale (%s since last success)", age.Round(time.Second))
+	}
+
+	if lastNode.IsZero() {
+		if age := now.Sub(startedAt); age > nodeMaxStale {
+			return fmt.Errorf("node inventory sync has not succeeded since startup (%s elapsed)", age.Round(time.Second))
+		}
+	} else if age := now.Sub(lastNode); age > nodeMaxStale {
+		return fmt.Errorf("node inventory sync is stale (%s since last success)", age.Round(time.Second))
+	}
+	return nil
+}
+
 func (s *Syncer) Start(ctx context.Context) error {
 	log := crlog.FromContext(ctx).WithName("inventory-sync")
 	log.Info("starting inventory sync loops",
@@ -213,6 +313,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 		"resyncNodes", s.resyncNodes.String(),
 		"validationEnabled", s.validationEnabled,
 	)
+	s.markStarted()
 	dsTicker := time.NewTicker(s.resyncDatastores)
 	defer dsTicker.Stop()
 	nodeTicker := time.NewTicker(s.resyncNodes)
@@ -242,17 +343,33 @@ func (s *Syncer) Start(ctx context.Context) error {
 }
 
 func (s *Syncer) syncDatastoresOnce(ctx context.Context) error {
+	tickCtx, cancel := context.WithTimeout(ctx, s.syncTickTimeout())
+	defer cancel()
+	var err error
 	if s != nil && s.syncDatastoresFn != nil {
-		return s.syncDatastoresFn(ctx)
+		err = s.syncDatastoresFn(tickCtx)
+	} else {
+		err = s.syncDatastores(tickCtx)
 	}
-	return s.syncDatastores(ctx)
+	if err == nil {
+		s.recordDatastoreSyncSuccess()
+	}
+	return err
 }
 
 func (s *Syncer) syncNodesOnce(ctx context.Context) error {
+	tickCtx, cancel := context.WithTimeout(ctx, s.syncTickTimeout())
+	defer cancel()
+	var err error
 	if s != nil && s.syncNodesFn != nil {
-		return s.syncNodesFn(ctx)
+		err = s.syncNodesFn(tickCtx)
+	} else {
+		err = s.syncNodes(tickCtx)
 	}
-	return s.syncNodes(ctx)
+	if err == nil {
+		s.recordNodeSyncSuccess()
+	}
+	return err
 }
 
 func (s *Syncer) syncDatastores(ctx context.Context) error {
@@ -282,31 +399,41 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 	for _, pvc := range pvcs.Items {
 		pvcByNSName[pvc.Namespace+"/"+pvc.Name] = pvc
 	}
+	usageIndex := buildDatastoreUsageIndex(pvs.Items, pvcByNSName, scs.Items, vas.Items)
 
 	var dsList inventoryv1alpha1.OpenNebulaDatastoreList
 	if err := s.apiReader.List(ctx, &dsList); err != nil {
 		return err
 	}
+	var syncErr error
+	anyDSMutated := false
 	discoveredIDs := make(map[int]datastoreSchema.Datastore, len(inventory.Datastores))
 	for _, ds := range inventory.Datastores {
 		discoveredIDs[ds.ID] = ds
-		if err := s.ensureDatastoreObject(ctx, ds, dsList.Items); err != nil {
-			return err
+		mutated, ensureErr := s.ensureDatastoreObject(ctx, ds, dsList.Items)
+		if ensureErr != nil {
+			log.Error(ensureErr, "failed ensuring datastore inventory object", "datastoreID", ds.ID, "datastoreName", ds.Name)
+			syncErr = errors.Join(syncErr, ensureErr)
+			continue
+		}
+		if mutated {
+			anyDSMutated = true
 		}
 	}
-	if err := s.reconcileBenchmarkRuns(ctx, discoveredIDs, scs.Items); err != nil {
-		return err
-	}
-	latestBenchmarks, err := s.loadLatestBenchmarkResults(ctx)
-	if err != nil {
-		return err
+	latestBenchmarks, benchErr := s.reconcileBenchmarkRunsAndSummarize(ctx, discoveredIDs, scs.Items)
+	if benchErr != nil {
+		log.Error(benchErr, "failed loading datastore benchmark runs")
+		syncErr = errors.Join(syncErr, benchErr)
 	}
 
-	if err := s.apiReader.List(ctx, &dsList); err != nil {
-		return err
+	if anyDSMutated {
+		if err := s.apiReader.List(ctx, &dsList); err != nil {
+			return errors.Join(syncErr, err)
+		}
 	}
 	log.Info("reconciling datastore inventory", "discoveredCount", len(inventory.Datastores), "objectCount", len(dsList.Items))
 
+	hostPool := cachedHostPool{ctrl: s.ctrl}
 	for _, item := range dsList.Items {
 		specID := item.Spec.Discovery.OpenNebulaDatastoreID
 		datastoreID, known := inventorycache.DatastoreRecordID(&item)
@@ -335,7 +462,9 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			}
 			if !apiequality.Semantic.DeepEqual(item.Status, status.Status) {
 				if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(&item, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
-					return err
+					log.Error(err, "failed to patch unauthoritative datastore status", "datastoreObject", item.Name)
+					syncErr = errors.Join(syncErr, err)
+					continue
 				}
 			}
 			continue
@@ -386,7 +515,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			)
 			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
-				return err
+				syncErr = errors.Join(syncErr, err)
+				continue
 			}
 			log.Info("patched datastore status",
 				"datastoreObject", item.Name,
@@ -399,30 +529,32 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			continue
 		}
 		normalized := normalizeDatastore(ds, inventory.Topology[ds.ID])
-		status.Status = s.buildDatastoreStatus(item, ds, normalized, pvs.Items, pvcByNSName, scs.Items, vas.Items, latestBenchmarks[ds.ID])
+		status.Status = s.buildDatastoreStatusWithIndex(item, ds, normalized, usageIndex, latestBenchmarks[ds.ID])
 		nextStatus := &status.Status
 		candidate, strictlyProvisionable := inventory.Provisioning[ds.ID]
 		feasibility := meta.FindStatusCondition(nextStatus.Conditions, "ProvisioningFeasible")
-		if !strictlyProvisionable && feasibility != nil && feasibility.Status == metav1.ConditionTrue {
-			feasibility.Status = metav1.ConditionFalse
-			feasibility.Reason = "ProviderDatastoreIneligible"
-			feasibility.Message = "Datastore does not meet OpenNebula CSI provisioning requirements"
-		}
-		if normalized.Enabled && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed {
-			prerequisite := normalized
-			if strictlyProvisionable {
-				prerequisite = candidate
+		if !isSystemDatastore(normalized) {
+			if !strictlyProvisionable && feasibility != nil && feasibility.Status == metav1.ConditionTrue {
+				feasibility.Status = metav1.ConditionFalse
+				feasibility.Reason = "ProviderDatastoreIneligible"
+				feasibility.Message = "Datastore does not meet OpenNebula CSI provisioning requirements"
 			}
-			if err := opennebula.ProvisioningFeasible(ctx, s.ctrl, prerequisite, s.bridgeIdentities); err != nil {
-				nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
-				nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
-				if feasibility != nil {
-					feasibility.Status = metav1.ConditionFalse
-					feasibility.Reason = "ProviderPrerequisiteUnknown"
-					feasibility.Message = err.Error()
+			if normalized.Enabled && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed {
+				prerequisite := normalized
+				if strictlyProvisionable {
+					prerequisite = candidate
 				}
-			} else if strictlyProvisionable && inventorycache.CheckValidationDatastoreRecord(status, datastoreID) == nil {
-				nextStatus.ValidationEligible = s.validationEligible(item, candidate)
+				if reason, prereqErr := s.checkDatastoreProvisioningPrerequisites(ctx, prerequisite, &hostPool); prereqErr != nil {
+					nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
+					nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
+					if feasibility != nil {
+						feasibility.Status = metav1.ConditionFalse
+						feasibility.Reason = reason
+						feasibility.Message = prereqErr.Error()
+					}
+				} else if strictlyProvisionable && inventorycache.CheckValidationDatastoreRecord(status, datastoreID) == nil {
+					nextStatus.ValidationEligible = s.validationEligible(item, candidate)
+				}
 			}
 		}
 		carryConditionTransitions(item.Status.Conditions, nextStatus.Conditions)
@@ -435,7 +567,8 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			)
 			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})); err != nil {
 				log.Error(err, "failed to patch datastore status", "datastoreObject", item.Name, "datastoreID", datastoreID)
-				return err
+				syncErr = errors.Join(syncErr, err)
+				continue
 			}
 			log.Info("patched datastore status",
 				"datastoreObject", item.Name,
@@ -452,7 +585,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return syncErr
 }
 
 func (s *Syncer) syncNodes(ctx context.Context) error {
@@ -474,16 +607,25 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	for _, pv := range pvs.Items {
 		pvByName[pv.Name] = pv
 	}
+	vasByNode := make(map[string][]storagev1.VolumeAttachment, len(nodes.Items))
+	for _, va := range vas.Items {
+		if va.Spec.NodeName != "" {
+			vasByNode[va.Spec.NodeName] = append(vasByNode[va.Spec.NodeName], va)
+		}
+	}
 
+	var syncErr error
 	for _, node := range nodes.Items {
 		if err := s.ensureNodeObject(ctx, node); err != nil {
-			return err
+			log.Error(err, "failed ensuring node inventory object", "node", node.Name)
+			syncErr = errors.Join(syncErr, err)
+			continue
 		}
 	}
 
 	var nodeList inventoryv1alpha1.OpenNebulaNodeList
 	if err := s.client.List(ctx, &nodeList); err != nil {
-		return err
+		return errors.Join(syncErr, err)
 	}
 	log.Info("reconciling node inventory", "kubernetesNodeCount", len(nodes.Items), "objectCount", len(nodeList.Items))
 
@@ -491,15 +633,24 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	if err != nil {
 		log.Error(err, "failed to list OpenNebula datastores for node inventory")
 	}
-	hotplugStates, _ := s.loadHotplugStateMap(ctx)
-	hotplugObservations, _ := s.loadHotplugObservationMap(ctx)
+	hotplugStates, err := s.loadHotplugStateMap(ctx)
+	if err != nil {
+		log.Error(err, "failed to load hotplug cooldown state")
+	}
+	hotplugObservations, err := s.loadHotplugObservationMap(ctx)
+	if err != nil {
+		log.Error(err, "failed to load hotplug diagnostics observations")
+	}
 
 	nodeByName := make(map[string]corev1.Node, len(nodes.Items))
 	for _, node := range nodes.Items {
 		nodeByName[node.Name] = node
 	}
 
+	vmResolver := &vmPoolResolver{ctrl: s.ctrl}
+	pendingObservations := make(map[string]opennebula.HotplugObservation)
 	for _, item := range nodeList.Items {
+		base := item.DeepCopy()
 		status := item.DeepCopy()
 		node, ok := nodeByName[item.Name]
 		if !ok {
@@ -515,12 +666,19 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 			if apiequality.Semantic.DeepEqual(item.Status, status.Status) {
 				continue
 			}
-			if err := s.client.Status().Update(ctx, status); err != nil {
-				return err
+			if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
+				log.Error(err, "failed to patch missing node status", "node", item.Name)
+				syncErr = errors.Join(syncErr, err)
+				continue
 			}
 			continue
 		}
-		nextStatus := s.buildNodeStatus(ctx, item, node, vas.Items, pvByName, systemDatastore, hotplugStates, hotplugObservations)
+		nextStatus, observation := s.buildNodeStatusWithResolver(ctx, item, node, vasByNode[node.Name], pvByName, systemDatastore, hotplugStates, hotplugObservations, vmResolver)
+		if observation != nil {
+			if prev, exists := hotplugObservations[observation.Node]; !exists || prev != *observation {
+				pendingObservations[observation.Node] = *observation
+			}
+		}
 		systemDSID := nextStatus.OpenNebula.SystemDatastoreID
 		topologyNode, err := s.syncNodeTopologyLabel(ctx, node, systemDSID)
 		if err != nil {
@@ -562,19 +720,28 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 		if apiequality.Semantic.DeepEqual(item.Status, nextStatus) {
 			continue
 		}
-		if err := s.client.Status().Update(ctx, status); err != nil {
-			return err
+		if err := s.client.Status().Patch(ctx, status, ctrlclient.MergeFrom(base)); err != nil {
+			log.Error(err, "failed to patch node status", "node", item.Name)
+			syncErr = errors.Join(syncErr, err)
+			continue
 		}
 	}
 
-	return nil
+	if len(pendingObservations) > 0 {
+		if err := s.persistHotplugObservations(ctx, pendingObservations); err != nil {
+			log.Error(err, "failed to persist hotplug diagnostics observations")
+			syncErr = errors.Join(syncErr, err)
+		}
+	}
+
+	return syncErr
 }
 
-func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.Datastore, records []inventoryv1alpha1.OpenNebulaDatastore) error {
+func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.Datastore, records []inventoryv1alpha1.OpenNebulaDatastore) (bool, error) {
 	name := datastoreObjectName(ds.ID)
 	current, found, err := inventorycache.ResolveDatastoreRecord(records, ds.ID)
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	if found {
 		if current.Name == name && current.Spec.Discovery.OpenNebulaDatastoreID != nil {
@@ -582,10 +749,13 @@ func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.D
 			if current.Spec.Discovery.ExpectedBackend != desiredBackend {
 				updated := current.DeepCopy()
 				updated.Spec.Discovery.ExpectedBackend = desiredBackend
-				return s.client.Update(ctx, updated)
+				if err := s.client.Update(ctx, updated); err != nil {
+					return false, err
+				}
+				return true, nil
 			}
 		}
-		return nil
+		return false, nil
 	}
 	obj := &inventoryv1alpha1.OpenNebulaDatastore{
 		TypeMeta: metav1.TypeMeta{
@@ -608,7 +778,10 @@ func (s *Syncer) ensureDatastoreObject(ctx context.Context, ds datastoreSchema.D
 			},
 		},
 	}
-	return s.client.Create(ctx, obj)
+	if err := s.client.Create(ctx, obj); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Syncer) ensureNodeObject(ctx context.Context, node corev1.Node) error {
@@ -634,20 +807,116 @@ func (s *Syncer) ensureNodeObject(ctx context.Context, node corev1.Node) error {
 	return s.client.Create(ctx, obj)
 }
 
+type cachedHostPool struct {
+	ctrl   *goca.Controller
+	loaded bool
+	hosts  []hostSchema.Host
+	err    error
+}
+
+func (c *cachedHostPool) get(ctx context.Context) ([]hostSchema.Host, error) {
+	if c.loaded {
+		return c.hosts, c.err
+	}
+	c.loaded = true
+	if c.ctrl == nil {
+		c.err = fmt.Errorf("ceph bridge provider observation unavailable")
+		return nil, c.err
+	}
+	pool, err := c.ctrl.Hosts().InfoContext(ctx)
+	if err != nil {
+		c.err = fmt.Errorf("ceph bridge availability unknown: %w", err)
+		return nil, c.err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		c.err = ctxErr
+		return nil, c.err
+	}
+	c.hosts = pool.Hosts
+	return c.hosts, nil
+}
+
+func (s *Syncer) checkDatastoreProvisioningPrerequisites(ctx context.Context, ds opennebula.Datastore, hostPool *cachedHostPool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "ProviderPrerequisiteUnknown", err
+	}
+	if !ds.Enabled {
+		return "ProviderDisabled", fmt.Errorf("datastore %d is disabled in OpenNebula", ds.ID)
+	}
+	if !ds.RequiresCephBridge() {
+		return "", nil
+	}
+	if ds.Ceph == nil {
+		return "ProviderPrerequisiteFailed", fmt.Errorf("datastore %d has no Ceph bridge configuration", ds.ID)
+	}
+	hosts, err := hostPool.get(ctx)
+	if err != nil {
+		return "ProviderPrerequisiteUnknown", err
+	}
+	if err := opennebula.CephBridgeFeasible(ds, hosts, s.bridgeIdentities); err != nil {
+		return "ProviderPrerequisiteFailed", err
+	}
+	return "", nil
+}
+
+type datastoreUsageIndex struct {
+	attachedPVs    map[string]struct{}
+	pvsByDatastore map[int][]corev1.PersistentVolume
+	pvcByNSName    map[string]corev1.PersistentVolumeClaim
+	scsByDatastore map[int][]storagev1.StorageClass
+}
+
+func buildDatastoreUsageIndex(pvs []corev1.PersistentVolume, pvcByNSName map[string]corev1.PersistentVolumeClaim, scs []storagev1.StorageClass, vas []storagev1.VolumeAttachment) datastoreUsageIndex {
+	attachedPVs := make(map[string]struct{}, len(vas))
+	for _, va := range vas {
+		if va.Spec.Source.PersistentVolumeName != nil {
+			attachedPVs[*va.Spec.Source.PersistentVolumeName] = struct{}{}
+		}
+	}
+	pvsByDatastore := make(map[int][]corev1.PersistentVolume)
+	for _, pv := range pvs {
+		if pvDatastoreID, ok := datastoreIDFromPV(pv); ok {
+			pvsByDatastore[pvDatastoreID] = append(pvsByDatastore[pvDatastoreID], pv)
+		}
+	}
+	scsByDatastore := make(map[int][]storagev1.StorageClass)
+	for _, sc := range scs {
+		for _, id := range storageClassDatastoreIDs(sc) {
+			scsByDatastore[id] = append(scsByDatastore[id], sc)
+		}
+	}
+	return datastoreUsageIndex{
+		attachedPVs:    attachedPVs,
+		pvsByDatastore: pvsByDatastore,
+		pvcByNSName:    pvcByNSName,
+		scsByDatastore: scsByDatastore,
+	}
+}
+
 func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore, ds datastoreSchema.Datastore, normalized opennebula.Datastore, pvs []corev1.PersistentVolume, pvcByNSName map[string]corev1.PersistentVolumeClaim, scs []storagev1.StorageClass, vas []storagev1.VolumeAttachment, benchmark *latestBenchmarkResult) inventoryv1alpha1.OpenNebulaDatastoreStatus {
+	index := buildDatastoreUsageIndex(pvs, pvcByNSName, scs, vas)
+	return s.buildDatastoreStatusWithIndex(item, ds, normalized, index, benchmark)
+}
+
+func (s *Syncer) buildDatastoreStatusWithIndex(item inventoryv1alpha1.OpenNebulaDatastore, ds datastoreSchema.Datastore, normalized opennebula.Datastore, index datastoreUsageIndex, benchmark *latestBenchmarkResult) inventoryv1alpha1.OpenNebulaDatastoreStatus {
+	crdType := datastoreCRDType(normalized)
+	crdBackend := normalizeDatastoreBackend(ds)
+	if crdBackend == "local" && datastoreCRDBackend(normalized) != "local" {
+		crdBackend = datastoreCRDBackend(normalized)
+	}
 	status := inventoryv1alpha1.OpenNebulaDatastoreStatus{
 		ObservedGeneration: item.Generation,
 		ID:                 ptr.To(normalized.ID),
-		Name:               datastoreDisplayName(item, inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{ID: ptr.To(normalized.ID), Name: normalized.Name, Type: normalized.Type}),
-		Type:               normalized.Type,
-		Backend:            normalized.Backend,
+		Name:               datastoreDisplayName(item, inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{ID: ptr.To(normalized.ID), Name: normalized.Name, Type: crdType}),
+		Type:               crdType,
+		Backend:            crdBackend,
 		OpenNebula: inventoryv1alpha1.OpenNebulaDatastoreOpenNebulaStatus{
 			ID:                         ptr.To(normalized.ID),
 			Name:                       normalized.Name,
 			State:                      datastoreStateString(ds),
 			DSMad:                      normalized.DSMad,
 			TMMad:                      normalized.TMMad,
-			Type:                       normalized.Type,
+			Type:                       crdType,
 			CompatibleSystemDatastores: append([]int(nil), normalized.CompatibleSystemDatastores...),
 		},
 		Capacity: inventoryv1alpha1.OpenNebulaDatastoreCapacityStatus{
@@ -658,23 +927,12 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 	}
 
 	storageClasses := make(map[string]struct{})
-	attachedHandles := make(map[string]struct{})
-	for _, va := range vas {
-		if va.Spec.Source.PersistentVolumeName != nil {
-			attachedHandles[*va.Spec.Source.PersistentVolumeName] = struct{}{}
-		}
-	}
-
-	for _, pv := range pvs {
-		pvDatastoreID, ok := datastoreIDFromPV(pv)
-		if !ok || pvDatastoreID != normalized.ID {
-			continue
-		}
+	for _, pv := range index.pvsByDatastore[normalized.ID] {
 		status.Usage.PersistentVolumeCount++
 		if quantity, ok := pv.Spec.Capacity[corev1.ResourceStorage]; ok {
 			status.Capacity.ProvisionedPVBytes += quantity.Value()
 		}
-		if _, ok := attachedHandles[pv.Name]; ok {
+		if _, ok := index.attachedPVs[pv.Name]; ok {
 			status.Usage.AttachedVolumeCount++
 		}
 		if pv.Spec.StorageClassName != "" {
@@ -687,19 +945,17 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 				Name:      pv.Spec.ClaimRef.Name,
 				UID:       string(pv.Spec.ClaimRef.UID),
 			})
-			if pvc, ok := pvcByNSName[pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name]; ok {
+			if pvc, ok := index.pvcByNSName[pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name]; ok {
 				if quantity, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
 					status.Capacity.RequestedPVCBytes += quantity.Value()
 				}
 			}
 		}
 	}
-	referencedByStorageClass := false
-	for _, sc := range scs {
-		if storageClassUsesDatastore(sc, normalized.ID) {
-			storageClasses[sc.Name] = struct{}{}
-			referencedByStorageClass = true
-		}
+	matchedSCs := index.scsByDatastore[normalized.ID]
+	referencedByStorageClass := len(matchedSCs) > 0
+	for _, sc := range matchedSCs {
+		storageClasses[sc.Name] = struct{}{}
 	}
 	status.Usage.StorageClasses = sortedKeys(storageClasses)
 	status.ReferencedByStorageClass = referencedByStorageClass
@@ -714,19 +970,134 @@ func (s *Syncer) buildDatastoreStatus(item inventoryv1alpha1.OpenNebulaDatastore
 			status.MetricsDisplay = summary
 		}
 	}
-	status.Health = datastoreHealthForDisplay(status.Capacity.TotalBytes, item.Spec.Discovery.ExpectedBackend, normalized.Backend)
+	status.Health = datastoreHealthForDisplay(status.Capacity.TotalBytes, item.Spec.Discovery.ExpectedBackend, crdBackend)
 	if !normalized.Enabled {
 		status.Health = inventoryv1alpha1.DatastoreHealthInvalid
 	}
 	status.Phase = datastorePhaseForDisplay(status.Health, item.ProvisioningEnabled(), item.Spec.Discovery.Allowed, item.Spec.MaintenanceMode, referencedByStorageClass)
 	status.LastValidationAge = validationAgeDisplay(status.Validation)
 	refreshValidationDisplay(&status)
-	status.StorageClassDetails = buildStorageClassDetails(scs, normalized)
+	status.StorageClassDetails = buildStorageClassDetails(matchedSCs, normalized)
 	status.Conditions = datastoreConditions(item, normalized, status, benchmark)
 	return status
 }
 
+type vmPoolRow struct {
+	IDs   []string `xml:"ID"`
+	Names []string `xml:"NAME"`
+}
+
+type vmPoolResolver struct {
+	ctrl         *goca.Controller
+	loaded       bool
+	err          error
+	byExactName  map[string][]int
+	byLowerName  map[string][]int
+	invalidNames map[string]error
+	idCounts     map[int]int
+}
+
+func (r *vmPoolResolver) load(ctx context.Context) error {
+	if r.loaded {
+		return r.err
+	}
+	r.loaded = true
+	if r.ctrl == nil {
+		r.err = errors.New("opennebula controller is nil")
+		return r.err
+	}
+	response, err := r.ctrl.Client.VMPoolInfo(ctx, parameters.PoolWhoAll, -1, -1, -1, "")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		r.err = ctxErr
+		return r.err
+	}
+	if err != nil {
+		r.err = fmt.Errorf("failed to list OpenNebula VMs: %w", err)
+		return r.err
+	}
+	var pool struct {
+		XMLName xml.Name    `xml:"VM_POOL"`
+		VMs     []vmPoolRow `xml:"VM"`
+	}
+	if err := xml.Unmarshal([]byte(response.Body()), &pool); err != nil {
+		r.err = err
+		return r.err
+	}
+	r.byExactName = make(map[string][]int, len(pool.VMs))
+	r.byLowerName = make(map[string][]int, len(pool.VMs))
+	r.invalidNames = make(map[string]error)
+	r.idCounts = make(map[int]int, len(pool.VMs))
+	for _, row := range pool.VMs {
+		for _, rawID := range row.IDs {
+			if id, convErr := strconv.Atoi(strings.TrimSpace(rawID)); convErr == nil && id >= 0 {
+				r.idCounts[id]++
+			}
+		}
+		var rowErr error
+		var id int
+		if len(row.IDs) != 1 {
+			rowErr = fmt.Errorf("%w: invalid multiplicity of VM ID", opennebula.ErrConflictingAttachmentEvidence)
+		} else {
+			parsed, convErr := strconv.Atoi(strings.TrimSpace(row.IDs[0]))
+			if convErr != nil || parsed < 0 {
+				rowErr = fmt.Errorf("%w: invalid VM ID", opennebula.ErrConflictingAttachmentEvidence)
+			} else {
+				id = parsed
+			}
+		}
+		if rowErr == nil && (len(row.Names) != 1 || strings.TrimSpace(row.Names[0]) == "") {
+			rowErr = fmt.Errorf("%w: invalid VM NAME", opennebula.ErrConflictingAttachmentEvidence)
+		}
+		if rowErr != nil {
+			for _, name := range row.Names {
+				key := strings.ToLower(name)
+				if _, exists := r.invalidNames[key]; !exists {
+					r.invalidNames[key] = rowErr
+				}
+			}
+			continue
+		}
+		name := row.Names[0]
+		r.byExactName[name] = append(r.byExactName[name], id)
+		lower := strings.ToLower(name)
+		r.byLowerName[lower] = append(r.byLowerName[lower], id)
+	}
+	return nil
+}
+
+func (r *vmPoolResolver) resolve(ctx context.Context, vmName string) (int, string, error) {
+	if err := r.load(ctx); err != nil {
+		return -1, opennebula.VMResolutionNotFound, err
+	}
+	if rowErr, bad := r.invalidNames[strings.ToLower(vmName)]; bad {
+		return -1, opennebula.VMResolutionNotFound, rowErr
+	}
+	path := opennebula.VMResolutionByName
+	matches := r.byExactName[vmName]
+	if len(matches) == 0 {
+		path = opennebula.VMResolutionPoolExactMatch
+		matches = r.byLowerName[strings.ToLower(vmName)]
+	}
+	switch len(matches) {
+	case 0:
+		return -1, opennebula.VMResolutionNotFound, &opennebula.VMNotFoundError{Name: vmName}
+	case 1:
+		id := matches[0]
+		if r.idCounts[id] > 1 {
+			return -1, opennebula.VMResolutionNotFound, fmt.Errorf("%w: VM %d occurs under more than one identity", opennebula.ErrConflictingAttachmentEvidence, id)
+		}
+		return id, path, nil
+	default:
+		return -1, opennebula.VMResolutionDuplicateMatch, &opennebula.VMDuplicateNameError{Name: vmName, Match: append([]int(nil), matches...)}
+	}
+}
+
 func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, systemDatastore func(int) (datastoreSchema.Datastore, error), hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation) inventoryv1alpha1.OpenNebulaNodeStatus {
+	status, _ := s.buildNodeStatusWithResolver(ctx, item, node, vas, pvByName, systemDatastore, hotplugStates, hotplugObservations, nil)
+	return status
+}
+
+func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventoryv1alpha1.OpenNebulaNode, node corev1.Node, vas []storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, systemDatastore func(int) (datastoreSchema.Datastore, error), hotplugStates map[string]opennebula.HotplugCooldownState, hotplugObservations map[string]opennebula.HotplugObservation, vmResolver *vmPoolResolver) (inventoryv1alpha1.OpenNebulaNodeStatus, *opennebula.HotplugObservation) {
 	log := crlog.FromContext(ctx).WithName("inventory-node-status")
 	status := inventoryv1alpha1.OpenNebulaNodeStatus{
 		ObservedGeneration: item.Generation,
@@ -745,7 +1116,16 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 	if strings.TrimSpace(vmName) == "" {
 		vmName = node.Name
 	}
-	vmID, resolutionPath, err := opennebula.ResolveNodeVMID(ctx, s.ctrl, vmName)
+	var (
+		vmID           int
+		resolutionPath string
+		err            error
+	)
+	if vmResolver != nil {
+		vmID, resolutionPath, err = vmResolver.resolve(ctx, vmName)
+	} else {
+		vmID, resolutionPath, err = opennebula.ResolveNodeVMID(ctx, s.ctrl, vmName)
+	}
 	if err != nil {
 		log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", -1, "error", err.Error())
 		status.Phase = inventoryv1alpha1.NodePhaseNotFound
@@ -755,14 +1135,14 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 				newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
 				newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMDuplicateMatch", "Multiple OpenNebula VMs matched the node name"),
 			}
-			return status
+			return status, nil
 		}
 		status.DisplayState = "VMNotFound"
 		status.Conditions = []metav1.Condition{
 			newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
 			newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMNotFound", "OpenNebula VM was not found"),
 		}
-		return status
+		return status, nil
 	}
 	log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", vmID)
 	response, err := s.ctrl.Client.VMInfo(ctx, vmID, true)
@@ -777,7 +1157,7 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 			newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
 			newCondition("OpenNebulaVMFound", metav1.ConditionFalse, "VMLookupFailed", "OpenNebula VM lookup failed"),
 		}
-		return status
+		return status, nil
 	}
 	vmState, vmLCM, _ := vmInfo.State()
 	systemHistory, systemHistoryErr := opennebula.DecodeVMSystemDatastoreHistory([]byte(response.Body()))
@@ -803,7 +1183,6 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 		s.hotplugDiagnosisConfig,
 	)
 	status.Hotplug.Diagnosis = convertHotplugDiagnosisStatus(diagnosis)
-	s.persistHotplugObservation(ctx, observation)
 	if systemHistoryErr == nil && systemDatastore != nil {
 		if ds, err := systemDatastore(systemHistory.DSID); err == nil {
 			status.OpenNebula.SystemDatastoreID = ptr.To(ds.ID)
@@ -868,7 +1247,7 @@ func (s *Syncer) buildNodeStatus(ctx context.Context, item inventoryv1alpha1.Ope
 		newCondition("HotplugStuck", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck, "HotplugStuck", "HotplugNotStuck"), status.Hotplug.Diagnosis.Message),
 		newCondition("HotplugPressureAcceptable", boolCondition(status.ActiveHotplugPressure < 8), boolReason(status.ActiveHotplugPressure < 8, "HotplugPressureNormal", "HotplugPressureHigh"), fmt.Sprintf("Node has %d active CSI attachment(s)", status.ActiveHotplugPressure)),
 	}
-	return status
+	return status, &observation
 }
 
 func recordNodeVolumeAttachmentStatus(status *inventoryv1alpha1.OpenNebulaNodeStatus, va storagev1.VolumeAttachment, pvByName map[string]corev1.PersistentVolume, vmInfo *vmSchema.VM) {
@@ -999,18 +1378,51 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 	if err := s.apiReader.List(ctx, &runList); err != nil {
 		return err
 	}
+	s.reconcileBenchmarkRunList(ctx, runList.Items, discovered, scs)
+	return nil
+}
+
+func (s *Syncer) reconcileBenchmarkRunsAndSummarize(ctx context.Context, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass) (map[int]*latestBenchmarkResult, error) {
+	var reader ctrlclient.Reader = s.client
+	if reader == nil {
+		reader = s.apiReader
+	}
+	var runList inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+	if err := reader.List(ctx, &runList); err != nil {
+		return nil, err
+	}
+	anyActive := s.reconcileBenchmarkRunList(ctx, runList.Items, discovered, scs)
+	if anyActive {
+		refreshReader := s.apiReader
+		if refreshReader == nil {
+			refreshReader = s.client
+		}
+		var refreshed inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRunList
+		if err := refreshReader.List(ctx, &refreshed); err != nil {
+			return summarizeLatestBenchmarkResults(runList.Items), err
+		}
+		runList = refreshed
+	}
+	return summarizeLatestBenchmarkResults(runList.Items), nil
+}
+
+func (s *Syncer) reconcileBenchmarkRunList(ctx context.Context, items []inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass) bool {
 	var children map[string][]ctrlclient.Object
 	var discoveryErr error
 	discoveryDone := false
-	for _, item := range runList.Items {
+	anyActive := false
+	for _, item := range items {
 		var err error
 		if !strings.EqualFold(item.Name, "auto") && !hasString(item.Finalizers, benchmarkAutoHandoff) &&
 			(!item.DeletionTimestamp.IsZero() || item.Generation != item.Status.ObservedGeneration || !isTerminalValidationPhase(item.Status.Phase)) {
+			anyActive = true
 			if !discoveryDone {
 				children, discoveryErr = s.listBenchmarkChildren(ctx)
 				discoveryDone = true
 			}
 			err = discoveryErr
+		} else if strings.EqualFold(item.Name, "auto") || hasString(item.Finalizers, benchmarkAutoHandoff) {
+			anyActive = true
 		}
 		if err == nil {
 			err = s.reconcileBenchmarkRun(ctx, item, discovered, scs, children[item.Name])
@@ -1027,7 +1439,7 @@ func (s *Syncer) reconcileBenchmarkRuns(ctx context.Context, discovered map[int]
 			crlog.FromContext(ctx).Error(err, "Reconcile benchmark run", "benchmarkRun", item.Name, "runUID", item.UID)
 		}
 	}
-	return nil
+	return anyActive
 }
 
 func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun, discovered map[int]datastoreSchema.Datastore, scs []storagev1.StorageClass, children []ctrlclient.Object) error {
@@ -1145,10 +1557,7 @@ func (s *Syncer) reconcileBenchmarkRun(ctx context.Context, item inventoryv1alph
 			return false, err
 		}
 		if message == "" {
-			datastoreName, backend = fresh.Name, fresh.Backend
-			if backend == "ceph" {
-				backend = "ceph-rbd"
-			}
+			datastoreName, backend = fresh.Name, datastoreCRDBackend(fresh)
 			resolved = s.resolveBenchmarkRun(item, backend)
 			return true, nil
 		}
@@ -1476,9 +1885,13 @@ func (s *Syncer) loadLatestBenchmarkResults(ctx context.Context) (map[int]*lates
 	if err := s.apiReader.List(ctx, &runList); err != nil {
 		return nil, err
 	}
+	return summarizeLatestBenchmarkResults(runList.Items), nil
+}
+
+func summarizeLatestBenchmarkResults(items []inventoryv1alpha1.OpenNebulaDatastoreBenchmarkRun) map[int]*latestBenchmarkResult {
 	results := make(map[int]*latestBenchmarkResult)
-	for i := range runList.Items {
-		run := runList.Items[i]
+	for i := range items {
+		run := items[i]
 		if run.Status.Phase != inventoryv1alpha1.ValidationPhaseSucceeded ||
 			strings.Contains(run.Status.Message, historicalValidationMessage) ||
 			run.Status.ObservedGeneration != run.Generation || run.Spec.DatastoreID == nil ||
@@ -1496,7 +1909,7 @@ func (s *Syncer) loadLatestBenchmarkResults(ctx context.Context) (map[int]*lates
 			}
 		}
 	}
-	return results, nil
+	return results
 }
 
 func (s *Syncer) reconcileValidation(ctx context.Context, ds *inventoryv1alpha1.OpenNebulaDatastore) error {
@@ -2359,10 +2772,39 @@ func datastoreObjectName(id int) string {
 
 func normalizeDatastore(ds datastoreSchema.Datastore, compatibility []int) opennebula.Datastore {
 	result := opennebula.NormalizeDatastore(ds)
-	result.Type = normalizeDatastoreType(ds)
-	result.Backend = normalizeDatastoreBackend(ds)
 	result.CompatibleSystemDatastores = compatibility
 	return result
+}
+
+func isSystemDatastore(ds opennebula.Datastore) bool {
+	return strings.EqualFold(strings.TrimSpace(ds.Category), string(datastoreSchema.System))
+}
+
+func datastoreCRDType(ds opennebula.Datastore) string {
+	switch strings.ToUpper(strings.TrimSpace(ds.Category)) {
+	case string(datastoreSchema.Image):
+		return string(datastoreSchema.Image)
+	case string(datastoreSchema.System):
+		return string(datastoreSchema.System)
+	case string(datastoreSchema.File):
+		return string(datastoreSchema.File)
+	case "":
+		return "UNKNOWN"
+	default:
+		return strings.ToUpper(strings.TrimSpace(ds.Category))
+	}
+}
+
+func datastoreCRDBackend(ds opennebula.Datastore) string {
+	for _, candidate := range []string{ds.Backend, ds.Type, ds.TMMad, ds.DSMad} {
+		switch strings.ToLower(strings.TrimSpace(candidate)) {
+		case "ceph", "rbd", "ceph-rbd":
+			return "ceph-rbd"
+		case "cephfs":
+			return "cephfs"
+		}
+	}
+	return "local"
 }
 
 func normalizeDatastoreBackend(ds datastoreSchema.Datastore) string {
@@ -2374,31 +2816,7 @@ func normalizeDatastoreBackend(ds datastoreSchema.Datastore) string {
 			return "cephfs"
 		}
 	}
-	normalized := strings.ToLower(strings.TrimSpace(ds.TMMad))
-	switch normalized {
-	case "ceph":
-		return "ceph-rbd"
-	case "cephfs":
-		return "cephfs"
-	default:
-		return "local"
-	}
-}
-
-func normalizeDatastoreType(ds datastoreSchema.Datastore) string {
-	trimmed := strings.ToUpper(strings.TrimSpace(ds.Type))
-	switch trimmed {
-	case "0":
-		return string(datastoreSchema.Image)
-	case "1":
-		return string(datastoreSchema.System)
-	case "2":
-		return string(datastoreSchema.File)
-	}
-	if trimmed == "" {
-		return "UNKNOWN"
-	}
-	return trimmed
+	return datastoreCRDBackend(opennebula.NormalizeDatastore(ds))
 }
 
 const unknownCapacityDisplay = "Unknown / Unknown (-)"
@@ -2687,15 +3105,20 @@ func datastoreIDFromPV(pv corev1.PersistentVolume) (int, bool) {
 	return id, err == nil
 }
 
-func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool {
+func storageClassDatastoreIDs(sc storagev1.StorageClass) []int {
 	identifiers := strings.Split(sc.Parameters["datastoreIDs"], ",")
+	ids := make([]int, 0, len(identifiers))
 	for _, identifier := range identifiers {
 		id, err := strconv.Atoi(strings.TrimSpace(identifier))
-		if err == nil && id == datastoreID {
-			return true
+		if err == nil && !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
-	return false
+	return ids
+}
+
+func storageClassUsesDatastore(sc storagev1.StorageClass, datastoreID int) bool {
+	return slices.Contains(storageClassDatastoreIDs(sc), datastoreID)
 }
 
 func (s *Syncer) validateNewValidationStorageClass(sc *storagev1.StorageClass, datastoreID int) error {
@@ -3535,13 +3958,22 @@ func benchmarkNodeDeviceReportBlocks(report benchmarkNodeDeviceReport) bool {
 }
 
 func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized opennebula.Datastore, status inventoryv1alpha1.OpenNebulaDatastoreStatus, benchmark *latestBenchmarkResult) []metav1.Condition {
-	provisioningAllowed := item.ProvisioningEnabled() && item.Spec.Discovery.Allowed && normalized.Enabled
+	isSystem := isSystemDatastore(normalized)
+	crdBackend := datastoreCRDBackend(normalized)
+	if status.Backend != "" {
+		crdBackend = status.Backend
+	}
+
+	provisioningAllowed := !isSystem && item.ProvisioningEnabled() && item.Spec.Discovery.Allowed && normalized.Enabled
 	provisioningReason := "ProvisioningEnabled"
 	provisioningMessage := "Datastore accepts new provisioning requests"
 	switch {
 	case !item.DeletionTimestamp.IsZero():
 		provisioningReason = "DatastoreTerminating"
 		provisioningMessage = "Datastore is terminating"
+	case isSystem:
+		provisioningReason = "SystemDatastore"
+		provisioningMessage = "System datastores host VM disks and do not accept CSI provisioning"
 	case item.Spec.MaintenanceMode:
 		provisioningReason = "ProvisioningDisabled"
 		provisioningMessage = maintenanceMessage(item.Spec.MaintenanceMessage)
@@ -3556,11 +3988,11 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 		provisioningMessage = "Datastore is excluded from CSI provisioning"
 	}
 
-	backendMatch := !expectedBackendMismatch(item.Spec.Discovery.ExpectedBackend, normalized.Backend)
+	backendMatch := !expectedBackendMismatch(item.Spec.Discovery.ExpectedBackend, crdBackend)
 	backendReason := boolReason(backendMatch, "DatastoreFound", "BackendMismatch")
 	backendMessage := "Datastore backend matches expected backend"
 	if !backendMatch {
-		backendMessage = fmt.Sprintf("Expected backend %q, found %q", item.Spec.Discovery.ExpectedBackend, normalized.Backend)
+		backendMessage = fmt.Sprintf("Expected backend %q, found %q", item.Spec.Discovery.ExpectedBackend, crdBackend)
 	}
 
 	capacityValid := status.Capacity.TotalBytes > 0
@@ -3575,30 +4007,37 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 	provisioningFeasible := provisioningAllowed && backendMatch && capacityValid
 	provisioningFeasibleReason := boolReason(provisioningFeasible, "ProvisioningFeasible", "ProvisioningBlocked")
 	provisioningFeasibleMessage := "Datastore is eligible for provisioning"
-	if !provisioningFeasible {
+	if isSystem {
+		provisioningFeasibleReason = "SystemDatastore"
+		provisioningFeasibleMessage = "System datastores host VM disks and do not accept CSI provisioning"
+	} else if !provisioningFeasible {
 		provisioningFeasibleMessage = "Datastore is not currently eligible for provisioning; inspect ProvisioningEnabled, BackendMatch, and CapacityReported"
 	}
 
 	attachFeasible := true
 	attachReason := "AttachFeasible"
 	attachMessage := "Attach feasibility checks passed"
-	requiresSystemDatastoreCompatibility := normalized.Backend == "ceph-rbd" ||
-		normalized.Backend == "ceph" ||
-		(normalized.Backend == "local" && strings.Contains(strings.ToLower(strings.TrimSpace(normalized.TMMad)), "fs_lvm"))
-	if requiresSystemDatastoreCompatibility {
-		if len(normalized.CompatibleSystemDatastores) == 0 {
-			attachFeasible = false
-			attachReason = "NoCompatibleSystemDatastores"
-			attachMessage = fmt.Sprintf("%s datastore does not report effective compatible system datastores", normalized.Backend)
-		} else {
-			attachMessage = fmt.Sprintf("%s datastore reports effective compatible system datastores %v", normalized.Backend, normalized.CompatibleSystemDatastores)
+	if isSystem {
+		attachReason = "SystemDatastoreTarget"
+		attachMessage = "System datastore is an attachment target for VM disks"
+	} else {
+		requiresSystemDatastoreCompatibility := crdBackend == "ceph-rbd" ||
+			(crdBackend == "local" && strings.Contains(strings.ToLower(strings.TrimSpace(normalized.TMMad)), "fs_lvm"))
+		if requiresSystemDatastoreCompatibility {
+			if len(normalized.CompatibleSystemDatastores) == 0 {
+				attachFeasible = false
+				attachReason = "NoCompatibleSystemDatastores"
+				attachMessage = fmt.Sprintf("%s datastore does not report effective compatible system datastores", crdBackend)
+			} else {
+				attachMessage = fmt.Sprintf("%s datastore reports effective compatible system datastores %v", crdBackend, normalized.CompatibleSystemDatastores)
+			}
 		}
 	}
 
 	secretValid := true
 	secretReason := "SecretsNotRequired"
 	secretMessage := "No datastore-level secret references are required"
-	if normalized.Backend == "cephfs" {
+	if crdBackend == "cephfs" {
 		secretReason = "StorageClassSecretsEvaluated"
 		secretMessage = "CephFS StorageClass secret references were evaluated"
 		for _, detail := range status.StorageClassDetails {
@@ -3632,7 +4071,7 @@ func datastoreConditions(item inventoryv1alpha1.OpenNebulaDatastore, normalized 
 		newCondition("AttachFeasible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("NodeSystemDatastoreCompatible", boolCondition(attachFeasible), attachReason, attachMessage),
 		newCondition("CephSecretsValid", boolCondition(secretValid), secretReason, secretMessage),
-		datastoreValidationCondition(&item, normalized.Backend, status.Validation),
+		datastoreValidationCondition(&item, crdBackend, status.Validation),
 		newCondition("RecentBenchmarkSucceeded", boolCondition(benchmarkSucceeded), benchmarkReason, benchmarkMessage),
 		newCondition("ReferencedByStorageClass", boolCondition(status.ReferencedByStorageClass), referenceReason, referenceMessage),
 	}
@@ -3681,6 +4120,7 @@ func maintenanceMessage(message string) string {
 }
 
 func buildStorageClassDetails(scs []storagev1.StorageClass, ds opennebula.Datastore) []inventoryv1alpha1.StorageClassDetail {
+	backend := datastoreCRDBackend(ds)
 	details := make([]inventoryv1alpha1.StorageClassDetail, 0)
 	for _, sc := range scs {
 		if !storageClassUsesDatastore(sc, ds.ID) {
@@ -3698,15 +4138,15 @@ func buildStorageClassDetails(scs []storagev1.StorageClass, ds opennebula.Datast
 			Name:                 sc.Name,
 			VolumeBindingMode:    mode,
 			AllowVolumeExpansion: allowExpansion,
-			BackendCompatible:    storageClassBackendCompatible(sc, ds.Backend),
+			BackendCompatible:    storageClassBackendCompatible(sc, backend),
 		}
-		if ds.Backend == "local" && mode == string(storagev1.VolumeBindingImmediate) {
+		if backend == "local" && mode == string(storagev1.VolumeBindingImmediate) {
 			detail.Warnings = append(detail.Warnings, "local datastore uses Immediate binding")
 		}
 		if !allowExpansion {
 			detail.Warnings = append(detail.Warnings, "volume expansion is disabled")
 		}
-		if ds.Backend == "cephfs" {
+		if backend == "cephfs" {
 			if !hasCompleteCSISecretRef(sc.Parameters, "csi.storage.k8s.io/provisioner-secret-name", "csi.storage.k8s.io/provisioner-secret-namespace") {
 				detail.Warnings = append(detail.Warnings, "cephfs provisioner secret references are incomplete")
 			}
@@ -3882,13 +4322,17 @@ func persistentDiskIDFromVM(vmInfo *vmSchema.VM, volumeHandle string) int {
 	if vmInfo == nil {
 		return 0
 	}
+	target := strings.TrimSpace(volumeHandle)
+	if target == "" {
+		return 0
+	}
 	for _, disk := range vmInfo.Template.GetDisks() {
-		imageID, err := disk.GetI(shared.ImageID)
-		if err != nil {
+		imageName, err := disk.Get("IMAGE")
+		if err != nil || strings.TrimSpace(imageName) != target {
 			continue
 		}
-		if volumeHandle != fmt.Sprintf("pvc-%d", imageID) {
-			// best effort only; most CSI volume handles are PVC IDs rather than image IDs
+		imageID, err := disk.GetI(shared.ImageID)
+		if err != nil {
 			continue
 		}
 		return imageID
@@ -3959,31 +4403,51 @@ func (s *Syncer) loadHotplugObservationMap(ctx context.Context) (map[string]open
 	return result, nil
 }
 
-func (s *Syncer) persistHotplugObservation(ctx context.Context, observation opennebula.HotplugObservation) {
-	if s == nil || s.kube == nil || strings.TrimSpace(observation.Node) == "" {
-		return
+func (s *Syncer) persistHotplugObservations(ctx context.Context, observations map[string]opennebula.HotplugObservation) error {
+	if s == nil || s.kube == nil || len(observations) == 0 {
+		return nil
 	}
-	payload, err := json.Marshal(observation)
-	if err != nil {
-		return
+	encoded := make(map[string]string, len(observations))
+	for node, observation := range observations {
+		if strings.TrimSpace(node) == "" {
+			continue
+		}
+		payload, err := json.Marshal(observation)
+		if err != nil {
+			return fmt.Errorf("marshal hotplug observation for node %s: %w", node, err)
+		}
+		encoded[node] = string(payload)
+	}
+	if len(encoded) == 0 {
+		return nil
 	}
 	cmClient := s.kube.CoreV1().ConfigMaps(s.namespace)
 	current, err := cmClient.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return
+			return err
 		}
-		_, _ = cmClient.Create(ctx, &corev1.ConfigMap{
+		_, createErr := cmClient.Create(ctx, &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: hotplugDiagnosticsConfigMapName, Namespace: s.namespace},
-			Data:       map[string]string{observation.Node: string(payload)},
+			Data:       encoded,
 		}, metav1.CreateOptions{})
-		return
+		return createErr
 	}
 	if current.Data == nil {
-		current.Data = map[string]string{}
+		current.Data = make(map[string]string, len(encoded))
 	}
-	current.Data[observation.Node] = string(payload)
-	_, _ = cmClient.Update(ctx, current, metav1.UpdateOptions{})
+	changed := false
+	for node, payload := range encoded {
+		if current.Data[node] != payload {
+			current.Data[node] = payload
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	_, updateErr := cmClient.Update(ctx, current, metav1.UpdateOptions{})
+	return updateErr
 }
 
 func hotplugObservationPtr(values map[string]opennebula.HotplugObservation, node string) *opennebula.HotplugObservation {

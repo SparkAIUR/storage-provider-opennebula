@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"encoding/xml"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
+	vmSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -844,6 +846,60 @@ func TestSyncNodeTopologyLabelRetainsConflictWithoutProviderEvidence(t *testing.
 	live, err := s.kube.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, node.Labels, live.Labels)
+}
+
+func TestPersistentDiskIDFromVMMatchesImageName(t *testing.T) {
+	require.Zero(t, persistentDiskIDFromVM(nil, "pvc-uid-123"))
+
+	rawVM := `<VM><ID>10</ID><NAME>node-a</NAME><TEMPLATE>` +
+		`<DISK><DISK_ID>0</DISK_ID><IMAGE>os-image</IMAGE><IMAGE_ID>5</IMAGE_ID></DISK>` +
+		`<DISK><DISK_ID>1</DISK_ID><IMAGE> pvc-uid-123 </IMAGE><IMAGE_ID>42</IMAGE_ID></DISK>` +
+		`</TEMPLATE></VM>`
+	var vm vmSchema.VM
+	require.NoError(t, xml.Unmarshal([]byte(rawVM), &vm))
+
+	require.Equal(t, 42, persistentDiskIDFromVM(&vm, "pvc-uid-123"))
+	require.Equal(t, 0, persistentDiskIDFromVM(&vm, "pvc-missing"))
+	require.Equal(t, 0, persistentDiskIDFromVM(&vm, ""))
+}
+
+func TestSyncerBoundedTicksAndHealthzFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var dsDeadline, nodeDeadline bool
+	s := &Syncer{
+		resyncDatastores: 60 * time.Second,
+		resyncNodes:      30 * time.Second,
+		syncTimeout:      45 * time.Second,
+		nowFn:            func() time.Time { return now },
+		syncDatastoresFn: func(ctx context.Context) error {
+			_, dsDeadline = ctx.Deadline()
+			return nil
+		},
+		syncNodesFn: func(ctx context.Context) error {
+			_, nodeDeadline = ctx.Deadline()
+			return nil
+		},
+	}
+
+	require.NoError(t, s.CheckHealthz(nil), "healthz must pass before Start")
+
+	s.markStarted()
+	require.NoError(t, s.CheckHealthz(nil), "healthz must pass during startup grace before first sync")
+
+	require.NoError(t, s.syncDatastoresOnce(context.Background()))
+	require.NoError(t, s.syncNodesOnce(context.Background()))
+	require.True(t, dsDeadline, "syncDatastoresOnce must bound tick context with deadline")
+	require.True(t, nodeDeadline, "syncNodesOnce must bound tick context with deadline")
+	require.NoError(t, s.CheckHealthz(nil))
+
+	now = now.Add(100 * time.Second)
+	require.ErrorContains(t, s.CheckHealthz(nil), "node inventory sync is stale")
+
+	require.NoError(t, s.syncNodesOnce(context.Background()))
+	require.NoError(t, s.CheckHealthz(nil))
+
+	now = now.Add(85 * time.Second)
+	require.ErrorContains(t, s.CheckHealthz(nil), "datastore inventory sync is stale")
 }
 
 func boolPtr(value bool) *bool {

@@ -261,27 +261,41 @@ func (p *Provider) FilterIdentifiers(identifiers []string) ([]string, error) {
 	}
 
 	filtered := make([]string, 0, len(identifiers))
+	var rejected []error
 	for _, identifier := range identifiers {
 		trimmed := strings.TrimSpace(identifier)
 		if trimmed == "" {
 			continue
 		}
-		id, err := strconv.Atoi(trimmed)
-		if err != nil {
+		if strings.EqualFold(trimmed, "default") {
 			filtered = append(filtered, trimmed)
+			continue
+		}
+		id, err := strconv.Atoi(trimmed)
+		if err != nil || id < 0 {
+			rejected = append(rejected, fmt.Errorf("inventory authority rejected invalid datastore identifier %q", trimmed))
 			continue
 		}
 		entry, ok := p.lookup(id)
 		if ok && entry.Conflict != "" {
-			return nil, fmt.Errorf("inventory authority rejected datastore %d: %s", id, entry.Conflict)
+			rejected = append(rejected, fmt.Errorf("inventory authority rejected datastore %d: %s", id, entry.Conflict))
+			continue
 		}
 		if ok && (!entry.Enabled || !entry.Allowed || (entry.Phase != "" && entry.Phase != inventoryv1alpha1.DatastorePhaseEnabled && entry.Phase != inventoryv1alpha1.DatastorePhaseAvailable)) {
-			return nil, fmt.Errorf("inventory authority rejected datastore %d because provisioning is disabled", id)
+			rejected = append(rejected, fmt.Errorf("inventory authority rejected datastore %d because provisioning is disabled", id))
+			continue
 		}
 		if (!ok || entry.StatusOnly) && p.authorityMode == AuthorityModeStrict {
-			return nil, fmt.Errorf("inventory authority rejected datastore %d because no OpenNebulaDatastore object exists", id)
+			rejected = append(rejected, fmt.Errorf("inventory authority rejected datastore %d because no OpenNebulaDatastore object exists", id))
+			continue
 		}
 		filtered = append(filtered, trimmed)
+	}
+	if len(filtered) == 0 && len(rejected) > 0 {
+		return nil, errors.Join(rejected...)
+	}
+	if len(rejected) > 0 {
+		klog.V(2).InfoS("Filtered ineligible candidate datastores", "kept", filtered, "rejected", errors.Join(rejected...))
 	}
 	return filtered, nil
 }
@@ -301,7 +315,9 @@ func (p *Provider) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = p.refresh(ctx)
+			if err := p.refresh(ctx); err != nil && ctx.Err() == nil {
+				klog.ErrorS(err, "Failed to refresh inventory datastore eligibility cache")
+			}
 		}
 	}
 }
