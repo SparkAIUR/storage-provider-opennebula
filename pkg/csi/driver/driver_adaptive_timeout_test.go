@@ -75,7 +75,7 @@ func TestNewDriverResolvesDocumentedFeatureGateDefaults(t *testing.T) {
 
 	require.Equal(t, FeatureGates{
 		CompatibilityAwareSelection: true,
-		DetachedDiskExpansion:       true,
+		DetachedDiskExpansion:       false,
 		CephFSExpansion:             true,
 		CephFSSnapshots:             false,
 		CephFSClones:                false,

@@ -43,6 +43,8 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: {{ include "opennebula-csi.revisionName" (dict "root" . "component" "preflight") }}
+      securityContext:
+{{ include "opennebula-csi.restrictedPodSecurityContext" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -51,6 +53,11 @@ spec:
         - name: preflight
           image: {{ $preflightImage | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           args:
             - "--mode=preflight"
             - "--output=text"
@@ -144,4 +151,7 @@ spec:
             - name: ONE_CSI_PREFLIGHT_PENDING_STORAGECLASSES
               value: {{ $encoded | quote }}
           {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}

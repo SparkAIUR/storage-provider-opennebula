@@ -19,8 +19,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/viper"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -125,11 +125,11 @@ const (
 	defaultOpenNebulaRPCEndpoint                   = "http://localhost:2633/RPC2"
 	defaultDatastorePolicy                         = "least-used"
 	defaultAllowedDatastoreTypes                   = "local,ceph,cephfs"
-	defaultFeatureGates                            = "compatibilityAwareSelection=true,detachedDiskExpansion=true,cephfsExpansion=true,cephfsSnapshots=false,cephfsClones=false,cephfsSelfHealing=false,cephfsPersistentRecovery=true,cephfsKernelMounts=false,localRWOStaleMountRecovery=false,localRWOAutoProtection=false,topologyAccessibility=true"
+	defaultFeatureGates                            = "compatibilityAwareSelection=true,detachedDiskExpansion=false,cephfsExpansion=true,cephfsSnapshots=false,cephfsClones=false,cephfsSelfHealing=false,cephfsPersistentRecovery=true,cephfsKernelMounts=false,localRWOStaleMountRecovery=false,localRWOAutoProtection=false,topologyAccessibility=true"
 	defaultMetricsEndpoint                         = ":9810"
 	defaultKubeAPIQPS                              = 20
 	defaultKubeAPIBurst                            = 40
-	defaultVMHotplugTimeout                        = 60
+	defaultVMHotplugTimeout                        = 120
 	defaultVMHotplugTimeoutBase                    = 120
 	defaultVMHotplugTimeoutStep                    = 60
 	defaultVMHotplugTimeoutMax                     = 900
@@ -208,16 +208,33 @@ const (
 	defaultInventoryValidationDefaultImage         = ""
 )
 
-// CSIPluginConfig holds the configuration for the CSI plugin
-// TODO: implement thread safety
+// CSIPluginConfig holds the configuration for the CSI plugin.
 type CSIPluginConfig struct {
+	mu    *sync.RWMutex
 	viper *viper.Viper
 }
 
 func LoadConfiguration() CSIPluginConfig {
 	return CSIPluginConfig{
+		mu:    &sync.RWMutex{},
 		viper: initViper(),
 	}
+}
+
+func (c *CSIPluginConfig) rlock() func() {
+	if c == nil || c.mu == nil {
+		return func() {}
+	}
+	c.mu.RLock()
+	return c.mu.RUnlock
+}
+
+func (c *CSIPluginConfig) lock() func() {
+	if c == nil || c.mu == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	return c.mu.Unlock
 }
 
 func initViper() *viper.Viper {
@@ -233,10 +250,6 @@ func initViper() *viper.Viper {
 	if err := viper.ReadInConfig(); err == nil {
 		klog.Infof("Using config file: %s", viper.ConfigFileUsed())
 	}
-	viper.WatchConfig()
-	viper.OnConfigChange(func(e fsnotify.Event) {
-		klog.Warningf("Config file changed: %s", e.Name)
-	})
 
 	viper.SetDefault(OpenNebulaRPCEndpointVar, defaultOpenNebulaRPCEndpoint)
 	viper.SetDefault(CephBridgeIdentitiesVar, "")
@@ -337,6 +350,9 @@ func setDatastoreDefaults(v *viper.Viper) {
 }
 
 func (c CSIPluginConfig) WithDatastoreEnvAliases(defaultsEnv, allowedTypesEnv, policyEnv string) (CSIPluginConfig, error) {
+	unlock := c.rlock()
+	defer unlock()
+
 	view := viper.New()
 	view.SetTypeByDefaultValue(true)
 	setDatastoreDefaults(view)
@@ -363,7 +379,7 @@ func (c CSIPluginConfig) WithDatastoreEnvAliases(defaultsEnv, allowedTypesEnv, p
 			return CSIPluginConfig{}, err
 		}
 	}
-	return CSIPluginConfig{viper: view}, nil
+	return CSIPluginConfig{mu: &sync.RWMutex{}, viper: view}, nil
 }
 
 func (c CSIPluginConfig) WithControllerValidationSelection() (CSIPluginConfig, error) {
@@ -385,11 +401,18 @@ func TopologyAccessibility(featureGates string) bool {
 
 func (c CSIPluginConfig) ControllerValidationTopology() (enabled, verified bool) {
 	if raw, present := os.LookupEnv("ONE_CSI_VALIDATION_CONTROLLER_FEATURE_GATES"); present {
-		if raw != "" || !c.viper.InConfig(FeatureGatesVar) {
+		unlock := c.rlock()
+		inConfig := c.viper != nil && c.viper.InConfig(FeatureGatesVar)
+		configFile := ""
+		if inConfig {
+			configFile = c.viper.ConfigFileUsed()
+		}
+		unlock()
+		if raw != "" || !inConfig {
 			return TopologyAccessibility(raw), raw != "unverified"
 		}
 		view := viper.New()
-		view.SetConfigFile(c.viper.ConfigFileUsed())
+		view.SetConfigFile(configFile)
 		view.SetConfigType("yaml")
 		if err := view.ReadInConfig(); err != nil {
 			return true, false
@@ -404,26 +427,51 @@ func (c CSIPluginConfig) ControllerValidationTopology() (enabled, verified bool)
 // and provide a cleaner interface for getting configuration values.
 
 func (c *CSIPluginConfig) GetString(key string) (string, bool) {
+	unlock := c.rlock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return "", false
+	}
 	value := c.viper.GetString(key)
 	return value, c.viper.IsSet(key)
 }
 
 func (c *CSIPluginConfig) GetBool(key string) (bool, bool) {
+	unlock := c.rlock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return false, false
+	}
 	value := c.viper.GetBool(key)
 	return value, c.viper.IsSet(key)
 }
 
 func (c *CSIPluginConfig) GetInt(key string) (int, bool) {
+	unlock := c.rlock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return 0, false
+	}
 	value := c.viper.GetInt(key)
 	return value, c.viper.IsSet(key)
 }
 
 func (c *CSIPluginConfig) GetInt32(key string) (int32, bool) {
+	unlock := c.rlock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return 0, false
+	}
 	value := c.viper.GetInt32(key)
 	return value, c.viper.IsSet(key)
 }
 
 func (c *CSIPluginConfig) GetStringSlice(key string) ([]string, bool) {
+	unlock := c.rlock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return nil, false
+	}
 	if !c.viper.IsSet(key) {
 		return nil, false
 	}
@@ -436,6 +484,11 @@ func (c *CSIPluginConfig) GetStringSlice(key string) ([]string, bool) {
 }
 
 func (c *CSIPluginConfig) OverrideVal(key string, value any) {
+	unlock := c.lock()
+	defer unlock()
+	if c == nil || c.viper == nil {
+		return
+	}
 	c.viper.Set(key, value)
 }
 

@@ -16,6 +16,13 @@ on:
         description: Helm release name
         required: true
         default: opennebula-csi
+      lab_cluster_uid:
+        description: kube-system UID of the approved isolated lab cluster
+        required: true
+      isolated_cluster_approval:
+        description: Explicit approval phrase for invasive isolated lab testing
+        required: true
+        default: ""
 
 permissions:
   contents: read
@@ -51,6 +58,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push staging image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -81,4 +89,8 @@ jobs:
           echo "KUBECONFIG=${RUNNER_TEMP}/kubeconfig" >> "${GITHUB_ENV}"
 
       - name: Validate CephFS staging deployment
+        env:
+          CSI_IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          LAB_CLUSTER_UID: ${{ inputs.lab_cluster_uid }}
+          ISOLATED_DISPOSABLE_CLUSTER_APPROVAL: ${{ inputs.isolated_cluster_approval }}
         run: bash hack/validate-staging-cephfs.sh

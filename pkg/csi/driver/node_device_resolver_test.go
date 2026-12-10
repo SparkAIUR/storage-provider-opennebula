@@ -185,3 +185,69 @@ func reviewDeviceResolutionClock(t *testing.T) {
 	}
 	t.Cleanup(func() { deviceResolverNow = original })
 }
+
+func TestNodeDeviceResolverRespectsContextCancellation(t *testing.T) {
+	withTestDiskPath(t)
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.NodeDeviceRescanOnMissEnabledVar, false)
+	cfg.OverrideVal(config.NodeDeviceUdevSettleTimeoutSecondsVar, 0)
+	resolver := NewNodeDeviceResolver(cfg, reviewDeviceSerialFixture(t, func(string) string { return "" }), func(string) []string {
+		return []string{"/dev/nonexistent"}
+	})
+
+	originalSleep := nodeDeviceSleep
+	sleepCalled := false
+	nodeDeviceSleep = func(ctx context.Context, interval time.Duration) error {
+		sleepCalled = true
+		return originalSleep(ctx, interval)
+	}
+	t.Cleanup(func() { nodeDeviceSleep = originalSleep })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := resolver.Resolve(ctx, "vol-cancel", "sdz", nil, 5*time.Second)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, sleepCalled)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	_, _, err = resolver.Resolve(ctx2, "vol-cancel", "sdz", nil, 5*time.Second)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, sleepCalled)
+}
+
+func TestNodeDeviceResolverForgetAndTTLEviction(t *testing.T) {
+	disk := withTestDiskPath(t)
+	device := filepath.Join(disk, "vdf")
+	require.NoError(t, os.WriteFile(device, []byte("test"), 0o600))
+
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.NodeDeviceCacheTTLSecondsVar, 5)
+	cfg.OverrideVal(config.NodeDeviceRescanOnMissEnabledVar, false)
+	cfg.OverrideVal(config.NodeDeviceUdevSettleTimeoutSecondsVar, 0)
+	resolver := NewNodeDeviceResolver(cfg, reviewDeviceSerialFixture(t, func(string) string { return "onecsi-77" }), func(string) []string {
+		return []string{device}
+	})
+
+	originalNow := deviceResolverNow
+	now := time.Unix(1000, 0).UTC()
+	deviceResolverNow = func() time.Time { return now }
+	t.Cleanup(func() { deviceResolverNow = originalNow })
+
+	resolver.remember("vol-expired", "77", "onecsi-77", device, "")
+	now = now.Add(10 * time.Second)
+	resolver.remember("vol-fresh", "78", "onecsi-78", device, "")
+
+	resolver.mu.RLock()
+	_, hasExpired := resolver.cache["vol-expired"]
+	_, hasFresh := resolver.cache["vol-fresh"]
+	resolver.mu.RUnlock()
+	require.False(t, hasExpired, "expired entry should be evicted on remember")
+	require.True(t, hasFresh)
+
+	resolver.Forget("vol-fresh")
+	resolver.mu.RLock()
+	_, hasFreshAfterForget := resolver.cache["vol-fresh"]
+	resolver.mu.RUnlock()
+	require.False(t, hasFreshAfterForget)
+}

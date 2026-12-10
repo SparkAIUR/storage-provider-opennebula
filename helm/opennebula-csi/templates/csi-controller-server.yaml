@@ -48,6 +48,8 @@ spec:
     spec:
       priorityClassName: system-cluster-critical
       serviceAccountName: {{ include "opennebula-csi.controllerServiceAccountName" . }}
+      securityContext:
+{{ include "opennebula-csi.restrictedPodSecurityContext" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -134,9 +136,13 @@ spec:
           resources:
 {{ toYaml . | nindent 12 }}
           {{- end }}
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
+            - name: tmp
+              mountPath: /tmp
             {{- if $lastNodePreferenceWebhookEnabled }}
             - name: last-node-webhook-tls
               mountPath: /tls/webhook
@@ -158,6 +164,9 @@ spec:
             - "--csi-address=$(ADDRESS)"
             - "--timeout={{ .Values.controller.sidecarTimeoutSeconds }}s"
             - "--leader-election"
+            - "--leader-election-lease-duration={{ $leaderElectionLeaseDuration }}s"
+            - "--leader-election-renew-deadline={{ $leaderElectionRenewDeadline }}s"
+            - "--leader-election-retry-period={{ $leaderElectionRetryPeriod }}s"
             - "--default-fstype=ext4"
             - "--extra-create-metadata"
             {{- if .Values.featureGates.topologyAccessibility }}
@@ -170,6 +179,8 @@ spec:
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
@@ -189,6 +200,9 @@ spec:
             - "--csi-address=$(ADDRESS)"
             - "--timeout={{ .Values.controller.sidecarTimeoutSeconds }}s"
             - "--leader-election"
+            - "--leader-election-lease-duration={{ $leaderElectionLeaseDuration }}s"
+            - "--leader-election-renew-deadline={{ $leaderElectionRenewDeadline }}s"
+            - "--leader-election-retry-period={{ $leaderElectionRetryPeriod }}s"
             - "--worker-threads={{ $controllerAttacherWorkerThreads }}"
             - "--retry-interval-start={{ $controllerAttacherRetryIntervalStart }}s"
             - "--retry-interval-max={{ $controllerAttacherRetryIntervalMax }}s"
@@ -201,6 +215,8 @@ spec:
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
@@ -220,12 +236,17 @@ spec:
             - "--csi-address=$(ADDRESS)"
             - "--timeout={{ .Values.controller.sidecarTimeoutSeconds }}s"
             - "--leader-election"
+            - "--leader-election-lease-duration={{ $leaderElectionLeaseDuration }}s"
+            - "--leader-election-renew-deadline={{ $leaderElectionRenewDeadline }}s"
+            - "--leader-election-retry-period={{ $leaderElectionRetryPeriod }}s"
             {{- if .Values.metrics.enabled }}
             - "--http-endpoint=:{{ .Values.metrics.ports.resizer }}"
             {{- end }}
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
@@ -239,12 +260,17 @@ spec:
             - "--vmodule=leaderelection=0"
             - "--csi-address=$(ADDRESS)"
             - "--leader-election"
+            - "--leader-election-lease-duration={{ $leaderElectionLeaseDuration }}s"
+            - "--leader-election-renew-deadline={{ $leaderElectionRenewDeadline }}s"
+            - "--leader-election-retry-period={{ $leaderElectionRetryPeriod }}s"
             {{- with .Values.snapshotter.extraArgs }}
 {{ toYaml . | nindent 12 }}
             {{- end }}
           env:
             - name: ADDRESS
               value: /csi/csi.sock
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
@@ -256,11 +282,15 @@ spec:
             - --csi-address=/csi/csi.sock
             - --probe-timeout=3s
             - --http-endpoint=:9808
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
       volumes:
         - name: csi-socket-dir
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
         {{- if $lastNodePreferenceWebhookEnabled }}
         - name: last-node-webhook-tls

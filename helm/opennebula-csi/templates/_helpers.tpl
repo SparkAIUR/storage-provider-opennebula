@@ -49,7 +49,47 @@ Create chart name and version as used by the chart label.
 {{- end }}
 
 {{- define "opennebula-csi.lastNodeWebhookSecretName" -}}
+{{- $webhook := (get .Values.driver.lastNodePreference "webhook") | default dict -}}
+{{- $existing := (get $webhook "existingSecret") | default dict -}}
+{{- if (get $existing "name") -}}
+{{- get $existing "name" -}}
+{{- else -}}
 {{- printf "%s-last-node-webhook-tls" (include "opennebula-csi.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "opennebula-csi.lastNodeWebhookFailurePolicy" -}}
+{{- $webhook := (get .Values.driver.lastNodePreference "webhook") | default dict -}}
+{{- $explicit := trim (printf "%v" ((get $webhook "failurePolicy") | default "")) -}}
+{{- if $explicit -}}
+{{- $explicit -}}
+{{- else if le (int .Values.controller.replicaCount) 1 -}}
+{{- "Ignore" -}}
+{{- else -}}
+{{- "Fail" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "opennebula-csi.restrictedPodSecurityContext" -}}
+runAsNonRoot: true
+runAsUser: 65532
+runAsGroup: 65532
+fsGroup: 65532
+seccompProfile:
+  type: RuntimeDefault
+{{- end }}
+
+{{- define "opennebula-csi.restrictedContainerSecurityContext" -}}
+runAsNonRoot: true
+runAsUser: 65532
+runAsGroup: 65532
+readOnlyRootFilesystem: true
+allowPrivilegeEscalation: false
+capabilities:
+  drop:
+    - ALL
+seccompProfile:
+  type: RuntimeDefault
 {{- end }}
 
 {{- define "opennebula-csi.authSecretName" -}}
@@ -178,7 +218,7 @@ Create chart name and version as used by the chart label.
 {{- $lastNodePreferencePolicy := (get $lastNodePreference "policy") | default "local-single-writer" -}}
 {{- $lastNodePreferenceWebhookEnabled := dig "enabled" true $lastNodePreferenceWebhook -}}
 {{- $lastNodePreferenceWebhookPort := (get $lastNodePreferenceWebhook "port") | default 9443 -}}
-{{- $lastNodePreferenceWebhookFailurePolicy := (get $lastNodePreferenceWebhook "failurePolicy") | default "Fail" -}}
+{{- $lastNodePreferenceWebhookFailurePolicy := include "opennebula-csi.lastNodeWebhookFailurePolicy" $root -}}
 {{- $stuckAttachmentReconcilerEnabled := dig "enabled" true $stuckAttachmentReconciler -}}
 {{- $stuckAttachmentReconcilerIntervalSeconds := (get $stuckAttachmentReconciler "intervalSeconds") | default 60 -}}
 {{- $stuckAttachmentOrphanGraceSeconds := (get $stuckAttachmentReconciler "orphanGraceSeconds") | default 120 -}}
@@ -188,6 +228,7 @@ Create chart name and version as used by the chart label.
 {{- $adaptiveTimeoutSampleWindow := (get $adaptiveTimeout "sampleWindow") | default 20 -}}
 {{- $adaptiveTimeoutP95MultiplierPercent := (get $adaptiveTimeout "p95MultiplierPercent") | default 400 -}}
 {{- $adaptiveTimeoutMaxSeconds := (get $adaptiveTimeout "maxSeconds") | default 1800 -}}
+{{- if ne $componentKey "node" }}
 - name: ONE_XMLRPC
   value: {{ $root.Values.oneApiEndpoint | quote }}
 - name: ONE_AUTH
@@ -195,6 +236,7 @@ Create chart name and version as used by the chart label.
     secretKeyRef:
       name: {{ include "opennebula-csi.authSecretName" $root }}
       key: {{ include "opennebula-csi.authSecretKey" $root }}
+{{- end }}
 {{- $inventoryEnabled := (get $inventory "enabled") | default false -}}
 {{- if $inventoryEnabledOverrideSet -}}
 {{- $inventoryEnabled = $inventoryEnabledOverride -}}

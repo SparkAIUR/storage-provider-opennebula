@@ -25,7 +25,6 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -54,8 +53,6 @@ type Driver struct {
 	buildDate          string
 
 	PluginConfig config.CSIPluginConfig
-
-	controllerServerCapabilities []*csi.ControllerServiceCapability
 
 	operationLocks       *OperationLocks
 	hotplugGuard         *HotplugGuard
@@ -107,6 +104,13 @@ func NewDriver(options *DriverOptions) *Driver {
 	}
 }
 
+func (d *Driver) driverName() string {
+	if d == nil {
+		return DefaultDriverName
+	}
+	return firstNonEmpty(d.name, DefaultDriverName)
+}
+
 func (d *Driver) Run(ctx context.Context) error {
 	bridgeIdentities, err := loadCephBridgeIdentities(d.PluginConfig)
 	if err != nil {
@@ -135,7 +139,8 @@ func (d *Driver) Run(ctx context.Context) error {
 	if err := d.volumeRecoveryControl.LoadFromConfigMap(ctx); err != nil {
 		klog.V(2).InfoS("Failed to load volume recovery control state", "err", err)
 	}
-	if strings.TrimSpace(d.nodeID) == "" {
+	isController := strings.TrimSpace(d.nodeID) == ""
+	if isController {
 		d.stickyAttachments = NewStickyAttachmentManager(d.kubeRuntime, "")
 		if err := d.stickyAttachments.LoadFromConfigMap(ctx); err != nil {
 			klog.V(2).InfoS("Failed to load sticky attachment state", "err", err)
@@ -162,7 +167,7 @@ func (d *Driver) Run(ctx context.Context) error {
 		klog.V(2).InfoS("Failed to load adaptive timeout observations", "err", err)
 	}
 
-	if enabled, _ := d.PluginConfig.GetBool(config.InventoryControllerEnabledVar); enabled && strings.TrimSpace(d.nodeID) == "" {
+	if enabled, _ := d.PluginConfig.GetBool(config.InventoryControllerEnabledVar); enabled && isController {
 		restConfig, err := rest.InClusterConfig()
 		if err != nil {
 			return fmt.Errorf("failed to initialize Kubernetes config for inventory eligibility cache: %w", err)
@@ -183,56 +188,59 @@ func (d *Driver) Run(ctx context.Context) error {
 		d.inventoryEligibility = provider
 	}
 
-	controllerLeadership, err := NewControllerLeadership(ctx, d.PluginConfig)
-	if err != nil {
-		return err
+	var controllerServer *ControllerServer
+	if isController {
+		controllerLeadership, err := NewControllerLeadership(ctx, d.PluginConfig)
+		if err != nil {
+			return err
+		}
+		d.controllerLeadership = controllerLeadership
+
+		endpoint, ok := d.PluginConfig.GetString(config.OpenNebulaRPCEndpointVar)
+		if !ok || strings.TrimSpace(endpoint) == "" {
+			return fmt.Errorf("failed to get %s endpoint from config", config.OpenNebulaRPCEndpointVar)
+		}
+
+		credentials, ok := d.PluginConfig.GetString(config.OpenNebulaCredentialsVar)
+		if !ok || strings.TrimSpace(credentials) == "" {
+			return fmt.Errorf("failed to get %s credentials from config", config.OpenNebulaCredentialsVar)
+		}
+		volumeProvider, err := opennebula.NewPersistentDiskVolumeProvider(
+			opennebula.NewClient(opennebula.OpenNebulaConfig{
+				Endpoint:    endpoint,
+				Credentials: credentials,
+			}),
+			loadHotplugTimeoutPolicy(d.PluginConfig),
+			bridgeIdentities,
+		)
+		if err != nil || volumeProvider == nil {
+			return fmt.Errorf("failed to create PersistentDiskVolumeProvider: %v", err)
+		}
+
+		sharedFilesystemProvider, err := opennebula.NewCephFSVolumeProvider(
+			opennebula.NewClient(opennebula.OpenNebulaConfig{
+				Endpoint:    endpoint,
+				Credentials: credentials,
+			}),
+			d.mounter.Exec,
+		)
+		if err != nil || sharedFilesystemProvider == nil {
+			return fmt.Errorf("failed to create CephFSVolumeProvider: %v", err)
+		}
+
+		controllerServer = NewControllerServer(d, volumeProvider, sharedFilesystemProvider)
+		if d.hotplugQueue != nil {
+			d.hotplugQueue.Configure(
+				loadHotplugQueueDedupe(d.PluginConfig),
+				loadHotplugQueuePerItemWait(d.PluginConfig),
+				loadHotplugQueueMaxWaitCap(d.PluginConfig),
+				loadHotplugQueueMaxActive(d.PluginConfig),
+				controllerServer.validateHotplugQueueRequest,
+			)
+		}
 	}
-	d.controllerLeadership = controllerLeadership
 
 	grpcServer := NewGRPCServer()
-
-	endpoint, ok := d.PluginConfig.GetString(config.OpenNebulaRPCEndpointVar)
-	if !ok {
-		return fmt.Errorf("failed to get %s endpoint from config", config.OpenNebulaRPCEndpointVar)
-	}
-
-	credentials, ok := d.PluginConfig.GetString(config.OpenNebulaCredentialsVar)
-	if !ok {
-		return fmt.Errorf("failed to get %s credentials from config", config.OpenNebulaCredentialsVar)
-	}
-	volumeProvider, err := opennebula.NewPersistentDiskVolumeProvider(
-		opennebula.NewClient(opennebula.OpenNebulaConfig{
-			Endpoint:    endpoint,
-			Credentials: credentials,
-		}),
-		loadHotplugTimeoutPolicy(d.PluginConfig),
-		bridgeIdentities,
-	)
-	if err != nil || volumeProvider == nil {
-		return fmt.Errorf("failed to create PersistentDiskVolumeProvider: %v", err)
-	}
-
-	sharedFilesystemProvider, err := opennebula.NewCephFSVolumeProvider(
-		opennebula.NewClient(opennebula.OpenNebulaConfig{
-			Endpoint:    endpoint,
-			Credentials: credentials,
-		}),
-		d.mounter.Exec,
-	)
-	if err != nil || sharedFilesystemProvider == nil {
-		return fmt.Errorf("failed to create CephFSVolumeProvider: %v", err)
-	}
-
-	controllerServer := NewControllerServer(d, volumeProvider, sharedFilesystemProvider)
-	if d.hotplugQueue != nil {
-		d.hotplugQueue.Configure(
-			loadHotplugQueueDedupe(d.PluginConfig),
-			loadHotplugQueuePerItemWait(d.PluginConfig),
-			loadHotplugQueueMaxWaitCap(d.PluginConfig),
-			loadHotplugQueueMaxActive(d.PluginConfig),
-			controllerServer.validateHotplugQueueRequest,
-		)
-	}
 	nodeServer := NewNodeServer(d, d.mounter)
 	grpcServer.Start(
 		d.grpcServerEndpoint,
@@ -242,7 +250,9 @@ func (d *Driver) Run(ctx context.Context) error {
 		d.controllerLeadership,
 	)
 	nodeServer.StartBackgroundWorkers(ctx)
-	controllerServer.StartBackgroundWorkers(ctx)
+	if controllerServer != nil {
+		controllerServer.StartBackgroundWorkers(ctx)
+	}
 	d.maybeStartWebhookServer(ctx)
 
 	metricsServer := NewMetricsServer(d.PluginConfig, d.metrics)
@@ -439,18 +449,6 @@ func loadAdaptiveTimeoutConfig(cfg config.CSIPluginConfig) opennebula.AdaptiveTi
 		P95MultiplierPercent: multiplier,
 		MaxTimeout:           time.Duration(maxSeconds) * time.Second,
 	}
-}
-
-func (d *Driver) inventoryAuthorityMode() string {
-	value, ok := d.PluginConfig.GetString(config.InventoryDatastoreAuthorityModeVar)
-	if !ok {
-		return inventorycache.AuthorityModeStrict
-	}
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" {
-		return inventorycache.AuthorityModeStrict
-	}
-	return value
 }
 
 const adaptiveTimeoutObservationsConfigMapName = "opennebula-csi-hotplug-observations"

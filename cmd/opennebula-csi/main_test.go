@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -156,4 +158,64 @@ func TestPreflightIgnoresPendingStorageClassesWithoutFlag(t *testing.T) {
 		require.Contains(t, string(output), "[FAIL] ceph_bridge_identities")
 		require.NotContains(t, string(output), "pending_storageclasses")
 	}
+}
+
+func TestBuildDriverOptionsWiresMaxVolumesPerNode(t *testing.T) {
+	origMax := *maxVolumesPerNode
+	origNode := *nodeID
+	origName := *driverName
+	origEndpoint := *pluginEndpoint
+	t.Cleanup(func() {
+		*maxVolumesPerNode = origMax
+		*nodeID = origNode
+		*driverName = origName
+		*pluginEndpoint = origEndpoint
+	})
+
+	*maxVolumesPerNode = 128
+	*nodeID = "node-x"
+	*driverName = "custom.csi.io"
+	*pluginEndpoint = "unix:///tmp/custom.sock"
+
+	cfg := config.LoadConfiguration()
+	opts, err := buildDriverOptions(cfg)
+	require.NoError(t, err)
+	require.Equal(t, int64(128), opts.MaxVolumesPerNode)
+	require.Equal(t, "node-x", opts.NodeID)
+	require.Equal(t, "custom.csi.io", opts.DriverName)
+	require.Equal(t, "unix:///tmp/custom.sock", opts.GRPCServerEndpoint)
+
+	*maxVolumesPerNode = math.MaxUint64
+	_, err = buildDriverOptions(cfg)
+	require.Error(t, err)
+}
+
+func TestMainCLIHelpersAndValidation(t *testing.T) {
+	require.Nil(t, splitCSV(""))
+	require.Equal(t, []string{"100", "101"}, splitCSV(" 100 , , 101 "))
+
+	require.Nil(t, parsePersistentVolumeAccessModes(nil))
+	require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce, corev1.ReadWriteMany},
+		parsePersistentVolumeAccessModes([]string{"ReadWriteOnce", " ", "ReadWriteMany"}))
+
+	origMode := *mode
+	origNodeSecrets := *preflightNodeStageSecrets
+	origProvSecrets := *preflightProvisionerSecrets
+	t.Cleanup(func() {
+		*mode = origMode
+		*preflightNodeStageSecrets = origNodeSecrets
+		*preflightProvisionerSecrets = origProvSecrets
+	})
+
+	cfg := config.LoadConfiguration()
+	*mode = "unknown-mode"
+	require.Equal(t, 1, handle(cfg))
+
+	*mode = "preflight"
+	*preflightNodeStageSecrets = "bad-secret-ref"
+	require.Equal(t, 1, handle(cfg))
+
+	*preflightNodeStageSecrets = ""
+	*preflightProvisionerSecrets = "bad-prov-ref"
+	require.Equal(t, 1, handle(cfg))
 }

@@ -131,7 +131,7 @@ docker-release-%:
 
 # Helm
 
-.PHONY: helm package helm-deploy helm-undeploy manifests manifests-dev
+.PHONY: helm-package helm-deploy helm-undeploy manifests manifests-dev
 
 helm-package: $(HELM)
 	install -m u=rwx,go=rx -d $(CHARTS_DIR)/$(CLOSEST_TAG)/opennebula-csi
@@ -141,7 +141,7 @@ helm-package: $(HELM)
 	--app-version $(CLOSEST_TAG)
 
 helm-deploy: $(HELM) # Deploy OpenNebula CSI plugin using Helm to the cluster specified in ~/.kube/config.
-	$(HELM) upgrade --install opennebula-csi helm/opennebula-csi
+	$(HELM) upgrade --install opennebula-csi helm/opennebula-csi \
 		--set image.repository=$(REMOTE_REGISTRY)/opennebula-csi \
 		--set image.tag=$(CLOSEST_TAG) \
 		--set image.pullPolicy="IfNotPresent" \

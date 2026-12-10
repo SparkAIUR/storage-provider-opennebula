@@ -24,6 +24,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -526,7 +527,9 @@ func writeSupportBundle(ctx context.Context, cfg config.CSIPluginConfig, kubeCli
 	return enc.Encode(bundle)
 }
 
-func inventoryClient() (ctrlclient.Client, error) {
+var inventoryClient = defaultInventoryClient
+
+func defaultInventoryClient() (ctrlclient.Client, error) {
 	_, _, err := preflightKubeClients()
 	if err != nil {
 		return nil, err
@@ -736,8 +739,12 @@ func collectLocalDiskSessionDiagnostics() ([]LocalDiskSessionDiagnostic, error) 
 	return collectLocalDiskSessionDiagnosticsWithKube(context.Background(), nil)
 }
 
+var operatorMounter = func() mount.Interface {
+	return mount.New("")
+}
+
 func runLocalDiskReprobeCommand(ctx context.Context, kubeClient kubernetes.Interface, opts LocalDiskReprobeOptions) (LocalDiskReprobeReport, error) {
-	return runLocalDiskReprobeCommandWithMounter(ctx, kubeClient, opts, mount.New(""))
+	return runLocalDiskReprobeCommandWithMounter(ctx, kubeClient, opts, operatorMounter())
 }
 
 func runLocalDiskReprobeCommandWithMounter(ctx context.Context, kubeClient kubernetes.Interface, opts LocalDiskReprobeOptions, mounter mount.Interface) (LocalDiskReprobeReport, error) {
@@ -1298,33 +1305,36 @@ func collectSupportBundleLocalRWOSnapshot(ctx context.Context, cfg config.CSIPlu
 	if driver.maintenanceMode.Active() {
 		attached, conflicts = maintenanceAttachedNodesByPV(vaSnapshot.Items)
 	}
+	pvIndex := buildPVHandleIndex(pvs, firstNonEmpty(runtime.driverName, DefaultDriverName))
 	demandSnapshot := map[string]VolumeDesiredState{}
 	protectionSnapshot := map[string]LocalRWOProtectionDecision{}
-	for _, pv := range pvs {
-		if !eligibleForLastNodePreference(&pv) {
+	for idx := range pvs {
+		pv := &pvs[idx]
+		if !eligibleForLastNodePreference(pv) {
 			continue
 		}
-		runtimeCtx, _ := runtime.ResolveVolumeRuntimeContext(ctx, pv.Spec.CSI.VolumeHandle)
-		if runtimeCtx != nil {
+		handle := pv.Spec.CSI.VolumeHandle
+		var runtimeCtx *VolumeRuntimeContext
+		if indexedPV, unique := pvIndex.lookup(handle); unique {
+			runtimeCtx = runtime.volumeRuntimeContext(ctx, indexedPV)
 			if attached != nil {
-				if node, _ := driver.maintenanceMode.projectMaintenanceNode(ctx, &pv, runtimeCtx, attached, conflicts, nil); node != "" {
+				if node, _ := driver.maintenanceMode.projectMaintenanceNode(ctx, pv, runtimeCtx, attached, conflicts, nil); node != "" {
 					if runtimeCtx.PVAnnotations == nil {
 						runtimeCtx.PVAnnotations = map[string]string{}
 					}
 					runtimeCtx.PVAnnotations[annotationLastAttachedNode] = node
 				}
 			}
-
+			if desiredState, err := desiredNodeForIndexedVolume(ctx, runtime, indexedPV, runtimeCtx, vaSnapshot); err == nil {
+				demandSnapshot[handle] = desiredState
+			}
 		}
-		existingRecoveryState := recoverySnapshot[pv.Spec.CSI.VolumeHandle]
-		recoveryState := resolvedRecoveryControlState(pv.Spec.CSI.VolumeHandle, runtimeCtx, existingRecoveryState)
+		existingRecoveryState := recoverySnapshot[handle]
+		recoveryState := resolvedRecoveryControlState(handle, runtimeCtx, existingRecoveryState)
 		if recoveryState.Active() || recoveryState.Expired || recoveryState.Invalid || recoveryState.Adopted || strings.TrimSpace(recoveryState.Mode) != "" || strings.TrimSpace(recoveryState.Warning) != "" || strings.TrimSpace(recoveryState.Message) != "" {
-			recoverySnapshot[pv.Spec.CSI.VolumeHandle] = recoveryState
+			recoverySnapshot[handle] = recoveryState
 		}
-		if desiredState, err := runtime.desiredNodeForVolume(ctx, pv.Spec.CSI.VolumeHandle, vaSnapshot); err == nil {
-			demandSnapshot[pv.Spec.CSI.VolumeHandle] = desiredState
-		}
-		decision, err := (&ControllerServer{driver: driver}).localRWOProtectionProjection(ctx, pv.Spec.CSI.VolumeHandle, "", runtimeCtx, false, false)
+		decision, err := (&ControllerServer{driver: driver}).localRWOProtectionProjection(ctx, handle, "", runtimeCtx, false, false)
 		decision.History.PendingReplacementAttach = nil
 		decision.History.PendingPublishMove = nil
 		decision.History.LastPublishMoveReceipt = ""
@@ -1335,20 +1345,201 @@ func collectSupportBundleLocalRWOSnapshot(ctx context.Context, cfg config.CSIPlu
 			delete(decision.RuntimeContext.PVCAnnotations, annotationAllowCrossNodeUntil)
 		}
 		if decision.History.VolumeID != "" {
-			historySnapshot[pv.Spec.CSI.VolumeHandle] = decision.History
+			historySnapshot[handle] = decision.History
 		}
 		if err != nil {
-			protectionSnapshot[pv.Spec.CSI.VolumeHandle] = LocalRWOProtectionDecision{
+			protectionSnapshot[handle] = LocalRWOProtectionDecision{
 				Reason:  "evaluation_error",
 				Message: err.Error(),
 			}
 			continue
 		}
 		if decision.Protected || strings.TrimSpace(decision.Reason) != "" || strings.TrimSpace(decision.PreferredNode) != "" || strings.TrimSpace(decision.ExplicitRequiredNode) != "" || strings.TrimSpace(decision.ExplicitPreferredNode) != "" || strings.TrimSpace(decision.PlacementDecision) != "" || len(decision.Warnings) > 0 {
-			protectionSnapshot[pv.Spec.CSI.VolumeHandle] = decision
+			protectionSnapshot[handle] = decision
 		}
 	}
 	return historySnapshot, repairSnapshot, recoverySnapshot, demandSnapshot, protectionSnapshot
+}
+
+type pvHandleIndex struct {
+	pvs    map[string]*corev1.PersistentVolume
+	counts map[string]int
+}
+
+func buildPVHandleIndex(pvs []corev1.PersistentVolume, driverName string) pvHandleIndex {
+	driverName = firstNonEmpty(driverName, DefaultDriverName)
+	index := pvHandleIndex{
+		pvs:    make(map[string]*corev1.PersistentVolume, len(pvs)),
+		counts: make(map[string]int, len(pvs)),
+	}
+	for i := range pvs {
+		pv := &pvs[i]
+		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != driverName {
+			continue
+		}
+		handle := pv.Spec.CSI.VolumeHandle
+		index.counts[handle]++
+		if index.counts[handle] == 1 {
+			index.pvs[handle] = pv
+		} else {
+			delete(index.pvs, handle)
+		}
+	}
+	return index
+}
+
+func (idx pvHandleIndex) lookup(handle string) (*corev1.PersistentVolume, bool) {
+	if idx.counts[handle] != 1 {
+		return nil, false
+	}
+	pv := idx.pvs[handle]
+	return pv, pv != nil
+}
+
+func desiredNodeForIndexedVolume(ctx context.Context, r *KubeRuntime, pv *corev1.PersistentVolume, runtimeCtx *VolumeRuntimeContext, attachmentSnapshot *storagev1.VolumeAttachmentList) (VolumeDesiredState, error) {
+	if r == nil || !r.enabled {
+		return VolumeDesiredState{}, fmt.Errorf("kubernetes runtime is not enabled")
+	}
+	if pv == nil || runtimeCtx == nil {
+		return VolumeDesiredState{}, fmt.Errorf("persistent volume context is required")
+	}
+	state := VolumeDesiredState{
+		PVName:       runtimeCtx.PVName,
+		PVCNamespace: runtimeCtx.PVCNamespace,
+		PVCName:      runtimeCtx.PVCName,
+		PVPhase:      pv.Status.Phase,
+		PVDeleting:   !pv.DeletionTimestamp.IsZero(),
+	}
+	if state.PVDeleting {
+		state.Reason = "persistent_volume_deleting"
+		return state, nil
+	}
+	if pv.Status.Phase == corev1.VolumeReleased || pv.Status.Phase == corev1.VolumeFailed {
+		state.Reason = "persistent_volume_" + strings.ToLower(string(pv.Status.Phase))
+		return state, nil
+	}
+	if runtimeCtx.PVCNamespace == "" || runtimeCtx.PVCName == "" {
+		state.Reason = "unbound_volume"
+		return state, nil
+	}
+	pvc, err := r.client.CoreV1().PersistentVolumeClaims(runtimeCtx.PVCNamespace).Get(ctx, runtimeCtx.PVCName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			state.Reason = "persistent_volume_claim_not_found"
+			return state, nil
+		}
+		return state, err
+	}
+	state.PVCDeleting = pvc.DeletionTimestamp != nil
+	if state.PVCDeleting {
+		state.Reason = "persistent_volume_claim_deleting"
+		return state, nil
+	}
+
+	nodes := map[string]struct{}{}
+	pods, err := r.client.CoreV1().Pods(runtimeCtx.PVCNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return state, err
+	}
+	for idx := range pods.Items {
+		pod := &pods.Items[idx]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		referencesPVC, err := podReferencesClaim(pod, pvc.Name, pvc)
+		if err != nil {
+			return state, err
+		}
+		if !referencesPVC {
+			continue
+		}
+		if nodeName := strings.TrimSpace(pod.Spec.NodeName); nodeName != "" {
+			nodes[nodeName] = struct{}{}
+		}
+	}
+	if len(nodes) == 1 {
+		for node := range nodes {
+			state.Desired = true
+			state.NodeName = node
+			state.Reason = volumeDemandSourceActivePod
+			state.DemandSource = volumeDemandSourceActivePod
+			state.ReferencedNodes = []string{node}
+			return state, nil
+		}
+	}
+	if len(nodes) > 1 {
+		state.Desired = true
+		state.MultipleNodes = true
+		state.Reason = volumeDemandSourceMultipleActivePods
+		state.DemandSource = volumeDemandSourceMultipleActivePods
+		for node := range nodes {
+			state.ReferencedNodes = append(state.ReferencedNodes, node)
+		}
+		sort.Strings(state.ReferencedNodes)
+		return state, nil
+	}
+
+	vas := attachmentSnapshot
+	if vas == nil {
+		vas, err = r.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return state, err
+		}
+	}
+	var attachmentNames []string
+	var attachmentNodes []string
+	transitionalNodes := map[string]struct{}{}
+	now := time.Now().UTC()
+	for idx := range vas.Items {
+		va := &vas.Items[idx]
+		if pv.Spec.CSI == nil || va.Spec.Attacher != pv.Spec.CSI.Driver || !matchesVolumeAttachment(runtimeCtx.PVName, va) {
+			continue
+		}
+		if strings.TrimSpace(va.Spec.NodeName) == "" || !va.DeletionTimestamp.IsZero() {
+			continue
+		}
+		state.AttachmentResidue = true
+		attachmentNames = append(attachmentNames, strings.TrimSpace(va.Name))
+		attachmentNodes = append(attachmentNodes, strings.TrimSpace(va.Spec.NodeName))
+		if volumeAttachmentIsTransitional(va, now, r.staleVolumeAttachmentGrace()) {
+			transitionalNodes[strings.TrimSpace(va.Spec.NodeName)] = struct{}{}
+		}
+	}
+	if len(attachmentNames) > 0 {
+		sort.Strings(attachmentNames)
+		sort.Strings(attachmentNodes)
+		state.AttachmentNames = attachmentNames
+		state.AttachmentNodes = attachmentNodes
+	}
+	if len(transitionalNodes) == 1 {
+		for node := range transitionalNodes {
+			state.Desired = true
+			state.NodeName = node
+			state.Reason = volumeDemandSourceTransitionalVolumeAttachment
+			state.DemandSource = volumeDemandSourceTransitionalVolumeAttachment
+			state.ReferencedNodes = []string{node}
+			return state, nil
+		}
+	}
+	if len(transitionalNodes) > 1 {
+		state.Desired = true
+		state.MultipleNodes = true
+		state.Reason = volumeDemandSourceTransitionalVolumeAttachment
+		state.DemandSource = volumeDemandSourceTransitionalVolumeAttachment
+		for node := range transitionalNodes {
+			state.ReferencedNodes = append(state.ReferencedNodes, node)
+		}
+		sort.Strings(state.ReferencedNodes)
+		return state, nil
+	}
+	if state.AttachmentResidue {
+		state.Reason = volumeDemandSourceVolumeParked
+		state.DemandSource = volumeDemandSourceStaleVolumeAttachment
+		return state, nil
+	}
+	state.Reason = volumeDemandSourceVolumeParked
+	state.DemandSource = volumeDemandSourceVolumeParked
+	return state, nil
 }
 
 func enrichRecoveryControlSupportSnapshot(snapshot map[string]VolumeRecoveryControlState, demand map[string]VolumeDesiredState, sessions []LocalDiskSessionDiagnostic, quarantine map[string]any, hostArtifacts map[string]any) map[string]VolumeRecoveryControlState {

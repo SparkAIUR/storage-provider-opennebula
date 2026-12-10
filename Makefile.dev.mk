@@ -7,7 +7,20 @@ KIND_VERSION            	?= 0.29.0
 CTLPTL_VERSION         		?= 0.8.42
 CLUSTERCTL_VERSION       	?= 1.10.3
 CAPONE_VERSION 			 	?= 0.1.7
-KUBECTL_VERSION          	?= 1.31.4
+KUBECTL_VERSION          	?= 1.36.0
+
+DEV_OS := $(shell go env GOHOSTOS)
+DEV_ARCH := $(shell go env GOHOSTARCH)
+ifeq ($(DEV_OS),darwin)
+DEV_TILT_OS := mac
+else
+DEV_TILT_OS := $(DEV_OS)
+endif
+ifeq ($(DEV_ARCH),amd64)
+DEV_TILT_ARCH := x86_64
+else
+DEV_TILT_ARCH := $(DEV_ARCH)
+endif
 
 TILT	  		:= $(SELF)/bin/tilt
 KIND          	:= $(SELF)/bin/kind
@@ -22,7 +35,7 @@ install -m u=rw,go=r -D /dev/fd/0 /etc/containerd/certs.d/$(LOCAL_REGISTRY)/host
   skip_verify = true
 EOF
 systemctl restart containerd
-cd ~ && curl -LO https://go.dev/dl/go1.24.0.linux-amd64.tar.gz && sudo rm -rf /usr/local/go && tar -C /usr/local -xzf go1.24.0.linux-amd64.tar.gz && echo "export PATH=$$PATH:/usr/local/go/bin" >> ~/.bashrc && source ~/.bashrc
+cd ~ && curl -LO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz && sudo rm -rf /usr/local/go && tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz && echo "export PATH=$$PATH:/usr/local/go/bin" >> ~/.bashrc && source ~/.bashrc
 apt update && apt install -y make
 git clone https://github.com/kubernetes-csi/csi-test.git ~/csi-test
 cd ~/csi-test/cmd/csi-sanity && export PATH=$$PATH:/usr/local/go/bin && export GOCACHE=/tmp/go-build-cache && make
@@ -206,36 +219,40 @@ tilt-clean:
 
 tilt: $(TILT)
 $(TILT):
+	@mkdir -p "$(@D)"
 	@[ -f $@-v${TILT_VERSION} ] || \
-	{ curl -fsSL https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.linux.x86_64.tar.gz \
-	| tar -xzO tilt | install -m u=rwx,go= -o $(USER) -D /dev/fd/0 $@-v$(TILT_VERSION); }
+	{ curl -fsSL https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.$(DEV_TILT_OS).$(DEV_TILT_ARCH).tar.gz \
+	| tar -xzO tilt > $@-v$(TILT_VERSION) && chmod 755 $@-v$(TILT_VERSION); }
 	@ln -sf $@-v${TILT_VERSION} $@
 
 kind: $(KIND)
 $(KIND):
+	@mkdir -p "$(@D)"
 	@[ -f $@-v$(KIND_VERSION) ] || \
-	{ curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v$(KIND_VERSION)/kind-linux-amd64 \
-	| install -m u=rwx,go= -o $(USER) -D /dev/fd/0 $@-v$(KIND_VERSION); }
+	{ curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v$(KIND_VERSION)/kind-$(DEV_OS)-$(DEV_ARCH) \
+	-o $@-v$(KIND_VERSION) && chmod 755 $@-v$(KIND_VERSION); }
 	@ln -sf $@-v$(KIND_VERSION) $@
 
 ctlptl: $(CTLPTL)
 $(CTLPTL):
+	@mkdir -p "$(@D)"
 	@[ -f $@-v$(CTLPTL_VERSION) ] || \
-	{ curl -fsSL https://github.com/tilt-dev/ctlptl/releases/download/v$(CTLPTL_VERSION)/ctlptl.$(CTLPTL_VERSION).linux.x86_64.tar.gz \
-	| tar -xzO -f- ctlptl \
-	| install -m u=rwx,go= -o $(USER) -D /dev/fd/0 $@-v$(CTLPTL_VERSION); }
+	{ curl -fsSL https://github.com/tilt-dev/ctlptl/releases/download/v$(CTLPTL_VERSION)/ctlptl.$(CTLPTL_VERSION).$(DEV_TILT_OS).$(DEV_TILT_ARCH).tar.gz \
+	| tar -xzO -f- ctlptl > $@-v$(CTLPTL_VERSION) && chmod 755 $@-v$(CTLPTL_VERSION); }
 	@ln -sf $@-v$(CTLPTL_VERSION) $@
 
 clusterctl: $(CLUSTERCTL)
 $(CLUSTERCTL):
+	@mkdir -p "$(@D)"
 	@[ -f $@-v$(CLUSTERCTL_VERSION) ] || \
-	{ curl -fsSL https://github.com/kubernetes-sigs/cluster-api/releases/download/v$(CLUSTERCTL_VERSION)/clusterctl-linux-amd64 \
-	| install -m u=rwx,go= -o $(USER) -D /dev/fd/0 $@-v$(CLUSTERCTL_VERSION); }
+	{ curl -fsSL https://github.com/kubernetes-sigs/cluster-api/releases/download/v$(CLUSTERCTL_VERSION)/clusterctl-$(DEV_OS)-$(DEV_ARCH) \
+	-o $@-v$(CLUSTERCTL_VERSION) && chmod 755 $@-v$(CLUSTERCTL_VERSION); }
 	@ln -sf $@-v$(CLUSTERCTL_VERSION) $@
 
 kubectl: $(KUBECTL)
 $(KUBECTL):
+	@mkdir -p "$(@D)"
 	@[ -f $@-v$(KUBECTL_VERSION) ] || \
-	{ curl -fsSL https://dl.k8s.io/release/v$(KUBECTL_VERSION)/bin/linux/amd64/kubectl \
-	| install -m u=rwx,go= -o $(USER) -D /dev/fd/0 $@-v$(KUBECTL_VERSION); }
+	{ curl -fsSL https://dl.k8s.io/release/v$(KUBECTL_VERSION)/bin/$(DEV_OS)/$(DEV_ARCH)/kubectl \
+	-o $@-v$(KUBECTL_VERSION) && chmod 755 $@-v$(KUBECTL_VERSION); }
 	@ln -sf $@-v$(KUBECTL_VERSION) $@

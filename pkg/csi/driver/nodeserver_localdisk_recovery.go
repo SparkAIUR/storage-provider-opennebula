@@ -101,7 +101,8 @@ func (s *localDiskSessionStore) Save(session localDiskSession) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.pathForVolume(session.VolumeID), payload, 0o600)
+	targetPath := s.pathForVolume(session.VolumeID)
+	return durableSharedFilesystemWrite(targetPath+".tmp", targetPath, payload)
 }
 
 func (s *localDiskSessionStore) Load(volumeID string) (localDiskSession, bool, error) {
@@ -185,22 +186,26 @@ func cleanupLocalDiskStagePath(volumeID, stagingTargetPath string, mounter mount
 	if mounter == nil {
 		mounter = mount.New("")
 	}
+	notMountPoint, err := mounter.IsLikelyNotMountPoint(stagingTargetPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+	} else if notMountPoint {
+		if err := os.RemoveAll(stagingTargetPath); err != nil {
+			return err
+		}
+	} else {
+		if err := mount.CleanupMountPoint(stagingTargetPath, mounter, true); err != nil {
+			return err
+		}
+	}
 	if sessions != nil && strings.TrimSpace(volumeID) != "" {
 		if err := sessions.Delete(volumeID); err != nil {
 			return err
 		}
 	}
-	notMountPoint, err := mounter.IsLikelyNotMountPoint(stagingTargetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if notMountPoint {
-		return os.RemoveAll(stagingTargetPath)
-	}
-	return mount.CleanupMountPoint(stagingTargetPath, mounter, true)
+	return nil
 }
 
 func (ns *NodeServer) recordLocalDiskStageSession(ctx context.Context, req *csi.NodeStageVolumeRequest, devicePath, fsType string, mountOptions []string, identity *LocalDiskIdentity, report *LocalDeviceMissingReport) {
@@ -379,6 +384,12 @@ func (ns *NodeServer) duplicateLocalDiskMount(volumeID, devicePath string) (bool
 
 func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, cause error) error {
 	ns.recordLocalVolumeHealth("stale_mount_detected", "observed")
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer release()
+
 	session, exists, err := ns.loadLocalDiskSession(volumeID)
 	if err != nil || !exists {
 		if err != nil {
@@ -390,7 +401,7 @@ func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, caus
 	if !ns.localRWOStaleMountRecoveryEnabled() {
 		return status.Errorf(codes.FailedPrecondition, "stale local disk mount detected at %s: %v; local RWO stale mount recovery is disabled", volumePath, cause)
 	}
-	if err := ns.recoverLocalDiskSession(context.Background(), session, "volume_stats"); err != nil {
+	if err := ns.recoverLocalDiskSessionLocked(context.Background(), session, "volume_stats"); err != nil {
 		ns.recordLocalDiskPVCWarning(session, eventReasonLocalVolumeRecoveryFailed, err.Error())
 		return status.Errorf(codes.FailedPrecondition, "stale local disk mount detected at %s and recovery failed: %v", volumePath, err)
 	}
@@ -398,13 +409,28 @@ func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, caus
 }
 
 func (ns *NodeServer) recoverLocalDiskSession(ctx context.Context, session localDiskSession, reason string) error {
+	release, lockErr := ns.tryLockLocalDiskOperation(session.VolumeID)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer release()
+	return ns.recoverLocalDiskSessionLocked(ctx, session, reason)
+}
+
+func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session localDiskSession, reason string) error {
 	if !ns.localRWOStaleMountRecoveryEnabled() {
 		return fmt.Errorf("local RWO stale mount recovery is disabled")
 	}
 	if !ns.localRWOActivePodRecoveryEnabled() {
 		for _, target := range session.PublishedTargets {
-			if podUID := podUIDFromKubeletPath(target.TargetPath); podUID != "" && ns.podUIDExists(ctx, podUID) {
-				return fmt.Errorf("active-pod local RWO recovery is disabled for target %s", target.TargetPath)
+			if podUID := podUIDFromKubeletPath(target.TargetPath); podUID != "" {
+				exists, known := ns.podUIDExistsKnown(ctx, podUID)
+				if !known {
+					return fmt.Errorf("active-pod local RWO recovery could not confirm pod liveness for target %s", target.TargetPath)
+				}
+				if exists {
+					return fmt.Errorf("active-pod local RWO recovery is disabled for target %s", target.TargetPath)
+				}
 			}
 		}
 	}
@@ -768,11 +794,6 @@ func (ns *NodeServer) recordLocalDiskPVCWarning(session localDiskSession, reason
 	if ns != nil && ns.Driver != nil && ns.Driver.kubeRuntime != nil {
 		ns.Driver.kubeRuntime.EmitWarningEventOnPVC(context.Background(), session.PVCNamespace, session.PVCName, reason, message)
 	}
-}
-
-func (ns *NodeServer) podUIDExists(ctx context.Context, uid string) bool {
-	exists, known := ns.podUIDExistsKnown(ctx, uid)
-	return known && exists
 }
 
 func (ns *NodeServer) podUIDExistsKnown(ctx context.Context, uid string) (bool, bool) {

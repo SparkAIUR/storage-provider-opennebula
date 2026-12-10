@@ -36,6 +36,8 @@ spec:
         app.kubernetes.io/component: inventory-controller
     spec:
       serviceAccountName: {{ include "opennebula-csi.inventoryServiceAccountName" . }}
+      securityContext:
+{{ include "opennebula-csi.restrictedPodSecurityContext" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -75,4 +77,12 @@ spec:
           resources:
 {{ toYaml . | nindent 12 }}
           {{- end }}
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}

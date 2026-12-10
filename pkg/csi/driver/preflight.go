@@ -36,6 +36,7 @@ type SecretRef struct {
 }
 
 type PreflightOptions struct {
+	DriverName                      string
 	Datastores                      []string
 	NodeStageSecretRefs             []SecretRef
 	ProvisionerSecretRefs           []SecretRef
@@ -100,6 +101,13 @@ func NewPreflightRunner(cfg config.CSIPluginConfig, exec utilexec.Interface, opt
 		Exec:    exec,
 		Options: opts,
 	}
+}
+
+func (r *PreflightRunner) driverName() string {
+	if r == nil {
+		return DefaultDriverName
+	}
+	return firstNonEmpty(r.Options.DriverName, DefaultDriverName)
 }
 
 func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
@@ -313,16 +321,16 @@ func writePreflightReport(report PreflightReport, output string, w io.Writer) er
 	switch strings.ToLower(strings.TrimSpace(output)) {
 	case "", "text":
 		for _, result := range report.Results {
-			fmt.Fprintf(w, "[%s] %s: %s\n", strings.ToUpper(result.Outcome), result.Check, result.Message)
+			_, _ = fmt.Fprintf(w, "[%s] %s: %s\n", strings.ToUpper(result.Outcome), result.Check, result.Message)
 		}
 		if len(report.StorageClasses) > 0 {
-			fmt.Fprintln(w, "StorageClasses:")
+			_, _ = fmt.Fprintln(w, "StorageClasses:")
 			for _, summary := range report.StorageClasses {
 				warnings := "-"
 				if len(summary.Warnings) > 0 {
 					warnings = strings.Join(summary.Warnings, "; ")
 				}
-				fmt.Fprintf(w, "- %s backend=%s mounter=%s binding=%s expansion=%t validation=%s warnings=%s\n",
+				_, _ = fmt.Fprintf(w, "- %s backend=%s mounter=%s binding=%s expansion=%t validation=%s warnings=%s\n",
 					preflightStorageClassName(summary.Name, summary.Pending), summary.Backend, summary.Mounter, summary.VolumeBindingMode, summary.AllowVolumeExpansion, summary.ValidationSupport, warnings)
 			}
 		}
@@ -344,6 +352,11 @@ func writePreflightReport(report PreflightReport, output string, w io.Writer) er
 }
 
 func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
+	return ParsePendingStorageClassesForDriver(raw, DefaultDriverName)
+}
+
+func ParsePendingStorageClassesForDriver(raw, driverName string) ([]storagev1.StorageClass, error) {
+	driverName = firstNonEmpty(driverName, DefaultDriverName)
 	var records []struct {
 		Metadata struct {
 			Name string `json:"name"`
@@ -368,7 +381,7 @@ func ParsePendingStorageClasses(raw string) ([]storagev1.StorageClass, error) {
 			return nil, fmt.Errorf("pending StorageClass at index %d has a duplicate name", index)
 		}
 		names[name] = struct{}{}
-		if record.Provisioner != DefaultDriverName {
+		if record.Provisioner != driverName {
 			return nil, fmt.Errorf("pending StorageClass at index %d has an invalid provisioner", index)
 		}
 		if record.VolumeBindingMode == nil || (*record.VolumeBindingMode != storagev1.VolumeBindingImmediate && *record.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer) {
@@ -582,7 +595,9 @@ func requireAPIResource(discoveryClient discovery.DiscoveryInterface, groupVersi
 	return nil
 }
 
-func preflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
+var preflightKubeClients = defaultPreflightKubeClients
+
+func defaultPreflightKubeClients() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -640,14 +655,15 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	}
 	census := make([]preflightStorageClass, 0, len(live.Items)+len(pending))
 	liveNames := make(map[string]struct{}, len(live.Items))
+	driverName := r.driverName()
 	for _, class := range live.Items {
 		liveNames[class.Name] = struct{}{}
-		if class.Provisioner == DefaultDriverName {
+		if class.Provisioner == driverName {
 			census = append(census, preflightStorageClass{class: class})
 		}
 	}
 	for _, class := range pending {
-		if _, exists := liveNames[class.Name]; !exists && class.Provisioner == DefaultDriverName {
+		if _, exists := liveNames[class.Name]; !exists && class.Provisioner == driverName {
 			census = append(census, preflightStorageClass{class: class, pending: true})
 		}
 	}

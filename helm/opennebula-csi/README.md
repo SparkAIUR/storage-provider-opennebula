@@ -37,13 +37,15 @@ Operator debugging guide:
 ## Prerequisites
 
 - Kubernetes cluster with CSI sidecar compatibility for the versions used by this chart
-- OpenNebula API endpoint reachable from controller and node pods; see [supported versions](../../README.md)
-- OpenNebula credentials available either in an existing Secret or inline through Helm values
+- OpenNebula API endpoint reachable from controller, inventory-controller, and preflight pods (node DaemonSet pods do not receive `ONE_XMLRPC` or `ONE_AUTH`); see [supported versions](../../README.md)
+- OpenNebula credentials available either in an existing Secret or inline through Helm values (mounted into controller/inventory/preflight pods only)
 - OpenNebula datastores prepared for the backends you intend to use
 - for CephFS:
   - a `FILE` datastore with the SparkAI CephFS attributes
-  - Ceph monitors reachable from the pods
+  - Ceph monitors reachable from the pods (discovered on node pods from `OpenNebulaDatastore` CRs or persisted sessions without `ONE_AUTH`)
   - provisioner and node-stage secrets available in Kubernetes
+
+Controller, inventory-controller, preflight, and storageclass-reconcile containers run as non-root UID/GID `65532` with `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, dropped `ALL` capabilities, `RuntimeDefault` seccomp profile, and a writable `/tmp` `emptyDir`. Node sidecars harden their `securityContext` similarly, while the `opennebula-csi` node plugin container retains root (`runAsUser: 0`) and `privileged: true` for kernel/FUSE mounts.
 
 ## Install
 
@@ -369,7 +371,7 @@ Behavior:
 - `storage-provider.opennebula.sparkaiur.io/allow-cross-node-until` remains the only cross-node override. It can authorize an explicit `required-node` that conflicts with inferred protected ownership, but it does not bypass topology validation, repair-required states, or quarantine.
 - For the deprecated `storage-provider.opennebula.sparkaiur.io/preferred-last-node` fallback, see [compatibility guidance](DEBUGGING.md#deprecated-annotation).
 
-The admission webhook now defaults to `failurePolicy: Fail`. Ignoring webhook failures would silently bypass explicit `required-node` safety constraints.
+When `driver.lastNodePreference.webhook.failurePolicy` is empty (`""`, default), the chart sets `Ignore` for `controller.replicaCount <= 1` and `Fail` for `controller.replicaCount > 1` (explicit `"Fail"` or `"Ignore"` overrides this). The webhook excludes `kube-system` via `namespaceSelector` and excludes chart infrastructure pods via `matchConditions`. TLS can use the default auto-generated Secret fallback, an operator-managed `existingSecret` (omitting `lookup` and inline Secret creation), or `certManager`.
 
 ## Values Reference
 
@@ -477,7 +479,12 @@ One of `credentials.existingSecret.name` or `credentials.inlineAuth` must be set
 | `driver.lastNodePreference.policy` | Last-node preference policy. `local-single-writer` is the supported `v0.4.7` policy. | `"local-single-writer"` | No |
 | `driver.lastNodePreference.webhook.enabled` | Enable the mutating admission webhook service and configuration. | `true` | No |
 | `driver.lastNodePreference.webhook.port` | HTTPS port exposed by the controller pod for webhook traffic. | `9443` | No |
-| `driver.lastNodePreference.webhook.failurePolicy` | Admission webhook failure policy. Defaults to `Fail` so explicit manual node targeting cannot silently bypass scheduling protection when the webhook is unavailable. | `"Fail"` | No |
+| `driver.lastNodePreference.webhook.failurePolicy` | Admission webhook failure policy (`""` defaults to `Ignore` when `controller.replicaCount <= 1` and `Fail` when `> 1`; explicit `"Fail"` or `"Ignore"` overrides). | `""` | No |
+| `driver.lastNodePreference.webhook.existingSecret.name` | Existing TLS Secret name (`ca.crt`, `tls.crt`, `tls.key`) for the webhook; skips auto-generation and `lookup` when set. | `""` | No |
+| `driver.lastNodePreference.webhook.existingSecret.caBundle` | Base64-encoded CA bundle to embed in the webhook `clientConfig` when using `existingSecret.name`. | `""` | No |
+| `driver.lastNodePreference.webhook.certManager.enabled` | Issue the webhook TLS Secret via a `cert-manager.io/v1` `Certificate` and inject CA via annotation. | `false` | No |
+| `driver.lastNodePreference.webhook.certManager.issuerRef.kind` | cert-manager issuer kind (`Issuer` or `ClusterIssuer`). | `"Issuer"` | Conditional |
+| `driver.lastNodePreference.webhook.certManager.issuerRef.name` | cert-manager issuer name (required when `certManager.enabled=true`). | `""` | Conditional |
 | `driver.stuckAttachmentReconciler.enabled` | Enable conservative stale attachment reconciliation in the controller leader. | `true` | No |
 | `driver.stuckAttachmentReconciler.intervalSeconds` | Reconciler scan interval. | `60` | No |
 | `driver.stuckAttachmentReconciler.orphanGraceSeconds` | Grace before detaching orphan or divergent OpenNebula attachments. | `120` | No |
@@ -513,7 +520,7 @@ With the Kubernetes runtime enabled, the driver reads system datastore topology 
 | `featureGates.localRWOAutoProtection` | Enable protect-only inferred maintenance for local RWO volumes. When the last-good node is `NotReady`, `unschedulable`, or actively draining, cross-node publish is blocked and the webhook forces required affinity. This does not publish maintenance-ready keys or create/release maintenance holds. | `false` | No |
 | `featureGates.topologyAccessibility` | Enable topology capability advertisement and disk `accessible_topology` handling. CephFS create, clone, and snapshot restore responses omit `accessible_topology`. | `true` | No |
 
-The default node ServiceAccount has no permission to list PersistentVolumes. An explicit PV list denial still permits a healthy static CephFS session with a single PV identity when kubelet paths and local mount ownership prove the operation. A second PV alias and recovery that would remount or rebind a target require live PV and PVC binding verification. The separately authorized hplzdev recovery overlay supplies those reads.
+The default node ServiceAccount grants `persistentvolumes` (`get, list`), `pods` (`list`), and `opennebuladatastores` (`get, list`) while keeping only point `get` on `persistentvolumeclaims`, enabling CephFS recovery, active-pod checks, and CR monitor lookup without `ONE_AUTH`. In environments using a custom restricted RBAC role that denies PV list, a healthy static CephFS session with a single PV identity is still permitted when kubelet paths and local mount ownership prove the operation, whereas a second PV alias or recovery still requires live PV and PVC binding verification.
 
 `ONE_CSI_CEPHFS_STRICT_NODE_BINDING` defaults to off. When enabled in `node.extraEnv`, it requires live reciprocal bindings for CephFS stage, publish, and recovery even when the stage is healthy or CSI volume attributes omit the claim. The node ServiceAccount needs to list and get PVs and get PVCs across namespaces. An unreadable binding holds the operation. See the [hpldb rollout procedure](../../docs/opennebula-742-candidate.md#supervised-hpldb-rollout) for its required chart values.
 
@@ -528,6 +535,12 @@ The default node ServiceAccount has no permission to list PersistentVolumes. An 
 | `controller.attacher.retryIntervalMaxSeconds` | Maximum `csi-attacher` retry backoff for failed work items. | `300` | No |
 | `controller.attacher.httpEndpointEnabled` | Enable the `csi-attacher` HTTP listener and `att-metrics` container port independently of `metrics.enabled`. Service/ServiceMonitor targets also require their metrics settings. Set `false` to disable the listener and its targets. | `true` | No |
 | `controller.attacher.extraArgs` | Extra CLI args appended only to the `csi-attacher` sidecar. | `[]` | No |
+| `controller.leaderElection.enabled` | Enable controller leader election lease coordination. | `true` | No |
+| `controller.leaderElection.leaseName` | Controller lease object name. | `"opennebula-csi-controller"` | No |
+| `controller.leaderElection.leaseNamespace` | Namespace for the controller leader-election Lease (empty uses the release namespace). | `""` | No |
+| `controller.leaderElection.leaseDurationSeconds` | Leader-election lease duration passed to controller driver and all enabled controller sidecars (`csi-provisioner`, `csi-attacher`, `csi-resizer`, `csi-snapshotter`). | `45` | No |
+| `controller.leaderElection.renewDeadlineSeconds` | Leader-election renew deadline passed to controller driver and all enabled controller sidecars. | `30` | No |
+| `controller.leaderElection.retryPeriodSeconds` | Leader-election retry period passed to controller driver and all enabled controller sidecars. | `10` | No |
 | `controller.podAnnotations` | Extra annotations for the controller pod template. | `{}` | No |
 | `controller.resources` | Controller pod resource requests and limits. | `{}` | No |
 | `controller.nodeSelector` | Node selector for the controller StatefulSet. | `{}` | No |
@@ -537,6 +550,31 @@ The default node ServiceAccount has no permission to list PersistentVolumes. An 
 | `controller.extraEnv` | Extra environment variables appended only to the controller driver container. | `[]` | No |
 | `controller.kubeAPI.qps` | Kubernetes client QPS for the controller driver container. | `50` | No |
 | `controller.kubeAPI.burst` | Kubernetes client burst for the controller driver container. | `100` | No |
+
+### Inventory Controller
+
+| Parameter | Description | Default | Required |
+| --- | --- | --- | --- |
+| `inventoryController.enabled` | Deploy the `inventory-controller` Deployment and namespace-scoped + cluster-scoped RBAC. | `false` | No |
+| `inventoryController.namespace` | Namespace used for inventory validation PVCs/Jobs (empty uses the release namespace). | `""` | No |
+| `inventoryController.replicaCount` | Number of `inventory-controller` replicas. | `1` | No |
+| `inventoryController.logLevel` | klog verbosity (`--v`) for `inventory-controller`. | `3` | No |
+| `inventoryController.authorityMode` | Inventory datastore authority mode (`strict` or fallback). | `"strict"` | No |
+| `inventoryController.leaderElectionID` | Lease name used by `inventory-controller` leader election in the release namespace. | `"opennebula-csi-inventory-controller"` | No |
+| `inventoryController.resyncSeconds.datastores` | OpenNebula datastore inventory resync interval (seconds). | `60` | No |
+| `inventoryController.resyncSeconds.nodes` | OpenNebula node inventory resync interval (seconds). | `30` | No |
+| `inventoryController.validation.enabled` | Enable datastore benchmark/validation Run handling. | `true` | No |
+| `inventoryController.validation.defaultImage` | Default container image for fio validation Jobs. | `"alpine:3.22"` | No |
+| `inventoryController.validation.profiles` | Built-in `smoke`, `throughput`, and `latency` fio benchmark profile definitions. | See [values.yaml](./values.yaml) | No |
+| `inventoryController.podAnnotations` | Extra annotations for the `inventory-controller` pod template. | `{}` | No |
+| `inventoryController.resources` | Container resource requests and limits for `inventory-controller`. | `{}` | No |
+| `inventoryController.nodeSelector` | Node selector for the `inventory-controller` Deployment. | `{}` | No |
+| `inventoryController.tolerations` | Tolerations for the `inventory-controller` Deployment. | `[]` | No |
+| `inventoryController.affinity` | Affinity rules for the `inventory-controller` Deployment. | `{}` | No |
+| `inventoryController.extraArgs` | Extra CLI args appended to `inventory-controller`. | `[]` | No |
+| `inventoryController.extraEnv` | Extra environment variables appended to `inventory-controller`. | `[]` | No |
+| `inventoryController.kubeAPI.qps` | Kubernetes client QPS for `inventory-controller`. | `20` | No |
+| `inventoryController.kubeAPI.burst` | Kubernetes client burst for `inventory-controller`. | `40` | No |
 
 ### Node
 
@@ -665,12 +703,20 @@ kubectl get opennebuladatastores -o wide
 
 The driver image includes cluster-operator modes that work well with a kubeconfig or in-cluster execution:
 
-- [`--mode=inventory-validate`](../../README.md#inventory-commands)
+- `--mode=driver` (default): runs CSI controller or node plugin (`--nodeid` controls mode; `--maxVolumesPerNode` caps volumes reported by `NodeGetInfo`)
+- `--mode=preflight`: validates OpenNebula API, datastores, secret refs, pending StorageClasses, and CRD prerequisites
+- `--mode=storageclass-reconcile`: reconciles chart-managed StorageClasses
+- `--mode=inventory-controller`: reconciles `OpenNebulaDatastore`, `OpenNebulaNode`, and benchmark Run custom resources
+- [`--mode=inventory-validate`](../../README.md#cli-and-operator-commands)
   - accepts `--access-modes=ReadWriteOnce` or `--access-modes=ReadWriteMany` when the benchmark PVC mode must be explicit
 - `--mode=support-bundle`
   - emits a JSON support bundle with inventory, hotplug, local-device recovery, durable `volumeHistory`, active `volumeRepairState`, `volumeDemand`, `lastNodeProtection`, controller pod age/restart diagnostics, node-local disk sessions when readable, queue reason summaries, StorageClass, volume-health, VolumeAttachment, and event data
 - `--mode=local-disk-sessions`
   - emits sanitized node-local local-disk session state with stage path, published targets, last healthy identity, pending confirmation state, expected target/serial, and recovery metadata
+- `--mode=local-disk-reprobe`
+  - reprobes and optionally cleans up stale node-local disk stage state (`--volume-id`, `--allow-published-reprobe`)
+- `--mode=hotplug-diagnose`
+  - reports per-node hotplug queue diagnostics (`--hotplug-node`)
 - `--mode=volume-health`
   - emits focused JSON diagnostics for a volume selected by `--volume-id`, `--pv`, or `--pvc namespace/name`
 

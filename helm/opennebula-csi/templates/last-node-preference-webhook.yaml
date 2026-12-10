@@ -5,10 +5,38 @@
 {{- $namespace := include "opennebula-csi.namespace" . -}}
 {{- $serviceName := include "opennebula-csi.lastNodeWebhookServiceName" . -}}
 {{- $secretName := include "opennebula-csi.lastNodeWebhookSecretName" . -}}
-{{- $failurePolicy := (get $lastNodePreferenceWebhook "failurePolicy") | default "Fail" -}}
+{{- $failurePolicy := include "opennebula-csi.lastNodeWebhookFailurePolicy" . -}}
 {{- $port := (get $lastNodePreferenceWebhook "port") | default 9443 -}}
-{{- $existing := lookup "v1" "Secret" $namespace $secretName -}}
+{{- $existingSecret := (get $lastNodePreferenceWebhook "existingSecret") | default dict -}}
+{{- $existingSecretName := trim (printf "%v" ((get $existingSecret "name") | default "")) -}}
+{{- $existingSecretCA := trim (printf "%v" ((get $existingSecret "caBundle") | default "")) -}}
+{{- $certManager := (get $lastNodePreferenceWebhook "certManager") | default dict -}}
+{{- $certManagerEnabled := (get $certManager "enabled") | default false -}}
+{{- $certName := printf "%s-tls" $serviceName | trunc 63 | trimSuffix "-" -}}
 {{- $caCert := "" -}}
+{{- if $certManagerEnabled -}}
+{{- $issuerRef := (get $certManager "issuerRef") | default dict -}}
+{{- $issuerKind := (get $issuerRef "kind") | default "Issuer" -}}
+{{- $issuerName := required "driver.lastNodePreference.webhook.certManager.issuerRef.name is required when certManager.enabled is true" (get $issuerRef "name") -}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $certName }}
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ $secretName }}
+  dnsNames:
+    - {{ $serviceName }}
+    - {{ printf "%s.%s" $serviceName $namespace }}
+    - {{ printf "%s.%s.svc" $serviceName $namespace }}
+  issuerRef:
+    kind: {{ $issuerKind }}
+    name: {{ $issuerName }}
+{{ else if $existingSecretName -}}
+  {{- $caCert = $existingSecretCA -}}
+{{- else -}}
+{{- $existing := lookup "v1" "Secret" $namespace $secretName -}}
 {{- $tlsCert := "" -}}
 {{- $tlsKey := "" -}}
 {{- if and $existing $existing.data -}}
@@ -21,7 +49,7 @@
   {{- $caCert = b64enc $ca.Cert -}}
   {{- $tlsCert = b64enc $cert.Cert -}}
   {{- $tlsKey = b64enc $cert.Key -}}
-{{- end -}}
+{{- end }}
 ---
 apiVersion: v1
 kind: Secret
@@ -33,6 +61,7 @@ data:
   ca.crt: {{ $caCert }}
   tls.crt: {{ $tlsCert }}
   tls.key: {{ $tlsKey }}
+{{ end }}
 ---
 apiVersion: v1
 kind: Service
@@ -54,6 +83,10 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
   name: {{ printf "%s-last-node-preference" (include "opennebula-csi.fullname" .) | trunc 63 | trimSuffix "-" }}
+  {{- if $certManagerEnabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: "{{ $namespace }}/{{ $certName }}"
+  {{- end }}
 webhooks:
   - name: last-node-preference.storage-provider.opennebula.sparkaiur.io
     admissionReviewVersions:
@@ -67,7 +100,15 @@ webhooks:
         name: {{ $serviceName }}
         path: {{ "/mutate-v1-pod-last-node-preference" | quote }}
         port: 443
+      {{- if $caCert }}
       caBundle: {{ $caCert }}
+      {{- end }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
     matchConditions:
       - name: exclude-driver-infrastructure
         expression: '!(object.metadata.namespace == "{{ $namespace }}" && has(object.metadata.labels) && "app.kubernetes.io/instance" in object.metadata.labels && object.metadata.labels["app.kubernetes.io/instance"] == "{{ .Release.Name }}" && "app.kubernetes.io/name" in object.metadata.labels && object.metadata.labels["app.kubernetes.io/name"] == "{{ include "opennebula-csi.name" . }}")'

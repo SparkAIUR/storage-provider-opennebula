@@ -1,6 +1,6 @@
 # SparkAI OpenNebula CSI
 
-`storage-provider-opennebula` is the SparkAI fork of the OpenNebula CSI driver for Kubernetes. The current 0.6.0 candidate targets OpenNebula 7.4.2 over XML-RPC. See [release artifacts](#release-artifacts) for distribution and exact-patch compatibility records, the [upgrade runbook](docs/opennebula-74-upgrade.md) for qualification and rollout gates, and the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for runtime behavior by provider patch.
+`storage-provider-opennebula` is the SparkAI fork of the OpenNebula CSI driver for Kubernetes. The active compatibility target on branch `v7.4.2` is **OpenNebula `7.4.2`** (including numeric package-revision variants such as `7.4.2-1`) over XML-RPC; compatibility maintenance branches follow the `v<opennebula-host-version>` naming pattern going forward. Only controller, inventory-controller, and preflight modes require `ONE_XMLRPC` and `ONE_AUTH` — node DaemonSet pods omit `ONE_AUTH` and `ONE_XMLRPC` and run without `ControllerServer`. See [release artifacts](#release-artifacts) for distribution and exact-patch compatibility records, the [upgrade runbook](docs/opennebula-74-upgrade.md) for qualification and rollout gates, and the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for runtime behavior by provider patch.
 
 This fork is focused on Omni deployments on OpenNebula and removes the old requirement that a datastore literally named `default` must exist for PVC provisioning.
 
@@ -263,7 +263,7 @@ Behavior:
 - `storage-provider.opennebula.sparkaiur.io/allow-cross-node-until` remains the only cross-node override. It can authorize an explicit `required-node` that conflicts with inferred protected ownership, but it does not bypass topology validation, repair-required states, or quarantine.
 - For the deprecated `storage-provider.opennebula.sparkaiur.io/preferred-last-node` fallback, see [compatibility guidance](helm/opennebula-csi/DEBUGGING.md#deprecated-annotation).
 
-The admission webhook now defaults to `failurePolicy: Fail`. Ignoring webhook failures would silently bypass explicit `required-node` safety constraints.
+When `driver.lastNodePreference.webhook.failurePolicy` is left empty (`""`, default), the chart selects `Ignore` when `controller.replicaCount <= 1` and `Fail` when `controller.replicaCount > 1` (explicit `"Fail"` or `"Ignore"` overrides the default). The webhook excludes `kube-system` via `namespaceSelector` as well as driver-owned pods via `matchConditions`, and supports either auto-generated TLS Secrets, `existingSecret`, or `certManager`.
 
 New support signals:
 
@@ -299,13 +299,13 @@ Routing is determined by the requested volume capability plus the selected datas
 - Databases and other single-writer application data should still use the OpenNebula `IMAGE` datastore path
 - Shared caches, model stores, and other multi-node RWX workloads can use the CephFS shared-filesystem path
 - Single-node filesystem workloads can also use CephFS when portable filesystem semantics are preferred over attached-disk semantics
-- `ReadOnlyMany` remains on the disk path
+- `ReadOnlyMany` is supported on both the disk path and the CephFS shared-filesystem path
 - CephFS expansion is enabled by default
 - CephFS snapshots and clones remain implemented behind feature gates and stay alpha-off by default
 
 ## Ceph RBD support
 
-Ceph support in this fork means OpenNebula Ceph **RBD** datastores. It does not include CephFS.
+This section covers OpenNebula Ceph **RBD** `IMAGE` datastores. For SparkAI CephFS `FILE` datastores, see [CephFS Filesystem Support](#cephfs-filesystem-support).
 
 Current Ceph support matrix:
 
@@ -837,7 +837,7 @@ These suites are disabled by default because they require real infrastructure:
 
 - `RUN_CSI_SANITY_TESTS=1 go test ./pkg/csi/driver -run TestDriver`
 - `RUN_OPENNEBULA_INTEGRATION_TESTS=1 go test ./pkg/csi/opennebula`
-- `RUN_OPENNEBULA_E2E_TESTS=1 go test ./pkg/csi/test/e2e`
+- `cd pkg/csi/test/e2e && RUN_OPENNEBULA_E2E_TESTS=1 go test -tags=e2e ./...`
 
 ## Release flow
 
@@ -871,14 +871,22 @@ Provider-disabled datastores report `Invalid` health and `ProviderDisabled` prov
 - local-backed StorageClasses using `Immediate` are flagged in inventory and preflight
 - `kubectl get opennebulanodes` now surfaces `displayState`, `systemDatastoreDisplay`, hotplug cooldown visibility, and attached-volume summaries
 
-## Inventory Commands
+## CLI and Operator Commands
 
-The binary now includes operator-oriented modes in addition to the CSI and inventory-controller modes:
+The `opennebula-csi` binary supports the following `--mode` values:
 
-- `inventory-validate`
-  - creates a datastore benchmark run, waits for completion, and prints a compact JSON summary
-  - requires `--datastore-id` and `--storage-class`. Pass `--datastore-id=0` explicitly to select datastore zero
-  - example:
+- `driver` (default): runs the CSI controller (`--nodeid=""`, requiring `ONE_XMLRPC`/`ONE_AUTH`) or node plugin (`--nodeid=<node>`, honoring `--maxVolumesPerNode`, running without `ONE_AUTH` or `ControllerServer`)
+- `preflight`: validates OpenNebula connectivity, datastores, Ceph tooling, secret refs, pending StorageClasses, and CRD prerequisites
+- `storageclass-reconcile`: reconciles chart-managed `StorageClass` specs and fingerprints
+- `inventory-controller`: reconciles `OpenNebulaDatastore`, `OpenNebulaNode`, and `OpenNebulaDatastoreBenchmarkRun` resources
+- `inventory-validate`: creates a datastore benchmark run, waits for completion, and prints a compact JSON summary (`--datastore-id`, `--storage-class`, `--size`, `--access-modes`, `--fio-args`)
+- `support-bundle`: prints a JSON support snapshot including effective config, feature gates, leadership settings, hotplug cooldown snapshots, datastore/node inventory, StorageClass audit data, volume-health diagnostics, VolumeAttachments, and recent Events
+- `volume-health`: prints focused JSON diagnostics for PV/PVC/VolumeAttachment (`--volume-id`, `--pv`, `--pvc`) plus any node-local disk or CephFS session state visible from the container
+- `hotplug-diagnose`: reports per-node hotplug queue diagnostics (`--hotplug-node`)
+- `local-disk-sessions`: dumps sanitized node-local RWO session state from a node plugin pod
+- `local-disk-reprobe`: reprobes and optionally cleans up a stale node-local disk stage path (`--volume-id`, `--allow-published-reprobe`)
+
+Examples:
 
 ```bash
 go run ./cmd/opennebula-csi \
@@ -887,21 +895,9 @@ go run ./cmd/opennebula-csi \
   --storage-class=opennebula-default-rwo \
   --access-modes=ReadWriteOnce \
   --size=1Gi
-```
 
-- `support-bundle`
-  - prints a JSON support snapshot including effective config, feature gates, leadership settings, hotplug cooldown snapshots, datastore/node inventory, StorageClass audit data, volume-health diagnostics, VolumeAttachments, and recent Events
-  - example:
-
-```bash
 go run ./cmd/opennebula-csi --mode=support-bundle > support-bundle.json
-```
 
-- `volume-health`
-  - prints focused JSON diagnostics for PV/PVC/VolumeAttachment plus any node-local disk or CephFS session state visible from the container
-  - example:
-
-```bash
 go run ./cmd/opennebula-csi \
   --mode=volume-health \
   --pvc=s3/data1-minio-pool-0
