@@ -19,6 +19,8 @@ package opennebula
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -279,13 +281,43 @@ type SharedFilesystemProvider interface {
 	ValidateSharedVolume(ctx context.Context, volumeID string) (*SharedVolumeMetadata, error)
 }
 
+const (
+	openNebulaHTTPTimeout           = 60 * time.Second
+	openNebulaDialTimeout           = 10 * time.Second
+	openNebulaDialKeepAlive         = 30 * time.Second
+	openNebulaTLSHandshakeTimeout   = 10 * time.Second
+	openNebulaResponseHeaderTimeout = 30 * time.Second
+	openNebulaIdleConnTimeout       = 90 * time.Second
+	openNebulaExpectContinueTimeout = 1 * time.Second
+)
+
+func newOpenNebulaHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: openNebulaHTTPTimeout,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   openNebulaDialTimeout,
+				KeepAlive: openNebulaDialKeepAlive,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       openNebulaIdleConnTimeout,
+			TLSHandshakeTimeout:   openNebulaTLSHandshakeTimeout,
+			ResponseHeaderTimeout: openNebulaResponseHeaderTimeout,
+			ExpectContinueTimeout: openNebulaExpectContinueTimeout,
+		},
+	}
+}
+
 func NewClient(config OpenNebulaConfig) *OpenNebulaClient {
 	return &OpenNebulaClient{
-		Client: goca.NewDefaultClient(
+		Client: goca.NewClient(
 			goca.OneConfig{
 				Token:    config.Credentials,
 				Endpoint: config.Endpoint,
 			},
+			newOpenNebulaHTTPClient(),
 		),
 	}
 }

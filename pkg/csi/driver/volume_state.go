@@ -125,12 +125,17 @@ type VolumeRepairState struct {
 	persistedRuntimeMarker  string
 }
 
+type volumeWriteLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 type VolumeHistoryManager struct {
 	mu         sync.RWMutex
 	runtime    *KubeRuntime
 	namespace  string
 	entries    map[string]VolumeHistoryRecord
-	writeLocks map[string]chan struct{}
+	writeLocks map[string]*volumeWriteLock
 }
 
 func NewVolumeHistoryManager(runtime *KubeRuntime, namespace string) *VolumeHistoryManager {
@@ -151,6 +156,9 @@ func (m *VolumeHistoryManager) LoadFromConfigMap(ctx context.Context) error {
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeHistoryStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]VolumeHistoryRecord{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err
@@ -287,18 +295,33 @@ func (m *VolumeHistoryManager) updateHistory(ctx context.Context, volumeID strin
 func (m *VolumeHistoryManager) lockWrite(ctx context.Context, volumeID string) (func(), error) {
 	m.mu.Lock()
 	if m.writeLocks == nil {
-		m.writeLocks = make(map[string]chan struct{})
+		m.writeLocks = make(map[string]*volumeWriteLock)
 	}
-	lock := m.writeLocks[volumeID]
-	if lock == nil {
-		lock = make(chan struct{}, 1)
-		m.writeLocks[volumeID] = lock
+	entry := m.writeLocks[volumeID]
+	if entry == nil {
+		entry = &volumeWriteLock{ch: make(chan struct{}, 1)}
+		m.writeLocks[volumeID] = entry
 	}
+	entry.refs++
 	m.mu.Unlock()
+
+	releaseRef := func() {
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && m.writeLocks[volumeID] == entry {
+			delete(m.writeLocks, volumeID)
+		}
+		m.mu.Unlock()
+	}
+
 	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, nil
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			releaseRef()
+		}, nil
 	case <-ctx.Done():
+		releaseRef()
 		return nil, ctx.Err()
 	}
 }
@@ -453,6 +476,9 @@ func (m *VolumeRepairStateManager) LoadFromConfigMap(ctx context.Context) error 
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRepairStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]VolumeRepairState{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err
@@ -510,6 +536,9 @@ func localDeviceReportRoutesElsewhere(key, raw, volumeID string) (bool, error) {
 	if volumeID != "" && identity.VolumeID != volumeID && (err != nil || identityIncomplete) && !keyTargetsVolume {
 		node, handle, split := strings.Cut(key, ".")
 		if split && handle != "" && len(validation.IsDNS1123Subdomain(node)) == 0 && len(validation.IsConfigMapKey(key)) == 0 {
+			if err != nil {
+				klog.Warningf("ignoring malformed unrelated node device report %s while checking volume %s: %v", key, volumeID, err)
+			}
 			return true, nil
 		}
 	}
@@ -844,13 +873,15 @@ func (m *VolumeRepairStateManager) Clear(ctx context.Context, volumeID string) e
 		return nil
 	}
 	volumeID = strings.TrimSpace(volumeID)
+	if m.runtime != nil && m.runtime.enabled {
+		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeRepairStateConfigMapName, volumeID); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	delete(m.entries, volumeID)
 	m.mu.Unlock()
-	if m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	return m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeRepairStateConfigMapName, volumeID)
+	return nil
 }
 
 func (m *VolumeRepairStateManager) Snapshot() map[string]VolumeRepairState {

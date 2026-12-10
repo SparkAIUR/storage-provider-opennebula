@@ -12,14 +12,20 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	mount "k8s.io/mount-utils"
+	"k8s.io/utils/ptr"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestLoadFeatureGatesIncludesCephFSRecoveryDefaults(t *testing.T) {
@@ -693,4 +699,165 @@ func TestSharedFilesystemReconstructionPreservesSiblingGenerations(t *testing.T)
 			})
 		}
 	}
+}
+
+func TestSharedFilesystemRejectsMountOptionAndFieldInjection(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+
+	t.Run("stage rejects injected fields and mount options", func(t *testing.T) {
+		ns := getTestNodeServer(nil)
+		id, stage, _ := sharedFilesystemFixturePaths(t, ns, "inject")
+		for _, tc := range []struct {
+			name   string
+			mutate func(*csi.NodeStageVolumeRequest)
+		}{
+			{
+				name:   "secret mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "secret=evil" },
+			},
+			{
+				name:   "secretfile mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "secretfile=/etc/shadow" },
+			},
+			{
+				name:   "mon_addr mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "mon_addr=1.2.3.4" },
+			},
+			{
+				name:   "leading dash mount flag",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.VolumeCapability.GetMount().MountFlags = []string{"-oexec"} },
+			},
+			{
+				name:   "newline in userKey",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.Secrets[sharedNodeStageSecretUserKeyKey] = "abc\n[client.admin]" },
+			},
+			{
+				name:   "invalid userID",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.Secrets[sharedNodeStageSecretUserIDKey] = "bad]id" },
+			},
+			{
+				name:   "invalid fsName",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSFSName] = "cephfs,ro" },
+			},
+			{
+				name:   "subpath traversal",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSSubpath] = "/volumes/../etc" },
+			},
+			{
+				name:   "monitor injection",
+				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMonitors] = "10.0.0.1/bad" },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := newSharedFilesystemStageRequest(id, stage, "fuse")
+				tc.mutate(req)
+				_, err := ns.NodeStageVolume(context.Background(), req)
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+			})
+		}
+	})
+
+	t.Run("publish rejects injected mount flags", func(t *testing.T) {
+		ns := getTestNodeServer(nil)
+		id, stage, target := stageSharedFilesystemFixture(t, ns, "publish-inject")
+		for _, badFlag := range []string{"secret=leak", "secretfile=/tmp/x", "mon_addr=10.0.0.9", "-o", "ro\nnoexec"} {
+			req := newSharedFilesystemPublishRequest(id, stage, target)
+			req.VolumeCapability.GetMount().MountFlags = []string{badFlag}
+			_, err := ns.NodePublishVolume(context.Background(), req)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), badFlag)
+		}
+	})
+
+	t.Run("credential files written atomically with 0600 mode", func(t *testing.T) {
+		stage := t.TempDir()
+		keyringPath, secretPath, err := ensureSharedFilesystemCredentials(stage, "csi-node", "AQAB==")
+		require.NoError(t, err)
+		for _, path := range []string{keyringPath, secretPath} {
+			info, statErr := os.Stat(path)
+			require.NoError(t, statErr)
+			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			_, tmpErr := os.Stat(path + ".tmp")
+			require.ErrorIs(t, tmpErr, os.ErrNotExist)
+		}
+	})
+}
+
+func TestResolveSharedFilesystemDatastoreWithoutOneAuth(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+
+	t.Run("from OpenNebulaDatastore CR annotations", func(t *testing.T) {
+		ns := getTestNodeServer(nil)
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaRPCEndpointVar, "")
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaCredentialsVar, "")
+
+		scheme := runtime.NewScheme()
+		require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+		dsObj := &inventoryv1alpha1.OpenNebulaDatastore{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "cephfs-12",
+				Annotations: map[string]string{
+					annotationCephFSMonitors:     "10.0.0.10:6789,10.0.0.11:6789",
+					annotationCephFSMountOptions: "noatime",
+				},
+			},
+			Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+				Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{
+					OpenNebulaDatastoreID: ptr.To(12),
+				},
+			},
+			Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{
+				ID:   ptr.To(12),
+				Name: "cephfs-prod",
+			},
+		}
+		ns.Driver.kubeRuntime = &KubeRuntime{
+			enabled:         true,
+			client:          fake.NewSimpleClientset(),
+			inventoryClient: ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(dsObj).Build(),
+		}
+
+		ds, err := ns.resolveSharedFilesystemDatastore(context.Background(), 12)
+		require.NoError(t, err)
+		require.Equal(t, []string{"10.0.0.10:6789", "10.0.0.11:6789"}, ds.CephFS.Monitors)
+		require.Equal(t, []string{"noatime"}, ds.CephFS.MountOptions)
+	})
+
+	t.Run("from persisted session store without ONE_AUTH", func(t *testing.T) {
+		ns := getTestNodeServer(nil)
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaRPCEndpointVar, "")
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaCredentialsVar, "")
+		ns.Driver.kubeRuntime = nil
+
+		volID, err := opennebula.EncodeSharedVolumeID(opennebula.SharedVolumeMetadata{
+			Mode:        opennebula.SharedVolumeModeDynamic,
+			DatastoreID: 15,
+			FSName:      "cephfs",
+			Subpath:     "/volumes/a",
+		})
+		require.NoError(t, err)
+		require.NoError(t, ns.sharedFilesystemRecovery.store.Save(sharedFilesystemSession{
+			VolumeID:          volID,
+			Mounter:           sharedFilesystemMounterFuse,
+			UserID:            "csi-node",
+			StagingTargetPath: "/var/lib/kubelet/plugins/kubernetes.io/csi/csi.opennebula.io/x/globalmount",
+			Monitors:          []string{"10.0.1.1:6789"},
+			FSName:            "cephfs",
+			Subpath:           "/volumes/a",
+		}))
+
+		ds, err := ns.resolveSharedFilesystemDatastore(context.Background(), 15)
+		require.NoError(t, err)
+		require.Equal(t, []string{"10.0.1.1:6789"}, ds.CephFS.Monitors)
+	})
+
+	t.Run("fails cleanly when neither CR nor session nor ONE_AUTH is available", func(t *testing.T) {
+		ns := getTestNodeServer(nil)
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaRPCEndpointVar, "")
+		ns.Driver.PluginConfig.OverrideVal(config.OpenNebulaCredentialsVar, "")
+		ns.Driver.kubeRuntime = nil
+
+		_, err := ns.resolveSharedFilesystemDatastore(context.Background(), 99)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "ONE_AUTH is not configured")
+	})
 }

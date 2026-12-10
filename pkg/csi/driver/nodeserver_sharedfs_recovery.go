@@ -23,9 +23,11 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
+	"unicode"
 )
 
 const (
@@ -33,6 +35,9 @@ const (
 
 	sharedCephFSSecretFile = "ceph.secret"
 	sharedCephFSConfFile   = "ceph.conf"
+
+	annotationCephFSMonitors     = "storage-provider.opennebula.sparkaiur.io/cephfs-monitors"
+	annotationCephFSMountOptions = "storage-provider.opennebula.sparkaiur.io/cephfs-mount-options"
 
 	defaultSharedFilesystemSessionDir           = "/var/lib/kubelet/plugins/csi.opennebula.io/cephfs-sessions"
 	defaultSharedFilesystemRecoveryStartupDelay = 10 * time.Second
@@ -851,7 +856,7 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 
 	datastoreCache := make(map[int]opennebula.Datastore)
 	for _, mountPoint := range mountPoints {
-		volumeID, metaErr := sharedFilesystemStageVolumeID(mountPoint.Path)
+		volumeID, metaErr := sharedFilesystemStageVolumeIDForDriver(mountPoint.Path, m.ns.configuredDriverName())
 		if metaErr != nil {
 			continue
 		}
@@ -966,7 +971,7 @@ func (ns *NodeServer) evaluateSharedFilesystemSession(ctx context.Context, sessi
 }
 
 func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Context, stageMount mount.MountPoint, mountPoints []mount.MountPoint, datastoreCache map[int]opennebula.Datastore) (sharedFilesystemSession, error) {
-	volumeID, metaErr := sharedFilesystemStageVolumeID(stageMount.Path)
+	volumeID, metaErr := sharedFilesystemStageVolumeIDForDriver(stageMount.Path, ns.configuredDriverName())
 	if metaErr != nil {
 		return sharedFilesystemSession{}, fmt.Errorf("stage path %s does not map to a shared filesystem volume", stageMount.Path)
 	}
@@ -979,6 +984,18 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 	datastore, ok := datastoreCache[metadata.DatastoreID]
 	if !ok {
 		datastore, err = ns.resolveSharedFilesystemDatastore(ctx, metadata.DatastoreID)
+		if err != nil {
+			if stageMount.Type == "ceph" {
+				if parsedMonitors := parseMonitorsFromKernelMountDevice(stageMount.Device); len(parsedMonitors) > 0 {
+					datastore = opennebula.Datastore{
+						ID:      metadata.DatastoreID,
+						Backend: "cephfs",
+						CephFS:  &opennebula.CephFSDatastoreAttributes{Monitors: parsedMonitors},
+					}
+					err = nil
+				}
+			}
+		}
 		if err != nil {
 			return sharedFilesystemSession{}, err
 		}
@@ -997,40 +1014,141 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 		KeyringPath:       sharedCephFSKeyringPath(stageMount.Path),
 		SecretFilePath:    sharedCephFSSecretPath(stageMount.Path),
 	}
+	if err := validateSharedFilesystemSession(session); err != nil {
+		return sharedFilesystemSession{}, err
+	}
 	return session, nil
 }
 
 func (ns *NodeServer) resolveSharedFilesystemDatastore(ctx context.Context, datastoreID int) (opennebula.Datastore, error) {
-	endpoint, ok := ns.Driver.PluginConfig.GetString(config.OpenNebulaRPCEndpointVar)
-	if !ok || strings.TrimSpace(endpoint) == "" {
-		return opennebula.Datastore{}, fmt.Errorf("ONE_XMLRPC is not configured")
-	}
-	credentials, ok := ns.Driver.PluginConfig.GetString(config.OpenNebulaCredentialsVar)
-	if !ok || strings.TrimSpace(credentials) == "" {
-		return opennebula.Datastore{}, fmt.Errorf("ONE_AUTH is not configured")
+	if ns != nil && ns.Driver != nil && ns.Driver.kubeRuntime != nil && ns.Driver.kubeRuntime.enabled {
+		if dsRecord, err := ns.Driver.kubeRuntime.OpenNebulaDatastoreByID(ctx, datastoreID); err == nil && dsRecord != nil {
+			if rawMonitors := strings.TrimSpace(dsRecord.Annotations[annotationCephFSMonitors]); rawMonitors != "" {
+				monitors := splitCSV(rawMonitors)
+				mountOptions := splitCSV(dsRecord.Annotations[annotationCephFSMountOptions])
+				if err := validateSharedFilesystemMonitors(monitors); err != nil {
+					return opennebula.Datastore{}, fmt.Errorf("invalid CephFS monitors on OpenNebulaDatastore %s: %w", dsRecord.Name, err)
+				}
+				if err := validateSharedFilesystemMountOptions(mountOptions); err != nil {
+					return opennebula.Datastore{}, fmt.Errorf("invalid CephFS mount options on OpenNebulaDatastore %s: %w", dsRecord.Name, err)
+				}
+				return opennebula.Datastore{
+					ID:       datastoreID,
+					Name:     dsRecord.Status.Name,
+					Category: "FILE",
+					Backend:  "cephfs",
+					CephFS: &opennebula.CephFSDatastoreAttributes{
+						Monitors:     monitors,
+						MountOptions: mountOptions,
+					},
+				}, nil
+			}
+		}
 	}
 
-	client := opennebula.NewClient(opennebula.OpenNebulaConfig{
-		Endpoint:    endpoint,
-		Credentials: credentials,
-	})
-	pool, err := goca.NewController(client.Client).Datastores().InfoContext(ctx)
-	if err != nil {
-		return opennebula.Datastore{}, err
+	if ns != nil && ns.sharedFilesystemRecovery != nil && ns.sharedFilesystemRecovery.store != nil {
+		if sessions, err := ns.sharedFilesystemRecovery.store.List(); err == nil {
+			for _, existing := range sessions {
+				meta, decErr := opennebula.DecodeSharedVolumeID(existing.VolumeID)
+				if decErr != nil || meta.DatastoreID != datastoreID || len(existing.Monitors) == 0 {
+					continue
+				}
+				if validateSharedFilesystemMonitors(existing.Monitors) != nil || validateSharedFilesystemMountOptions(existing.StageMountOptions) != nil {
+					continue
+				}
+				return opennebula.Datastore{
+					ID:       datastoreID,
+					Category: "FILE",
+					Backend:  "cephfs",
+					CephFS: &opennebula.CephFSDatastoreAttributes{
+						Monitors:     append([]string(nil), existing.Monitors...),
+						MountOptions: append([]string(nil), existing.StageMountOptions...),
+					},
+				}, nil
+			}
+		}
 	}
 
-	selection := opennebula.DatastoreSelectionConfig{
-		Identifiers:  []string{fmt.Sprintf("%d", datastoreID)},
-		AllowedTypes: []string{"cephfs"},
+	if ns != nil && ns.Driver != nil && ns.Driver.kubeRuntime != nil && ns.Driver.kubeRuntime.enabled && ns.Driver.kubeRuntime.client != nil {
+		if pvs, err := ns.Driver.kubeRuntime.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{}); err == nil {
+			driverName := ns.configuredDriverName()
+			for _, pv := range pvs.Items {
+				if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != driverName {
+					continue
+				}
+				meta, decErr := opennebula.DecodeSharedVolumeID(pv.Spec.CSI.VolumeHandle)
+				if decErr != nil || meta.DatastoreID != datastoreID {
+					continue
+				}
+				monitors := splitCSV(pv.Spec.CSI.VolumeAttributes[sharedPublishContextCephFSMonitors])
+				if len(monitors) == 0 || validateSharedFilesystemMonitors(monitors) != nil {
+					continue
+				}
+				mountOptions := splitCSV(pv.Spec.CSI.VolumeAttributes[sharedPublishContextCephFSMounts])
+				if validateSharedFilesystemMountOptions(mountOptions) != nil {
+					mountOptions = nil
+				}
+				return opennebula.Datastore{
+					ID:       datastoreID,
+					Category: "FILE",
+					Backend:  "cephfs",
+					CephFS: &opennebula.CephFSDatastoreAttributes{
+						Monitors:     monitors,
+						MountOptions: mountOptions,
+					},
+				}, nil
+			}
+		}
 	}
-	resolved, err := opennebula.ResolveDatastores(pool.Datastores, selection)
-	if err != nil {
-		return opennebula.Datastore{}, err
+
+	if ns != nil && ns.Driver != nil {
+		endpoint, endpointOK := ns.Driver.PluginConfig.GetString(config.OpenNebulaRPCEndpointVar)
+		credentials, credentialsOK := ns.Driver.PluginConfig.GetString(config.OpenNebulaCredentialsVar)
+		if endpointOK && credentialsOK && strings.TrimSpace(endpoint) != "" && strings.TrimSpace(credentials) != "" {
+			client := opennebula.NewClient(opennebula.OpenNebulaConfig{
+				Endpoint:    endpoint,
+				Credentials: credentials,
+			})
+			pool, err := goca.NewController(client.Client).Datastores().InfoContext(ctx)
+			if err != nil {
+				return opennebula.Datastore{}, err
+			}
+
+			selection := opennebula.DatastoreSelectionConfig{
+				Identifiers:  []string{fmt.Sprintf("%d", datastoreID)},
+				AllowedTypes: []string{"cephfs"},
+			}
+			resolved, err := opennebula.ResolveDatastores(pool.Datastores, selection)
+			if err != nil {
+				return opennebula.Datastore{}, err
+			}
+			if len(resolved) == 0 {
+				return opennebula.Datastore{}, fmt.Errorf("datastore %d was not resolved", datastoreID)
+			}
+			return resolved[0], nil
+		}
 	}
-	if len(resolved) == 0 {
-		return opennebula.Datastore{}, fmt.Errorf("datastore %d was not resolved", datastoreID)
+
+	return opennebula.Datastore{}, fmt.Errorf("CephFS monitor metadata for datastore %d is unavailable from Kubernetes OpenNebulaDatastore CRs or node sessions, and ONE_AUTH is not configured", datastoreID)
+}
+
+func parseMonitorsFromKernelMountDevice(device string) []string {
+	prefix, _, ok := strings.Cut(strings.TrimSpace(device), ":/")
+	if !ok || prefix == "" {
+		return nil
 	}
-	return resolved[0], nil
+	parts := strings.Split(prefix, ",")
+	monitors := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			monitors = append(monitors, trimmed)
+		}
+	}
+	if err := validateSharedFilesystemMonitors(monitors); err != nil {
+		return nil
+	}
+	return monitors
 }
 
 func (ns *NodeServer) acquireSharedFilesystemOperationLock(volumeID string) func() {
@@ -1153,7 +1271,7 @@ func (ns *NodeServer) sharedFilesystemSessionFromPublishRequest(req *csi.NodePub
 		return sharedFilesystemSession{}, false, nil
 	}
 
-	return sharedFilesystemSession{
+	session := sharedFilesystemSession{
 		VolumeID:          req.GetVolumeId(),
 		Mounter:           mounterName,
 		UserID:            userID,
@@ -1164,7 +1282,11 @@ func (ns *NodeServer) sharedFilesystemSessionFromPublishRequest(req *csi.NodePub
 		StageMountOptions: sharedFilesystemStageMountOptionsFromPublishRequest(req),
 		KeyringPath:       keyringPath,
 		SecretFilePath:    sharedCephFSSecretPath(stagingTargetPath),
-	}, true, nil
+	}
+	if err := validateSharedFilesystemSession(session); err != nil {
+		return sharedFilesystemSession{}, false, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return session, true, nil
 }
 
 func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVolumeRequest) []string {
@@ -1173,7 +1295,9 @@ func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVol
 	}
 	options := splitCSV(req.GetPublishContext()[sharedPublishContextCephFSMounts])
 	if capability := req.GetVolumeCapability(); capability != nil && capability.GetMount() != nil {
-		options = append(options, capability.GetMount().GetMountFlags()...)
+		for _, flag := range capability.GetMount().GetMountFlags() {
+			options = append(options, splitCSV(flag)...)
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(req.GetPublishContext()[sharedPublishContextCephFSReadonly]), "true") {
 		options = append(options, "ro")
@@ -1363,7 +1487,9 @@ func sharedFilesystemStageMountOptions(req *csi.NodeStageVolumeRequest) []string
 	publishContext := req.GetPublishContext()
 	options := splitCSV(publishContext[sharedPublishContextCephFSMounts])
 	if capability := req.GetVolumeCapability(); capability != nil && capability.GetMount() != nil {
-		options = append(options, capability.GetMount().GetMountFlags()...)
+		for _, flag := range capability.GetMount().GetMountFlags() {
+			options = append(options, splitCSV(flag)...)
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(publishContext[sharedPublishContextCephFSReadonly]), "true") {
 		options = append(options, "ro")
@@ -1427,7 +1553,7 @@ func sharedFilesystemSessionFromStageRequest(req *csi.NodeStageVolumeRequest) (s
 	}
 
 	stagingTargetPath := req.GetStagingTargetPath()
-	return sharedFilesystemSession{
+	session := sharedFilesystemSession{
 		VolumeID:          req.GetVolumeId(),
 		Mounter:           mounterName,
 		UserID:            userID,
@@ -1438,7 +1564,11 @@ func sharedFilesystemSessionFromStageRequest(req *csi.NodeStageVolumeRequest) (s
 		StageMountOptions: sharedFilesystemStageMountOptions(req),
 		KeyringPath:       sharedCephFSKeyringPath(stagingTargetPath),
 		SecretFilePath:    sharedCephFSSecretPath(stagingTargetPath),
-	}, nil
+	}
+	if err := validateSharedFilesystemSession(session); err != nil {
+		return sharedFilesystemSession{}, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return session, nil
 }
 
 func sharedFilesystemTargetFromPublishRequest(req *csi.NodePublishVolumeRequest) sharedFilesystemPublishedTarget {
@@ -1470,13 +1600,19 @@ func ensureSharedFilesystemCephConf(stagingTargetPath string) (string, error) {
 		return confPath, nil
 	}
 	contents := []byte("[global]\n")
-	if err := os.WriteFile(confPath, contents, 0o600); err != nil {
+	if err := durableSharedFilesystemWrite(confPath+".tmp", confPath, contents); err != nil {
 		return "", status.Errorf(codes.Internal, "failed to write CephFS config file: %v", err)
 	}
 	return confPath, nil
 }
 
 func ensureSharedFilesystemCredentials(stagingTargetPath, userID, userKey string) (string, string, error) {
+	if err := validateSharedFilesystemUserID(userID); err != nil {
+		return "", "", status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateSharedFilesystemUserKey(userKey); err != nil {
+		return "", "", status.Error(codes.InvalidArgument, err.Error())
+	}
 	keyringDir := sharedCephFSKeyringDir(stagingTargetPath)
 	if err := os.MkdirAll(keyringDir, 0o700); err != nil {
 		return "", "", status.Errorf(codes.Internal, "failed to create CephFS credential directory: %v", err)
@@ -1484,16 +1620,115 @@ func ensureSharedFilesystemCredentials(stagingTargetPath, userID, userKey string
 
 	keyringPath := sharedCephFSKeyringPath(stagingTargetPath)
 	keyringContents := []byte("[client." + userID + "]\n\tkey = " + userKey + "\n")
-	if err := os.WriteFile(keyringPath, keyringContents, 0o600); err != nil {
+	if err := durableSharedFilesystemWrite(keyringPath+".tmp", keyringPath, keyringContents); err != nil {
 		return "", "", status.Errorf(codes.Internal, "failed to write CephFS keyring file: %v", err)
 	}
 
 	secretPath := sharedCephFSSecretPath(stagingTargetPath)
-	if err := os.WriteFile(secretPath, []byte(userKey+"\n"), 0o600); err != nil {
+	if err := durableSharedFilesystemWrite(secretPath+".tmp", secretPath, []byte(userKey+"\n")); err != nil {
 		return "", "", status.Errorf(codes.Internal, "failed to write CephFS secret file: %v", err)
 	}
 
 	return keyringPath, secretPath, nil
+}
+
+func validateSharedFilesystemSession(session sharedFilesystemSession) error {
+	if err := validateSharedFilesystemUserID(session.UserID); err != nil {
+		return err
+	}
+	if err := validateSharedFilesystemFSName(session.FSName); err != nil {
+		return err
+	}
+	if err := validateSharedFilesystemSubpath(session.Subpath); err != nil {
+		return err
+	}
+	if err := validateSharedFilesystemMonitors(session.Monitors); err != nil {
+		return err
+	}
+	return validateSharedFilesystemMountOptions(session.StageMountOptions)
+}
+
+func hasControlOrWhitespace(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSharedFilesystemUserID(userID string) error {
+	if userID == "" {
+		return fmt.Errorf("CephFS userID is required")
+	}
+	if strings.HasPrefix(userID, "-") || hasControlOrWhitespace(userID) || strings.ContainsAny(userID, ",=[]@/\\;\"") {
+		return fmt.Errorf("invalid CephFS userID %q", userID)
+	}
+	return nil
+}
+
+func validateSharedFilesystemUserKey(userKey string) error {
+	if userKey == "" {
+		return fmt.Errorf("CephFS userKey is required")
+	}
+	if hasControlOrWhitespace(userKey) || strings.Contains(userKey, ",") {
+		return fmt.Errorf("invalid CephFS userKey")
+	}
+	return nil
+}
+
+func validateSharedFilesystemFSName(fsName string) error {
+	if fsName == "" {
+		return fmt.Errorf("CephFS filesystem name is required")
+	}
+	if strings.HasPrefix(fsName, "-") || hasControlOrWhitespace(fsName) || strings.ContainsAny(fsName, ",=/\\@:;") {
+		return fmt.Errorf("invalid CephFS filesystem name %q", fsName)
+	}
+	return nil
+}
+
+func validateSharedFilesystemSubpath(subpath string) error {
+	if subpath == "" || !strings.HasPrefix(subpath, "/") {
+		return fmt.Errorf("CephFS subpath %q must be an absolute path", subpath)
+	}
+	if hasControlOrWhitespace(subpath) || strings.ContainsAny(subpath, ",;\\") {
+		return fmt.Errorf("invalid CephFS subpath %q", subpath)
+	}
+	for _, segment := range strings.Split(subpath, "/") {
+		if segment == ".." {
+			return fmt.Errorf("CephFS subpath %q must not contain parent traversal", subpath)
+		}
+	}
+	return nil
+}
+
+func validateSharedFilesystemMonitors(monitors []string) error {
+	if len(monitors) == 0 {
+		return fmt.Errorf("CephFS monitors are required")
+	}
+	for _, mon := range monitors {
+		if mon == "" || strings.HasPrefix(mon, "-") || hasControlOrWhitespace(mon) || strings.ContainsAny(mon, ",/=;") {
+			return fmt.Errorf("invalid CephFS monitor %q", mon)
+		}
+	}
+	return nil
+}
+
+func validateSharedFilesystemMountOptions(options []string) error {
+	for _, option := range options {
+		if option == "" || strings.HasPrefix(option, "-") || hasControlOrWhitespace(option) || strings.ContainsAny(option, ",;") {
+			return fmt.Errorf("invalid CephFS mount option %q", option)
+		}
+		key := strings.ToLower(strings.TrimSpace(option))
+		if prefix, _, ok := strings.Cut(key, "="); ok {
+			key = strings.TrimSpace(prefix)
+		}
+		switch key {
+		case "secret", "secretfile", "mon_addr", "keyring", "conf", "name", "fs", "mds_namespace", "client_mountpoint", "client_fs":
+			return fmt.Errorf("disallowed CephFS mount option %q", option)
+		}
+	}
+	return nil
 }
 
 func sharedFilesystemUserIDFromKeyring(keyringPath string) string {

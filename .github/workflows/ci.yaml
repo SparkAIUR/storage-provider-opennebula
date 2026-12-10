@@ -8,6 +8,7 @@ on:
       - master
       - main
       - v0.5.x
+      - v7.4.2
 
 permissions:
   contents: read
@@ -38,6 +39,9 @@ jobs:
 
       - name: Run Go tests
         run: go test -count=1 ./...
+
+      - name: Lint Go code
+        run: make lint
 
       - name: Verify Go safety checks
         run: |

@@ -1,6 +1,6 @@
 # OpenNebula 7.4.2 candidate
 
-`v0.6.0-rc.1.one.7.4.2` is the first candidate prepared for OpenNebula 7.4.2. It is built on the RC4 source. This note describes provider compatibility, inventory status writes, and candidate identity. The [changelog](../CHANGELOG.md) covers the additional provider and recovery safeguards. Everything here is source and local-test evidence. No native OpenNebula 7.4.2 qualification, publication, rollout or cluster action is part of this work, and no direct OpenNebula host action was taken.
+OpenNebula `7.4.2` (including `7.4.2-1` numeric package-revision variants) is the active compatibility target maintained on the `v7.4.2` branch (`v<opennebula-host-version>` branching convention for host-version lines going forward). `v0.6.0-rc.1.one.7.4.2` is the first candidate prepared for OpenNebula 7.4.2, built on the RC4 source. This note describes provider compatibility, inventory status writes, and candidate identity. The [changelog](../CHANGELOG.md) covers the additional provider and recovery safeguards. Everything here is source and local-test evidence. No native OpenNebula 7.4.2 qualification, publication, rollout or cluster action is part of this work, and no direct OpenNebula host action was taken.
 
 This document uses two words with different meanings. A path is **admitted** on a provider patch when the driver's runtime gate permits it there. A patch is **qualified** only after native verification with recorded receipts. Admitting 7.4.2 is a runtime decision based on a source audit. It does not mean 7.4.2, or any deployment running it, is qualified.
 
@@ -85,7 +85,7 @@ Each version check reads `one.system.version` directly.
 |---|---|---|---|---|
 | `7.4.0` | Passes | Allowed | Denied with `FailedPrecondition` | Allowed |
 | `7.4.1` | Passes | Allowed | Allowed | Denied |
-| `7.4.2` | Passes | Allowed | Allowed | Allowed |
+| `7.4.2` (including `7.4.2-1` numeric package-revision variants) | Passes | Allowed | Allowed | Allowed (`7.4.2` / `7.4.2-1` patch normalization) |
 | Canonical `7.4.N`, N of 3 or more within the unsigned 64-bit range | Passes | Allowed | Allowed by the existing 7.4.1+ rule | Denied |
 | Other replies with a trimmed `7.4.` prefix, such as `7.4.foo`, `7.4.2-ee` or a padded `7.4.2` | Passes | Denied | Denied | Denied |
 | Replies without a trimmed `7.4.` prefix, or a failed lookup | Fails | Denied | Denied | Denied |

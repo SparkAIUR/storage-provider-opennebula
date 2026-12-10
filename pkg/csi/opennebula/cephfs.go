@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,8 +32,9 @@ const (
 )
 
 type CephFSVolumeProvider struct {
-	ctrl *goca.Controller
-	exec utilexec.Interface
+	ctrl             *goca.Controller
+	exec             utilexec.Interface
+	selectionRuntime *datastoreSelectionRuntime
 }
 
 func NewCephFSVolumeProvider(client *OpenNebulaClient, exec utilexec.Interface) (*CephFSVolumeProvider, error) {
@@ -44,8 +46,9 @@ func NewCephFSVolumeProvider(client *OpenNebulaClient, exec utilexec.Interface) 
 	}
 
 	return &CephFSVolumeProvider{
-		ctrl: goca.NewController(client.Client),
-		exec: exec,
+		ctrl:             goca.NewController(client.Client),
+		exec:             exec,
+		selectionRuntime: newDatastoreSelectionRuntime(),
 	}, nil
 }
 
@@ -65,6 +68,7 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 	staticPath := sharedFilesystemPath(req.Parameters)
 	overrideGroup := sharedFilesystemSubvolumeGroup(req.Parameters)
 	var insufficientCapacity []string
+	var candidateErrors []error
 	attemptedDatastores := make([]int, 0, len(candidates))
 
 	for _, datastore := range candidates {
@@ -89,6 +93,12 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 			// datastore must pass the same authority as a numeric identifier
 			// so an alias cannot bypass a maintenance hold.
 			if err := p.authorizeCephFSProvisioning(ctx, req.Selection, datastore); err != nil {
+				var authErr *candidateAuthorizationError
+				if errors.As(err, &authErr) && ctx.Err() == nil {
+					p.selectionRuntime.recordResult(datastore.ID, false)
+					candidateErrors = append(candidateErrors, authErr.cause)
+					continue
+				}
 				return nil, err
 			}
 
@@ -108,21 +118,27 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		}
 
 		if metadata.SubvolumeGroup == "" {
-			return nil, &datastoreConfigError{message: fmt.Sprintf("datastore %d is missing a CephFS subvolume group", datastore.ID)}
+			candidateErrors = append(candidateErrors, &datastoreConfigError{message: fmt.Sprintf("datastore %d is missing a CephFS subvolume group", datastore.ID)})
+			continue
 		}
 
 		metadata.Mode = SharedVolumeModeDynamic
 		metadata.SubvolumeName = sanitizeSubvolumeName(req.Name)
 
-		finishAttempt := beginDatastoreAttempt(datastore.ID)
+		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		subpath, reused, err := p.ensureSubvolume(ctx, datastore, metadata, req.SizeBytes, req.Secrets, func() error {
 			return p.authorizeCephFSProvisioning(ctx, req.Selection, datastore)
 		})
 		finishAttempt()
-		recordDatastoreProvisioningResult(datastore.ID, err == nil)
+		p.selectionRuntime.recordResult(datastore.ID, err == nil)
 		if err != nil {
 			if IsDatastoreCapacityError(err) {
 				insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
+				continue
+			}
+			var authErr *candidateAuthorizationError
+			if errors.As(err, &authErr) && ctx.Err() == nil {
+				candidateErrors = append(candidateErrors, authErr.cause)
 				continue
 			}
 			return nil, err
@@ -167,13 +183,15 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 		}, nil
 	}
 
-	if len(insufficientCapacity) > 0 {
-		return nil, &datastoreCapacityError{
-			message: fmt.Sprintf("none of the configured CephFS datastores had enough free capacity for %d bytes; attempted datastores: %s", req.SizeBytes, strings.Join(insufficientCapacity, ",")),
-		}
+	if len(candidateErrors) == 0 && len(insufficientCapacity) == 0 {
+		return nil, &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem provisioning"}
 	}
-
-	return nil, &datastoreConfigError{message: "no eligible CephFS datastores were available for shared filesystem provisioning"}
+	return nil, aggregateCandidateErrors(
+		"create shared volume",
+		candidateErrors,
+		insufficientCapacity,
+		fmt.Sprintf("none of the configured CephFS datastores had enough free capacity for %d bytes; attempted datastores: %s", req.SizeBytes, strings.Join(insufficientCapacity, ",")),
+	)
 }
 
 func (p *CephFSVolumeProvider) DeleteSharedVolume(ctx context.Context, volumeID string, secrets map[string]string) error {
@@ -322,6 +340,19 @@ func (p *CephFSVolumeProvider) DeleteSharedSnapshot(ctx context.Context, snapsho
 }
 
 func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshotID string, sourceVolumeID string, maxEntries int32, startingToken string, secrets map[string]string) ([]VolumeSnapshot, string, error) {
+	if maxEntries < 0 {
+		return nil, "", fmt.Errorf("maxEntries must be non-negative")
+	}
+
+	start := 0
+	if strings.TrimSpace(startingToken) != "" {
+		value, err := strconv.Atoi(startingToken)
+		if err != nil || value < 0 {
+			return nil, "", fmt.Errorf("invalid starting token %q", startingToken)
+		}
+		start = value
+	}
+
 	var snapshots []VolumeSnapshot
 
 	switch {
@@ -360,7 +391,19 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
-		for _, name := range names {
+		sort.Strings(names)
+		if start > len(names) {
+			return nil, "", fmt.Errorf("starting token %q is out of range", startingToken)
+		}
+		end := len(names)
+		nextToken := ""
+		if maxEntries > 0 && start+int(maxEntries) < end {
+			end = start + int(maxEntries)
+			nextToken = strconv.Itoa(end)
+		}
+
+		snapshots = make([]VolumeSnapshot, 0, end-start)
+		for _, name := range names[start:end] {
 			snapshotMetadata := SharedVolumeSnapshotMetadata{
 				DatastoreID:    volumeMetadata.DatastoreID,
 				Backend:        sharedSnapshotBackendCephFS,
@@ -386,18 +429,11 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 				ReadyToUse:     true,
 			})
 		}
+		return snapshots, nextToken, nil
 	default:
 		return nil, "", &datastoreConfigError{message: "listing all CephFS snapshots without a source volume is not supported"}
 	}
 
-	start := 0
-	if strings.TrimSpace(startingToken) != "" {
-		value, err := strconv.Atoi(startingToken)
-		if err != nil || value < 0 {
-			return nil, "", fmt.Errorf("invalid starting token %q", startingToken)
-		}
-		start = value
-	}
 	if start > len(snapshots) {
 		return nil, "", fmt.Errorf("starting token %q is out of range", startingToken)
 	}
@@ -495,7 +531,7 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 }
 
 func (p *CephFSVolumeProvider) resolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	candidates, err := resolveProvisioningDatastores(ctx, p.ctrl, selection)
+	candidates, err := resolveProvisioningDatastoresWithRuntime(ctx, p.ctrl, selection, p.selectionRuntime)
 	if err != nil {
 		return nil, err
 	}

@@ -77,6 +77,9 @@ func NewControllerServer(d *Driver, vp opennebula.OpenNebulaVolumeProvider, shar
 	if d.operationLocks == nil {
 		d.operationLocks = NewOperationLocks()
 	}
+	if d.controllerLeadership != nil {
+		d.controllerLeadership.SetOnStartedLeading(d.reloadLeaderState)
+	}
 	return &ControllerServer{
 		driver:                   d,
 		volumeProvider:           vp,
@@ -841,6 +844,7 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 			return nil, status.Error(codes.FailedPrecondition, "failed to delete volume")
 		}
 
+		s.cleanupDeletedVolumeState(ctx, req.VolumeId)
 		s.driver.metrics.RecordOperation("delete_volume", "cephfs", "success", time.Since(started))
 		klog.V(1).InfoS("Shared filesystem volume deleted successfully", "method", "DeleteVolume", "volumeID", req.VolumeId)
 		return &csi.DeleteVolumeResponse{}, nil
@@ -862,9 +866,54 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		return nil, status.Error(codes.FailedPrecondition, "failed to delete volume")
 	}
 
+	s.cleanupDeletedVolumeState(ctx, req.VolumeId)
 	s.driver.metrics.RecordOperation("delete_volume", "disk", "success", time.Since(started))
 	klog.V(1).InfoS("Volume deleted successfully", "method", "DeleteVolume", "volumeID", req.VolumeId)
 	return &csi.DeleteVolumeResponse{}, nil
+}
+
+func (s *ControllerServer) cleanupDeletedVolumeState(ctx context.Context, volumeID string) {
+	volumeID = strings.TrimSpace(volumeID)
+	if s == nil || s.driver == nil || volumeID == "" {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if s.driver.stickyAttachments != nil {
+		if err := s.driver.stickyAttachments.Clear(cleanCtx, volumeID); err != nil {
+			klog.V(2).InfoS("Failed to clear sticky attachment state on DeleteVolume", "volumeID", volumeID, "err", err)
+		}
+	}
+	if s.driver.volumeHistory != nil {
+		if pv, pvErr := s.ownedDeletionPV(cleanCtx, volumeID); pvErr == nil && pv == nil {
+			err := s.driver.volumeHistory.clearUnlessRetained(cleanCtx, volumeID, func(history VolumeHistoryRecord) bool {
+				return cephHistoryHasObservedAuthority(history)
+			})
+			if err != nil && !errors.Is(err, errVolumeHistoryRetained) {
+				klog.V(2).InfoS("Failed to clear volume history state on DeleteVolume", "volumeID", volumeID, "err", err)
+			}
+		}
+	}
+	if s.driver.volumeRepairState != nil {
+		if err := s.driver.volumeRepairState.Clear(cleanCtx, volumeID); err != nil {
+			klog.V(2).InfoS("Failed to clear volume repair state on DeleteVolume", "volumeID", volumeID, "err", err)
+		}
+	}
+	if s.driver.volumeRecoveryControl != nil {
+		if err := s.driver.volumeRecoveryControl.Clear(cleanCtx, volumeID); err != nil {
+			klog.V(2).InfoS("Failed to clear volume recovery control state on DeleteVolume", "volumeID", volumeID, "err", err)
+		}
+	}
+	if s.driver.volumeQuarantine != nil {
+		if err := s.driver.volumeQuarantine.Clear(cleanCtx, volumeID); err != nil {
+			klog.V(2).InfoS("Failed to clear volume quarantine state on DeleteVolume", "volumeID", volumeID, "err", err)
+		}
+	}
+	if s.driver.hostArtifactQuarantine != nil {
+		if err := s.driver.hostArtifactQuarantine.ClearByVolume(cleanCtx, volumeID); err != nil {
+			klog.V(2).InfoS("Failed to clear host artifact quarantine state on DeleteVolume", "volumeID", volumeID, "err", err)
+		}
+	}
 }
 
 func (s *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
@@ -1104,9 +1153,19 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	if pvAdmission.check != nil {
 		runtimeCtx = pvAdmission.binding
 		ctx = context.WithValue(ctx, publishPVImageCheckKey{}, pvAdmission)
+		ctx = withRuntimeContext(ctx, runtimeCtx)
 	}
 
 	nodeID, err := s.volumeProvider.NodeExists(ctx, req.NodeId)
+	var missingNode *opennebula.VMNotFoundError
+	if err != nil && !errors.As(err, &missingNode) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
+		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "unavailable", time.Since(started))
+		klog.V(0).ErrorS(err, "Failed to verify node existence", "method", "ControllerPublishVolume", "nodeID", req.NodeId)
+		return nil, status.Errorf(codes.Unavailable, "failed to verify node %q: %v", req.NodeId, err)
+	}
 	if err != nil || nodeID == -1 {
 		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "not_found", time.Since(started))
 		klog.V(0).ErrorS(err, "Node does not exist", "method", "ControllerPublishVolume", "nodeID", req.NodeId)
@@ -1130,7 +1189,11 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		}
 	}
 
-	protection, protectionErr := s.localRWOProtectionDecision(ctx, req.VolumeId, req.NodeId)
+	protection, protectionErr := s.localRWOProtectionProjection(ctx, req.VolumeId, req.NodeId, runtimeCtx, true, false)
+	if protectionErr == nil && protection.RuntimeContext != nil && runtimeCtx == nil {
+		runtimeCtx = protection.RuntimeContext
+		ctx = withRuntimeContext(ctx, runtimeCtx)
+	}
 	if protectionErr != nil {
 		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "internal", time.Since(started))
 		s.driver.metrics.RecordControllerPublishDuration("disk", "internal", time.Since(started))
@@ -1270,11 +1333,8 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	var completed *diskPublishCompletion
 	var updateMetadata bool
 	queueErr := s.withQueuedHotplug(ctx, req.NodeId, "attach", req.VolumeId, priority, func(queueCtx context.Context) error {
-		nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-		defer nodeRelease()
-
-		release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-		defer release()
+		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		defer releaseLocks()
 
 		if err := recheckPublishPVImage(queueCtx); err != nil {
 			return err
@@ -1307,7 +1367,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		}
 		target, err := s.volumeProvider.GetVolumeInNode(queueCtx, volumeID, nodeID)
 		if err == nil {
-			if protection.OverrideUsed {
+			if protection.crossNodeMoveOverride(req.NodeId) {
 				return rejectUnverifiedPublishMove(queueCtx)
 			}
 			if history.PendingReplacementAttach != nil {
@@ -1339,7 +1399,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		if !errors.Is(err, opennebula.ErrAttachmentNotFound) {
 			return status.Errorf(codes.Unavailable, "attachment state is unknown: %v", err)
 		}
-		if protection.OverrideUsed {
+		if protection.crossNodeMoveOverride(req.NodeId) {
 			source, err := s.publishMoveNode(queueCtx, protection.InferredRequiredNode)
 			generation := publishMoveGenerationBeforeRelease(history, req.VolumeId)
 			move := publishMoveAdmission{source: source, generation: generation}
@@ -1398,7 +1458,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		attachStarted := time.Now()
 		var originalMoveAdmission publishPVAdmission
 		var reservation *VolumeRuntimeContext
-		if protection.OverrideUsed {
+		if protection.crossNodeMoveOverride(req.NodeId) {
 			admission, _ := queueCtx.Value(publishPVImageCheckKey{}).(publishPVAdmission)
 			originalMoveAdmission = admission
 			binding, err := s.reservePublishMove(queueCtx, req, admission)
@@ -1528,9 +1588,11 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		}
 		var activeTimeoutErr *HotplugQueueActiveTimeoutError
 		if errors.As(queueErr, &activeTimeoutErr) {
-			if diagnosis, ok := s.diagnoseAndPersistHotplug(ctx, req.NodeId); ok {
+			diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if diagnosis, ok := s.diagnoseAndPersistHotplug(diagCtx, req.NodeId); ok {
 				s.driver.metrics.RecordHotplugRecovery("attach", strings.ToLower(diagnosis.Classification), "queue_active_timeout")
 			}
+			diagCancel()
 			s.recordPVCWarningFromParams(ctx, req.GetVolumeContext(), eventReasonHotplugQueueTimeout, activeTimeoutErr.Error())
 			return nil, status.Error(codes.DeadlineExceeded, activeTimeoutErr.Error())
 		}
@@ -1585,11 +1647,17 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 
 	if s.driver.volumeHistory != nil {
 		if err := s.driver.volumeHistory.RefreshEntry(ctx, req.VolumeId); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, status.FromContextError(err).Err()
+			}
 			return nil, attachmentEvidenceUnavailable("volume identity is unavailable", err)
 		}
 	}
 	volumeID, _, err := s.volumeProvider.VolumeExists(ctx, req.VolumeId)
 	if err != nil && !errors.Is(err, opennebula.ErrVolumeNotFound) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
 		return nil, attachmentEvidenceUnavailable("volume lookup is unknown", err)
 	}
 	history := s.currentVolumeHistory(req.VolumeId)
@@ -1614,6 +1682,9 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 
 	nodeID, err := s.volumeProvider.NodeExists(ctx, req.NodeId)
 	if err != nil || nodeID <= 0 {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
 		var missingNode *opennebula.VMNotFoundError
 		if errors.As(err, &missingNode) && history.LastSuccessfulNodeName == req.NodeId &&
 			history.LastSuccessfulImageID == volumeID && history.LastSuccessfulOpenNebulaVMID > 0 {
@@ -1628,6 +1699,9 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 
 	_, err = s.volumeProvider.GetVolumeInNode(ctx, volumeID, nodeID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
+		}
 		retiredRequired := opennebula.IsAuthoritativeVolumeAbsence(err)
 		if !errors.Is(err, opennebula.ErrAttachmentNotFound) && !retiredRequired {
 			return nil, attachmentEvidenceUnavailable("attachment state is unknown", err)
@@ -1639,6 +1713,9 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 	var recoveryRuntimeErr error
 	if s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
 		recoveryRuntimeCtx, recoveryRuntimeErr = s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, req.VolumeId)
+		if recoveryRuntimeCtx != nil {
+			ctx = withRuntimeContext(ctx, recoveryRuntimeCtx)
+		}
 	}
 	ceph := isCephBackend(s.currentVolumeHistory(req.VolumeId).Backend) ||
 		(recoveryRuntimeCtx != nil && (isCephBackend(recoveryRuntimeCtx.Backend) || isCephBackend(recoveryRuntimeCtx.backendAttribute)))
@@ -1684,12 +1761,14 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		if pendingDestination != nil {
 			return nil, status.Error(codes.Unavailable, message)
 		}
-		s.recordSafeDetach(ctx, req.VolumeId, req.NodeId)
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 
 	if s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
 		if recoveryRuntimeErr != nil {
+			if errors.Is(recoveryRuntimeErr, context.Canceled) || errors.Is(recoveryRuntimeErr, context.DeadlineExceeded) {
+				return nil, status.FromContextError(recoveryRuntimeErr).Err()
+			}
 			return nil, attachmentEvidenceUnavailable("cannot verify unpublish binding", recoveryRuntimeErr)
 		}
 		if !errors.Is(backendErr, errAttachmentBackendUndeclared) && (backendErr != nil || (ceph && !isCephBackend(backend))) {
@@ -1721,13 +1800,10 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		return nil, status.Error(codes.Unavailable, message)
 	}
 	completed := false
-	queueErr := s.withQueuedHotplug(ctx, req.NodeId, "detach", req.VolumeId, hotplugQueuePriorityNormal, func(queueCtx context.Context) error {
+	queueErr := s.withQueuedHotplug(withAllowDetachPauseRescue(ctx), req.NodeId, "detach", req.VolumeId, hotplugQueuePriorityNormal, func(queueCtx context.Context) error {
 		completed = true
-		nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-		defer nodeRelease()
-
-		release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-		defer release()
+		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		defer releaseLocks()
 
 		var current VolumeHistoryRecord
 		if runtime := s.driver.kubeRuntime; runtime != nil && runtime.enabled {
@@ -1851,9 +1927,11 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		}
 		var activeTimeoutErr *HotplugQueueActiveTimeoutError
 		if errors.As(queueErr, &activeTimeoutErr) {
-			if diagnosis, ok := s.diagnoseAndPersistHotplug(ctx, req.NodeId); ok {
+			diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if diagnosis, ok := s.diagnoseAndPersistHotplug(diagCtx, req.NodeId); ok {
 				s.driver.metrics.RecordHotplugRecovery("detach", strings.ToLower(diagnosis.Classification), "queue_active_timeout")
 			}
+			diagCancel()
 			s.recordPVCEventFromRuntimeContext(ctx, recoveryRuntimeCtx, eventReasonHotplugQueueTimeout, activeTimeoutErr.Error())
 			return nil, status.Error(codes.DeadlineExceeded, activeTimeoutErr.Error())
 		}
@@ -1861,6 +1939,9 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		if errors.As(queueErr, &staleQueueErr) {
 			s.recordPVCEventFromRuntimeContext(ctx, recoveryRuntimeCtx, eventReasonHotplugQueueStale, staleQueueErr.Error())
 			return nil, status.Error(codes.Aborted, staleQueueErr.Error())
+		}
+		if errors.Is(queueErr, context.Canceled) || errors.Is(queueErr, context.DeadlineExceeded) {
+			return nil, status.FromContextError(queueErr).Err()
 		}
 		if status.Code(queueErr) == codes.Unknown {
 			return nil, status.Error(codes.Aborted, queueErr.Error())
@@ -1874,10 +1955,8 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 }
 
 func (s *ControllerServer) confirmMissingUnpublish(ctx context.Context, volume, node string, history VolumeHistoryRecord) error {
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(node))
-	defer nodeRelease()
-	volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(volume))
-	defer volumeRelease()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(node), controllerVolumeLockKey(volume))
+	defer releaseLocks()
 
 	if runtime := s.driver.kubeRuntime; runtime != nil && runtime.enabled {
 		current, err := s.readAttachmentHistory(ctx, volume)
@@ -1941,10 +2020,8 @@ func (s *ControllerServer) verifyUnpinnedVolumeAbsence(ctx context.Context, volu
 }
 
 func (s *ControllerServer) confirmUnpublishAbsence(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest, imageID, vmID int, retiredRequired bool) (*csi.ControllerUnpublishVolumeResponse, error) {
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-	defer nodeRelease()
-	volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-	defer volumeRelease()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	defer releaseLocks()
 
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
@@ -1994,14 +2071,31 @@ func (s *ControllerServer) ValidateVolumeCapabilities(ctx context.Context, req *
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
 		}
 		if _, err := s.sharedFilesystemProvider.ValidateSharedVolume(ctx, req.VolumeId); err != nil {
-			klog.V(0).ErrorS(err, "Shared volume not found",
-				"method", "ValidateVolumeCapabilities", "volumeID", req.VolumeId)
-			return nil, status.Error(codes.NotFound, "volume not found")
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, status.FromContextError(err).Err()
+			}
+			if errors.Is(err, opennebula.ErrVolumeNotFound) || status.Code(err) == codes.NotFound || volumeLookupNotFound(err) {
+				klog.V(0).ErrorS(err, "Shared volume not found",
+					"method", "ValidateVolumeCapabilities", "volumeID", req.VolumeId)
+				return nil, status.Error(codes.NotFound, "volume not found")
+			}
+			return nil, status.Errorf(codes.Unavailable, "failed to verify shared volume %q: %v", req.VolumeId, err)
 		}
 	} else {
 		volumeID, _, err := s.volumeProvider.VolumeExists(ctx, req.VolumeId)
-		if err != nil || volumeID == -1 {
-			klog.V(0).ErrorS(err, "Volume not found",
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, status.FromContextError(err).Err()
+			}
+			if errors.Is(err, opennebula.ErrVolumeNotFound) || status.Code(err) == codes.NotFound || volumeLookupNotFound(err) {
+				klog.V(0).ErrorS(err, "Volume not found",
+					"method", "ValidateVolumeCapabilities", "volumeID", req.VolumeId)
+				return nil, status.Error(codes.NotFound, "volume not found")
+			}
+			return nil, status.Errorf(codes.Unavailable, "failed to verify volume %q: %v", req.VolumeId, err)
+		}
+		if volumeID == -1 {
+			klog.V(0).ErrorS(nil, "Volume not found",
 				"method", "ValidateVolumeCapabilities", "volumeID", req.VolumeId)
 			return nil, status.Error(codes.NotFound, "volume not found")
 		}
@@ -2561,6 +2655,12 @@ func (s *ControllerServer) validateHotplugQueueRequest(ctx context.Context, node
 	if validation.Decision == HotplugQueueValidationCompleted {
 		validation.Decision = HotplugQueueValidationValid
 	}
+	if validation.Decision == HotplugQueueValidationPaused &&
+		strings.EqualFold(strings.TrimSpace(operation), "detach") &&
+		allowsDetachPauseRescue(ctx) &&
+		detachPauseCanReturnSuccess(validation.Reason) {
+		validation.PauseRescueEligible = true
+	}
 	return validation
 }
 
@@ -2589,7 +2689,7 @@ func (s *ControllerServer) completeDiskPublish(ctx context.Context, req *csi.Con
 		admission: admission, annotatePlacement: admission.binding != nil,
 	}
 	verify := func() error { return s.recheckPublishTarget(ctx, req, observation, admittedNode) }
-	if protection.OverrideUsed {
+	if protection.crossNodeMoveOverride(req.NodeId) {
 		move, err := s.startPublishMove(ctx, req, observation, admission.binding, protection, verify)
 		if err != nil {
 			return nil, err
@@ -2693,7 +2793,12 @@ func (s *ControllerServer) precheckPublishHotplug(ctx context.Context, req *csi.
 	if s == nil || req == nil {
 		return false, nil, nil
 	}
-	decision := s.evaluateVolumeReconcile(ctx, req.NodeId, "attach", req.VolumeId)
+	var decision VolumeReconcileDecision
+	if cached, ok := hotplugQueueReconcileDecisionFromContext(ctx); ok {
+		decision = *cached
+	} else {
+		decision = s.evaluateVolumeReconcile(ctx, req.NodeId, "attach", req.VolumeId)
+	}
 	evidence := decision.Evidence
 	if (evidence.OpenNebulaImageID > 0 && evidence.OpenNebulaImageID != volumeID) ||
 		(evidence.OpenNebulaNodeID > 0 && evidence.OpenNebulaNodeID != nodeID) {
@@ -2706,7 +2811,7 @@ func (s *ControllerServer) precheckPublishHotplug(ctx context.Context, req *csi.
 		if target == "" {
 			return false, nil, nil
 		}
-		if protection != nil && protection.OverrideUsed {
+		if protection != nil && protection.crossNodeMoveOverride(req.NodeId) {
 			return true, nil, rejectUnverifiedPublishMove(ctx)
 		}
 		if validation.Reason != queueReasonManualRecoveryAdopted {
@@ -2775,7 +2880,12 @@ func (s *ControllerServer) precheckUnpublishHotplug(ctx context.Context, req *cs
 	if s == nil || req == nil {
 		return false, nil, nil
 	}
-	decision := s.evaluateVolumeReconcile(ctx, req.NodeId, "detach", req.VolumeId)
+	var decision VolumeReconcileDecision
+	if cached, ok := hotplugQueueReconcileDecisionFromContext(ctx); ok {
+		decision = *cached
+	} else {
+		decision = s.evaluateVolumeReconcile(ctx, req.NodeId, "detach", req.VolumeId)
+	}
 	if errors.Is(decision.Evidence.AttachedErr, opennebula.ErrAttachmentNotFound) &&
 		(decision.Action == VolumeReconcileProceed || decision.Reason == "attachment_absence_unverified") {
 		if decision.Evidence.OpenNebulaImageID != imageID || decision.Evidence.OpenNebulaNodeID != vmID {
@@ -2816,7 +2926,6 @@ func (s *ControllerServer) precheckUnpublishHotplug(ctx context.Context, req *cs
 			if err := s.verifyProviderAttachmentBackend(ctx, req.VolumeId, req.NodeId, imageID, vmID, backend); err != nil {
 				return true, nil, err
 			}
-			s.recordSafeDetach(ctx, req.VolumeId, req.NodeId)
 			return true, &csi.ControllerUnpublishVolumeResponse{}, nil
 		}
 		eventReason := eventReasonHotplugCooldown
@@ -2961,7 +3070,10 @@ func (s *ControllerServer) handleHotplugTimeout(ctx context.Context, node, volum
 
 	s.driver.metrics.RecordHotplugTimeout(operation, backend, "timeout_exhausted")
 	s.driver.metrics.RecordHotplugRecovery(operation, "timeout_exhausted", "observed")
-	if diagnosis, ok := s.diagnoseAndPersistHotplug(ctx, node); ok {
+	diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	diagnosis, ok := s.diagnoseAndPersistHotplug(diagCtx, node)
+	diagCancel()
+	if ok {
 		s.driver.metrics.RecordHotplugRecovery(operation, strings.ToLower(diagnosis.Classification), "observed")
 		if diagnosis.Classification == opennebula.HotplugClassificationStuck {
 			s.recordPVCWarningFromParams(ctx, params, eventReasonHotplugCooldown, diagnosis.Message)
@@ -3090,7 +3202,7 @@ func (s *ControllerServer) testConnectivity() {
 func unsupportedRWXError(mode csi.VolumeCapability_AccessMode_Mode, profiles []opennebula.BackendCapabilityProfile) error {
 	backends := unsupportedFilesystemRWXBackends(profiles)
 	return fmt.Errorf(
-		"access mode %q is not supported: this driver provisions VM-attached block disks and does not provide a shared-filesystem publish path; true ReadWriteMany requires a shared-filesystem backend such as NFS or CephFS. Current backends without filesystem RWX support: %s",
+		"access mode %q is not supported for VM-attached block volumes; ReadWriteMany requires a shared-filesystem StorageClass (such as CephFS or NFS). Configured backends without filesystem RWX support: %s",
 		mode.String(),
 		strings.Join(backends, ", "),
 	)
@@ -3141,6 +3253,9 @@ func supportedAccessModeNames() []string {
 func volumeLookupNotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, opennebula.ErrVolumeNotFound) {
+		return true
 	}
 	message := strings.ToLower(strings.TrimSpace(err.Error()))
 	return strings.Contains(message, "not found") || strings.Contains(message, "does not exist")
@@ -3215,15 +3330,20 @@ func (s *ControllerServer) startMaintenanceDetachHold(ctx context.Context, req *
 	if req == nil || s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled || s.driver.stickyAttachments == nil {
 		return false, nil, nil
 	}
-	releaseNode := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-	defer releaseNode()
-	releaseVolume := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-	defer releaseVolume()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	defer releaseLocks()
 	if !s.driver.maintenanceMode.Active() {
 		return false, nil, nil
 	}
-	runtimeCtx, err := s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, req.VolumeId)
-	if err != nil || !runtimeContextEligibleForMaintenance(runtimeCtx, req.VolumeId) {
+	runtimeCtx, ok := runtimeContextFromContext(ctx)
+	if !ok {
+		var err error
+		runtimeCtx, err = s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, req.VolumeId)
+		if err != nil {
+			runtimeCtx = nil
+		}
+	}
+	if runtimeCtx == nil || !runtimeContextEligibleForMaintenance(runtimeCtx, req.VolumeId) {
 		return false, nil, nil
 	}
 	history, err := s.readAttachmentHistory(ctx, req.VolumeId)
@@ -3246,7 +3366,7 @@ func (s *ControllerServer) startMaintenanceDetachHold(ctx context.Context, req *
 		Reason:             maintenanceStickyReason,
 		LastKnownNodeReady: true,
 	}
-	if err := s.driver.stickyAttachments.StartGrace(state); err != nil {
+	if err := s.driver.stickyAttachments.StartGrace(ctx, state); err != nil {
 		s.driver.metrics.RecordMaintenanceBlock("unpublish", "persist_failed")
 		s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonMaintenanceModeBlocked, fmt.Sprintf("failed to persist maintenance hold for volume %s on node %s: %v", req.VolumeId, req.NodeId, err))
 		return true, nil, status.Errorf(codes.Internal, "failed to persist maintenance hold: %v", err)
@@ -3270,7 +3390,7 @@ func (s *ControllerServer) rescueSameNodeUnpublish(ctx context.Context, req *csi
 	}
 	if s.driver.stickyAttachments != nil {
 		if state, ok := s.driver.stickyAttachments.Get(req.VolumeId); ok && strings.TrimSpace(state.NodeID) == strings.TrimSpace(req.NodeId) {
-			if clearErr := s.driver.stickyAttachments.Clear(req.VolumeId); clearErr != nil {
+			if clearErr := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); clearErr != nil {
 				return true, nil, status.Errorf(codes.Internal, "failed to clear sticky attachment state after same-node detach rescue: %v", clearErr)
 			}
 			s.driver.metrics.RecordStickyDetach("reused", state.Reason)
@@ -3294,9 +3414,13 @@ func (s *ControllerServer) shouldDelayDetach(ctx context.Context, req *csi.Contr
 		return nil, StickyAttachmentState{}, false, "kubernetes_runtime_disabled"
 	}
 
-	runtimeCtx, err := s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, req.VolumeId)
-	if err != nil {
-		return nil, StickyAttachmentState{}, false, "volume_runtime_context_unavailable"
+	runtimeCtx, ok := runtimeContextFromContext(ctx)
+	if !ok {
+		var err error
+		runtimeCtx, err = s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, req.VolumeId)
+		if err != nil {
+			return nil, StickyAttachmentState{}, false, "volume_runtime_context_unavailable"
+		}
 	}
 	if runtimeCtx.RestartMode != restartOptimizationAnnotationValue {
 		return runtimeCtx, StickyAttachmentState{}, false, "not_opted_in"
@@ -3347,7 +3471,7 @@ func (s *ControllerServer) startDetachGrace(ctx context.Context, runtimeCtx *Vol
 	if s == nil || s.driver == nil || s.driver.stickyAttachments == nil {
 		return fmt.Errorf("sticky attachment manager is not configured")
 	}
-	if err := s.driver.stickyAttachments.StartGrace(state); err != nil {
+	if err := s.driver.stickyAttachments.StartGrace(ctx, state); err != nil {
 		return err
 	}
 	s.driver.metrics.RecordStickyDetach("started", state.Reason)
@@ -3377,7 +3501,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 			if !errors.Is(err, opennebula.ErrAttachmentNotFound) {
 				return true, nil, status.Errorf(codes.Unavailable, "attachment state is unknown: %v", err)
 			}
-			_ = s.driver.stickyAttachments.Clear(req.VolumeId)
+			_ = s.driver.stickyAttachments.Clear(ctx, req.VolumeId)
 			return false, nil, nil
 		}
 		if err := s.restoreRetainedVolumeCapacity(ctx, req, nodeID, volumeID, publishNode, false); err != nil {
@@ -3390,7 +3514,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 		if err != nil {
 			return true, nil, err
 		}
-		if err := s.driver.stickyAttachments.Clear(req.VolumeId); err != nil {
+		if err := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); err != nil {
 			return true, nil, status.Errorf(codes.Internal, "failed to clear sticky attachment state: %v", err)
 		}
 		s.driver.metrics.RecordStickyDetach("reused", state.Reason)
@@ -3440,7 +3564,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 			return true, nil, err
 		}
 		if !moving && !held {
-			if err := s.driver.stickyAttachments.Clear(req.VolumeId); err != nil {
+			if err := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); err != nil {
 				return true, nil, status.Errorf(codes.Internal, "failed to clear sticky attachment state: %v", err)
 			}
 		}
@@ -3477,7 +3601,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 		}
 	}
 	if !moving {
-		if err := s.driver.stickyAttachments.Clear(req.VolumeId); err != nil {
+		if err := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); err != nil {
 			return true, nil, status.Errorf(codes.Internal, "failed to clear sticky attachment state: %v", err)
 		}
 	}
@@ -3506,11 +3630,8 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 		return
 	}
 	_ = s.withQueuedHotplug(ctx, current.NodeID, "detach", current.VolumeID, hotplugQueuePriorityBackground, func(queueCtx context.Context) error {
-		nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(current.NodeID))
-		defer nodeRelease()
-
-		volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(current.VolumeID))
-		defer volumeRelease()
+		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(current.NodeID), controllerVolumeLockKey(current.VolumeID))
+		defer releaseLocks()
 
 		confirmed, ok := s.driver.stickyAttachments.Get(current.VolumeID)
 		if !ok || confirmed.NodeID != current.NodeID || confirmed.ExpiresAt.After(time.Now()) {
@@ -3548,7 +3669,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 			if held, err := s.recordSafeDetachReadback(queueCtx, confirmed.VolumeID, confirmed.NodeID, volumeID, nodeID); held || err != nil {
 				return err
 			}
-			if err := s.driver.stickyAttachments.Clear(confirmed.VolumeID); err != nil {
+			if err := s.driver.stickyAttachments.Clear(queueCtx, confirmed.VolumeID); err != nil {
 				klog.V(2).InfoS("Failed to clear already-absent sticky attachment state", "volumeID", confirmed.VolumeID, "err", err)
 				return err
 			}
@@ -3564,7 +3685,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 			if move != nil {
 				return attachmentEvidenceUnavailable("pending Publish destination still has demand", nil)
 			}
-			if err := s.driver.stickyAttachments.Clear(confirmed.VolumeID); err != nil {
+			if err := s.driver.stickyAttachments.Clear(queueCtx, confirmed.VolumeID); err != nil {
 				klog.V(2).InfoS("Failed to clear sticky attachment state after same-node desired validation", "volumeID", confirmed.VolumeID, "err", err)
 				return err
 			}
@@ -3601,7 +3722,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 		if s.driver.volumeQuarantine != nil {
 			_ = s.driver.volumeQuarantine.Clear(queueCtx, confirmed.VolumeID)
 		}
-		if err := s.driver.stickyAttachments.Clear(confirmed.VolumeID); err != nil {
+		if err := s.driver.stickyAttachments.Clear(queueCtx, confirmed.VolumeID); err != nil {
 			klog.V(2).InfoS("Failed to clear sticky attachment state after detach", "volumeID", confirmed.VolumeID, "err", err)
 			return err
 		}
@@ -3635,7 +3756,7 @@ func (s *ControllerServer) deferStickyDetach(ctx context.Context, state StickyAt
 		delay = time.Minute
 	}
 	state.ExpiresAt = time.Now().UTC().Add(delay)
-	if err := s.driver.stickyAttachments.Update(state); err != nil {
+	if err := s.driver.stickyAttachments.Update(ctx, state); err != nil {
 		klog.V(2).InfoS("Failed to defer sticky detach", "volumeID", state.VolumeID, "nodeID", state.NodeID, "reason", reason, "err", err)
 		return
 	}
@@ -3651,7 +3772,7 @@ func (s *ControllerServer) clearStickyReuseState(ctx context.Context, volumeID, 
 	if !ok || strings.TrimSpace(state.NodeID) != strings.TrimSpace(nodeID) {
 		return
 	}
-	if err := s.driver.stickyAttachments.Clear(volumeID); err != nil {
+	if err := s.driver.stickyAttachments.Clear(ctx, volumeID); err != nil {
 		klog.V(2).InfoS("Failed to clear sticky attachment state after same-node fast-path validation", "volumeID", volumeID, "nodeID", nodeID, "err", err)
 		return
 	}

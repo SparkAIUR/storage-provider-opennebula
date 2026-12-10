@@ -201,3 +201,130 @@ func TestDatastoreSyncDistinguishesDisabledAndUnknownPrerequisites(t *testing.T)
 		})
 	}
 }
+
+func TestDatastoreSyncHandlesSystemDatastoreWithoutBridgeCheck(t *testing.T) {
+	var hostReads atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			Method string `xml:"methodName"`
+		}
+		require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
+		ok, body, code := 1, "", 0
+		switch call.Method {
+		case "one.datastorepool.info":
+			body = `<DATASTORE_POOL><DATASTORE><ID>123</ID><NAME>ceph-system</NAME><TYPE>SYSTEM</TYPE><DS_MAD>-</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>0</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>10000</FREE_MB><TEMPLATE><TYPE>SYSTEM</TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>`
+		case "one.hostpool.info":
+			hostReads.Add(1)
+			ok, body, code = 0, "unexpected hostpool read for SYSTEM datastore", 0x800
+		default:
+			ok, body, code = 0, "unexpected", 0x800
+		}
+		var escaped strings.Builder
+		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
+		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>%d</boolean></value><value><string>%s</string></value><value><int>%d</int></value></data></array></value></param></params></methodResponse>`, ok, escaped.String(), code)
+		require.NoError(t, err)
+	}))
+	t.Cleanup(endpoint.Close)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	item := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(123), UID: "datastore-123", Generation: 1},
+		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+			Enabled:    true,
+			Discovery:  inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(123), ExpectedBackend: "ceph-rbd", Allowed: true},
+			Validation: inventoryv1alpha1.OpenNebulaDatastoreValidationSpec{Mode: inventoryv1alpha1.DatastoreValidationModeManual},
+		},
+	}
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(item).WithObjects(item).Build()
+	identities, err := opennebula.ParseCephBridgeIdentities("")
+	require.NoError(t, err)
+	syncer := &Syncer{
+		bridgeIdentities: identities,
+		client:           client,
+		apiReader:        client,
+		kube:             fake.NewSimpleClientset(),
+		ctrl:             goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client),
+	}
+
+	require.NoError(t, syncer.syncDatastores(context.Background()))
+	require.Zero(t, hostReads.Load(), "SYSTEM datastores must not trigger Ceph bridge hostpool reads")
+
+	current := &inventoryv1alpha1.OpenNebulaDatastore{}
+	require.NoError(t, client.Get(context.Background(), types.NamespacedName{Name: item.Name}, current))
+	require.Equal(t, inventoryv1alpha1.DatastorePhaseAvailable, current.Status.Phase)
+	require.Equal(t, inventoryv1alpha1.DatastoreHealthHealthy, current.Status.Health)
+	require.Equal(t, "SYSTEM", current.Status.Type)
+	require.Equal(t, "SYSTEM", current.Status.OpenNebula.Type)
+	require.Equal(t, "ceph-rbd", current.Status.Backend)
+	require.False(t, current.Status.ValidationEligible)
+
+	conditions := conditionsByType(current.Status.Conditions)
+	require.Equal(t, metav1.ConditionTrue, conditions["Discovered"].Status)
+	require.Equal(t, metav1.ConditionTrue, conditions["CapacityReported"].Status)
+	require.Equal(t, metav1.ConditionTrue, conditions["BackendMatch"].Status)
+	require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningEnabled"].Status)
+	require.Equal(t, "SystemDatastore", conditions["ProvisioningEnabled"].Reason)
+	require.Equal(t, metav1.ConditionFalse, conditions["ProvisioningFeasible"].Status)
+	require.Equal(t, "SystemDatastore", conditions["ProvisioningFeasible"].Reason)
+	require.Equal(t, metav1.ConditionTrue, conditions["AttachFeasible"].Status)
+	require.Equal(t, "SystemDatastoreTarget", conditions["AttachFeasible"].Reason)
+	require.Equal(t, metav1.ConditionTrue, conditions["NodeSystemDatastoreCompatible"].Status)
+	require.Equal(t, "SystemDatastoreTarget", conditions["NodeSystemDatastoreCompatible"].Reason)
+}
+
+func TestDatastoreSyncBatchesHostPoolForMultipleCephDatastores(t *testing.T) {
+	var hostReads atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			Method string `xml:"methodName"`
+		}
+		require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
+		ok, body, code := 1, "", 0
+		switch call.Method {
+		case "one.datastorepool.info":
+			attrs := `<DISK_TYPE>RBD</DISK_TYPE><BRIDGE_LIST>bridge</BRIDGE_LIST><CEPH_HOST>monitor.example.invalid:6789</CEPH_HOST><POOL_NAME>volumes</POOL_NAME><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>fixture</CEPH_SECRET>`
+			body = fmt.Sprintf(`<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>ceph-a</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>0</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>10000</FREE_MB><TEMPLATE>%s</TEMPLATE></DATASTORE><DATASTORE><ID>101</ID><NAME>ceph-b</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><STATE>0</STATE><TOTAL_MB>20000</TOTAL_MB><FREE_MB>10000</FREE_MB><TEMPLATE>%s</TEMPLATE></DATASTORE></DATASTORE_POOL>`, attrs, attrs)
+		case "one.hostpool.info":
+			hostReads.Add(1)
+			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
+		default:
+			ok, body, code = 0, "unexpected", 0x800
+		}
+		var escaped strings.Builder
+		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
+		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>%d</boolean></value><value><string>%s</string></value><value><int>%d</int></value></data></array></value></param></params></methodResponse>`, ok, escaped.String(), code)
+		require.NoError(t, err)
+	}))
+	t.Cleanup(endpoint.Close)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	ds100 := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), UID: "ds-100", Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	ds101 := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(101), UID: "ds-101", Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(101), ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ds100, ds101).WithObjects(ds100, ds101).Build()
+	identities, err := opennebula.ParseCephBridgeIdentities("")
+	require.NoError(t, err)
+	syncer := &Syncer{
+		bridgeIdentities: identities,
+		client:           client,
+		apiReader:        client,
+		kube:             fake.NewSimpleClientset(),
+		ctrl:             goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client),
+	}
+
+	require.NoError(t, syncer.syncDatastores(context.Background()))
+	require.EqualValues(t, 1, hostReads.Load(), "expected one.hostpool.info to be called once per syncDatastores tick")
+	for _, name := range []string{"ds-100", "ds-101"} {
+		current := &inventoryv1alpha1.OpenNebulaDatastore{}
+		require.NoError(t, client.Get(context.Background(), types.NamespacedName{Name: name}, current))
+		require.Equal(t, inventoryv1alpha1.DatastoreHealthHealthy, current.Status.Health)
+		require.Equal(t, metav1.ConditionTrue, conditionsByType(current.Status.Conditions)["ProvisioningFeasible"].Status)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,12 +163,20 @@ func TestSharedFilesystemDiscoverySeparatesGenericFuseSources(t *testing.T) {
 }
 
 func TestSharedFilesystemCommandCancellationPreventsLateWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "late-write")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "late-write")
+	pidPath := filepath.Join(dir, "child.pid")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, err := runSharedFilesystemCommand(ctx, "sh", "-c", "sleep 0.2; printf late > \"$1\"", "test", path)
+	_, err := runSharedFilesystemCommand(ctx, "sh", "-c", "printf '%s' \"$$\" > \"$2\"; sleep 0.2; printf late > \"$1\"", "test", path, pidPath)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	time.Sleep(250 * time.Millisecond)
+	if rawPID, readErr := os.ReadFile(pidPath); readErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
+			require.Eventually(t, func() bool {
+				return syscall.Kill(-pid, 0) != nil
+			}, 2*time.Second, 2*time.Millisecond)
+		}
+	}
 	_, err = os.Stat(path)
 	require.True(t, os.IsNotExist(err), fmt.Sprint(err))
 }
@@ -640,7 +649,12 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 	require.NotEmpty(t, node.Name)
 	account := rbacv1.Subject{Kind: "ServiceAccount", Name: node.Spec.Template.Spec.ServiceAccountName, Namespace: node.Namespace}
 	require.True(t, rendered.allows(account, "get", "", "persistentvolumeclaims", "default", "application"))
-	require.False(t, rendered.allows(account, "list", "", "persistentvolumes", "", ""))
+	require.False(t, rendered.allows(account, "list", "", "persistentvolumeclaims", "", ""))
+	require.True(t, rendered.allows(account, "get", "", "persistentvolumes", "", ""))
+	require.True(t, rendered.allows(account, "list", "", "persistentvolumes", "", ""))
+	require.True(t, rendered.allows(account, "list", "", "pods", "", ""))
+	require.True(t, rendered.allows(account, "get", "storageprovider.opennebula.sparkaiur.io", "opennebuladatastores", "", ""))
+	require.True(t, rendered.allows(account, "list", "storageprovider.opennebula.sparkaiur.io", "opennebuladatastores", "", ""))
 
 	cfg := config.LoadConfiguration()
 	for _, container := range node.Spec.Template.Spec.Containers {
@@ -657,18 +671,30 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 	require.True(t, ns.Driver.featureGates.CephFSPersistentRecovery)
 
 	id, stage, target := sharedFilesystemFixturePathsForMode(t, ns, "application", opennebula.SharedVolumeModeStatic)
-	kube := fake.NewSimpleClientset()
-	kube.PrependReactor("*", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
-		resource := action.GetResource()
-		name := ""
-		if get, ok := action.(ktesting.GetAction); ok {
-			name = get.GetName()
-		}
-		if rendered.allows(account, action.GetVerb(), resource.Group, resource.Resource, action.GetNamespace(), name) {
-			return false, nil, nil
-		}
-		return true, nil, apierrors.NewForbidden(resource.GroupResource(), name, fmt.Errorf("denied by rendered node role"))
-	})
+	pv, claim := newLocalPVAndPVC(id, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
+	pv.Name, pv.UID = "pvc-application", types.UID("pv-application")
+	pv.Status.Phase = corev1.VolumeBound
+	claim.Name, claim.UID = "application", types.UID("claim-application")
+	claim.Status.Phase = corev1.ClaimBound
+	claim.Spec.VolumeName = pv.Name
+	pv.Spec.ClaimRef.Name, pv.Spec.ClaimRef.UID = claim.Name, claim.UID
+
+	allowRenderedRole := func(client *fake.Clientset) {
+		client.PrependReactor("*", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
+			resource := action.GetResource()
+			name := ""
+			if get, ok := action.(ktesting.GetAction); ok {
+				name = get.GetName()
+			}
+			if rendered.allows(account, action.GetVerb(), resource.Group, resource.Resource, action.GetNamespace(), name) {
+				return false, nil, nil
+			}
+			return true, nil, apierrors.NewForbidden(resource.GroupResource(), name, fmt.Errorf("denied by rendered node role"))
+		})
+	}
+
+	kube := fake.NewSimpleClientset(pv, claim)
+	allowRenderedRole(kube)
 	ns.Driver.kubeRuntime = &KubeRuntime{client: kube, enabled: true, inventoryNamespace: "inventory"}
 
 	stageRequest := newSharedFilesystemStageRequest(id, stage, "fuse")
@@ -683,14 +709,11 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, ns.verifySharedFilesystemBind(stage, target))
 	}
-	require.NoError(t, ns.sharedFilesystemRecovery.store.Delete(id))
-	_, err = ns.NodePublishVolume(ctx, publish)
-	require.NoError(t, err)
-	ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
 
+	// Unowned alias target fails closed under rendered RBAC (PV list is permitted, target does not belong to the owned PV).
 	alias := sharedFilesystemAliasTarget(t, ns, id, target, "pod-other", "pvc-other")
 	_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, alias))
-	require.ErrorContains(t, err, "denied by rendered node role")
+	require.ErrorContains(t, err, "target does not belong to recovery PV")
 	_, mounted, err := ns.mountPointForPath(alias)
 	require.NoError(t, err)
 	require.False(t, mounted)
@@ -700,10 +723,20 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 	require.Len(t, session.PublishedTargets, 1)
 	require.Equal(t, target, session.PublishedTargets[0].TargetPath)
 
-	ns.Driver.kubeRuntime.client = fake.NewSimpleClientset()
+	// Under a restricted legacy role that denies persistentvolumes list, healthy single-identity
+	// publish still succeeds after clearing the session cache, while alias publish and recovery fail closed.
+	restricted := fake.NewSimpleClientset()
+	restricted.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(corev1.Resource("persistentvolumes"), "", fmt.Errorf("denied by restricted node role"))
+	})
+	ns.Driver.kubeRuntime = &KubeRuntime{client: restricted, enabled: true, inventoryNamespace: "inventory"}
+	require.NoError(t, ns.sharedFilesystemRecovery.store.Delete(id))
 	_, err = ns.NodePublishVolume(ctx, publish)
-	require.ErrorContains(t, err, "no owned PV")
-	ns.Driver.kubeRuntime.client = kube
+	require.NoError(t, err)
+	ns.sharedFilesystemRecovery.seedSessionsFromMounts(ctx)
+
+	_, err = ns.NodePublishVolume(ctx, newSharedFilesystemPublishRequest(id, stage, alias))
+	require.ErrorContains(t, err, "denied by restricted node role")
 
 	probe := ns.sharedFS.probe
 	ns.sharedFS.probe = func(ctx context.Context, path string) error {
@@ -714,9 +747,9 @@ func TestSharedFilesystemStaticPublishWithRenderedNodeRole(t *testing.T) {
 	}
 	before, err := ns.mounter.List()
 	require.NoError(t, err)
-	require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "denied by rendered node role")
+	require.ErrorContains(t, ns.sharedFilesystemRecovery.recoverVolume(ctx, id), "denied by restricted node role")
 	_, err = ns.NodeStageVolume(ctx, stageRequest)
-	require.ErrorContains(t, err, "denied by rendered node role")
+	require.ErrorContains(t, err, "denied by restricted node role")
 	after, err := ns.mounter.List()
 	require.NoError(t, err)
 	require.Equal(t, before, after)

@@ -668,7 +668,7 @@ func TestControllerRetiresDetachedPublishMove(t *testing.T) {
 				require.NoError(t, err)
 				setReplacementHistoryVersion(t, driver)
 				now := time.Now().UTC()
-				require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 					VolumeID: volume, NodeID: "node-old", Backend: "local", StartedAt: now, ExpiresAt: now.Add(time.Minute), GraceSeconds: 60,
 				}))
 				var renewedGrant, interruptedGrant, interruptedHistory, interruptedGrace atomic.Bool
@@ -891,7 +891,7 @@ func TestControllerRetiresDetachedPublishMove(t *testing.T) {
 					require.NoError(t, vas.Delete(ctx, va.Name, metav1.DeleteOptions{}))
 					elapsed := time.Since(hold.ExpiresAt) - time.Second
 					hold.StartedAt, hold.ExpiresAt = hold.StartedAt.Add(elapsed), hold.ExpiresAt.Add(elapsed)
-					require.NoError(t, d.stickyAttachments.Update(hold))
+					require.NoError(t, d.stickyAttachments.Update(context.Background(), hold))
 					controller.expireStickyDetach(ctx, hold)
 					require.Nil(t, readHistory().PendingPublishMove.Detach)
 					expectMutations(before, 1, 1)
@@ -930,12 +930,12 @@ func TestControllerRetiresDetachedPublishMove(t *testing.T) {
 					if mode == "maintenance-custody-changed" {
 						release.PVCUID = "different-claim"
 					}
-					require.NoError(t, d.stickyAttachments.Update(release))
+					require.NoError(t, d.stickyAttachments.Update(context.Background(), release))
 					replacementSchedule := release
 					replacementSchedule.StartedAt = time.Now().UTC()
 					replacementSchedule.ExpiresAt = replacementSchedule.StartedAt.Add(releaseDelay * time.Second)
 					changeRelease := func() {
-						require.NoError(t, d.stickyAttachments.Update(replacementSchedule))
+						require.NoError(t, d.stickyAttachments.Update(context.Background(), replacementSchedule))
 					}
 					switch mode {
 					case "maintenance-release-replaced":
@@ -1020,7 +1020,7 @@ func TestControllerRetiresDetachedPublishMove(t *testing.T) {
 					expectMutations(before, 1, 1)
 					elapsed := time.Since(grace.ExpiresAt) - time.Second
 					grace.StartedAt, grace.ExpiresAt = grace.StartedAt.Add(elapsed), grace.ExpiresAt.Add(elapsed)
-					require.NoError(t, controller.driver.stickyAttachments.Update(grace))
+					require.NoError(t, controller.driver.stickyAttachments.Update(context.Background(), grace))
 					controller.expireStickyDetach(ctx, grace)
 					require.NotNil(t, readHistory().PendingPublishMove.Detach)
 					reply, err = csiClient.ControllerUnpublishVolume(ctx, unpublish)
@@ -1305,7 +1305,7 @@ func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 				consumer.UID = "move-consumer-uid"
 				driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true), consumer)
 				if !shared {
-					require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), GraceSeconds: 60}))
+					require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), GraceSeconds: 60}))
 				}
 				kube := driver.kubeRuntime.client.(*fake.Clientset)
 				var failSourceRead atomic.Bool
@@ -1795,7 +1795,7 @@ func TestPublishMoveReleasesOnlyKnownUnsentReservations(t *testing.T) {
 				pv.Annotations[annotationAllowCrossNodeUntil] = grant
 				driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true),
 					activePodForPVC("move-consumer", pvc.Name, "node-new"))
-				require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 					VolumeID: volume, NodeID: "node-old", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute),
 				}))
 				provider, wire := nodeAttachmentProvider(t)
@@ -2654,7 +2654,7 @@ func TestLiveImageZeroProvesOrdinaryAttachmentAbsence(t *testing.T) {
 				switch mode {
 				case "sticky-expiry":
 					state := StickyAttachmentState{VolumeID: volume, NodeID: node.Name, Backend: "local", StartedAt: time.Now().Add(-2 * time.Minute), ExpiresAt: time.Now().Add(-time.Minute)}
-					require.NoError(t, driver.stickyAttachments.StartGrace(state))
+					require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), state))
 					server.expireStickyDetach(ctx, state)
 					_, held := driver.stickyAttachments.Get(volume)
 					require.False(t, held)
@@ -2875,7 +2875,7 @@ func TestForegroundAndStickyDetachPreserveProviderNoOpOutcome(t *testing.T) {
 				sticky.ExpiresAt = time.Now().Add(-time.Minute)
 			}
 			if action != "unpublish" {
-				require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 			}
 			provider, protocol := nodeAttachmentProvider(t)
 			wrapped := disappearingDetachProvider{provider, func() {
@@ -2987,10 +2987,10 @@ func TestControllerForegroundRejectsUnknownOrConflictingProviderBackend(t *testi
 			switch mode {
 			case "sticky-expiry":
 				sticky.ExpiresAt = time.Now().Add(-time.Minute)
-				require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 				server.expireStickyDetach(ctx, sticky)
 			case "sticky-transfer":
-				require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 				reply, err := client.ControllerPublishVolume(ctx, newPublishReq("volume-test", "node-new"))
 				require.Nil(t, reply)
 				require.Equal(t, codes.Unavailable, status.Code(err))
@@ -3010,7 +3010,7 @@ func TestControllerForegroundRejectsUnknownOrConflictingProviderBackend(t *testi
 				}
 			}
 			history, _ := driver.volumeHistory.Get("volume-test")
-			require.Equal(t, mode != "explicit-manual", history.LastSafeDetachTime.IsZero())
+			require.True(t, history.LastSafeDetachTime.IsZero())
 			_, held := driver.stickyAttachments.Get("volume-test")
 			require.Equal(t, strings.HasPrefix(mode, "sticky-"), held)
 			state.mu.Lock()
@@ -3320,7 +3320,7 @@ func TestControllerPublishChecksRetainedNodeBeforeRestoration(t *testing.T) {
 					})
 					require.NoError(t, err)
 					if path.name == "sticky" {
-						require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+						require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 							VolumeID: volume, NodeID: node.Name, Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60,
 						}))
 					}
@@ -4151,7 +4151,7 @@ func TestDetachNoOpRejectsReplacementVMWithoutHistory(t *testing.T) {
 				if action == "expiry" {
 					sticky.ExpiresAt = time.Now().Add(-time.Minute)
 				}
-				require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 			}
 			switch action {
 			case "expiry":
@@ -4332,7 +4332,7 @@ func TestUnpublishJoiningStickyExpiryVerifiesOwnCompletion(t *testing.T) {
 				t.Fatal("queue blocker did not start")
 			}
 			sticky := StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(-time.Second)}
-			require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+			require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 			expiryDone := make(chan struct{})
 			go func() {
 				defer close(expiryDone)
@@ -4352,7 +4352,7 @@ func TestUnpublishJoiningStickyExpiryVerifiesOwnCompletion(t *testing.T) {
 				unpublishDone <- err
 			}()
 			waitForPending(1)
-			require.NoError(t, driver.stickyAttachments.Clear(sticky.VolumeID))
+			require.NoError(t, driver.stickyAttachments.Clear(context.Background(), sticky.VolumeID))
 			if absent {
 				protocol.mu.Lock()
 				delete(protocol.disks, 41)
@@ -4463,7 +4463,7 @@ func TestStickyTransferRetriesAgainstConcurrentAbsentUnpublish(t *testing.T) {
 			driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true),
 				activePodForPVC("new-owner", pvc.Name, "node-new"))
 			sticky := StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute)}
-			require.NoError(t, driver.stickyAttachments.StartGrace(sticky))
+			require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), sticky))
 
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
@@ -4690,8 +4690,11 @@ func TestControllerPublishMoveClearsStaleAttachmentPinsWhenCensusFails(t *testin
 				wire.mu.Unlock()
 			}
 
+			driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+			driver.maintenanceMode.setState(true, true, false)
 			probe.failCensus.Store(true)
 			_, err = client.ControllerPublishVolume(ctx, newPublishReq("volume-test", newNode.Name))
+			driver.maintenanceMode.setState(false, false, false)
 			require.NoError(t, err)
 			expectedReadbacks := 4
 			if !sameNode {
@@ -10244,6 +10247,7 @@ func TestControllerPublishRefreshesProtectionAndTarget(t *testing.T) {
 				const volume = "volume-test"
 				pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
 				node := newReadyNode("node-old", true)
+				objects := []kruntime.Object{pv, pvc, node}
 				expiry := mode == "expiry-at-restore"
 				var expires time.Time
 				if expiry {
@@ -10253,9 +10257,13 @@ func TestControllerPublishRefreshesProtectionAndTarget(t *testing.T) {
 					var err error
 					expires, err = time.Parse(time.RFC3339Nano, pv.Annotations[annotationAllowCrossNodeUntil])
 					require.NoError(t, err)
+					retiredNode := newReadyNode("retired-node", true)
+					retiredNode.Spec.Unschedulable = true
+					objects = append(objects, retiredNode)
 				}
-				driver := newStickyTestDriver(t, pv, pvc, node)
+				driver := newStickyTestDriver(t, objects...)
 				if expiry {
+					driver.featureGates.LocalRWOAutoProtection = true
 					_, err := driver.volumeHistory.Upsert(ctx, volume, func(record *VolumeHistoryRecord) {
 						record.Backend, record.LastSuccessfulNodeName = "local", "retired-node"
 						record.LastSuccessfulPublishTime = time.Now().Add(-time.Minute)
@@ -10777,7 +10785,7 @@ func TestPublishMoveSurfacesFailedCleanupOfUnsentReservation(t *testing.T) {
 			pv.Annotations[annotationAllowCrossNodeUntil] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 			driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true),
 				activePodForPVC("move-consumer", pvc.Name, "node-new"))
-			require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+			require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 				VolumeID: volume, NodeID: "node-old", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute),
 			}))
 			provider, wire := nodeAttachmentProvider(t)

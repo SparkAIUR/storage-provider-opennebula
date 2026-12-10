@@ -142,26 +142,27 @@ func sharedFilesystemSubvolumeGroup(params map[string]string) string {
 
 func normalizeSharedSubpath(rootPath, requestedPath string) (string, error) {
 	rootPath = cleanSharedPath(rootPath)
-	requestedPath = cleanSharedPath(requestedPath)
-	if requestedPath == "" {
+	trimmed := strings.TrimSpace(requestedPath)
+	if trimmed == "" {
 		return "", &datastoreConfigError{message: "sharedFilesystemPath cannot be empty"}
 	}
 
-	if strings.HasPrefix(requestedPath, "/") {
-		if rootPath == "" || rootPath == "/" {
-			return requestedPath, nil
+	if strings.HasPrefix(trimmed, "/") {
+		cleaned := cleanSharedPath(trimmed)
+		if rootPath == "" || rootPath == "/" || cleaned == rootPath || strings.HasPrefix(cleaned, rootPath+"/") {
+			return cleaned, nil
 		}
-		if requestedPath == rootPath || strings.HasPrefix(requestedPath, rootPath+"/") {
-			return requestedPath, nil
-		}
-
-		return "", &datastoreConfigError{message: fmt.Sprintf("sharedFilesystemPath %q must stay under datastore root path %q", requestedPath, rootPath)}
+		return "", &datastoreConfigError{message: fmt.Sprintf("sharedFilesystemPath %q must stay under datastore root path %q", cleaned, rootPath)}
 	}
 
 	if rootPath == "" {
 		rootPath = "/"
 	}
-	return cleanSharedPath(path.Join(rootPath, requestedPath)), nil
+	joined := cleanSharedPath(path.Join(rootPath, trimmed))
+	if rootPath != "/" && joined != rootPath && !strings.HasPrefix(joined, rootPath+"/") {
+		return "", &datastoreConfigError{message: fmt.Sprintf("sharedFilesystemPath %q must stay under datastore root path %q", trimmed, rootPath)}
+	}
+	return joined, nil
 }
 
 func cleanSharedPath(value string) string {

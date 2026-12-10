@@ -58,8 +58,12 @@ FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34
 WORKDIR /app
 
 RUN apk add --no-cache coreutils ceph-common ceph-fuse e2fsprogs e2fsprogs-extra xfsprogs xfsprogs-extra util-linux udev \
-    && command -v resize2fs
+    && command -v resize2fs \
+    && addgroup -g 65532 -S nonroot \
+    && adduser -u 65532 -S nonroot -G nonroot
 
 COPY --from=builder /workspace/opennebula-csi .
+
+USER 65532:65532
 
 ENTRYPOINT ["/app/opennebula-csi"]

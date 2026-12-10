@@ -23,12 +23,13 @@ type sharedFilesystemVolumeData struct {
 }
 
 // Kubelet stores this on the host filesystem beside, never inside, the mount.
-func sharedFilesystemMetadata(path string) (sharedFilesystemVolumeData, error) {
+func sharedFilesystemMetadataForDriver(path, driverName string) (sharedFilesystemVolumeData, error) {
+	driverName = firstNonEmpty(driverName, DefaultDriverName)
 	data, err := csiVolumeMetadata(path)
 	if err != nil {
 		return data, err
 	}
-	if data.DriverName != DefaultDriverName || !opennebula.IsSharedFilesystemVolumeID(data.VolumeHandle) {
+	if data.DriverName != driverName || !opennebula.IsSharedFilesystemVolumeID(data.VolumeHandle) {
 		return data, fmt.Errorf("mount metadata does not identify an OpenNebula CephFS volume at %s", path)
 	}
 	return data, nil
@@ -59,11 +60,11 @@ func csiVolumeMetadata(path string) (sharedFilesystemVolumeData, error) {
 	return data, nil
 }
 
-func sharedFilesystemStageVolumeID(path string) (string, error) {
+func sharedFilesystemStageVolumeIDForDriver(path, driverName string) (string, error) {
 	if filepath.Base(path) != "globalmount" {
 		return "", fmt.Errorf("invalid staging path %s", path)
 	}
-	data, err := sharedFilesystemMetadata(path)
+	data, err := sharedFilesystemMetadataForDriver(path, driverName)
 	if err != nil {
 		return "", err
 	}
@@ -75,12 +76,20 @@ func sharedFilesystemStageVolumeID(path string) (string, error) {
 	return data.VolumeHandle, nil
 }
 
+func (ns *NodeServer) configuredDriverName() string {
+	if ns == nil || ns.Driver == nil {
+		return DefaultDriverName
+	}
+	return ns.Driver.driverName()
+}
+
 func (ns *NodeServer) verifySharedFilesystemTarget(volumeID, path string) error {
 	return ns.verifySharedFilesystemTargetMode(volumeID, path, true)
 }
 
 func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, allowAbsent bool) error {
-	data, err := sharedFilesystemMetadata(path)
+	driverName := ns.configuredDriverName()
+	data, err := sharedFilesystemMetadataForDriver(path, driverName)
 	if allowAbsent && os.IsNotExist(err) {
 		// CSI unpublish is idempotent after kubelet removed the target. Missing
 		// metadata never authorizes unmounting an existing mount or directory.
@@ -118,12 +127,12 @@ func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, al
 				continue
 			}
 			if filepath.Base(other.MountPoint) == "globalmount" {
-				owner, err := sharedFilesystemStageVolumeID(other.MountPoint)
+				owner, err := sharedFilesystemStageVolumeIDForDriver(other.MountPoint, driverName)
 				if err != nil || owner != volumeID {
 					return fmt.Errorf("target mount belongs to another volume")
 				}
 			} else if strings.Contains(other.MountPoint, "/volumes/kubernetes.io~csi/") {
-				owner, err := sharedFilesystemMetadata(other.MountPoint)
+				owner, err := sharedFilesystemMetadataForDriver(other.MountPoint, driverName)
 				if err != nil || owner.VolumeHandle != volumeID {
 					return fmt.Errorf("target mount identity has conflicting sibling ownership")
 				}
@@ -145,7 +154,7 @@ func isCephFSMount(info mount.MountInfo) bool {
 }
 
 func (ns *NodeServer) verifySharedFilesystemStage(volumeID, path string) error {
-	id, err := sharedFilesystemStageVolumeID(path)
+	id, err := sharedFilesystemStageVolumeIDForDriver(path, ns.configuredDriverName())
 	if err != nil {
 		return err
 	}
@@ -185,7 +194,7 @@ func (ns *NodeServer) verifySharedFilesystemSessionMode(ctx context.Context, ses
 	if err := ns.verifySharedFilesystemStage(session.VolumeID, session.StagingTargetPath); err != nil {
 		return err
 	}
-	id, err := sharedFilesystemStageVolumeID(session.StagingTargetPath)
+	id, err := sharedFilesystemStageVolumeIDForDriver(session.StagingTargetPath, ns.configuredDriverName())
 	if err != nil {
 		return err
 	}
@@ -247,6 +256,7 @@ func (ns *NodeServer) verifySharedFilesystemSessionMode(ctx context.Context, ses
 }
 
 func (ns *NodeServer) discoverSharedFilesystemTargets(volumeID, stagePath string) ([]sharedFilesystemPublishedTarget, error) {
+	driverName := ns.configuredDriverName()
 	infos, err := ns.sharedFS.mountInfo()
 	if err != nil {
 		return nil, err
@@ -269,10 +279,10 @@ func (ns *NodeServer) discoverSharedFilesystemTargets(volumeID, stagePath string
 		if err != nil {
 			return nil, err
 		}
-		if data.DriverName != "" && data.DriverName != DefaultDriverName && data.VolumeHandle != "" && data.VolumeHandle != volumeID && (stage == nil || !sameSharedFilesystemMount(*stage, info)) {
+		if data.DriverName != "" && data.DriverName != driverName && data.VolumeHandle != "" && data.VolumeHandle != volumeID && (stage == nil || !sameSharedFilesystemMount(*stage, info)) {
 			continue
 		}
-		if data.DriverName != DefaultDriverName || !opennebula.IsSharedFilesystemVolumeID(data.VolumeHandle) {
+		if data.DriverName != driverName || !opennebula.IsSharedFilesystemVolumeID(data.VolumeHandle) {
 			return nil, fmt.Errorf("mount metadata does not identify an OpenNebula CephFS volume at %s", info.MountPoint)
 		}
 		if data.VolumeHandle != volumeID {

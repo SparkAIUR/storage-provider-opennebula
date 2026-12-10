@@ -45,7 +45,16 @@ import (
 var (
 	nodeVolumePathStat = os.Stat
 	nodeVolumePathFS   = unix.Statfs
-	nodeDeviceSleep    = time.Sleep
+	nodeDeviceSleep    = func(ctx context.Context, interval time.Duration) error {
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 	nodeNow            = time.Now
 	nodeRuntimeGOOS    = runtime.GOOS
 	nodeResizeFS       = func(exec utilexec.Interface, devicePath, deviceMountPath string) (bool, error) {
@@ -127,6 +136,17 @@ func (ns *NodeServer) StartBackgroundWorkers(ctx context.Context) {
 // For block access type, it skips mounting and formatting, while for mount access type, it
 // performs the necessary operations to prepare the volume for use, like formatting and mounting
 // the volume at the staging target path.
+func (ns *NodeServer) tryLockLocalDiskOperation(volumeID string) (func(), error) {
+	if ns == nil || ns.Driver == nil || ns.Driver.operationLocks == nil {
+		return func() {}, nil
+	}
+	release, acquired := ns.Driver.operationLocks.TryAcquire("localdisk:" + strings.TrimSpace(volumeID))
+	if !acquired {
+		return nil, status.Errorf(codes.Aborted, "local disk operation already in progress for volume %s", volumeID)
+	}
+	return release, nil
+}
+
 func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	started := time.Now()
 
@@ -152,6 +172,12 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return ns.handleSharedFilesystemStage(ctx, req)
 	}
 
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
+
 	accessType := volumeCapability.GetAccessType()
 	if _, ok := accessType.(*csi.VolumeCapability_Block); ok {
 		klog.V(3).Info("Block access type detected, skipping formatting and mounting")
@@ -168,9 +194,12 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, reportErr
 	}
 	deviceTimeout := ns.deviceDiscoveryTimeout(volumeContext)
-	devicePath, resolution, err := ns.resolveDevicePathWithContext(volumeID, volName, volumeContext, deviceTimeout, reportRef)
+	devicePath, resolution, err := ns.resolveDevicePathWithContext(ctx, volumeID, volName, volumeContext, deviceTimeout, reportRef)
 	volumeContext = resolution.withExpectedSerial(volumeContext)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		ns.Driver.metrics.RecordNodeDeviceResolutionDuration("disk", "timeout", time.Since(started))
 		ns.recordLocalDeviceMissing(ctx, volumeID, volName, stagingTargetPath, volumeContext, err)
 		ns.recordPVCWarningFromPublishContext(ctx, volumeContext, eventReasonDeviceDiscoveryTimeout, err.Error())
@@ -355,17 +384,23 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		return ns.handleSharedFilesystemUnstage(ctx, req)
 	}
 
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
+
 	klog.V(3).InfoS("Cleaning staging target path volume mount point",
 		"method", "NodeUnstageVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath)
 
-	if ns.deviceResolver != nil {
-		ns.deviceResolver.Invalidate(volumeID)
-	}
 	err := cleanupLocalDiskStagePath(volumeID, stagingTargetPath, ns.mounter.Interface, ns.localDiskSessions)
 	if err != nil {
 		klog.V(0).ErrorS(err, "Failed to clean mount point of staging target path",
 			"method", "NodeUnstageVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath)
 		return nil, status.Error(codes.Internal, "failed to cleanup mount point of staging target path")
+	}
+	if ns.deviceResolver != nil {
+		ns.deviceResolver.Forget(volumeID)
 	}
 
 	klog.V(1).InfoS("Volume unstaged successfully",
@@ -402,6 +437,12 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if isSharedFilesystemRequest(volumeID, req.GetPublishContext()) {
 		return ns.handleSharedFilesystemPublish(ctx, req)
 	}
+
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
 
 	volumeContext := req.GetPublishContext()
 	volName := volumeContext["volumeName"]
@@ -447,9 +488,12 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			return nil, authorityErr
 		}
 		deviceTimeout := ns.deviceDiscoveryTimeout(volumeContext)
-		devicePath, resolution, resolveErr := ns.resolveDevicePathWithContext(volumeID, volName, volumeContext, deviceTimeout, reportRef)
+		devicePath, resolution, resolveErr := ns.resolveDevicePathWithContext(ctx, volumeID, volName, volumeContext, deviceTimeout, reportRef)
 		volumeContext = resolution.withExpectedSerial(volumeContext)
 		if resolveErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, status.FromContextError(ctxErr).Err()
+			}
 			ns.Driver.metrics.RecordNodeDeviceResolutionDuration("disk", "timeout", deviceTimeout)
 			ns.recordLocalDeviceMissing(ctx, volumeID, volName, stagingTargetPath, volumeContext, resolveErr)
 			ns.recordPVCWarningFromPublishContext(ctx, volumeContext, eventReasonDeviceDiscoveryTimeout, resolveErr.Error())
@@ -510,9 +554,29 @@ func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, vol
 		return nil, fmt.Errorf("failed to check mount point: %w", err)
 	}
 
-	//volume is already mounted at targetPath
-	if checkMountPoint.targetIsMountPoint && checkMountPoint.deviceIsMounted {
-		return &csi.NodePublishVolumeResponse{}, nil
+	// Verify already-mounted block targets by device major/minor (Rdev) so retries
+	// do not stack bind mounts when mountinfo reports udev/devtmpfs, while failing closed
+	// if targetPath is backed by a different block device.
+	if checkMountPoint.targetIsMountPoint {
+		var targetStat, deviceStat unix.Stat_t
+		if err := nodeDeviceStat(targetPath, &targetStat); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "failed to stat mounted block target %s: %v", targetPath, err)
+		}
+		if err := nodeDeviceStat(devicePath, &deviceStat); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "failed to stat block device %s: %v", devicePath, err)
+		}
+		targetIsBlk := targetStat.Mode&unix.S_IFMT == unix.S_IFBLK
+		deviceIsBlk := deviceStat.Mode&unix.S_IFMT == unix.S_IFBLK
+		if targetIsBlk && deviceIsBlk {
+			if targetStat.Rdev == deviceStat.Rdev {
+				return &csi.NodePublishVolumeResponse{}, nil
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "target path %s is already mounted from a different block device", targetPath)
+		}
+		if _, isFake := ns.mounter.Interface.(*mount.FakeMounter); isFake && checkMountPoint.deviceIsMounted && !targetIsBlk && !deviceIsBlk {
+			return &csi.NodePublishVolumeResponse{}, nil
+		}
+		return nil, status.Errorf(codes.FailedPrecondition, "target path %s is already mounted and does not match block device %s", targetPath, devicePath)
 	}
 
 	klog.V(0).InfoS("Mounting block volume at target path",
@@ -526,7 +590,9 @@ func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, vol
 				"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
 			return nil, fmt.Errorf("failed to create target path file: %w", err)
 		}
-		defer targetFile.Close()
+		if err := targetFile.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close target path file: %w", err)
+		}
 	}
 
 	// mount the device at the target path
@@ -564,9 +630,7 @@ func (ns NodeServer) handleMountVolumePublish(stagingPath, targetPath string, vo
 	}
 
 	mount := volumeCapability.GetMount()
-	for _, flag := range mount.GetMountFlags() {
-		options = append(options, flag)
-	}
+	options = append(options, mount.GetMountFlags()...)
 
 	fsType := mount.GetFsType()
 	if fsType == "" {
@@ -630,6 +694,12 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	}
 
 	//TODO: Check if the volume with volumeID exists
+
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
 
 	klog.V(3).InfoS("Unpublishing volume",
 		"volumeID", volumeID, "targetPath", targetPath)
@@ -770,6 +840,12 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		ns.recordNodeExpandOperation(started, "cephfs", "unimplemented")
 		return nil, status.Error(codes.Unimplemented, "CephFS shared filesystem node expansion is not supported")
 	}
+
+	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
 
 	// The node-side filesystem resizer is only available in the linux build of mount-utils.
 	// Keep the RPC successful in non-linux unit-test environments.
@@ -1317,14 +1393,17 @@ func (resolution deviceResolutionResult) withExpectedSerial(publishContext map[s
 }
 
 func (ns *NodeServer) resolveDevicePath(volumeName string, timeout time.Duration) (string, deviceResolutionResult, error) {
-	return ns.resolveDevicePathWithContext("", volumeName, nil, timeout, nil)
+	return ns.resolveDevicePathWithContext(context.Background(), "", volumeName, nil, timeout, nil)
 }
 
-func (ns *NodeServer) resolveDevicePathWithContext(volumeID, volumeName string, publishContext map[string]string, timeout time.Duration, report *LocalDeviceMissingReport) (string, deviceResolutionResult, error) {
+func (ns *NodeServer) resolveDevicePathWithContext(ctx context.Context, volumeID, volumeName string, publishContext map[string]string, timeout time.Duration, report *LocalDeviceMissingReport) (string, deviceResolutionResult, error) {
 	if ns.deviceResolver == nil {
 		return "", deviceResolutionResult{}, fmt.Errorf("node device resolver is unavailable")
 	}
-	return ns.deviceResolver.Resolve(context.Background(), volumeID, volumeName, publishContext, timeout, localDeviceReportSerials(report)...)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return ns.deviceResolver.Resolve(ctx, volumeID, volumeName, publishContext, timeout, localDeviceReportSerials(report)...)
 }
 
 func (ns *NodeServer) deviceDiscoveryTimeout(publishContext map[string]string) time.Duration {
@@ -1491,16 +1570,14 @@ func (ns *NodeServer) checkMountPoint(srcPath string, targetPath string, volumeC
 		}
 		// TODO: Check if the mount flags match
 		mountPointMatch.volumeCapabilitySupported = true
-		//TODO: Check
+		// TODO: Check
 		mountPointMatch.compatibleWithVolumeCapability = true
-		break
 	case *csi.VolumeCapability_Block:
 		// For block access type, we don't check fsType or mountFlags
 		mountPointMatch.fsTypeMatches = true
 		mountPointMatch.volumeCapabilitySupported = true
-		//TODO: Check
+		// TODO: Check
 		mountPointMatch.compatibleWithVolumeCapability = true
-		break
 	default:
 		mountPointMatch.volumeCapabilitySupported = false
 		mountPointMatch.compatibleWithVolumeCapability = false

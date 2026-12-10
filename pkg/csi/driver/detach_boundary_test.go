@@ -45,6 +45,7 @@ func TestDetachRechecksPlacementDeadlineAtDispatch(t *testing.T) {
 					pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 					pv.Status.Phase, pvc.Status.Phase = corev1.VolumeBound, corev1.ClaimBound
 					node, destination := newReadyNode("node-old", true), newReadyNode("node-new", true)
+					node.Spec.Unschedulable = true
 					deadline := time.Now().UTC().Add(time.Minute)
 					if expire {
 						deadline = time.Now().UTC().Add(2 * time.Second)
@@ -62,6 +63,7 @@ func TestDetachRechecksPlacementDeadlineAtDispatch(t *testing.T) {
 						})
 					}
 					driver := newStickyTestDriver(t, objects...)
+					driver.featureGates.LocalRWOAutoProtection = true
 					driver.PluginConfig.OverrideVal(config.LocalRestartOptimizationEnabledVar, false)
 					_, err := driver.volumeHistory.Upsert(ctx, volume, func(record *VolumeHistoryRecord) {
 						record.Backend, record.LastSuccessfulNodeName = "local", node.Name
@@ -274,7 +276,7 @@ func TestControllerLegacyDetachBoundaries(t *testing.T) {
 				if action == "expiry" {
 					expires = time.Now().UTC().Add(-time.Minute)
 				}
-				require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now().UTC().Add(-2 * time.Minute), ExpiresAt: expires, GraceSeconds: 60}))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-old", Backend: "local", StartedAt: time.Now().UTC().Add(-2 * time.Minute), ExpiresAt: expires, GraceSeconds: 60}))
 			}
 			controller := NewControllerServer(driver, provider, &MockSharedFilesystemProviderTestify{})
 			client := reviewControllerClient(t, controller)
@@ -361,7 +363,7 @@ func TestOrdinaryDetachReadbackSurvivesHistoryWriteTimeout(t *testing.T) {
 				if mode == "expiry" {
 					grace := StickyAttachmentState{VolumeID: volume, NodeID: node, Backend: "local",
 						StartedAt: time.Now().Add(-2 * time.Minute), ExpiresAt: time.Now().Add(-time.Minute), GraceSeconds: 60}
-					require.NoError(t, driver.stickyAttachments.StartGrace(grace))
+					require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), grace))
 					controller.expireStickyDetach(ctx, grace)
 					_, held := driver.stickyAttachments.Get(volume)
 					require.False(t, held)
@@ -400,7 +402,7 @@ func TestStickyExpiryDoesNotQuarantineDetachAuthorityDenial(t *testing.T) {
 		VolumeID: "volume-test", NodeID: node.Name, Backend: "local", PVCName: pvc.Name, PVCNamespace: pvc.Namespace,
 		StartedAt: time.Now().Add(-2 * time.Minute), ExpiresAt: time.Now().Add(-time.Minute), GraceSeconds: 60,
 	}
-	require.NoError(t, driver.stickyAttachments.StartGrace(state))
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), state))
 	provider, protocol := nodeAttachmentProvider(t)
 	controller := NewControllerServer(driver, provider, nil)
 	controller.expireStickyDetach(ctx, state)

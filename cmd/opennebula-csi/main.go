@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"flag"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -38,7 +39,7 @@ var (
 	driverName                     = flag.String("drivername", driver.DefaultDriverName, "CSI driver name")
 	pluginEndpoint                 = flag.String("endpoint", driver.DefaultGRPCServerEndpoint, "CSI plugin endpoint")
 	nodeID                         = flag.String("nodeid", "", "Node ID")
-	_                              = flag.Uint64("maxVolumesPerNode", 255, "Maximum number of volumes that can be attached to a node")
+	maxVolumesPerNode              = flag.Uint64("maxVolumesPerNode", 255, "Maximum number of volumes that can be attached to a node")
 	output                         = flag.String("output", "text", "Output format for preflight mode: text or json")
 	preflightDatastores            = flag.String("preflight-datastores", "", "Comma-separated datastore identifiers to validate during preflight")
 	preflightNodeStageSecrets      = flag.String("preflight-node-stage-secrets", "", "Comma-separated namespace/name secret references for CephFS node-stage validation")
@@ -90,13 +91,12 @@ func handle(cfg config.CSIPluginConfig) int {
 
 	switch *mode {
 	case "driver":
-		driverOptions := &driver.DriverOptions{
-			NodeID:             *nodeID,
-			DriverName:         *driverName,
-			GRPCServerEndpoint: *pluginEndpoint,
-			PluginConfig:       cfg,
-			Mounter:            mounter,
+		driverOptions, err := buildDriverOptions(cfg)
+		if err != nil {
+			klog.Errorf("Invalid driver configuration: %v", err)
+			return 1
 		}
+		driverOptions.Mounter = mounter
 		driver := driver.NewDriver(driverOptions)
 		if err := driver.Run(ctx); err != nil {
 			klog.Errorf("Failed to run driver: %v", err)
@@ -115,6 +115,7 @@ func handle(cfg config.CSIPluginConfig) int {
 			return 1
 		}
 		opts := driver.PreflightOptions{
+			DriverName:                   *driverName,
 			Datastores:                   splitCSV(*preflightDatastores),
 			NodeStageSecretRefs:          nodeStageRefs,
 			ProvisionerSecretRefs:        provisionerRefs,
@@ -125,7 +126,7 @@ func handle(cfg config.CSIPluginConfig) int {
 		if opts.RequirePendingStorageClasses {
 			if raw, present := os.LookupEnv(driver.PreflightPendingStorageClassesEnv); present {
 				opts.PendingStorageClassesConfigured = true
-				if pending, err := driver.ParsePendingStorageClasses(raw); err == nil {
+				if pending, err := driver.ParsePendingStorageClassesForDriver(raw, *driverName); err == nil {
 					opts.PendingStorageClasses = pending
 				}
 			}
@@ -209,6 +210,19 @@ func handle(cfg config.CSIPluginConfig) int {
 		klog.Errorf("Unsupported mode %q", *mode)
 		return 1
 	}
+}
+
+func buildDriverOptions(cfg config.CSIPluginConfig) (*driver.DriverOptions, error) {
+	if *maxVolumesPerNode > math.MaxInt64 {
+		return nil, flag.ErrHelp
+	}
+	return &driver.DriverOptions{
+		NodeID:             *nodeID,
+		DriverName:         *driverName,
+		MaxVolumesPerNode:  int64(*maxVolumesPerNode),
+		GRPCServerEndpoint: *pluginEndpoint,
+		PluginConfig:       cfg,
+	}, nil
 }
 
 func splitCSV(value string) []string {

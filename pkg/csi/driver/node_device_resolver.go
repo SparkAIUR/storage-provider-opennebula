@@ -20,13 +20,13 @@ var (
 	nodeByIDGlob      = filepath.Glob
 	nodeEvalSymlinks  = filepath.EvalSymlinks
 	nodeWriteFile     = os.WriteFile
-	nodeReadDir       = os.ReadDir
 	deviceResolverNow = func() time.Time { return time.Now() }
 )
 
 const (
 	publishContextDeviceSerial      = "deviceSerial"
 	publishContextOpenNebulaImageID = "opennebulaImageID"
+	maxNodeDeviceCacheEntries       = 4096
 )
 
 type nodeDeviceCacheEntry struct {
@@ -36,6 +36,7 @@ type nodeDeviceCacheEntry struct {
 	DevicePath      string
 	ByIDPath        string
 	LastConfirmedAt time.Time
+	UpdatedAt       time.Time
 }
 
 type NodeDeviceResolver struct {
@@ -79,6 +80,12 @@ func NewNodeDeviceResolver(cfg config.CSIPluginConfig, exec utilexec.Interface, 
 }
 
 func (r *NodeDeviceResolver) Resolve(ctx context.Context, volumeID, volumeName string, publishContext map[string]string, timeout time.Duration, expectedSerials ...string) (devicePath string, result deviceResolutionResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", deviceResolutionResult{}, err
+	}
 	started := deviceResolverNow()
 	serial := strings.TrimSpace(publishContext[publishContextDeviceSerial])
 	defer func() { result.ExpectedSerial = serial }()
@@ -119,10 +126,16 @@ func (r *NodeDeviceResolver) Resolve(ctx context.Context, volumeID, volumeName s
 
 	deadline := deviceResolverNow().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", deviceResolutionResult{}, err
+		}
 		if timeout > 0 && deviceResolverNow().After(deadline) {
 			break
 		}
 		r.runRecoverySequence(ctx)
+		if err := ctx.Err(); err != nil {
+			return "", deviceResolutionResult{}, err
+		}
 		if serial != "" {
 			if path, ok := r.resolveByID(serial); ok {
 				r.remember(volumeID, imageID, serial, path.DevicePath, path.ByIDPath)
@@ -141,7 +154,9 @@ func (r *NodeDeviceResolver) Resolve(ctx context.Context, volumeID, volumeName s
 		if timeout <= 0 {
 			break
 		}
-		nodeDeviceSleep(defaultNodeDevicePollPeriod)
+		if err := nodeDeviceSleep(ctx, defaultNodeDevicePollPeriod); err != nil {
+			return "", deviceResolutionResult{}, err
+		}
 	}
 
 	candidates := []string{}
@@ -158,15 +173,27 @@ func (r *NodeDeviceResolver) Invalidate(volumeID string) {
 	if r == nil || strings.TrimSpace(volumeID) == "" {
 		return
 	}
+	now := deviceResolverNow().UTC()
 	r.mu.Lock()
 	if entry, exists := r.cache[volumeID]; exists && entry.Serial != "" {
 		entry.DevicePath = ""
 		entry.ByIDPath = ""
 		entry.LastConfirmedAt = time.Time{}
+		entry.UpdatedAt = now
 		r.cache[volumeID] = entry
 	} else {
 		delete(r.cache, volumeID)
 	}
+	r.mu.Unlock()
+}
+
+// Forget removes any cached device and serial state for volumeID, typically on NodeUnstageVolume.
+func (r *NodeDeviceResolver) Forget(volumeID string) {
+	if r == nil || strings.TrimSpace(volumeID) == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.cache, volumeID)
 	r.mu.Unlock()
 }
 
@@ -317,6 +344,7 @@ func (r *NodeDeviceResolver) remember(volumeID, imageID, serial, devicePath, byI
 	if r == nil || !r.cacheEnabled || strings.TrimSpace(volumeID) == "" || strings.TrimSpace(devicePath) == "" {
 		return
 	}
+	now := deviceResolverNow().UTC()
 	r.mu.Lock()
 	r.cache[volumeID] = nodeDeviceCacheEntry{
 		VolumeID:        volumeID,
@@ -324,9 +352,43 @@ func (r *NodeDeviceResolver) remember(volumeID, imageID, serial, devicePath, byI
 		Serial:          serial,
 		DevicePath:      devicePath,
 		ByIDPath:        byIDPath,
-		LastConfirmedAt: deviceResolverNow().UTC(),
+		LastConfirmedAt: now,
+		UpdatedAt:       now,
 	}
+	r.evictExpiredLocked(now)
 	r.mu.Unlock()
+}
+
+func (r *NodeDeviceResolver) evictExpiredLocked(now time.Time) {
+	if r.cacheTTL > 0 {
+		for key, entry := range r.cache {
+			stamp := entry.LastConfirmedAt
+			if stamp.IsZero() {
+				stamp = entry.UpdatedAt
+			}
+			if !stamp.IsZero() && now.Sub(stamp) > r.cacheTTL {
+				delete(r.cache, key)
+			}
+		}
+	}
+	for len(r.cache) > maxNodeDeviceCacheEntries {
+		var oldestKey string
+		var oldestStamp time.Time
+		for key, entry := range r.cache {
+			stamp := entry.UpdatedAt
+			if stamp.IsZero() {
+				stamp = entry.LastConfirmedAt
+			}
+			if oldestKey == "" || stamp.Before(oldestStamp) {
+				oldestKey = key
+				oldestStamp = stamp
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(r.cache, oldestKey)
+	}
 }
 
 func deviceMatchesSerial(devicePath, serial string) bool {

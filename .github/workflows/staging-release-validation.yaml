@@ -16,6 +16,23 @@ on:
         description: Helm release name
         required: true
         default: opennebula-csi
+      lab_cluster_uid:
+        description: kube-system UID of the approved isolated lab cluster
+        required: true
+      isolated_cluster_approval:
+        description: Explicit approval phrase for invasive isolated lab testing
+        required: true
+        default: ""
+      validation_namespace:
+        description: Unique opennebula-csi-lab-* namespace for validation workloads
+        required: true
+        default: opennebula-csi-lab-validation
+      local_node:
+        description: Primary approved disposable lab node name
+        required: true
+      local_node_alt:
+        description: Secondary approved disposable lab node name
+        required: true
 
 permissions:
   contents: read
@@ -47,6 +64,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push staging image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -77,4 +95,11 @@ jobs:
           echo "KUBECONFIG=${RUNNER_TEMP}/kubeconfig" >> "${GITHUB_ENV}"
 
       - name: Validate staging release candidate in lab
+        env:
+          CSI_IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          LAB_CLUSTER_UID: ${{ inputs.lab_cluster_uid }}
+          ISOLATED_DISPOSABLE_CLUSTER_APPROVAL: ${{ inputs.isolated_cluster_approval }}
+          VALIDATION_NAMESPACE: ${{ inputs.validation_namespace }}
+          LOCAL_NODE: ${{ inputs.local_node }}
+          LOCAL_NODE_ALT: ${{ inputs.local_node_alt }}
         run: bash hack/validate-release-lab.sh

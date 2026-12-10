@@ -29,6 +29,8 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: {{ include "opennebula-csi.revisionName" (dict "root" . "component" "storageclass-reconcile") }}
+      securityContext:
+{{ include "opennebula-csi.restrictedPodSecurityContext" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -37,6 +39,11 @@ spec:
         - name: storageclass-reconcile
           image: "{{ include "opennebula-csi.reconcileImage" . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+{{ include "opennebula-csi.restrictedContainerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           args:
             - "--mode=storageclass-reconcile"
             - "--storageclass-reconcile-namespace={{ include "opennebula-csi.namespace" . }}"
@@ -45,4 +52,7 @@ spec:
             - "--storageclass-reconcile-adopt-unannotated={{ $adoptUnannotated }}"
             - "--storageclass-reconcile-create-missing=false"
             - "--v={{ .Values.driver.logLevel }}"
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}

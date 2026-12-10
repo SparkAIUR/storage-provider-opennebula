@@ -29,7 +29,7 @@ func attachmentEvidenceFixture(t *testing.T, queued, desired bool) (*ControllerS
 	ctx := context.Background()
 	_, err := driver.volumeHistory.Upsert(ctx, "vol-evidence", func(state *VolumeHistoryRecord) { state.Backend = "local" })
 	require.NoError(t, err)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID: "vol-evidence", NodeID: "node-a", Backend: "local",
 		StartedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), GraceSeconds: 60,
 	}))
@@ -76,9 +76,6 @@ func TestControllerUnpublishRejectsUnknownAttachmentRecheck(t *testing.T) {
 					recheckErr = fmt.Errorf("confirmed absent: %w", opennebula.ErrAttachmentNotFound)
 				}
 				checks := 1
-				if queued && absent {
-					checks++
-				}
 				provider.On("GetVolumeInNode", mock.Anything, 7, 11).Return("", recheckErr).Times(checks)
 				client := reviewControllerClient(t, controller)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -107,9 +104,6 @@ func TestControllerPublishPreservesUnknownStickyAttachment(t *testing.T) {
 			t.Run(fmt.Sprintf("queued=%v/typed_absence=%v", queued, absent), func(t *testing.T) {
 				controller, provider, before := attachmentEvidenceFixture(t, queued, true)
 				checks := 2
-				if queued {
-					checks++
-				}
 				provider.On("GetVolumeInNode", mock.Anything, 7, 11).Return("", opennebula.ErrAttachmentNotFound).Times(checks)
 				recheckErr := errors.New("provider lookup unavailable")
 				if absent {
@@ -148,7 +142,7 @@ func TestExpireStickyDetachRetainsUnknownAttachment(t *testing.T) {
 			controller, provider, before := attachmentEvidenceFixture(t, queued, false)
 			before.StartedAt = time.Now().UTC().Add(-2 * time.Minute)
 			before.ExpiresAt = time.Now().UTC().Add(-time.Minute)
-			require.NoError(t, controller.driver.stickyAttachments.StartGrace(before))
+			require.NoError(t, controller.driver.stickyAttachments.StartGrace(context.Background(), before))
 			before, _ = controller.driver.stickyAttachments.Get(before.VolumeID)
 			provider.On("GetVolumeInNode", mock.Anything, 7, 11).Return("", errors.New("provider unavailable")).Once()
 			controller.expireStickyDetach(context.Background(), before)

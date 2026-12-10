@@ -18,6 +18,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -40,7 +41,10 @@ const (
 )
 
 type GRPCServer struct {
+	mu       sync.Mutex
 	endpoint string
+	protocol string
+	address  string
 	listener net.Listener
 	server   *grpc.Server
 	wg       sync.WaitGroup
@@ -52,9 +56,48 @@ func NewGRPCServer() *GRPCServer {
 
 // Server lifecycle
 func (s *GRPCServer) Start(endpoint string, identityServer *IdentityServer, nodeServer *NodeServer, controllerServer *ControllerServer, leadership *ControllerLeadership) {
-	s.wg.Add(1)
+	protocol, address, err := parseGRPCServerEndpoint(endpoint)
+	if err != nil {
+		klog.Fatalf("could not initialize GRPC server: %s", err)
+	}
 
-	go s.run(endpoint, identityServer, nodeServer, controllerServer, leadership)
+	if protocol == udsProtocol {
+		if err := os.Remove(address); err != nil && !os.IsNotExist(err) {
+			klog.Warningf("failed to remove stale unix socket %s: %v", address, err)
+		}
+	}
+
+	listener, err := net.Listen(protocol, address)
+	if err != nil {
+		klog.Fatalf("could not listen on %s: %s", address, err)
+	}
+
+	serverOptions := []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(logInterceptor, controllerLeaderInterceptor(leadership)),
+	}
+	server := grpc.NewServer(serverOptions...)
+
+	if identityServer != nil {
+		csi.RegisterIdentityServer(server, identityServer)
+	}
+	if nodeServer != nil {
+		csi.RegisterNodeServer(server, nodeServer)
+	}
+	if controllerServer != nil {
+		csi.RegisterControllerServer(server, controllerServer)
+	}
+	reflection.Register(server)
+
+	s.mu.Lock()
+	s.endpoint = endpoint
+	s.protocol = protocol
+	s.address = address
+	s.listener = listener
+	s.server = server
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.serve(listener, server, address)
 }
 
 func (s *GRPCServer) Wait() {
@@ -63,78 +106,70 @@ func (s *GRPCServer) Wait() {
 
 // Stop attempts a graceful shutdown of the GRPC server, and will force stop if the context is canceled or times out.
 func (s *GRPCServer) Stop(ctx context.Context) {
-	stopped := make(chan struct{})
-	go func() {
-		s.server.GracefulStop()
-		close(stopped)
-	}()
+	s.mu.Lock()
+	server := s.server
+	listener := s.listener
+	protocol := s.protocol
+	address := s.address
+	s.mu.Unlock()
 
-	select {
-	case <-stopped:
-		// GracefulStop finished
-	case <-ctx.Done():
-		// Timeout or cancellation, force stop
-		s.server.Stop()
+	if server != nil {
+		stopped := make(chan struct{})
+		go func() {
+			server.GracefulStop()
+			close(stopped)
+		}()
+
+		select {
+		case <-stopped:
+			// GracefulStop finished
+		case <-ctx.Done():
+			// Timeout or cancellation, force stop
+			server.Stop()
+		}
 	}
 
-	err := s.listener.Close()
-	if err != nil {
-		klog.Warningf("error closing listener: %s", err)
+	if listener != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			klog.Warningf("error closing listener: %s", err)
+		}
 	}
 
-	_, address, err := parseGRPCServerEndpoint(s.endpoint)
-	if err != nil {
-		klog.Fatalf("could not initialize GRPC server: %s", err)
+	if protocol == udsProtocol && address != "" {
+		if err := os.Remove(address); err != nil && !os.IsNotExist(err) {
+			klog.Warningf("error removing unix socket %s: %v", address, err)
+		}
 	}
-	os.Remove(address)
 }
 
 func (s *GRPCServer) ForceStop() {
-	s.server.Stop()
-	s.listener.Close()
+	s.mu.Lock()
+	server := s.server
+	listener := s.listener
+	protocol := s.protocol
+	address := s.address
+	s.mu.Unlock()
+
+	if server != nil {
+		server.Stop()
+	}
+	if listener != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			klog.Warningf("error closing listener: %s", err)
+		}
+	}
+	if protocol == udsProtocol && address != "" {
+		if err := os.Remove(address); err != nil && !os.IsNotExist(err) {
+			klog.Warningf("error removing unix socket %s: %v", address, err)
+		}
+	}
 }
 
-func (s *GRPCServer) run(endpoint string, identityServer *IdentityServer, nodeServer *NodeServer, controllerServer *ControllerServer, leadership *ControllerLeadership) {
+func (s *GRPCServer) serve(listener net.Listener, server *grpc.Server, address string) {
 	defer s.wg.Done()
 
-	s.endpoint = endpoint
-
-	protocol, address, err := parseGRPCServerEndpoint(endpoint)
-	if err != nil {
-		klog.Fatalf("could not initialize GRPC server: %s", err)
-	}
-
-	os.Remove(address)
-
-	listener, err := net.Listen(protocol, address)
-	if err != nil {
-		klog.Fatalf("could not listen on %s: %s", address, err)
-	}
-	s.listener = listener
-
-	serverOptions := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(logInterceptor, controllerLeaderInterceptor(leadership)),
-	}
-	s.server = grpc.NewServer(serverOptions...)
-
-	if identityServer != nil {
-		csi.RegisterIdentityServer(s.server, identityServer)
-	}
-
-	if nodeServer != nil {
-		csi.RegisterNodeServer(s.server, nodeServer)
-	}
-
-	if controllerServer != nil {
-		csi.RegisterControllerServer(s.server, controllerServer)
-	}
-
-	if s.server != nil {
-		reflection.Register(s.server)
-	}
-
 	klog.Infof("Starting GRPC server on %s ...", address)
-	if err := s.server.Serve(listener); err != nil {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		klog.Fatalf("GRPC server failed: %s", err)
 	}
 }

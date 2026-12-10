@@ -210,13 +210,15 @@ func TestVolumeHistoryBootstrapUsesPlacementSummaryFallback(t *testing.T) {
 func TestLocalRWOProtectionDecisionUsesBootstrappedHistoryForSameNodeProtection(t *testing.T) {
 	pv, pvc := newLocalPVAndPVC("vol-bootstrap-protect", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 	pv.Annotations[annotationLastAttachedNode] = "node-old"
-	driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true))
+	nodeOld := newReadyNode("node-old", true)
+	driver := newStickyTestDriver(t, pv, pvc, nodeOld, newReadyNode("node-new", true))
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-bootstrap-protect", "node-new")
 	require.NoError(t, err)
-	require.True(t, decision.Protected)
-	require.Equal(t, "node-old", decision.RequiredNode)
-	require.Equal(t, protectionReasonHistory, decision.Reason)
+	require.False(t, decision.Protected)
+	require.Empty(t, decision.RequiredNode)
+	require.Equal(t, "node-old", decision.PreferredNode)
+	require.Equal(t, placementDecisionPreferred, decision.PlacementDecision)
 	require.Equal(t, protectionSourceHistoricalOwnership, decision.Source)
 	require.True(t, decision.History.Bootstrapped)
 	require.True(t, decision.History.LastSuccessfulPublishTime.IsZero())
@@ -228,6 +230,19 @@ func TestLocalRWOProtectionDecisionUsesBootstrappedHistoryForSameNodeProtection(
 	require.Equal(t, "node-old", record.LastSuccessfulNodeName)
 	require.True(t, record.LastSuccessfulPublishTime.IsZero())
 	require.True(t, record.LastSuccessfulStageTime.IsZero())
+
+	// When LocalRWOAutoProtection is enabled and the historical owner becomes unschedulable,
+	// bootstrapped history promotes to hard automatic maintenance protection.
+	nodeOld.Spec.Unschedulable = true
+	_, updateErr := driver.kubeRuntime.client.CoreV1().Nodes().Update(context.Background(), nodeOld, metav1.UpdateOptions{})
+	require.NoError(t, updateErr)
+	driver.featureGates.LocalRWOAutoProtection = true
+	decision, err = localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-bootstrap-protect", "node-new")
+	require.NoError(t, err)
+	require.True(t, decision.Protected)
+	require.Equal(t, "node-old", decision.RequiredNode)
+	require.Equal(t, protectionReasonAutomaticMaintenance, decision.Reason)
+	require.Equal(t, protectionSourceAutomaticMaintenance, decision.Source)
 }
 
 func TestHistorySupportsSameNodeProtectionKeepsSafeReleaseSeparate(t *testing.T) {

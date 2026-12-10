@@ -1,6 +1,6 @@
-OpenNebula 7.4 upgrade and qualification
+OpenNebula 7.4.2 upgrade and qualification
 
-For the current candidate's provider behavior and lab scope, see the [OpenNebula 7.4.2 candidate notes](opennebula-742-candidate.md). Follow the [supervised hpldb procedure](opennebula-742-candidate.md#supervised-hpldb-rollout) for that candidate's activation. The rollout plan below covers the OpenNebula 7.4.0 integration.
+The active compatibility target for this line is **OpenNebula `7.4.2`** (including numeric package-revision variants such as `7.4.2-1`). Going forward, compatibility and maintenance branches follow the `v<opennebula-host-version>` naming pattern (for example, branch `v7.4.2` for OpenNebula `7.4.2`). See the [OpenNebula 7.4.2 candidate notes](opennebula-742-candidate.md) and [supervised hpldb procedure](opennebula-742-candidate.md#supervised-hpldb-rollout) for candidate provider behavior, version checks, and activation steps. Historical OpenNebula 7.4.0 rollout notes below are preserved for reference.
 
 The 7.4.0 plan prohibits direct OpenNebula host actions and supersedes the earlier provider upgrade choice. Affected LVM growth and reattach and the hpldb 24-hour observation remain open. Source integration does not grant a feature waiver or authorize publication or rollout.
 

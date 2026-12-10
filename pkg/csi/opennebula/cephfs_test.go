@@ -2,8 +2,12 @@ package opennebula
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -115,4 +119,347 @@ func TestRunCephCommandUsesConfiguredCephConfWhenPresent(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"-c", tempFile.Name(), "-m", "mon1", "--id", "admin"}, exec.lastArgs[:6])
+}
+
+func TestCephFSLifecycleMethods(t *testing.T) {
+	secrets := map[string]string{
+		cephProvisionerSecretAdminIDKey:  "admin",
+		cephProvisionerSecretAdminKeyKey: "secret",
+	}
+
+	t.Run("CreateSharedVolume static, dynamic create, reuse, and fallback", func(t *testing.T) {
+		ctx := context.Background()
+		model := newCephModel()
+		provider := cephFSCloneFixture(t, model)
+
+		// Static volume
+		staticRes, err := provider.CreateSharedVolume(ctx, SharedVolumeRequest{
+			Name:       "static-vol",
+			SizeBytes:  1 << 30,
+			Selection:  DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, RequiredBytes: 1 << 30},
+			Parameters: map[string]string{sharedFilesystemPathParam: "app/data"},
+			Secrets:    secrets,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, SharedVolumeModeStatic, staticRes.Metadata.Mode)
+		assert.Equal(t, "/kubernetes/app/data", staticRes.Metadata.Subpath)
+		assert.Empty(t, model.commands)
+
+		// Dynamic create
+		dynRes, err := provider.CreateSharedVolume(ctx, SharedVolumeRequest{
+			Name:      "pvc-dyn",
+			SizeBytes: 1 << 30,
+			Selection: DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, RequiredBytes: 1 << 30},
+			Secrets:   secrets,
+		})
+		require.NoError(t, err)
+		assert.False(t, dynRes.Reused)
+		assert.Equal(t, SharedVolumeModeDynamic, dynRes.Metadata.Mode)
+		assert.Equal(t, "one-csi-pvc-dyn", dynRes.Metadata.SubvolumeName)
+		assert.Equal(t, "/volumes/csi/one-csi-pvc-dyn", dynRes.Metadata.Subpath)
+		assert.EqualValues(t, 1<<30, dynRes.CapacityBytes)
+
+		// Dynamic reuse
+		reuseRes, err := provider.CreateSharedVolume(ctx, SharedVolumeRequest{
+			Name:      "pvc-dyn",
+			SizeBytes: 1 << 30,
+			Selection: DatastoreSelectionConfig{Identifiers: []string{"300"}, AllowedTypes: []string{"cephfs"}, RequiredBytes: 1 << 30},
+			Secrets:   secrets,
+		})
+		require.NoError(t, err)
+		assert.True(t, reuseRes.Reused)
+		assert.Equal(t, dynRes.VolumeID, reuseRes.VolumeID)
+
+		// Multi-datastore fallback when first candidate is denied by Authorize
+		model.pool = fmt.Sprintf(cephFSCloneDatastoreXML, 300, 300) + fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301)
+		fallbackRes, err := provider.CreateSharedVolume(ctx, SharedVolumeRequest{
+			Name:      "pvc-fallback",
+			SizeBytes: 1 << 30,
+			Selection: DatastoreSelectionConfig{
+				Identifiers:   []string{"300", "301"},
+				AllowedTypes:  []string{"cephfs"},
+				Policy:        DatastoreSelectionPolicyOrdered,
+				RequiredBytes: 1 << 30,
+				Authorize: func(_ context.Context, ids ...int) error {
+					if len(ids) > 0 && ids[0] == 300 {
+						return errors.New("datastore 300 in maintenance")
+					}
+					return nil
+				},
+			},
+			Secrets: secrets,
+		})
+		require.NoError(t, err)
+		assert.True(t, fallbackRes.FallbackUsed)
+		assert.Equal(t, 301, fallbackRes.Datastore.ID)
+		assert.Equal(t, []int{300, 301}, fallbackRes.AttemptedDatastoreIDs)
+	})
+
+	t.Run("DeleteSharedVolume static noop, dynamic delete, and ENOENT idempotency", func(t *testing.T) {
+		ctx := context.Background()
+		model := newCephModel()
+		provider := cephFSCloneFixture(t, model)
+
+		staticID, err := EncodeSharedVolumeID(SharedVolumeMetadata{
+			DatastoreID: 300, Mode: SharedVolumeModeStatic, FSName: "cephfs-prod", Subpath: "/kubernetes/static", Backend: sharedBackendCephFS,
+		})
+		require.NoError(t, err)
+		require.NoError(t, provider.DeleteSharedVolume(ctx, staticID, secrets))
+		assert.Empty(t, model.commands)
+
+		dynID, err := EncodeSharedVolumeID(SharedVolumeMetadata{
+			DatastoreID: 300, Mode: SharedVolumeModeDynamic, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+			Subpath: "/volumes/csi/one-csi-del", Backend: sharedBackendCephFS, SubvolumeName: "one-csi-del",
+		})
+		require.NoError(t, err)
+
+		model.subvolumes["one-csi-del"] = 1 << 30
+		model.hook("fs subvolume rm cephfs-prod one-csi-del --group_name csi", func(context.Context) ([]byte, error, bool) {
+			if _, ok := model.subvolumes["one-csi-del"]; !ok {
+				return []byte("Error ENOENT: subvolume 'one-csi-del' does not exist"), errCephENOENT, true
+			}
+			delete(model.subvolumes, "one-csi-del")
+			return nil, nil, true
+		})
+		require.NoError(t, provider.DeleteSharedVolume(ctx, dynID, secrets))
+		require.NoError(t, provider.DeleteSharedVolume(ctx, dynID, secrets))
+	})
+
+	t.Run("ExpandSharedVolume rejects invalid/static and resizes dynamic", func(t *testing.T) {
+		ctx := context.Background()
+		model := newCephModel()
+		provider := cephFSCloneFixture(t, model)
+
+		dynID, err := EncodeSharedVolumeID(SharedVolumeMetadata{
+			DatastoreID: 300, Mode: SharedVolumeModeDynamic, FSName: "cephfs-prod", SubvolumeGroup: "csi",
+			Subpath: "/volumes/csi/one-csi-exp", Backend: sharedBackendCephFS, SubvolumeName: "one-csi-exp",
+		})
+		require.NoError(t, err)
+		staticID, err := EncodeSharedVolumeID(SharedVolumeMetadata{
+			DatastoreID: 300, Mode: SharedVolumeModeStatic, FSName: "cephfs-prod", Subpath: "/kubernetes/static", Backend: sharedBackendCephFS,
+		})
+		require.NoError(t, err)
+
+		_, err = provider.ExpandSharedVolume(ctx, dynID, 0, secrets)
+		require.Error(t, err)
+		assert.True(t, IsDatastoreConfigError(err))
+
+		_, err = provider.ExpandSharedVolume(ctx, staticID, 2<<30, secrets)
+		require.Error(t, err)
+		assert.True(t, IsDatastoreConfigError(err))
+
+		model.subvolumes["one-csi-exp"] = 1 << 30
+		model.hook("fs subvolume resize cephfs-prod one-csi-exp 2147483648 --group_name csi --no_shrink", func(context.Context) ([]byte, error, bool) {
+			model.subvolumes["one-csi-exp"] = 2 << 30
+			return nil, nil, true
+		})
+		newSize, err := provider.ExpandSharedVolume(ctx, dynID, 2<<30, secrets)
+		require.NoError(t, err)
+		assert.EqualValues(t, 2<<30, newSize)
+	})
+
+	t.Run("CreateSharedSnapshot and DeleteSharedSnapshot", func(t *testing.T) {
+		ctx := context.Background()
+		model := newCephModel()
+		provider := cephFSCloneFixture(t, model)
+
+		staticID, err := EncodeSharedVolumeID(SharedVolumeMetadata{
+			DatastoreID: 300, Mode: SharedVolumeModeStatic, FSName: "cephfs-prod", Subpath: "/kubernetes/static", Backend: sharedBackendCephFS,
+		})
+		require.NoError(t, err)
+		_, err = provider.CreateSharedSnapshot(ctx, staticID, "snap1", secrets)
+		require.Error(t, err)
+		assert.True(t, IsDatastoreConfigError(err))
+
+		srcID := cephFSSourceVolumeID(t)
+		snap, err := provider.CreateSharedSnapshot(ctx, srcID, "snap1", secrets)
+		require.NoError(t, err)
+		assert.True(t, snap.ReadyToUse)
+		assert.EqualValues(t, 1<<30, snap.SizeBytes)
+
+		retrySnap, err := provider.CreateSharedSnapshot(ctx, srcID, "snap1", secrets)
+		require.NoError(t, err)
+		assert.Equal(t, snap.SnapshotID, retrySnap.SnapshotID)
+
+		require.NoError(t, provider.DeleteSharedSnapshot(ctx, snap.SnapshotID, secrets))
+		assert.False(t, model.hasSnapshot("one-csi-snap-snap1"))
+		// Idempotent on absent snapshot
+		require.NoError(t, provider.DeleteSharedSnapshot(ctx, snap.SnapshotID, secrets))
+	})
+
+	t.Run("ListSharedSnapshots paginates sorted names before getSnapshotInfo", func(t *testing.T) {
+		ctx := context.Background()
+		model := newCephModel()
+		model.snapshots["one-csi-snap-c"] = true
+		model.snapshots["one-csi-snap-a"] = true
+		model.snapshots["one-csi-snap-b"] = true
+		provider := cephFSCloneFixture(t, model)
+		srcID := cephFSSourceVolumeID(t)
+
+		page1, next1, err := provider.ListSharedSnapshots(ctx, "", srcID, 2, "", secrets)
+		require.NoError(t, err)
+		require.Len(t, page1, 2)
+		assert.Equal(t, "2", next1)
+		infoCalls := model.mentioning("fs subvolume snapshot info")
+		assert.Len(t, infoCalls, 2, "getSnapshotInfo must only run for the requested page")
+
+		d0, err := DecodeSharedVolumeSnapshotID(page1[0].SnapshotID)
+		require.NoError(t, err)
+		d1, err := DecodeSharedVolumeSnapshotID(page1[1].SnapshotID)
+		require.NoError(t, err)
+		assert.Equal(t, "one-csi-snap-a", d0.SnapshotName)
+		assert.Equal(t, "one-csi-snap-b", d1.SnapshotName)
+
+		page2, next2, err := provider.ListSharedSnapshots(ctx, "", srcID, 2, next1, secrets)
+		require.NoError(t, err)
+		require.Len(t, page2, 1)
+		assert.Empty(t, next2)
+		d2, err := DecodeSharedVolumeSnapshotID(page2[0].SnapshotID)
+		require.NoError(t, err)
+		assert.Equal(t, "one-csi-snap-c", d2.SnapshotName)
+
+		_, _, err = provider.ListSharedSnapshots(ctx, "", srcID, 1, "bad", secrets)
+		require.Error(t, err)
+		_, _, err = provider.ListSharedSnapshots(ctx, "", srcID, 1, "99", secrets)
+		require.Error(t, err)
+		_, _, err = provider.ListSharedSnapshots(ctx, "", "", 0, "", secrets)
+		require.Error(t, err)
+	})
+
+	t.Run("CloneSharedVolume cleans seed on authorize failure or cancel and waits on EEXIST", func(t *testing.T) {
+		// Seed cleanup on post-seed Authorize failure
+		model := newCephModel()
+		provider := cephFSCloneFixture(t, model)
+		req := cephFSCloneRequest(t, nil)
+		authCalls := 0
+		req.Selection.Authorize = func(_ context.Context, ids ...int) error {
+			authCalls++
+			if authCalls == 3 {
+				return errors.New("destination held before clone")
+			}
+			return nil
+		}
+		_, err := provider.CloneSharedVolume(context.Background(), req)
+		require.ErrorContains(t, err, "destination held before clone")
+		assert.False(t, model.hasSnapshot(reservedSeed), "seed must be removed on post-seed authorize failure")
+
+		// Seed cleanup on caller cancellation after seed creation and before clone dispatch
+		cancelModel := newCephModel()
+		cancelProvider := cephFSCloneFixture(t, cancelModel)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelReq := cephFSCloneRequest(t, nil)
+		cancelAuthCalls := 0
+		cancelReq.Selection.Authorize = func(_ context.Context, ids ...int) error {
+			cancelAuthCalls++
+			if cancelAuthCalls == 3 {
+				cancel()
+			}
+			return nil
+		}
+		_, err = cancelProvider.CloneSharedVolume(ctx, cancelReq)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, cancelModel.hasSnapshot(reservedSeed), "seed must be cleaned up with non-canceled context")
+
+		// EEXIST from snapshot clone still runs waitForCloneCompletion
+		eexistModel := newCephModel()
+		eexistProvider := cephFSCloneFixture(t, eexistModel)
+		snap, err := eexistProvider.CreateSharedSnapshot(context.Background(), req.SourceVolumeID, "existing", secrets)
+		require.NoError(t, err)
+		eexistModel.hook("fs subvolume snapshot clone cephfs-prod src one-csi-snap-existing one-csi-pvc-clone --group_name csi --target_group_name csi", func(context.Context) ([]byte, error, bool) {
+			eexistModel.target = &cephTarget{states: []string{"pending", "complete"}, source: "one-csi-snap-existing"}
+			return []byte("Error EEXIST: subvolume already exists"), errors.New("exit status 17"), true
+		})
+		restoreReq := cephFSCloneRequest(t, nil)
+		restoreReq.SourceVolumeID = ""
+		restoreReq.SourceSnapshotID = snap.SnapshotID
+		res, err := eexistProvider.CloneSharedVolume(context.Background(), restoreReq)
+		require.NoError(t, err)
+		assert.True(t, res.Reused)
+		assert.NotEmpty(t, eexistModel.mentioning("fs clone status"))
+	})
+}
+
+func TestSnapshotAndSharedFSCodecsAndSubpath(t *testing.T) {
+	encodedSnap := EncodeVolumeSnapshotID(7, 3)
+	assert.Equal(t, "image-snapshot:7:3", encodedSnap)
+	imgID, snapID, err := DecodeVolumeSnapshotID(encodedSnap)
+	require.NoError(t, err)
+	assert.Equal(t, 7, imgID)
+	assert.Equal(t, 3, snapID)
+	for _, bad := range []string{"", "bad-prefix:7:3", "image-snapshot:7", "image-snapshot:x:3", "image-snapshot:7:y"} {
+		_, _, err := DecodeVolumeSnapshotID(bad)
+		require.Error(t, err, bad)
+	}
+
+	assert.True(t, IsSharedFilesystemSnapshotID(" cephfs-snapshot:abc "))
+	assert.False(t, IsSharedFilesystemSnapshotID("image-snapshot:1:2"))
+
+	ns := 123456000
+	sharedSnapID, err := EncodeSharedVolumeSnapshotID(SharedVolumeSnapshotMetadata{
+		DatastoreID:        300,
+		FSName:             "cephfs-prod",
+		SubvolumeGroup:     "csi",
+		SubvolumeName:      "one-csi-src",
+		SnapshotName:       "one-csi-snap-1",
+		SourceVolumeID:     "cephfs:src",
+		CreationUnix:       1700000000,
+		CreationNanosecond: &ns,
+		SizeBytes:          1 << 30,
+	})
+	require.NoError(t, err)
+	decodedSnap, err := DecodeSharedVolumeSnapshotID(sharedSnapID)
+	require.NoError(t, err)
+	assert.Equal(t, sharedSnapshotBackendCephFS, decodedSnap.Backend)
+	assert.Equal(t, int64(1700000000), decodedSnap.CreationUnix)
+	require.NotNil(t, decodedSnap.CreationNanosecond)
+	assert.Equal(t, ns, *decodedSnap.CreationNanosecond)
+
+	zeroTimeID := sharedSnapshotIDPrefix + base64.RawURLEncoding.EncodeToString([]byte(`{"datastoreID":300,"fsName":"fs","subvolumeName":"sub","snapshotName":"snap","creationUnix":-62135596800}`))
+	decodedZero, err := DecodeSharedVolumeSnapshotID(zeroTimeID)
+	require.NoError(t, err)
+	assert.Zero(t, decodedZero.CreationUnix)
+
+	for _, bad := range []string{"not-shared", sharedSnapshotIDPrefix + "!!!", sharedSnapshotIDPrefix + base64.RawURLEncoding.EncodeToString([]byte(`{"datastoreID":0}`))} {
+		_, err := DecodeSharedVolumeSnapshotID(bad)
+		require.Error(t, err)
+	}
+
+	assert.True(t, IsSharedFilesystemVolumeID(" cephfs:abc "))
+	assert.False(t, IsSharedFilesystemVolumeID("vol-1"))
+	for _, bad := range []string{"vol-1", sharedVolumeIDPrefix + "!!!", sharedVolumeIDPrefix + base64.RawURLEncoding.EncodeToString([]byte(`{"datastoreID":0}`))} {
+		_, err := DecodeSharedVolumeID(bad)
+		require.Error(t, err)
+	}
+
+	// normalizeSharedSubpath cases
+	subpath, err := normalizeSharedSubpath("/kubernetes", "/kubernetes/app")
+	require.NoError(t, err)
+	assert.Equal(t, "/kubernetes/app", subpath)
+
+	subpath, err = normalizeSharedSubpath("/kubernetes", "app/data")
+	require.NoError(t, err)
+	assert.Equal(t, "/kubernetes/app/data", subpath)
+
+	subpath, err = normalizeSharedSubpath("", "app/data")
+	require.NoError(t, err)
+	assert.Equal(t, "/app/data", subpath)
+
+	_, err = normalizeSharedSubpath("/kubernetes", "../escape")
+	require.Error(t, err)
+	assert.True(t, IsDatastoreConfigError(err))
+
+	_, err = normalizeSharedSubpath("/kubernetes", "/outside/app")
+	require.Error(t, err)
+	assert.True(t, IsDatastoreConfigError(err))
+
+	_, err = normalizeSharedSubpath("/kubernetes", "   ")
+	require.Error(t, err)
+	assert.True(t, IsDatastoreConfigError(err))
+
+	assert.Equal(t, "one-csi-volume", sanitizeSubvolumeName("   "))
+	assert.Equal(t, "one-csi-my-vol", sanitizeSubvolumeName("My_Vol!"))
+	assert.Equal(t, "one-csi-already", sanitizeSubvolumeName("one-csi-already"))
+	assert.Len(t, sanitizeSubvolumeName(strings.Repeat("a", 150)), 96)
+	assert.Equal(t, "/a/b", cleanSharedPath(" a/b/ "))
+	assert.Empty(t, cleanSharedPath("  "))
 }

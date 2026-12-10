@@ -95,7 +95,16 @@ driver:
     webhook:
       enabled: true
       port: 9443
-      failurePolicy: "Fail"
+      # Empty defaults to "Ignore" when controller.replicaCount <= 1 and "Fail" otherwise.
+      failurePolicy: ""
+      existingSecret:
+        name: ""
+        caBundle: ""
+      certManager:
+        enabled: false
+        issuerRef:
+          kind: "Issuer"
+          name: ""
   stuckAttachmentReconciler:
     enabled: true
     intervalSeconds: 60

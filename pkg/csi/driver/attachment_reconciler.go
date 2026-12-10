@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -291,15 +292,17 @@ func (r *AttachmentReconciler) reconcileOnce(ctx context.Context) error {
 			if remoteCephDemand {
 				queueScope = attachment.NodeName
 			}
-			if r.skipVolume(ctx, volumeHandle, queueScope) {
+			runtimeCtx := volumeRuntimeContextForClaim(pv, pvc)
+			if r.skipVolumeForRuntimeContext(volumeHandle, runtimeCtx, queueScope) {
 				continue
 			}
+			detachCtx := withRuntimeContext(ctx, runtimeCtx)
 			if len(vas) > 0 {
 				currentDivergent[key] = struct{}{}
 				if !r.due(r.divergentSeen, key, now, r.orphanGrace) {
 					continue
 				}
-				if err := r.detachObservedAttachment(ctx, attachment, pv.UID, nodesByVM[attachment.NodeID].UID, backend, cephSingleWriter, hotplugQueuePriorityCritical); err != nil {
+				if err := r.detachObservedAttachment(detachCtx, attachment, pv.UID, nodesByVM[attachment.NodeID].UID, backend, cephSingleWriter, hotplugQueuePriorityCritical); err != nil {
 					r.server.driver.metrics.RecordAttachmentReconciler("divergent_attachment", "detach", attachmentCleanupOutcome(err))
 					klog.V(2).InfoS("Failed to detach divergent attachment", "volume", volumeHandle, "node", attachment.NodeName, "err", err)
 				} else {
@@ -313,7 +316,7 @@ func (r *AttachmentReconciler) reconcileOnce(ctx context.Context) error {
 			if !r.due(r.orphanSeen, key, now, r.orphanGrace) {
 				continue
 			}
-			if err := r.detachObservedAttachment(ctx, attachment, pv.UID, nodesByVM[attachment.NodeID].UID, backend, cephSingleWriter, hotplugQueuePriorityBackground); err != nil {
+			if err := r.detachObservedAttachment(detachCtx, attachment, pv.UID, nodesByVM[attachment.NodeID].UID, backend, cephSingleWriter, hotplugQueuePriorityBackground); err != nil {
 				r.server.driver.metrics.RecordAttachmentReconciler("orphan_attachment", "detach", attachmentCleanupOutcome(err))
 				klog.V(2).InfoS("Failed to detach orphan attachment", "volume", volumeHandle, "node", attachment.NodeName, "err", err)
 			} else {
@@ -410,10 +413,8 @@ func (r *AttachmentReconciler) reconcileReleasedAttachments(ctx context.Context,
 
 func (r *AttachmentReconciler) settleReleasedReplacement(ctx context.Context, history VolumeHistoryRecord, attempt replacementAttachAttempt, pv *corev1.PersistentVolume, successor bool) {
 	s := r.server
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(attempt.Node))
-	defer nodeRelease()
-	volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(attempt.VolumeID))
-	defer volumeRelease()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(attempt.Node), controllerVolumeLockKey(attempt.VolumeID))
+	defer releaseLocks()
 	identity := physicalDetachIdentity{pvUID: pv.UID, nodeUID: types.UID(attempt.ReplacementUID), imageID: attempt.ImageID, vmID: attempt.VMID,
 		diskID: -1, background: true, cephSingleWriter: true, replacement: &attempt}
 	var err error
@@ -434,10 +435,8 @@ func (r *AttachmentReconciler) settleReleasedReplacement(ctx context.Context, hi
 func (r *AttachmentReconciler) retireCompletedReplacement(ctx context.Context, history VolumeHistoryRecord) {
 	s := r.server
 	attempt := history.PendingReplacementAttach
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(attempt.Node))
-	defer nodeRelease()
-	volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(attempt.VolumeID))
-	defer volumeRelease()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(attempt.Node), controllerVolumeLockKey(attempt.VolumeID))
+	defer releaseLocks()
 	if _, err := s.retireCompletedReplacement(ctx, history); err != nil {
 		klog.V(2).InfoS("Completed replacement retirement is unverified", "volume", attempt.VolumeID, "node", attempt.Node, "err", err)
 	}
@@ -477,10 +476,11 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	if r == nil || r.server == nil || r.server.driver == nil {
 		return
 	}
+	now := time.Now().UTC()
 	if r.server.driver.stickyAttachments != nil {
 		for volumeID, state := range r.server.driver.stickyAttachments.Snapshot() {
 			if pvByHandle[volumeID] == nil || nodeMissing(existingNodes, state.NodeID) {
-				_ = r.server.driver.stickyAttachments.Clear(volumeID)
+				_ = r.server.driver.stickyAttachments.Clear(ctx, volumeID)
 			}
 		}
 	}
@@ -504,6 +504,22 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 		for volumeID, observed := range r.server.driver.volumeRecoveryControl.Snapshot() {
 			if pvByHandle[volumeID] == nil {
 				_ = r.server.driver.volumeRecoveryControl.clearIfCurrent(ctx, volumeID, observed)
+			}
+		}
+	}
+	if r.server.driver.volumeQuarantine != nil {
+		for volumeID, state := range r.server.driver.volumeQuarantine.Snapshot() {
+			if pvByHandle[volumeID] == nil || (!state.ExpiresAt.IsZero() && !state.ExpiresAt.After(now)) {
+				_ = r.server.driver.volumeQuarantine.Clear(ctx, volumeID)
+			}
+		}
+	}
+	if r.server.driver.hostArtifactQuarantine != nil {
+		for key, state := range r.server.driver.hostArtifactQuarantine.Snapshot() {
+			if (strings.TrimSpace(state.VolumeID) != "" && pvByHandle[strings.TrimSpace(state.VolumeID)] == nil) ||
+				(!state.ExpiresAt.IsZero() && !state.ExpiresAt.After(now)) ||
+				nodeMissing(existingNodes, state.NodeName) {
+				_ = r.server.driver.hostArtifactQuarantine.Clear(ctx, key)
 			}
 		}
 	}
@@ -563,12 +579,24 @@ func (r *AttachmentReconciler) cleanupNodeScopedState(ctx context.Context, exist
 		if err != nil {
 			continue
 		}
+		retiredAnnotations := map[string]any{}
 		for key := range cm.Data {
 			if name == hotplugStateConfigMapName && isMaintenanceConfigMapKey(key) {
 				continue
 			}
 			if nodeMissing(existingNodes, key) {
 				_ = r.server.driver.kubeRuntime.DeleteConfigMapKey(ctx, namespace, name, key)
+				if name == hotplugQueueStateConfigMapName && cm.Annotations != nil {
+					annKey := hotplugSnapshotAnnotationKey(key)
+					if _, exists := cm.Annotations[annKey]; exists {
+						retiredAnnotations[annKey] = nil
+					}
+				}
+			}
+		}
+		if len(retiredAnnotations) > 0 {
+			if payload, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": retiredAnnotations}}); err == nil {
+				_, _ = r.server.driver.kubeRuntime.client.CoreV1().ConfigMaps(namespace).Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
 			}
 		}
 	}
@@ -615,7 +643,7 @@ func nodeMissing(existingNodes map[string]struct{}, node string) bool {
 }
 
 func (r *AttachmentReconciler) skipDiskAttachmentReconcile(ctx context.Context, volumeHandle string, pv *corev1.PersistentVolume) bool {
-	if r.skipVolume(ctx, volumeHandle, "") {
+	if r.skipVolumeForPV(ctx, pv, volumeHandle, "") {
 		return true
 	}
 	// The stuck attachment reconciler compares Kubernetes VolumeAttachment
@@ -634,14 +662,37 @@ func (r *AttachmentReconciler) skipDiskAttachmentReconcile(ctx context.Context, 
 }
 
 func (r *AttachmentReconciler) skipVolume(ctx context.Context, volumeHandle, cleanupNode string) bool {
+	return r.skipVolumeForPV(ctx, nil, volumeHandle, cleanupNode)
+}
+
+func (r *AttachmentReconciler) skipVolumeForPV(ctx context.Context, pv *corev1.PersistentVolume, volumeHandle, cleanupNode string) bool {
 	if r == nil || r.server == nil || r.server.driver == nil {
 		return true
 	}
 	if r.server.driver.kubeRuntime == nil || !r.server.driver.kubeRuntime.enabled {
 		return true
 	}
-	runtimeCtx, err := r.server.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, volumeHandle)
-	if err != nil {
+	var runtimeCtx *VolumeRuntimeContext
+	if pv != nil {
+		runtimeCtx = r.server.driver.kubeRuntime.volumeRuntimeContext(ctx, pv)
+	} else {
+		resolved, err := r.server.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, volumeHandle)
+		if err != nil {
+			return true
+		}
+		runtimeCtx = resolved
+	}
+	return r.skipVolumeForRuntimeContext(volumeHandle, runtimeCtx, cleanupNode)
+}
+
+func (r *AttachmentReconciler) skipVolumeForRuntimeContext(volumeHandle string, runtimeCtx *VolumeRuntimeContext, cleanupNode string) bool {
+	if r == nil || r.server == nil || r.server.driver == nil {
+		return true
+	}
+	if r.server.driver.kubeRuntime == nil || !r.server.driver.kubeRuntime.enabled {
+		return true
+	}
+	if runtimeCtx == nil {
 		return true
 	}
 	control := resolvedRecoveryControlState(volumeHandle, runtimeCtx, VolumeRecoveryControlState{})
@@ -671,11 +722,8 @@ func (r *AttachmentReconciler) detachObservedAttachment(ctx context.Context, att
 	}
 	detached := false
 	err := r.server.withQueuedHotplug(ctx, attachment.NodeName, "detach", attachment.VolumeHandle, priority, func(queueCtx context.Context) error {
-		nodeRelease := r.server.driver.operationLocks.Acquire(controllerNodeLockKey(attachment.NodeName))
-		defer nodeRelease()
-
-		volumeRelease := r.server.driver.operationLocks.Acquire(controllerVolumeLockKey(attachment.VolumeHandle))
-		defer volumeRelease()
+		releaseLocks := r.server.driver.operationLocks.Acquire(controllerNodeLockKey(attachment.NodeName), controllerVolumeLockKey(attachment.VolumeHandle))
+		defer releaseLocks()
 
 		decision := r.server.evaluateVolumeReconcile(queueCtx, attachment.NodeName, "detach", attachment.VolumeHandle)
 		if decision.Action == VolumeReconcileProceed || decision.Action == VolumeReconcileComplete {
@@ -723,6 +771,7 @@ func (r *AttachmentReconciler) detachObservedAttachment(ctx context.Context, att
 			return errAttachmentAbsent
 		}
 		detached = true
+		_, _ = r.server.recordSafeDetachReadback(queueCtx, attachment.VolumeHandle, attachment.NodeName, attachment.ImageID, attachment.NodeID)
 		r.server.clearHotplugGuardState(queueCtx, attachment.NodeName)
 		if sizeBytes, sizeErr := r.server.volumeProvider.ResolveVolumeSizeBytes(queueCtx, attachment.VolumeHandle); sizeErr == nil {
 			r.server.driver.observeAdaptiveTimeout(queueCtx, "detach", observedAttachmentBackend(attachment), sizeBytes, time.Since(detachStarted))
@@ -799,11 +848,9 @@ func (r *AttachmentReconciler) deleteStaleVolumeAttachment(ctx context.Context, 
 	if r.server.driver.operationLocks == nil || pv.UID == "" || va.UID == "" || va.ResourceVersion == "" {
 		return fmt.Errorf("stale attachment identity is incomplete")
 	}
-	nodeRelease := r.server.driver.operationLocks.Acquire(controllerNodeLockKey(va.Spec.NodeName))
-	defer nodeRelease()
 	volume := pv.Spec.CSI.VolumeHandle
-	volumeRelease := r.server.driver.operationLocks.Acquire(controllerVolumeLockKey(volume))
-	defer volumeRelease()
+	releaseLocks := r.server.driver.operationLocks.Acquire(controllerNodeLockKey(va.Spec.NodeName), controllerVolumeLockKey(volume))
+	defer releaseLocks()
 	client := r.server.driver.kubeRuntime.client
 	checkIdentity := func() error {
 		if r.skipDiskAttachmentReconcile(ctx, volume, pv) {

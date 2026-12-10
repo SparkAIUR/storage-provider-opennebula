@@ -386,10 +386,8 @@ func (s *ControllerServer) consumePublishMove(ctx context.Context, req *csi.Cont
 }
 
 func (s *ControllerServer) resumePublishMove(ctx context.Context, req *csi.ControllerPublishVolumeRequest, imageID int, node KubernetesNodeIdentity, admission publishPVAdmission) (*diskPublishCompletion, bool, error) {
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-	defer nodeRelease()
-	volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-	defer volumeRelease()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	defer releaseLocks()
 	history, err := s.readAttachmentHistory(ctx, req.VolumeId)
 	if err != nil {
 		return nil, true, attachmentEvidenceUnavailable("Publish move history is unreadable", nil)
@@ -552,7 +550,7 @@ func (s *ControllerServer) finishPublishMove(ctx context.Context, req *csi.Contr
 			if renewal != nil {
 				sourceHold = state
 			} else {
-				if err := s.driver.stickyAttachments.Clear(req.VolumeId); err != nil {
+				if err := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); err != nil {
 					return attachmentEvidenceUnavailable("could not release the prior sticky attachment hold", nil)
 				}
 			}
@@ -566,7 +564,7 @@ func (s *ControllerServer) finishPublishMove(ctx context.Context, req *csi.Contr
 			if current != sourceHold {
 				return nil, attachmentEvidenceUnavailable("Publish move sticky attachment hold changed", nil)
 			}
-			if err := s.driver.stickyAttachments.Clear(req.VolumeId); err != nil {
+			if err := s.driver.stickyAttachments.Clear(ctx, req.VolumeId); err != nil {
 				return nil, attachmentEvidenceUnavailable("could not release the prior sticky attachment hold", nil)
 			}
 		}

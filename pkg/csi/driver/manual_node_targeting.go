@@ -164,7 +164,7 @@ func explicitNodePlacementForRuntimeContext(runtimeCtx *VolumeRuntimeContext) ex
 			placement.LegacyPreferredNode = legacyPreferred
 			placement.PreferredNode = legacyPreferred
 			placement.PreferredNodeSource = placementSourceLegacyPreferredLastNode
-			placement.Warnings = append(placement.Warnings, fmt.Sprintf("PV annotation %s is deprecated and will be ignored in v0.6.0; use %s instead", annotationPreferredLastNode, annotationPreferredNode))
+			placement.Warnings = append(placement.Warnings, fmt.Sprintf("PV annotation %s is deprecated and will be removed in a future release; use %s instead", annotationPreferredLastNode, annotationPreferredNode))
 		}
 	}
 
@@ -562,7 +562,7 @@ func softPlacementWarning(source string, validation nodeCandidateValidation) str
 		return fmt.Sprintf("soft preferred-node was ignored: %s", validation.Message)
 	case placementSourceLegacyPreferredLastNode:
 		return fmt.Sprintf("soft preferred-last-node was ignored: %s", validation.Message)
-	case placementSourceLastAttachedNode:
+	case placementSourceLastAttachedNode, protectionSourceHistoricalOwnership:
 		return fmt.Sprintf("historical last-attached-node was ignored: %s", validation.Message)
 	default:
 		return fmt.Sprintf("soft placement hint was ignored: %s", validation.Message)
@@ -596,7 +596,7 @@ func placementSourceTargetKind(source string) string {
 		return "preferred-node"
 	case placementSourceLegacyPreferredLastNode:
 		return "preferred-last-node"
-	case placementSourceLastAttachedNode:
+	case placementSourceLastAttachedNode, protectionSourceHistoricalOwnership:
 		return "last-attached-node"
 	default:
 		return "node"

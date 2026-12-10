@@ -16,7 +16,11 @@ var replacementAttachVersionCases = []struct {
 	version  string
 	admitted bool
 }{
-	{"7.4.0", true}, {"7.4.2", true},
+	{"7.4.0", true}, {"7.4.2", true}, {"7.4.2-1", true}, {"7.4.2-2", true}, {"7.4.2-10", true},
+	{"7.4.0-1", false}, {"7.4.1-1", false}, {"7.4.3-1", false},
+	{"7.4.2-0", false}, {"7.4.2-01", false}, {"7.4.2-", false}, {"7.4.2-1-2", false},
+	{"7.4.2-1+vendor", false}, {"7.4.2-1rc1", false}, {" 7.4.2-1", false}, {"7.4.2-1 ", false}, {"7.4.2-1\n", false},
+	{"7.4.2-18446744073709551616", false},
 	{"7.4.1", false}, {"7.4.3", false}, {"7.4.20", false}, {"7.4.02", false}, {"7.4.00", false},
 	{"7.4", false}, {"7.4.2.0", false}, {"7.4.0.2", false}, {"7.5.2", false}, {"7.3.2", false}, {"8.4.2", false},
 	{"7.4.2-ee", false}, {"7.4.2-rc.1", false}, {"7.4.2+vendor", false}, {"7.4.2 (EE)", false},
@@ -144,7 +148,7 @@ func TestReplacementAttachVersionGate(t *testing.T) {
 // needs the ordinary proof, so the gate cannot substitute for evidence.
 func TestReplacementAttachAdmittedVersionStillRequiresProof(t *testing.T) {
 	const pendingAttempt = "pending-attempt"
-	for _, version := range []string{"7.4.0", "7.4.2"} {
+	for _, version := range []string{"7.4.0", "7.4.2", "7.4.2-1"} {
 		t.Run(version, func(t *testing.T) {
 			for _, tc := range []struct {
 				name   string

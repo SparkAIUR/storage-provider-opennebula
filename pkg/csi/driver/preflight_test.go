@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,8 +17,10 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	testingexec "k8s.io/utils/exec/testing"
@@ -377,4 +382,70 @@ func runPreflightStorageClassAudit(runner *PreflightRunner, client kubernetes.In
 		checks[check] = PreflightCheckResult{Check: check, Outcome: outcome, Message: message}
 	})
 	return summaries, checks
+}
+
+func TestPreflightRunnerRunEndToEndAndCustomDriverName(t *testing.T) {
+	oneServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		text := string(body)
+		w.Header().Set("Content-Type", "text/xml")
+		switch {
+		case strings.Contains(text, "one.system.version"):
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>7.4.2</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+		case strings.Contains(text, "one.datastorepool.info"):
+			poolXML := `<DATASTORE_POOL><DATASTORE><ID>100</ID><UID>0</UID><GID>0</GID><UNAME>oneadmin</UNAME><GNAME>oneadmin</GNAME><NAME>local-ds</NAME><PERMISSIONS><OWNER_U>1</OWNER_U><OWNER_M>1</OWNER_M><OWNER_A>0</OWNER_A><GROUP_U>1</GROUP_U><GROUP_M>0</GROUP_M><GROUP_A>0</GROUP_A><OTHER_U>0</OTHER_U><OTHER_M>0</OTHER_M><OTHER_A>0</OTHER_A></PERMISSIONS><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><BASE_PATH>/var/lib/one//datastores/100</BASE_PATH><TYPE>0</TYPE><DISK_TYPE>0</DISK_TYPE><STATE>0</STATE><CLUSTERS><ID>0</ID></CLUSTERS><TOTAL_MB>10240</TOTAL_MB><FREE_MB>8192</FREE_MB><USED_MB>2048</USED_MB><TEMPLATE><DS_MAD><![CDATA[fs]]></DS_MAD><TM_MAD><![CDATA[local]]></TM_MAD><TYPE><![CDATA[IMAGE_DS]]></TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>`
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>` + strings.ReplaceAll(strings.ReplaceAll(poolXML, "<", "&lt;"), ">", "&gt;") + `</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+		default:
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>0</boolean></value><value><string>unsupported</string></value><value><int>1</int></value></data></array></value></param></params></methodResponse>`))
+		}
+	}))
+	t.Cleanup(oneServer.Close)
+
+	kubeClient := fake.NewSimpleClientset(
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cephfs-secret", Namespace: "kube-system"}},
+		&storagev1.StorageClass{
+			ObjectMeta:        metav1.ObjectMeta{Name: "custom-local"},
+			Provisioner:       "custom.opennebula.io",
+			VolumeBindingMode: func() *storagev1.VolumeBindingMode { m := storagev1.VolumeBindingWaitForFirstConsumer; return &m }(),
+			Parameters:        map[string]string{storageClassParamDatastoreIDs: "100"},
+		},
+	)
+	kubeClient.Resources = []*metav1.APIResourceList{
+		{
+			GroupVersion: "snapshot.storage.k8s.io/v1",
+			APIResources: []metav1.APIResource{{Name: "volumesnapshots"}, {Name: "volumesnapshotcontents"}},
+		},
+	}
+
+	origKubeClients := preflightKubeClients
+	preflightKubeClients = func() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
+		return kubeClient, kubeClient.Discovery(), nil
+	}
+	t.Cleanup(func() { preflightKubeClients = origKubeClients })
+
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, oneServer.URL)
+	cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+	cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+
+	runner := NewPreflightRunner(cfg, &testingexec.FakeExec{
+		LookPathFunc: func(path string) (string, error) { return path, nil },
+	}, PreflightOptions{
+		DriverName:               "custom.opennebula.io",
+		Datastores:               []string{"100"},
+		NodeStageSecretRefs:      []SecretRef{{Namespace: "kube-system", Name: "cephfs-secret"}},
+		RequireSnapshotCRDs:      true,
+		RequireServiceMonitorCRD: true,
+	})
+	report := runner.Run(context.Background())
+	require.False(t, report.Passed, "missing servicemonitor CRD should fail")
+	require.Len(t, report.StorageClasses, 1)
+	require.Equal(t, "custom-local", report.StorageClasses[0].Name)
+
+	kubeClient.Resources = append(kubeClient.Resources, &metav1.APIResourceList{
+		GroupVersion: "monitoring.coreos.com/v1",
+		APIResources: []metav1.APIResource{{Name: "servicemonitors"}},
+	})
+	report = runner.Run(context.Background())
+	require.True(t, report.Passed, "all preflight checks should pass: %+v", report.Results)
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -137,4 +138,42 @@ func TestCephBridgeIdentityConfigurationIsEmptyByDefault(t *testing.T) {
 	raw, ok = cfg.GetString(CephBridgeIdentitiesVar)
 	require.True(t, ok)
 	require.Equal(t, `{"version":1,"datastores":[]}`, raw)
+}
+
+func TestDefaultFeatureGatesAndHotplugTimeoutAligned(t *testing.T) {
+	useEmptyConfigFile(t)
+	t.Setenv(FeatureGatesVar, "")
+	t.Setenv(VMHotplugTimeoutVar, "")
+	cfg := LoadConfiguration()
+
+	gates, ok := cfg.GetString(FeatureGatesVar)
+	require.True(t, ok)
+	assert.Contains(t, gates, "detachedDiskExpansion=false")
+
+	timeout, ok := cfg.GetInt(VMHotplugTimeoutVar)
+	require.True(t, ok)
+	assert.Equal(t, 120, timeout)
+}
+
+func TestConfigConcurrentReadWrite(t *testing.T) {
+	cfg := LoadConfiguration()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				if idx%2 == 0 {
+					cfg.OverrideVal(VMHotplugTimeoutVar, 120+j)
+					cfg.OverrideVal(DefaultDatastoresVar, "100,101")
+				} else {
+					_, _ = cfg.GetInt(VMHotplugTimeoutVar)
+					_, _ = cfg.GetStringSlice(DefaultDatastoresVar)
+					_, _ = cfg.GetBool(LastNodePreferenceEnabledVar)
+					_, _ = cfg.GetString(DatastorePolicyVar)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

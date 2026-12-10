@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"github.com/stretchr/testify/require"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
@@ -19,8 +21,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	mount "k8s.io/mount-utils"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -601,4 +606,118 @@ func TestSupportBundleReturnsAttachmentListFailure(t *testing.T) {
 	require.ErrorIs(t, writeSupportBundle(context.Background(), cfg, client, inventory, &output), listErr)
 	require.Empty(t, output.Bytes())
 	require.Equal(t, 1, attachmentLists)
+}
+
+func TestSupportBundleLocalRWOSnapshotAvoidsQuadraticPVLists(t *testing.T) {
+	modes := []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	pv1, pvc1 := newLocalPVAndPVC("vol-idx-1", modes, nil)
+	pv2, pvc2 := newLocalPVAndPVC("vol-idx-2", modes, nil)
+	pv3, pvc3 := newLocalPVAndPVC("vol-idx-3", modes, nil)
+	pv2.Name, pvc2.Name, pvc2.Spec.VolumeName = "pv-idx-2", "pvc-idx-2", "pv-idx-2"
+	pv2.Spec.ClaimRef.Name = "pvc-idx-2"
+	pv3.Name, pvc3.Name, pvc3.Spec.VolumeName = "pv-idx-3", "pvc-idx-3", "pv-idx-3"
+	pv3.Spec.ClaimRef.Name = "pvc-idx-3"
+
+	client := fake.NewSimpleClientset(pv1, pvc1, pv2, pvc2, pv3, pvc3)
+	var pvListCalls atomic.Int32
+	var pvGetCalls atomic.Int32
+	client.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, kruntime.Object, error) {
+		pvListCalls.Add(1)
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "persistentvolumes", func(ktesting.Action) (bool, kruntime.Object, error) {
+		pvGetCalls.Add(1)
+		return false, nil, nil
+	})
+
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.OpenNebulaCredentialsVar, "")
+	inv := newInventoryFakeClient(t)
+	var out bytes.Buffer
+	require.NoError(t, writeSupportBundle(context.Background(), cfg, client, inv, &out))
+	require.Equal(t, int32(1), pvListCalls.Load(), "expected single PV list across entire support bundle")
+	require.Zero(t, pvGetCalls.Load(), "expected zero per-PV Get calls when using in-memory index")
+}
+
+func TestRunOperatorCommandModes(t *testing.T) {
+	origKubeClients := preflightKubeClients
+	origInvClient := inventoryClient
+	origSessionRoot := localDiskSessionRootPath
+	origSharedSessionRoot := sharedFilesystemSessionRootPath
+	t.Cleanup(func() {
+		preflightKubeClients = origKubeClients
+		inventoryClient = origInvClient
+		localDiskSessionRootPath = origSessionRoot
+		sharedFilesystemSessionRootPath = origSharedSessionRoot
+	})
+
+	localDiskSessionRootPath = t.TempDir()
+	sharedFilesystemSessionRootPath = t.TempDir()
+
+	pv, pvc := newLocalPVAndPVC("vol-cmd-1", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
+	queuePayload, err := json.Marshal(HotplugQueueNodeSnapshot{Node: "node-a", QueuedCount: 1, OldestAgeSeconds: 400})
+	require.NoError(t, err)
+	queueCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: hotplugQueueStateConfigMapName, Namespace: namespaceFromServiceAccount()},
+		Data:       map[string]string{"node-a": string(queuePayload)},
+	}
+	client := fake.NewSimpleClientset(pv, pvc, queueCM)
+	inv := newInventoryFakeClient(t, &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-101"},
+		Spec: inventoryv1alpha1.OpenNebulaDatastoreSpec{
+			Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(101)},
+		},
+		Status: inventoryv1alpha1.OpenNebulaDatastoreStatus{ID: ptr.To(101), Name: "local-101", Backend: "local"},
+	})
+	preflightKubeClients = func() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
+		return client, client.Discovery(), nil
+	}
+	inventoryClient = func() (ctrlclient.Client, error) {
+		return inv, nil
+	}
+
+	cfg := config.LoadConfiguration()
+	cfg.OverrideVal(config.OpenNebulaCredentialsVar, "")
+
+	var healthBuf bytes.Buffer
+	require.NoError(t, RunVolumeHealthCommand(context.Background(), cfg, VolumeHealthOptions{VolumeID: "vol-cmd-1"}, &healthBuf))
+	var healthReports []VolumeHealthReport
+	require.NoError(t, json.Unmarshal(healthBuf.Bytes(), &healthReports))
+	require.Len(t, healthReports, 1)
+
+	var diagBuf bytes.Buffer
+	require.NoError(t, RunHotplugDiagnoseCommand(context.Background(), cfg, HotplugDiagnoseOptions{Node: "node-a"}, &diagBuf))
+	var diagReport HotplugDiagnoseReport
+	require.NoError(t, json.Unmarshal(diagBuf.Bytes(), &diagReport))
+	require.Equal(t, "node-a", diagReport.Node)
+	require.Contains(t, diagReport.Queue, "node-a")
+
+	stagePath := filepath.Join(t.TempDir(), "stage")
+	require.NoError(t, os.MkdirAll(stagePath, 0o750))
+	require.NoError(t, newLocalDiskSessionStore(localDiskSessionRootPath).Save(localDiskSession{
+		VolumeID:          "vol-cmd-1",
+		VolumeName:        "sdd",
+		StagingTargetPath: stagePath,
+	}))
+
+	var sessionsBuf bytes.Buffer
+	require.NoError(t, RunLocalDiskSessionsCommand(context.Background(), &sessionsBuf))
+	var sessionsReport LocalDiskSessionsReport
+	require.NoError(t, json.Unmarshal(sessionsBuf.Bytes(), &sessionsReport))
+	require.Len(t, sessionsReport.Sessions, 1)
+
+	var reprobeBuf bytes.Buffer
+	origMounter := operatorMounter
+	operatorMounter = func() mount.Interface { return mount.NewFakeMounter(nil) }
+	defer func() { operatorMounter = origMounter }()
+	require.NoError(t, RunLocalDiskReprobeCommand(context.Background(), LocalDiskReprobeOptions{VolumeID: "vol-cmd-1"}, &reprobeBuf))
+	var reprobeReport LocalDiskReprobeReport
+	require.NoError(t, json.Unmarshal(reprobeBuf.Bytes(), &reprobeReport))
+	require.True(t, reprobeReport.CleanupPerformed)
+
+	var bundleBuf bytes.Buffer
+	require.NoError(t, RunSupportBundleCommand(context.Background(), cfg, &bundleBuf))
+	var bundle SupportBundle
+	require.NoError(t, json.Unmarshal(bundleBuf.Bytes(), &bundle))
+	require.Len(t, bundle.Datastores, 1)
 }

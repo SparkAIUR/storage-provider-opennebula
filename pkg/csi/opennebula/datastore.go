@@ -83,10 +83,13 @@ func (s DatastoreSelectionConfig) CheckSelectedTopology(ctx context.Context) err
 }
 
 type Datastore struct {
-	ID                         int
-	Name                       string
-	Category                   string
-	Type                       string
+	ID int
+	Name string
+	// Category holds the OpenNebula datastore role ("IMAGE", "SYSTEM", or "FILE").
+	Category string
+	// Type holds the normalized CSI provisioning driver family ("local", "ceph", or "cephfs").
+	Type string
+	// Backend holds the resolved storage backend profile ("local", "ceph", or "cephfs").
 	Backend                    string
 	DSMad                      string
 	TMMad                      string
@@ -97,6 +100,33 @@ type Datastore struct {
 	CompatibleSystemDatastores []int
 	Ceph                       *CephDatastoreAttributes
 	CephFS                     *CephFSDatastoreAttributes
+}
+
+// CanonicalCategory returns the normalized OpenNebula datastore category
+// ("IMAGE", "SYSTEM", "FILE", or "UNKNOWN" when absent).
+func (ds Datastore) CanonicalCategory() string {
+	switch category := datastoreCategory(ds.Category); category {
+	case string(datastoreSchema.Image), string(datastoreSchema.System), string(datastoreSchema.File):
+		return category
+	case "":
+		return "UNKNOWN"
+	default:
+		return category
+	}
+}
+
+// CanonicalBackend returns the canonical storage backend identifier
+// ("ceph-rbd", "cephfs", or "local") without mutating Type.
+func (ds Datastore) CanonicalBackend() string {
+	for _, value := range []string{ds.Backend, ds.Type} {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "ceph", "rbd", "ceph-rbd":
+			return "ceph-rbd"
+		case datastoreTypeCephFS:
+			return datastoreTypeCephFS
+		}
+	}
+	return datastoreTypeLocal
 }
 
 type VolumeCreateResult struct {
@@ -114,11 +144,55 @@ type DatastoreSelector interface {
 }
 
 type datastoreConfigError struct {
-	message string
+	message  string
+	disabled bool
+	causes   []error
 }
 
 func (e *datastoreConfigError) Error() string {
 	return e.message
+}
+
+func (e *datastoreConfigError) Unwrap() []error {
+	return e.causes
+}
+
+type aggregatedDatastoreError struct {
+	message string
+	causes  []error
+}
+
+func (e *aggregatedDatastoreError) Error() string {
+	return e.message
+}
+
+func (e *aggregatedDatastoreError) Unwrap() []error {
+	return e.causes
+}
+
+func aggregateCandidateErrors(operation string, candidateErrors []error, insufficientCapacity []string, capacityMsg string) error {
+	if len(candidateErrors) == 0 && len(insufficientCapacity) > 0 {
+		return &datastoreCapacityError{message: capacityMsg}
+	}
+	if len(candidateErrors) == 1 && len(insufficientCapacity) == 0 {
+		return candidateErrors[0]
+	}
+	parts := make([]string, 0, len(candidateErrors)+1)
+	for _, err := range candidateErrors {
+		if err != nil {
+			parts = append(parts, err.Error())
+		}
+	}
+	if len(insufficientCapacity) > 0 {
+		parts = append(parts, fmt.Sprintf("insufficient free capacity on datastores %s", strings.Join(insufficientCapacity, ",")))
+	}
+	if len(parts) == 0 {
+		return &datastoreConfigError{message: fmt.Sprintf("no eligible datastores succeeded for %s", operation)}
+	}
+	return &aggregatedDatastoreError{
+		message: fmt.Sprintf("all candidate datastores failed for %s: %s", operation, strings.Join(parts, "; ")),
+		causes:  candidateErrors,
+	}
 }
 
 type datastoreCapacityError struct {
@@ -174,13 +248,17 @@ func NormalizeDatastoreSelectionPolicy(policy string) DatastoreSelectionPolicy {
 }
 
 func NewDatastoreSelector(policy DatastoreSelectionPolicy) (DatastoreSelector, error) {
+	return newDatastoreSelector(policy, nil)
+}
+
+func newDatastoreSelector(policy DatastoreSelectionPolicy, runtime *datastoreSelectionRuntime) (DatastoreSelector, error) {
 	switch NormalizeDatastoreSelectionPolicy(string(policy)) {
 	case DatastoreSelectionPolicyLeastUsed:
 		return leastUsedDatastoreSelector{}, nil
 	case DatastoreSelectionPolicyOrdered:
 		return orderedDatastoreSelector{}, nil
 	case DatastoreSelectionPolicyAutopilot:
-		return autopilotDatastoreSelector{}, nil
+		return autopilotDatastoreSelector{runtime: runtime}, nil
 	default:
 		return nil, &datastoreConfigError{message: fmt.Sprintf("unsupported datastore selection policy %q", policy)}
 	}
@@ -218,6 +296,7 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 	resolved := make([]Datastore, 0, len(selection.Identifiers))
 	seen := make(map[int]struct{}, len(selection.Identifiers))
 	var topologyConflict error
+	var candidateErrors []error
 	for _, identifier := range selection.Identifiers {
 		candidate, err := lookup(identifier)
 		if err != nil {
@@ -226,6 +305,11 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 
 		normalized, err := provisioningDatastore(candidate, identifier, allowedTypes, strict)
 		if err != nil {
+			var cfgErr *datastoreConfigError
+			if errors.As(err, &cfgErr) && cfgErr.disabled {
+				candidateErrors = append(candidateErrors, err)
+				continue
+			}
 			return nil, err
 		}
 		if strict {
@@ -273,6 +357,19 @@ func resolveDatastores(pool []datastoreSchema.Datastore, selection DatastoreSele
 		if len(topologyFiltered) > 0 {
 			return nil, &datastoreTopologyError{message: fmt.Sprintf("no configured datastores are compatible with required system datastores %v; filtered datastores: %v", selection.RequiredSystemDatastores, topologyFiltered)}
 		}
+		if len(candidateErrors) == 1 {
+			return nil, candidateErrors[0]
+		}
+		if len(candidateErrors) > 1 {
+			msgs := make([]string, 0, len(candidateErrors))
+			for _, err := range candidateErrors {
+				msgs = append(msgs, err.Error())
+			}
+			return nil, &datastoreConfigError{
+				message: fmt.Sprintf("no eligible datastores found for provisioning: %s", strings.Join(msgs, "; ")),
+				causes:  candidateErrors,
+			}
+		}
 		return nil, &datastoreConfigError{message: "no eligible datastores found for provisioning"}
 	}
 
@@ -297,7 +394,10 @@ func ValidateNoMixedSharedFilesystemCandidates(candidates []Datastore) error {
 func provisioningDatastore(candidate datastoreSchema.Datastore, identifier string, allowedTypes map[string]struct{}, strict bool) (Datastore, error) {
 	normalized := datastoreFromSchema(candidate)
 	if !normalized.Enabled {
-		return Datastore{}, &datastoreConfigError{message: fmt.Sprintf("datastore %q is not enabled", identifier)}
+		return Datastore{}, &datastoreConfigError{
+			message:  fmt.Sprintf("datastore %q is not enabled", identifier),
+			disabled: true,
+		}
 	}
 
 	if err := validateProvisioningDatastoreCategory(candidate, strict); err != nil {
@@ -344,7 +444,11 @@ func DatastoreSatisfiesRequiredSystemDatastores(datastore Datastore, required []
 }
 
 func OrderDatastores(candidates []Datastore, policy DatastoreSelectionPolicy) ([]Datastore, error) {
-	selector, err := NewDatastoreSelector(policy)
+	return orderDatastores(candidates, policy, nil)
+}
+
+func orderDatastores(candidates []Datastore, policy DatastoreSelectionPolicy, runtime *datastoreSelectionRuntime) ([]Datastore, error) {
+	selector, err := newDatastoreSelector(policy, runtime)
 	if err != nil {
 		return nil, err
 	}
@@ -419,13 +523,25 @@ func datastoreFromSchema(source datastoreSchema.Datastore) Datastore {
 	if state, err := source.State(); err == nil {
 		enabled = state == datastoreSchema.Ready
 	}
+	inferredType := normalizeAllowedDatastoreType(inferDatastoreType(source))
+
+	var cephAttrs *CephDatastoreAttributes
+	if inferredType == datastoreTypeCeph {
+		attrs := extractCephDatastoreAttributes(source)
+		cephAttrs = &attrs
+	}
+	var cephFSAttrs *CephFSDatastoreAttributes
+	if inferredType == datastoreTypeCephFS {
+		attrs := extractCephFSDatastoreAttributes(source)
+		cephFSAttrs = &attrs
+	}
 
 	return Datastore{
 		ID:                         source.ID,
 		Name:                       source.Name,
 		Category:                   normalizeDatastoreCategory(source),
-		Type:                       normalizeAllowedDatastoreType(inferDatastoreType(source)),
-		Backend:                    normalizeAllowedDatastoreType(inferDatastoreType(source)),
+		Type:                       inferredType,
+		Backend:                    inferredType,
 		DSMad:                      strings.ToLower(strings.TrimSpace(source.DSMad)),
 		TMMad:                      strings.ToLower(strings.TrimSpace(source.TMMad)),
 		DiskType:                   normalizeDiskType(source),
@@ -433,8 +549,8 @@ func datastoreFromSchema(source datastoreSchema.Datastore) Datastore {
 		TotalBytes:                 int64(source.TotalMB) * mib,
 		Enabled:                    enabled,
 		CompatibleSystemDatastores: compatible,
-		Ceph:                       datastoreCephAttributes(source),
-		CephFS:                     datastoreCephFSAttributes(source),
+		Ceph:                       cephAttrs,
+		CephFS:                     cephFSAttrs,
 	}
 }
 

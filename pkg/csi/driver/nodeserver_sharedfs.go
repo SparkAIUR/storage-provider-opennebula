@@ -101,6 +101,12 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 	if userID == "" || userKey == "" {
 		return nil, status.Errorf(codes.InvalidArgument, "CephFS node staging requires secret keys %q and %q", sharedNodeStageSecretUserIDKey, sharedNodeStageSecretUserKeyKey)
 	}
+	if err := validateSharedFilesystemUserID(userID); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateSharedFilesystemUserKey(userKey); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
 	if err := ns.verifySharedFilesystemStage(session.VolumeID, stagingTargetPath); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
@@ -284,6 +290,9 @@ func (ns *NodeServer) handleSharedFilesystemPublish(ctx context.Context, req *cs
 	}
 
 	target := sharedFilesystemTargetFromPublishRequest(req)
+	if err := validateSharedFilesystemMountOptions(target.MountOptions); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err := ns.verifySharedFilesystemTargetMode(req.GetVolumeId(), targetPath, false); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
@@ -466,6 +475,9 @@ func (ns *NodeServer) confirmSharedFilesystemStage(ctx context.Context, volumeID
 }
 
 func (ns *NodeServer) mountSharedFilesystemFuse(ctx context.Context, session sharedFilesystemSession) error {
+	if err := validateSharedFilesystemSession(session); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	confPath, err := ensureSharedFilesystemCephConf(session.StagingTargetPath)
 	if err != nil {
 		return err
@@ -492,6 +504,9 @@ func (ns *NodeServer) mountSharedFilesystemFuse(ctx context.Context, session sha
 }
 
 func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session sharedFilesystemSession) error {
+	if err := validateSharedFilesystemSession(session); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	if !ns.Driver.featureGates.CephFSKernelMounts {
 		return status.Error(codes.FailedPrecondition, "CephFS kernel mounts require feature gate cephfsKernelMounts=true")
 	}

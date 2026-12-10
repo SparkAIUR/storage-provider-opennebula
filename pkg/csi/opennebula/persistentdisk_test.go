@@ -18,8 +18,12 @@ package opennebula
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"math"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +34,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -86,14 +92,20 @@ func TestPersistentDiskLifecycle(t *testing.T) {
 	}
 
 	volumeTestName := fmt.Sprintf("%s-%s", volumeName, uuid.New().String())
-	_, err = volumeProvider.CreateVolume(ctx, volumeTestName, volumeSize, testDriverName, false, "ext4", params, selection)
+	created, err := volumeProvider.CreateVolume(ctx, volumeTestName, volumeSize, testDriverName, false, "ext4", params, selection)
 	if err != nil {
 		t.Fatalf("failed to create volume: %v", err)
 	}
 	t.Logf("volume created successfully: %s", volumeTestName)
 
-	// Sleep to allow the volume to be ready
-	time.Sleep(5 * time.Second)
+	if created.ImageID != nil {
+		readyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ready, err := volumeProvider.VolumeReadyWithTimeout(readyCtx, *created.ImageID)
+		if err != nil || !ready {
+			t.Fatalf("volume %s not ready: ready=%t err=%v", volumeTestName, ready, err)
+		}
+	}
 
 	volumes, err := volumeProvider.ListVolumes(ctx, testDriverName, 10, "")
 	if err != nil {
@@ -458,4 +470,535 @@ func TestWaitForDetachStateFailsOnNonHotplugRetryError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to retry detach")
+}
+
+func TestImageStatusFailFastOnErrorAndDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    int
+		tmpl     string
+		expected string
+	}{
+		{"error with message", 5, "<ERROR>rbd import failed</ERROR>", "rbd import failed"},
+		{"error without message", 5, "", "ERROR"},
+		{"disabled with message", 3, "<ERROR>image disabled by admin</ERROR>", "image disabled by admin"},
+	} {
+		t.Run("ready/"+tc.name, func(t *testing.T) {
+			var infoCalls atomic.Int32
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				infoCalls.Add(1)
+				return true, fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>vol-err</NAME><STATE>%d</STATE><SIZE>128</SIZE><TEMPLATE>%s</TEMPLATE></IMAGE>`, tc.state, tc.tmpl), 0
+			})
+			ready, err := p.volumeReadyContext(context.Background(), 7)
+			require.False(t, ready)
+			require.ErrorContains(t, err, tc.expected)
+			require.EqualValues(t, 1, infoCalls.Load())
+		})
+	}
+
+	t.Run("deleted fail fast with ERROR", func(t *testing.T) {
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			return true, `<IMAGE><ID>7</ID><NAME>vol-err</NAME><STATE>5</STATE><SIZE>128</SIZE><TEMPLATE><ERROR>delete hook failed</ERROR></TEMPLATE></IMAGE>`, 0
+		})
+		done, err := p.volumeDeletedContext(context.Background(), 7)
+		require.False(t, done)
+		require.ErrorContains(t, err, "delete hook failed")
+	})
+
+	t.Run("delete snapshot fail fast with ERROR", func(t *testing.T) {
+		deleted := false
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.imagepool.info":
+				return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>source</NAME></IMAGE></IMAGE_POOL>`, 0
+			case "one.vmpool.info", "one.vmpool.infoextended":
+				return true, `<VM_POOL/>`, 0
+			case "one.image.snapshotdelete":
+				deleted = true
+				return true, "7", 0
+			case "one.image.info":
+				if deleted {
+					return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>5</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS><TEMPLATE><ERROR>snapshot rm error</ERROR></TEMPLATE></IMAGE>`, 0
+				}
+				return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS></IMAGE>`, 0
+			default:
+				return false, "unexpected", 0x800
+			}
+		})
+		err := p.DeleteSnapshot(context.Background(), EncodeVolumeSnapshotID(7, 3))
+		require.ErrorContains(t, err, "snapshot rm error")
+	})
+}
+
+func TestCreateVolumeMiBRoundingAndOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reqBytes int64
+		wantMiB  int64
+	}{
+		{"1 byte rounds to 1 MiB", 1, 1},
+		{"1100 KiB rounds to 2 MiB", 1100 * 1024, 2},
+		{"1 MiB + 1 byte rounds to 2 MiB", sizeConversion + 1, 2},
+		{"exact 128 MiB stays 128 MiB", 128 * sizeConversion, 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var allocatedSize string
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.datastorepool.info":
+					return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>default</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE></DATASTORE_POOL>`, 0
+				case "one.image.allocate":
+					return true, "42", 0
+				case "one.image.info":
+					return true, fmt.Sprintf(`<IMAGE><ID>42</ID><NAME>vol-round</NAME><STATE>1</STATE><SIZE>%d</SIZE><DATASTORE_ID>100</DATASTORE_ID></IMAGE>`, tc.wantMiB), 0
+				default:
+					return false, "unexpected " + method, 0x800
+				}
+			}, func(method string, body []byte) {
+				if method == "one.image.allocate" {
+					allocatedSize = fixtureArgs(t, body)[1].String
+				}
+			})
+			res, err := p.CreateVolume(context.Background(), "vol-round", tc.reqBytes, "csi.opennebula.io", false, "ext4", nil, DatastoreSelectionConfig{
+				Identifiers:  []string{"100"},
+				AllowedTypes: []string{"local"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMiB*sizeConversion, res.CapacityBytes)
+			assert.Contains(t, allocatedSize, fmt.Sprintf(`SIZE="%d"`, tc.wantMiB))
+		})
+	}
+
+	p := &PersistentDiskVolumeProvider{}
+	_, err := p.CreateVolume(context.Background(), "vol-overflow", math.MaxInt64, "csi.opennebula.io", false, "ext4", nil, DatastoreSelectionConfig{
+		Identifiers:  []string{"100"},
+		AllowedTypes: []string{"local"},
+	})
+	require.Error(t, err)
+	assert.Equal(t, codes.OutOfRange, status.Code(err))
+}
+
+func TestCreateAndCloneVolumeMultiDatastoreFallback(t *testing.T) {
+	cephDS := func(id int, bridge string) string {
+		return fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>ceph-%d</NAME><TYPE>IMAGE</TYPE><DS_MAD>ceph</DS_MAD><TM_MAD>ceph</TM_MAD><DISK_TYPE>RBD</DISK_TYPE><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB><TEMPLATE><DISK_TYPE>RBD</DISK_TYPE><POOL_NAME>one</POOL_NAME><CEPH_HOST>mon1</CEPH_HOST><CEPH_USER>csi</CEPH_USER><CEPH_SECRET>sec</CEPH_SECRET><BRIDGE_LIST>%s</BRIDGE_LIST></TEMPLATE></DATASTORE>`, id, id, bridge)
+	}
+	localDS := func(id int) string {
+		return fmt.Sprintf(`<DATASTORE><ID>%d</ID><NAME>local-%d</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>10000</FREE_MB><TOTAL_MB>20000</TOTAL_MB></DATASTORE>`, id, id)
+	}
+
+	t.Run("CreateVolume falls back when first fails ProvisioningFeasible", func(t *testing.T) {
+		var allocatedDS int
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.datastorepool.info":
+				return true, "<DATASTORE_POOL>" + cephDS(200, "down-bridge") + cephDS(201, "healthy-bridge") + "</DATASTORE_POOL>", 0
+			case "one.hostpool.info":
+				return true, `<HOST_POOL><HOST><ID>1</ID><NAME>healthy-bridge</NAME><STATE>2</STATE></HOST><HOST><ID>2</ID><NAME>down-bridge</NAME><STATE>4</STATE></HOST></HOST_POOL>`, 0
+			case "one.image.allocate":
+				return true, "55", 0
+			case "one.image.info":
+				return true, `<IMAGE><ID>55</ID><NAME>vol-fb</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>201</DATASTORE_ID></IMAGE>`, 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		}, func(method string, body []byte) {
+			if method == "one.image.allocate" {
+				allocatedDS = fixtureArgs(t, body)[2].number()
+			}
+		})
+		res, err := p.CreateVolume(context.Background(), "vol-fb", 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, DatastoreSelectionConfig{
+			Identifiers:  []string{"200", "201"},
+			AllowedTypes: []string{"ceph"},
+			Policy:       DatastoreSelectionPolicyOrdered,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 201, allocatedDS)
+		assert.Equal(t, 201, res.Datastore.ID)
+		assert.True(t, res.FallbackUsed)
+		assert.Equal(t, []int{200, 201}, res.AttemptedDatastoreIDs)
+	})
+
+	t.Run("CreateVolume falls back on Authorize and aggregates when all fail", func(t *testing.T) {
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.datastorepool.info":
+				return true, "<DATASTORE_POOL>" + localDS(100) + localDS(101) + "</DATASTORE_POOL>", 0
+			case "one.image.allocate":
+				return true, "55", 0
+			case "one.image.info":
+				return true, `<IMAGE><ID>55</ID><NAME>vol-fb</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>101</DATASTORE_ID></IMAGE>`, 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		})
+		res, err := p.CreateVolume(context.Background(), "vol-fb", 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, DatastoreSelectionConfig{
+			Identifiers:  []string{"100", "101"},
+			AllowedTypes: []string{"local"},
+			Policy:       DatastoreSelectionPolicyOrdered,
+			Authorize: func(_ context.Context, ids ...int) error {
+				if ids[0] == 100 {
+					return errors.New("ds 100 held")
+				}
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		assert.True(t, res.FallbackUsed)
+		assert.Equal(t, 101, res.Datastore.ID)
+
+		err100 := errors.New("ds 100 denied")
+		err101 := errors.New("ds 101 denied")
+		_, err = p.CreateVolume(context.Background(), "vol-fail", 128*sizeConversion, "csi.opennebula.io", false, "ext4", nil, DatastoreSelectionConfig{
+			Identifiers:  []string{"100", "101"},
+			AllowedTypes: []string{"local"},
+			Policy:       DatastoreSelectionPolicyOrdered,
+			Authorize: func(_ context.Context, ids ...int) error {
+				if ids[0] == 100 {
+					return err100
+				}
+				return err101
+			},
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, err100)
+		assert.ErrorIs(t, err, err101)
+	})
+
+	t.Run("CloneVolume falls back on Authorize and aggregates when all fail", func(t *testing.T) {
+		sourceXML := `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`
+		childXML := `<IMAGE><ID>8</ID><NAME>child</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>101</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID></TEMPLATE></IMAGE>`
+		cloned := false
+		var args []fixtureParam
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.imagepool.info":
+				return true, "<IMAGE_POOL>" + sourceXML + "</IMAGE_POOL>", 0
+			case "one.image.info":
+				if cloned && args[1].number() == 8 {
+					return true, childXML, 0
+				}
+				return true, sourceXML, 0
+			case "one.datastorepool.info":
+				return true, "<DATASTORE_POOL>" + localDS(100) + localDS(101) + "</DATASTORE_POOL>", 0
+			case "one.image.clone":
+				cloned = true
+				return true, "8", 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+
+		res, err := p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+			Identifiers:  []string{"100", "101"},
+			AllowedTypes: []string{"local"},
+			Policy:       DatastoreSelectionPolicyOrdered,
+			Authorize: func(_ context.Context, ids ...int) error {
+				if ids[0] == 100 {
+					return errors.New("ds 100 held")
+				}
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		assert.True(t, res.FallbackUsed)
+		assert.Equal(t, 101, res.Datastore.ID)
+		assert.Equal(t, []int{100, 101}, res.AttemptedDatastoreIDs)
+
+		cloned = false
+		errA, errB := errors.New("clone 100 denied"), errors.New("clone 101 denied")
+		_, err = p.CloneVolume(context.Background(), "child", "source", DatastoreSelectionConfig{
+			Identifiers:  []string{"100", "101"},
+			AllowedTypes: []string{"local"},
+			Policy:       DatastoreSelectionPolicyOrdered,
+			Authorize: func(_ context.Context, ids ...int) error {
+				if ids[0] == 100 {
+					return errA
+				}
+				return errB
+			},
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errA)
+		assert.ErrorIs(t, err, errB)
+	})
+}
+
+func TestWaitHotplugParentCancellationAndDeadlineCtx(t *testing.T) {
+	provider := &PersistentDiskVolumeProvider{}
+
+	t.Run("attach returns parent context error directly and passes deadlineCtx", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var observedDeadline bool
+		err := provider.waitForAttachState(ctx, time.Second, time.Millisecond, func(c context.Context) (bool, bool, error) {
+			_, observedDeadline = c.Deadline()
+			cancel()
+			return false, false, nil
+		}, nil, "vol-a", "node-a")
+		require.True(t, observedDeadline)
+		require.ErrorIs(t, err, context.Canceled)
+		var timeoutErr *HotplugTimeoutError
+		assert.False(t, errors.As(err, &timeoutErr))
+	})
+
+	t.Run("detach returns parent context error directly and passes deadlineCtx", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var observedDeadline bool
+		err := provider.waitForDetachState(ctx, time.Second, time.Millisecond, func(c context.Context) (bool, bool, error) {
+			_, observedDeadline = c.Deadline()
+			cancel()
+			return true, false, nil
+		}, nil, "vol-a", "node-a")
+		require.True(t, observedDeadline)
+		require.ErrorIs(t, err, context.Canceled)
+		var timeoutErr *HotplugTimeoutError
+		assert.False(t, errors.As(err, &timeoutErr))
+	})
+}
+
+func TestDetachVolumeHotplugVsResizeAndLatestVMError(t *testing.T) {
+	t.Run("non-resize ACTIVE/HOTPLUG waits for RUNNING and detaches", func(t *testing.T) {
+		var lcmCalls atomic.Int32
+		detached := false
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.vmpool.info", "one.vmpool.infoextended":
+				disks := `<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>128</SIZE><TM_MAD>local</TM_MAD></DISK>`
+				if detached {
+					disks = ""
+				}
+				return true, fmt.Sprintf(`<VM_POOL><VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE>%s</TEMPLATE></VM></VM_POOL>`, disks), 0
+			case "one.imagepool.info":
+				return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>volume-test</NAME></IMAGE></IMAGE_POOL>`, 0
+			case "one.datastorepool.info":
+				return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+			case "one.image.info":
+				state := 8
+				vms := "<VMS><ID>11</ID></VMS>"
+				running := 1
+				if detached {
+					state = 1
+					vms = "<VMS/>"
+					running = 0
+				}
+				return true, fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>%d</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>%d</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS>%s</IMAGE>`, state, running, vms), 0
+			case "one.vm.info":
+				lcm := 17 // HOTPLUG
+				if lcmCalls.Add(1) >= 4 {
+					lcm = 3 // RUNNING
+				}
+				disks := `<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>128</SIZE><TM_MAD>local</TM_MAD></DISK>`
+				if detached {
+					disks = ""
+				}
+				return true, fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE>%s</TEMPLATE></VM>`, lcm, disks), 0
+			case "one.vm.detach":
+				detached = true
+				return true, "11", 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		})
+		require.NoError(t, p.DetachVolume(context.Background(), "volume-test", "node-test"))
+		assert.True(t, detached)
+	})
+
+	t.Run("active resize fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			lcm    int
+			marker string
+		}{
+			{"LCM DiskResize", int(vm.DiskResize), ""},
+			{"LCM HotplugResize", int(vm.HotplugResize), ""},
+			{"RESIZE marker", 3, "<RESIZE>YES</RESIZE>"},
+			{"SIZE_PREV marker", 3, "<SIZE_PREV>64</SIZE_PREV>"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var detaches atomic.Int32
+				p := lifecycleFixture(t, func(method string) (bool, string, int) {
+					switch method {
+					case "one.vmpool.info":
+						return true, `<VM_POOL><VM><ID>11</ID><NAME>node-test</NAME></VM></VM_POOL>`, 0
+					case "one.imagepool.info":
+						return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>volume-test</NAME></IMAGE></IMAGE_POOL>`, 0
+					case "one.image.info":
+						return true, `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS></IMAGE>`, 0
+					case "one.vm.info":
+						return true, fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>128</SIZE>%s</DISK></TEMPLATE></VM>`, tc.lcm, tc.marker), 0
+					case "one.vm.detach":
+						detaches.Add(1)
+						return true, "11", 0
+					default:
+						return false, "unexpected " + method, 0x800
+					}
+				})
+				err := p.DetachVolume(context.Background(), "volume-test", "node-test")
+				require.Error(t, err)
+				assert.Zero(t, detaches.Load())
+			})
+		}
+	})
+
+	t.Run("failure appends latestVMError and wraps inner errors", func(t *testing.T) {
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.vmpool.info":
+				return true, `<VM_POOL><VM><ID>11</ID><NAME>node-test</NAME></VM></VM_POOL>`, 0
+			case "one.imagepool.info":
+				return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>volume-test</NAME></IMAGE></IMAGE_POOL>`, 0
+			case "one.datastorepool.info":
+				return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+			case "one.image.info":
+				return true, `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>8</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS></IMAGE>`, 0
+			case "one.vm.info":
+				return true, `<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdb</TARGET><SIZE>128</SIZE><TM_MAD>local</TM_MAD></DISK></TEMPLATE><USER_TEMPLATE><ERROR>kvm detach refused</ERROR></USER_TEMPLATE></VM>`, 0
+			case "one.vm.detach":
+				return false, "detach action rejected", 0x800
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		})
+		err := p.DetachVolume(context.Background(), "volume-test", "node-test")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "kvm detach refused")
+		assert.ErrorContains(t, err, "detach action rejected")
+		var respErr *gocaerrors.ResponseError
+		assert.ErrorAs(t, err, &respErr)
+	})
+}
+
+func TestListVolumesFiltersSortsAndPaginates(t *testing.T) {
+	var poolXMLParams string
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		require.Equal(t, "one.imagepool.info", method)
+		return true, `<IMAGE_POOL>
+			<IMAGE><ID>30</ID><NAME>vol-30</NAME><TEMPLATE><OWNER>csi-a</OWNER></TEMPLATE></IMAGE>
+			<IMAGE><ID>10</ID><NAME>vol-10</NAME><TEMPLATE><OWNER>csi-a</OWNER></TEMPLATE></IMAGE>
+			<IMAGE><ID>20</ID><NAME>vol-other</NAME><TEMPLATE><OWNER>csi-b</OWNER></TEMPLATE></IMAGE>
+			<IMAGE><ID>25</ID><NAME>vol-25</NAME><TEMPLATE><OWNER>csi-a</OWNER></TEMPLATE></IMAGE>
+		</IMAGE_POOL>`, 0
+	}, func(_ string, raw []byte) {
+		var call struct {
+			Params []struct {
+				Value struct {
+					Int int `xml:"int"`
+					I4  int `xml:"i4"`
+				} `xml:"value"`
+			} `xml:"params>param"`
+		}
+		require.NoError(t, xml.Unmarshal(raw, &call))
+		require.Len(t, call.Params, 4)
+		poolXMLParams = fmt.Sprintf("%d,%d,%d",
+			call.Params[1].Value.Int+call.Params[1].Value.I4,
+			call.Params[2].Value.Int+call.Params[2].Value.I4,
+			call.Params[3].Value.Int+call.Params[3].Value.I4)
+	})
+
+	page1, err := p.ListVolumes(context.Background(), "csi-a", 2, "")
+	require.NoError(t, err)
+	assert.Equal(t, "-2,-1,-1", poolXMLParams)
+	assert.Equal(t, []string{"vol-10", "vol-25"}, page1)
+
+	page2, err := p.ListVolumes(context.Background(), "csi-a", 2, "2")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vol-30"}, page2)
+
+	_, err = p.ListVolumes(context.Background(), "csi-a", -1, "")
+	require.Error(t, err)
+	_, err = p.ListVolumes(context.Background(), "csi-a", 1, "bad")
+	require.Error(t, err)
+	_, err = p.ListVolumes(context.Background(), "csi-a", 1, "99")
+	require.Error(t, err)
+}
+
+func TestListCurrentAttachmentsBatchesPoolLookupsAndFallsBack(t *testing.T) {
+	var imagePoolCalls, datastorePoolCalls atomic.Int32
+	var imageInfoIDs []int
+	var args []fixtureParam
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.vmpool.infoextended":
+			return true, `<VM_POOL>
+				<VM><ID>11</ID><NAME>node-a</NAME><TEMPLATE>
+					<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>0</DISK_ID><TARGET>vda</TARGET><SERIAL>onecsi-7</SERIAL></DISK>
+					<DISK><IMAGE_ID>8</IMAGE_ID><DISK_ID>1</DISK_ID><TARGET>vdb</TARGET><SERIAL>onecsi-8</SERIAL></DISK>
+					<DISK><IMAGE_ID>9</IMAGE_ID><DISK_ID>2</DISK_ID><TARGET>vdc</TARGET><SERIAL>onecsi-9</SERIAL></DISK>
+				</TEMPLATE></VM>
+			</VM_POOL>`, 0
+		case "one.imagepool.info":
+			imagePoolCalls.Add(1)
+			return true, `<IMAGE_POOL>
+				<IMAGE><ID>7</ID><NAME>vol-7</NAME><DATASTORE_ID>100</DATASTORE_ID></IMAGE>
+				<IMAGE><ID>8</ID><NAME>vol-8</NAME><DATASTORE_ID>100</DATASTORE_ID></IMAGE>
+			</IMAGE_POOL>`, 0
+		case "one.image.info":
+			id := args[1].number()
+			imageInfoIDs = append(imageInfoIDs, id)
+			return true, fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>vol-%d</NAME><DATASTORE_ID>100</DATASTORE_ID></IMAGE>`, id, id), 0
+		case "one.datastorepool.info":
+			datastorePoolCalls.Add(1)
+			return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+		default:
+			return false, "unexpected " + method, 0x800
+		}
+	}, func(_ string, raw []byte) { args = fixtureArgs(t, raw) })
+
+	attachments, inventory, err := p.ListCurrentAttachments(context.Background())
+	require.NoError(t, err)
+	require.Len(t, attachments, 3)
+	assert.Equal(t, []int{11}, inventory["node-a"])
+	assert.EqualValues(t, 1, imagePoolCalls.Load())
+	assert.EqualValues(t, 1, datastorePoolCalls.Load())
+	assert.Equal(t, []int{9}, imageInfoIDs, "only image 9 missing from pool should trigger per-ID ImageInfo")
+	for _, a := range attachments {
+		assert.Equal(t, "local", a.Backend)
+	}
+}
+
+func TestAttachVolumeReusesLookupAndPollsWithPinnedIDs(t *testing.T) {
+	var attached atomic.Bool
+	var pollActive atomic.Bool
+	var poolCallsDuringPoll atomic.Int32
+	var setupImagePoolCalls, setupImageInfoCalls atomic.Int32
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		if pollActive.Load() && (method == "one.vmpool.info" || method == "one.vmpool.infoextended" || method == "one.imagepool.info") {
+			poolCallsDuringPoll.Add(1)
+		}
+		switch method {
+		case "one.vmpool.info":
+			return true, `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM></VM_POOL>`, 0
+		case "one.imagepool.info":
+			if !pollActive.Load() {
+				setupImagePoolCalls.Add(1)
+			}
+			return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>vol-7</NAME></IMAGE></IMAGE_POOL>`, 0
+		case "one.image.info":
+			if !pollActive.Load() {
+				setupImageInfoCalls.Add(1)
+			}
+			if attached.Load() {
+				return true, `<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>8</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS></IMAGE>`, 0
+			}
+			return true, `<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>1</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/></IMAGE>`, 0
+		case "one.datastorepool.info":
+			return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+		case "one.vm.info":
+			disks := ""
+			if attached.Load() {
+				disks = `<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>0</DISK_ID><TARGET>vda</TARGET><SERIAL>onecsi-7</SERIAL><SIZE>128</SIZE></DISK>`
+			}
+			return true, fmt.Sprintf(`<VM><ID>11</ID><NAME>node-a</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE>%s</TEMPLATE><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS></VM>`, disks), 0
+		case "one.vm.attach":
+			attached.Store(true)
+			pollActive.Store(true)
+			return true, "11", 0
+		default:
+			return false, "unexpected " + method, 0x800
+		}
+	})
+
+	require.NoError(t, p.AttachVolume(context.Background(), "vol-7", "node-a", false, nil))
+	assert.EqualValues(t, 1, setupImagePoolCalls.Load(), "setup should look up image pool once")
+	assert.EqualValues(t, 1, setupImageInfoCalls.Load(), "setup should read image info once")
+	assert.Zero(t, poolCallsDuringPoll.Load(), "waitForAttachState must not download VM or image pools")
 }

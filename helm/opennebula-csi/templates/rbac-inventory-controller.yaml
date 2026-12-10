@@ -1,10 +1,15 @@
 {{- if .Values.inventoryController.enabled }}
+{{- $releaseNamespace := include "opennebula-csi.namespace" . }}
+{{- $inventoryNamespace := trim (printf "%v" ((get .Values.inventoryController "namespace") | default "")) }}
+{{- if not $inventoryNamespace }}
+{{- $inventoryNamespace = $releaseNamespace }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "opennebula-csi.inventoryServiceAccountName" . }}
-  namespace: {{ include "opennebula-csi.namespace" . }}
+  namespace: {{ $releaseNamespace }}
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -13,17 +18,17 @@ metadata:
   name: {{ printf "%s-inventory-role" (include "opennebula-csi.fullname" .) }}
 rules:
   - apiGroups: [""]
-    resources: ["nodes", "persistentvolumes", "persistentvolumeclaims", "pods", "pods/log", "events", "configmaps"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "volumeattachments"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["storageprovider.opennebula.sparkaiur.io"]
     resources: ["opennebuladatastores", "opennebulanodes", "opennebuladatastorebenchmarkruns"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -39,9 +44,80 @@ metadata:
 subjects:
   - kind: ServiceAccount
     name: {{ include "opennebula-csi.inventoryServiceAccountName" . }}
-    namespace: {{ include "opennebula-csi.namespace" . }}
+    namespace: {{ $releaseNamespace }}
 roleRef:
   kind: ClusterRole
   name: {{ printf "%s-inventory-role" (include "opennebula-csi.fullname" .) }}
   apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-inventory-ns-role" (include "opennebula-csi.fullname" .) }}
+  namespace: {{ $releaseNamespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "pods", "pods/log"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-inventory-ns-binding" (include "opennebula-csi.fullname" .) }}
+  namespace: {{ $releaseNamespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opennebula-csi.inventoryServiceAccountName" . }}
+    namespace: {{ $releaseNamespace }}
+roleRef:
+  kind: Role
+  name: {{ printf "%s-inventory-ns-role" (include "opennebula-csi.fullname" .) }}
+  apiGroup: rbac.authorization.k8s.io
+{{- if ne $inventoryNamespace $releaseNamespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-inventory-validation-role" (include "opennebula-csi.fullname" .) }}
+  namespace: {{ $inventoryNamespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "pods", "pods/log"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-inventory-validation-binding" (include "opennebula-csi.fullname" .) }}
+  namespace: {{ $inventoryNamespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opennebula-csi.inventoryServiceAccountName" . }}
+    namespace: {{ $releaseNamespace }}
+roleRef:
+  kind: Role
+  name: {{ printf "%s-inventory-validation-role" (include "opennebula-csi.fullname" .) }}
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
 {{- end }}

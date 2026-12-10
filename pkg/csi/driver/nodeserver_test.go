@@ -167,7 +167,7 @@ func withTestDiskPath(t *testing.T) string {
 
 	defaultDiskPath = diskPath
 	nodeVolumePathStat = os.Stat
-	nodeDeviceSleep = func(time.Duration) {}
+	nodeDeviceSleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 
 	t.Cleanup(func() {
 		defaultDiskPath = originalDiskPath

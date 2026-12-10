@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -962,4 +965,204 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 		}
 		require.True(t, condition.LastTransitionTime.Equal(&past), "%s did not transition", conditionType)
 	}
+}
+
+func TestNodeSyncStatusPatchSurvivesConcurrentSpecUpdate(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, provider, statusWrites := statusWriteFixture(t)
+	require.NoError(t, syncer.syncNodes(ctx))
+
+	provider.mu.Lock()
+	provider.vmLCMState = 17 // force a status transition write on next syncNodes
+	mutated := false
+	provider.beforeStatusPatch = func(ctx context.Context, c ctrlclient.Client, obj ctrlclient.Object) {
+		nodeObj, ok := obj.(*inventoryv1alpha1.OpenNebulaNode)
+		if !ok || nodeObj.Name != "node-test" || mutated {
+			return
+		}
+		mutated = true
+		live := &inventoryv1alpha1.OpenNebulaNode{}
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "node-test"}, live))
+		if live.Annotations == nil {
+			live.Annotations = map[string]string{}
+		}
+		live.Annotations["concurrent-edit"] = "preserved"
+		require.NoError(t, c.Update(ctx, live))
+	}
+	provider.mu.Unlock()
+
+	*statusWrites = 0
+	require.NoError(t, syncer.syncNodes(ctx))
+	require.True(t, mutated)
+	require.Equal(t, 1, *statusWrites)
+
+	var current inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, "preserved", current.Annotations["concurrent-edit"])
+	require.Equal(t, inventoryv1alpha1.NodePhaseDegraded, current.Status.Phase)
+}
+
+func TestNodeSyncBatchesVMPoolAndHotplugDiagnosticsAndIsolatesErrors(t *testing.T) {
+	ctx := context.Background()
+	var vmPoolCalls atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			Method string `xml:"methodName"`
+			Params []struct {
+				Int *int `xml:"value>i4"`
+				Alt *int `xml:"value>int"`
+				I8  *int `xml:"value>i8"`
+			} `xml:"params>param"`
+		}
+		require.NoError(t, xml.NewDecoder(r.Body).Decode(&call))
+		ok, body, code := 1, "", 0
+		switch call.Method {
+		case "one.datastorepool.info":
+			body = `<DATASTORE_POOL><DATASTORE><ID>0</ID><NAME>system-zero</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`
+		case "one.vmpool.info":
+			vmPoolCalls.Add(1)
+			body = `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM><VM><ID>12</ID><NAME>node-b</NAME></VM><VM><ID>13</ID><NAME>node-c</NAME></VM></VM_POOL>`
+		case "one.vm.info":
+			vmID := 0
+			if len(call.Params) >= 2 {
+				switch {
+				case call.Params[1].Int != nil:
+					vmID = *call.Params[1].Int
+				case call.Params[1].Alt != nil:
+					vmID = *call.Params[1].Alt
+				case call.Params[1].I8 != nil:
+					vmID = *call.Params[1].I8
+				}
+			}
+			vmNames := map[int]string{11: "node-a", 12: "node-b", 13: "node-c"}
+			name := vmNames[vmID]
+			body = fmt.Sprintf(`<VM><ID>%d</ID><NAME>%s</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE/><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID><HID>1</HID><HOSTNAME>hv-1</HOSTNAME></HISTORY></HISTORY_RECORDS></VM>`, vmID, name)
+		default:
+			ok, body, code = 0, "unexpected", 0x800
+		}
+		var escaped strings.Builder
+		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
+		_, err := fmt.Fprintf(w, `<methodResponse><params><param><value><array><data><value><boolean>%d</boolean></value><value><string>%s</string></value><value><int>%d</int></value></data></array></value></param></params></methodResponse>`, ok, escaped.String(), code)
+		require.NoError(t, err)
+	}))
+	t.Cleanup(endpoint.Close)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, inventoryv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	failErr := errors.New("injected node-b status patch error")
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&inventoryv1alpha1.OpenNebulaNode{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
+				if obj.GetName() == "node-b" {
+					return failErr
+				}
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+
+	kube := fake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "uid-a", ResourceVersion: "1"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", UID: "uid-b", ResourceVersion: "1"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-c", UID: "uid-c", ResourceVersion: "1"}},
+	)
+	var cmWrites atomic.Int32
+	kube.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if createAction, ok := action.(k8stesting.CreateAction); ok {
+			if cm, ok := createAction.GetObject().(*corev1.ConfigMap); ok && cm.Name == hotplugDiagnosticsConfigMapName {
+				cmWrites.Add(1)
+			}
+		}
+		return false, nil, nil
+	})
+	kube.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if updateAction, ok := action.(k8stesting.UpdateAction); ok {
+			if cm, ok := updateAction.GetObject().(*corev1.ConfigMap); ok && cm.Name == hotplugDiagnosticsConfigMapName {
+				cmWrites.Add(1)
+			}
+		}
+		return false, nil, nil
+	})
+
+	syncer := &Syncer{
+		client:    client,
+		apiReader: client,
+		kube:      kube,
+		namespace: "kube-system",
+		ctrl:      goca.NewController(opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint.URL, Credentials: "fixture:fixture"}).Client),
+	}
+
+	err := syncer.syncNodes(ctx)
+	require.ErrorIs(t, err, failErr)
+	require.EqualValues(t, 1, vmPoolCalls.Load(), "one.vmpool.info must be called once per syncNodes tick")
+	require.EqualValues(t, 1, cmWrites.Load(), "hotplug-diagnostics ConfigMap must be written once per syncNodes tick")
+
+	for _, name := range []string{"node-a", "node-c"} {
+		var current inventoryv1alpha1.OpenNebulaNode
+		require.NoError(t, client.Get(ctx, types.NamespacedName{Name: name}, &current))
+		require.Equal(t, inventoryv1alpha1.NodePhaseReady, current.Status.Phase)
+	}
+	cm, cmErr := kube.CoreV1().ConfigMaps("kube-system").Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, cmErr)
+	require.Len(t, cm.Data, 3)
+}
+
+func TestDatastoreSyncIsolatesPerItemErrors(t *testing.T) {
+	ctx := context.Background()
+	ds100 := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(100), Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(100), ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	ds101 := &inventoryv1alpha1.OpenNebulaDatastore{
+		ObjectMeta: metav1.ObjectMeta{Name: datastoreObjectName(101), Generation: 1},
+		Spec:       inventoryv1alpha1.OpenNebulaDatastoreSpec{Enabled: true, Discovery: inventoryv1alpha1.OpenNebulaDatastoreDiscoverySpec{OpenNebulaDatastoreID: ptr.To(101), ExpectedBackend: "ceph-rbd", Allowed: true}},
+	}
+	syncer, _, provider, _ := statusWriteFixture(t, ds100, ds101)
+	provider.mu.Lock()
+	provider.datastoreIDs = []int{100, 101}
+	provider.mu.Unlock()
+
+	failErr := errors.New("injected ds-100 patch error")
+	baseClient := syncer.client.(ctrlclient.WithWatch)
+	wrapped := interceptor.NewClient(baseClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c ctrlclient.Client, subResource string, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.SubResourcePatchOption) error {
+			if obj.GetName() == "ds-100" {
+				return failErr
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	syncer.client = wrapped
+	syncer.apiReader = wrapped
+
+	err := syncer.syncDatastores(ctx)
+	require.ErrorIs(t, err, failErr)
+
+	var current101 inventoryv1alpha1.OpenNebulaDatastore
+	require.NoError(t, baseClient.Get(ctx, types.NamespacedName{Name: "ds-101"}, &current101))
+	require.Equal(t, inventoryv1alpha1.DatastoreHealthHealthy, current101.Status.Health)
+	require.Equal(t, inventoryv1alpha1.DatastorePhaseAvailable, current101.Status.Phase)
+}
+
+func TestNodeSyncSelectsMaxSeqHistoryRecordForHostAndDatastore(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, provider, _ := statusWriteFixture(t)
+	provider.mu.Lock()
+	provider.datastorePoolXML = `<DATASTORE_POOL><DATASTORE><ID>106</ID><NAME>sys-latest</NAME><TYPE>SYSTEM</TYPE><TM_MAD>fs_lvm_ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`
+	provider.vmHistory = `<HISTORY_RECORDS>` +
+		`<HISTORY><SEQ>1</SEQ><DS_ID>104</DS_ID><HID>1</HID><HOSTNAME>host-old</HOSTNAME></HISTORY>` +
+		`<HISTORY><SEQ>5</SEQ><DS_ID>106</DS_ID><HID>5</HID><HOSTNAME>host-latest</HOSTNAME></HISTORY>` +
+		`<HISTORY><SEQ>2</SEQ><DS_ID>105</DS_ID><HID>2</HID><HOSTNAME>host-mid</HOSTNAME></HISTORY>` +
+		`</HISTORY_RECORDS>`
+	provider.mu.Unlock()
+
+	require.NoError(t, syncer.syncNodes(ctx))
+	var current inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, 5, current.Status.OpenNebula.HostID)
+	require.Equal(t, "host-latest", current.Status.OpenNebula.HostName)
+	require.Equal(t, ptr.To(106), current.Status.OpenNebula.SystemDatastoreID)
+	require.Equal(t, "sys-latest", current.Status.OpenNebula.SystemDatastoreName)
 }

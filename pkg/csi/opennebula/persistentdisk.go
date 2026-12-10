@@ -24,6 +24,7 @@ import (
 	gocaerrors "github.com/OpenNebula/one/src/oca/go/src/goca/errors"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ type PersistentDiskVolumeProvider struct {
 	bridgeIdentities CephBridgeIdentities
 	hotplugPolicy    HotplugTimeoutPolicy
 	hotplugPollWait  time.Duration
+	selectionRuntime *datastoreSelectionRuntime
 }
 
 func NewPersistentDiskVolumeProvider(client *OpenNebulaClient, policy HotplugTimeoutPolicy, identities CephBridgeIdentities) (*PersistentDiskVolumeProvider, error) {
@@ -77,6 +79,7 @@ func NewPersistentDiskVolumeProvider(client *OpenNebulaClient, policy HotplugTim
 		bridgeIdentities: identities,
 		hotplugPolicy:    policy,
 		hotplugPollWait:  policy.PollInterval,
+		selectionRuntime: newDatastoreSelectionRuntime(),
 	}, nil
 }
 
@@ -132,26 +135,45 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 	}
 
 	var insufficientCapacity []string
+	var candidateErrors []error
 	attemptedDatastores := make([]int, 0, len(candidates))
 	for _, datastore := range candidates {
 		attemptedDatastores = append(attemptedDatastores, datastore.ID)
 		if datastore.FreeBytes < size {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			insufficientCapacity = append(insufficientCapacity, fmt.Sprintf("%d", datastore.ID))
 			continue
 		}
 
 		if err := ProvisioningFeasible(ctx, p.ctrl, datastore, p.bridgeIdentities); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			p.selectionRuntime.recordResult(datastore.ID, false)
+			candidateErrors = append(candidateErrors, err)
+			continue
+		}
+		if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
 			return nil, err
 		}
-		if err := p.diskMutationAuthorizer(datastore, selection)(ctx, datastore.ID); err != nil {
+		if selection.Authorize != nil {
+			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				p.selectionRuntime.recordResult(datastore.ID, false)
+				candidateErrors = append(candidateErrors, err)
+				continue
+			}
+		}
+		if err := selection.CheckSelectedTopology(ctx); err != nil {
 			return nil, err
 		}
-		finishAttempt := beginDatastoreAttempt(datastore.ID)
+		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		imageID, err := p.ctrl.Images().CreateContext(ctx, tpl.String(), uint(datastore.ID))
 		finishAttempt()
 		if err != nil {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			if isInsufficientCapacityError(err) {
 				insufficientCapacity = append(insufficientCapacity, fmt.Sprintf("%d", datastore.ID))
 				continue
@@ -159,7 +181,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 
 			return nil, fmt.Errorf("failed to create volume on datastore %d: %w", datastore.ID, err)
 		}
-		recordDatastoreProvisioningResult(datastore.ID, true)
+		p.selectionRuntime.recordResult(datastore.ID, true)
 
 		err = p.waitForResourceStatusContext(ctx, imageID, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext)
 		if err != nil {
@@ -190,9 +212,12 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		}, nil
 	}
 
-	return nil, &datastoreCapacityError{
-		message: fmt.Sprintf("none of the configured datastores had enough free capacity for %d bytes; attempted datastores: %s", size, strings.Join(insufficientCapacity, ",")),
-	}
+	return nil, aggregateCandidateErrors(
+		"create volume",
+		candidateErrors,
+		insufficientCapacity,
+		fmt.Sprintf("none of the configured datastores had enough free capacity for %d bytes; attempted datastores: %s", size, strings.Join(insufficientCapacity, ",")),
+	)
 }
 
 func (p *PersistentDiskVolumeProvider) DeleteVolume(ctx context.Context, volume string) error {
@@ -501,23 +526,34 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	}
 	attemptedDatastores := make([]int, 0, len(candidates))
 	insufficientCapacity := make([]string, 0)
+	var candidateErrors []error
 	for _, datastore := range candidates {
 		attemptedDatastores = append(attemptedDatastores, datastore.ID)
 		if datastore.FreeBytes < sourceSizeBytes {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
 			continue
 		}
 
 		if err := ProvisioningFeasible(ctx, p.ctrl, datastore, p.bridgeIdentities); err != nil {
-			return nil, err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			p.selectionRuntime.recordResult(datastore.ID, false)
+			candidateErrors = append(candidateErrors, err)
+			continue
 		}
 		if selection.Authorize != nil {
 			if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
 				return nil, err
 			}
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
-				return nil, err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				p.selectionRuntime.recordResult(datastore.ID, false)
+				candidateErrors = append(candidateErrors, err)
+				continue
 			}
 		}
 		check := p.diskMutationAuthorizer(datastore, selection)
@@ -546,18 +582,28 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 			return nil, err
 		}
 		if currentDatastore.FreeBytes < sourceSizeBytes {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
 			continue
 		}
-		if err := authorizeDiskMutation(ctx, selection, datastore.ID, datastore.ID); err != nil {
+		if selection.Authorize != nil {
+			if err := selection.Authorize(ctx, datastore.ID); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				p.selectionRuntime.recordResult(datastore.ID, false)
+				candidateErrors = append(candidateErrors, err)
+				continue
+			}
+		}
+		if err := selection.CheckSelectedTopology(ctx); err != nil {
 			return nil, err
 		}
-		finishAttempt := beginDatastoreAttempt(datastore.ID)
+		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
 		finishAttempt()
 		if err != nil {
-			recordDatastoreProvisioningResult(datastore.ID, false)
+			p.selectionRuntime.recordResult(datastore.ID, false)
 			if isInsufficientCapacityError(err) {
 				insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
 				continue
@@ -589,7 +635,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection)); e != nil {
 			return nil, e
 		}
-		recordDatastoreProvisioningResult(datastore.ID, true)
+		p.selectionRuntime.recordResult(datastore.ID, true)
 		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)
 		if e != nil {
 			return nil, e
@@ -609,9 +655,12 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}, nil
 	}
 
-	return nil, &datastoreCapacityError{
-		message: fmt.Sprintf("none of the configured datastores had enough free capacity to clone %q; attempted datastores: %s", sourceVolume, strings.Join(insufficientCapacity, ",")),
-	}
+	return nil, aggregateCandidateErrors(
+		"clone volume",
+		candidateErrors,
+		insufficientCapacity,
+		fmt.Sprintf("none of the configured datastores had enough free capacity to clone %q; attempted datastores: %s", sourceVolume, strings.Join(insufficientCapacity, ",")),
+	)
 }
 
 func (p *PersistentDiskVolumeProvider) CreateSnapshot(ctx context.Context, sourceVolume string, snapshotName string) (*VolumeSnapshot, error) {
@@ -668,8 +717,8 @@ func (p *PersistentDiskVolumeProvider) DeleteSnapshot(ctx context.Context, handl
 		if e != nil {
 			return false, e
 		}
-		if state == img.Error {
-			return false, fmt.Errorf("backend snapshot deletion failed")
+		if state == img.Error || state == img.Disabled {
+			return false, fmt.Errorf("backend snapshot deletion failed for image %d (%s): %s", id, state, imageTemplateErrorDetail(current, state))
 		}
 		_, e = imageSnapshotByID(current, snapshotID)
 		return e != nil && state == img.Ready, nil
@@ -823,17 +872,14 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		return fmt.Errorf("failed to check if node exists: %w", err)
 	}
 
-	volumeID, _, err := p.VolumeExists(ctx, volume)
-	if err != nil || volumeID == -1 {
+	volumeImage, sizeBytes, err := p.resolveAttachImage(ctx, volume)
+	if err != nil {
 		return fmt.Errorf("failed to check if volume exists: %w", err)
 	}
-	sizeBytes, err := p.ResolveVolumeSizeBytes(ctx, volume)
-	if err != nil {
-		return fmt.Errorf("failed to resolve volume size for attach of %s: %w", volume, err)
-	}
+	volumeID := volumeImage.ID
 	hotplugTimeout := p.ComputeHotplugTimeout(sizeBytes)
 
-	report, err := p.inspectAttachmentEnvironment(ctx, volumeID, nodeID, vmName)
+	report, err := p.inspectAttachmentEnvironmentForImage(ctx, volumeImage, nodeID, vmName)
 	if err != nil {
 		return err
 	}
@@ -954,19 +1000,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 	}
 
 	if err := p.waitForAttachState(ctx, hotplugTimeout, p.hotplugPollWait, func(ctx context.Context) (bool, bool, error) {
-		metadata, inspectErr := p.InspectVolumeAttachment(ctx, volume, node)
-		if inspectErr != nil {
-			return false, false, inspectErr
-		}
-		attached, inspectErr := attachmentPresence(metadata, volume, volumeID, nodeID)
-		if inspectErr != nil {
-			return false, false, inspectErr
-		}
-		ready, readyErr := p.nodeReadyContext(ctx, nodeID, vmName)
-		if readyErr != nil {
-			return attached, false, readyErr
-		}
-		return attached, ready, nil
+		return p.observePinnedAttachState(ctx, volume, volumeID, nodeID, vmName)
 	}, retryAttach, volume, node); err != nil {
 		if status.Code(err) == codes.Unavailable || status.Code(err) == codes.FailedPrecondition || ctx.Err() != nil {
 			return err
@@ -978,7 +1012,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			err = fmt.Errorf("%w (latest OpenNebula VM error: %s)", err, vmError)
 		}
 		if attachErr != nil {
-			return fmt.Errorf("%w (initial attach error: %v)", err, attachErr)
+			return fmt.Errorf("%w (initial attach error: %w)", err, attachErr)
 		}
 		return err
 	}
@@ -1173,17 +1207,133 @@ func linuxDiskLetters(index int) string {
 	return letters
 }
 
+func (p *PersistentDiskVolumeProvider) resolveAttachImage(ctx context.Context, volume string) (*img.Image, int64, error) {
+	id, known := ctx.Value(expectedImageIdentity{}).(int)
+	var err error
+	if !known {
+		id, err = p.lookupImageID(ctx, volume)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	info, err := p.readScopedImageInfo(ctx, id, "ID", "NAME", "DATASTORE_ID")
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.ID != id || info.Name != volume {
+		return nil, 0, fmt.Errorf("image information differs from the expected ID or handle")
+	}
+	size, err := effectiveImageSize(info)
+	if err != nil {
+		return nil, 0, err
+	}
+	if size <= 0 {
+		return nil, 0, fmt.Errorf("volume %s size is unavailable", volume)
+	}
+	return info, size, nil
+}
+
+func (p *PersistentDiskVolumeProvider) observePinnedAttachState(ctx context.Context, volume string, volumeID, nodeID int, vmName string) (bool, bool, error) {
+	imageBefore, err := p.readAttachmentImageInfo(ctx, volumeID)
+	if err != nil {
+		return false, false, err
+	}
+	if imageBefore.ID != volumeID || imageBefore.Name != volume {
+		return false, false, fmt.Errorf("%w: image attachment metadata returned a different identity", ErrConflictingAttachmentEvidence)
+	}
+
+	vmInfo, err := p.readVMInfo(ctx, nodeID, vmDisks|vmState)
+	if err != nil {
+		return false, false, fmt.Errorf("failed to get VM info: %w", err)
+	}
+	if err := verifyVMName(vmInfo, vmName); err != nil {
+		return false, false, err
+	}
+	_, vmLCMState, err := vmInfo.State()
+	if err != nil {
+		return false, false, fmt.Errorf("failed to get VM state: %w", err)
+	}
+	ready := vmLCMState == vm.Running
+
+	disks := vmInfo.Template.GetDisks()
+	attachedToNode := false
+	var incompleteDiskErr error
+	for _, disk := range disks {
+		matches, matchErr := attachmentDiskImage(disk, volumeID)
+		if matchErr != nil {
+			if errors.Is(matchErr, ErrConflictingAttachmentEvidence) {
+				return false, ready, matchErr
+			}
+			incompleteDiskErr = matchErr
+		}
+		if !matches {
+			continue
+		}
+		if _, recErr := attachmentDiskRecord(vmInfo, disks, disk, volumeID); recErr != nil {
+			return false, ready, recErr
+		}
+		if attachedToNode {
+			return false, ready, fmt.Errorf("%w: image %d has multiple disks on VM %d", ErrConflictingAttachmentEvidence, volumeID, nodeID)
+		}
+		attachedToNode = true
+	}
+	if incompleteDiskErr != nil {
+		return false, ready, incompleteDiskErr
+	}
+
+	imageAfter, err := p.readAttachmentImageInfo(ctx, volumeID)
+	if err != nil {
+		return false, ready, err
+	}
+	if imageAfter.ID != volumeID || imageAfter.Name != volume {
+		return false, ready, fmt.Errorf("%w: image attachment metadata returned a different identity", ErrConflictingAttachmentEvidence)
+	}
+	if imageAfter.StateRaw != imageBefore.StateRaw || imageAfter.RunningVMs != imageBefore.RunningVMs || !slices.Equal(imageAfter.VMs.ID, imageBefore.VMs.ID) {
+		return false, ready, fmt.Errorf("%w: %w: image ownership changed during attachment check", ErrConflictingAttachmentEvidence, errAttachmentOwnershipLag)
+	}
+	imageOwnsNode := slices.Contains(imageAfter.VMs.ID, nodeID)
+	if attachedToNode != imageOwnsNode {
+		return false, ready, fmt.Errorf("%w: %w: image usage disagrees with observed VM %d attachment", ErrConflictingAttachmentEvidence, errAttachmentOwnershipLag, nodeID)
+	}
+	for _, ownerVMID := range imageAfter.VMs.ID {
+		if ownerVMID == nodeID {
+			continue
+		}
+		otherVM, err := p.readVMInfo(ctx, ownerVMID, vmDisks)
+		if err != nil {
+			if IsAuthoritativeVolumeAbsence(err) {
+				return false, ready, fmt.Errorf("%w: %w: image usage contradicts observed VM attachments", ErrConflictingAttachmentEvidence, errAttachmentOwnershipLag)
+			}
+			return false, ready, err
+		}
+		if _, _, err := volumeDiskFromVM(otherVM, volumeID, ownerVMID, true); err != nil {
+			if errors.Is(err, ErrAttachmentNotFound) {
+				return false, ready, fmt.Errorf("%w: %w: image usage contradicts observed VM attachments", ErrConflictingAttachmentEvidence, errAttachmentOwnershipLag)
+			}
+			return false, ready, err
+		}
+	}
+	return attachedToNode, ready, nil
+}
+
 func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironment(ctx context.Context, volumeID, nodeID int, vmName string) (*DatastoreEnvironmentReport, error) {
 	imageInfo, err := p.readScopedImageInfo(ctx, volumeID, "ID", "DATASTORE_ID")
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect image %d before attach: %w", volumeID, err)
 	}
-
-	if imageInfo.DatastoreID == nil {
-		return nil, &datastoreConfigError{message: fmt.Sprintf("volume %d does not expose a source datastore ID", volumeID)}
-	}
 	if imageInfo.ID != volumeID {
 		return nil, fmt.Errorf("image identity changed before attach")
+	}
+	return p.inspectAttachmentEnvironmentForImage(ctx, imageInfo, nodeID, vmName)
+}
+
+func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx context.Context, imageInfo *img.Image, nodeID int, vmName string) (*DatastoreEnvironmentReport, error) {
+	if imageInfo == nil || imageInfo.DatastoreID == nil {
+		var volumeID int
+		if imageInfo != nil {
+			volumeID = imageInfo.ID
+		}
+		return nil, &datastoreConfigError{message: fmt.Sprintf("volume %d does not expose a source datastore ID", volumeID)}
 	}
 
 	datastorePool, err := readDatastoreAuthorityPool(ctx, p.ctrl)
@@ -1321,7 +1471,7 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 	if err != nil || volumeID < 0 {
 		return false, detachEvidenceError(ctx, "detach image identity is unavailable", err)
 	}
-	diskID, sizeBytes, err := p.observeDetachDisk(ctx, volume, volumeID, nodeID, vmName, nil, "")
+	diskID, sizeBytes, _, err := p.observeDetachDisk(ctx, volume, volumeID, nodeID, vmName, nil, "")
 	if errors.Is(err, ErrAttachmentNotFound) {
 		_, observedErr := p.getVolumeInNode(ctx, volumeID, nodeID, vmName, true, false)
 		if errors.Is(observedErr, ErrAttachmentNotFound) {
@@ -1355,7 +1505,7 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 				ownershipErr = detachEvidenceError(ctx, "detach census target is unavailable", nil)
 			}
 		}
-		currentDisk, _, err := p.observeDetachDisk(ctx, volume, volumeID, nodeID, vmName, &expectedBackend, target)
+		currentDisk, _, hotplugBusy, err := p.observeDetachDisk(ctx, volume, volumeID, nodeID, vmName, &expectedBackend, target)
 		if errors.Is(err, ErrAttachmentNotFound) {
 			_, observedErr := p.getVolumeInNode(ctx, volumeID, nodeID, vmName, true, false)
 			if errors.Is(observedErr, ErrAttachmentNotFound) {
@@ -1371,6 +1521,9 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 		}
 		if ownershipErr != nil {
 			return deny(ownershipErr)
+		}
+		if hotplugBusy {
+			return errDetachVMHotplugBusy
 		}
 		liveID, err := p.lookupImageID(ctx, volume)
 		if err != nil || liveID != volumeID {
@@ -1416,7 +1569,10 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 	if authorityErr != nil {
 		return false, authorityErr
 	}
-	if detachErr != nil && !isDefinitiveHotplugRefusal(detachErr) {
+	if detachErr != nil && !isDetachHotplugDeferral(detachErr) {
+		if vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID)); vmError != "" {
+			return false, fmt.Errorf("failed to detach volume %s from node %s: %w (latest OpenNebula VM error: %s)", volume, node, detachErr, vmError)
+		}
 		return false, fmt.Errorf("failed to detach volume %s from node %s: %w", volume, node, detachErr)
 	}
 
@@ -1458,6 +1614,12 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 		if authorityErr != nil && !errors.As(err, &timeoutErr) {
 			return false, authorityErr
 		}
+		if vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID)); vmError != "" {
+			err = fmt.Errorf("%w (latest OpenNebula VM error: %s)", err, vmError)
+		}
+		if detachErr != nil {
+			return false, fmt.Errorf("%w (initial detach error: %w)", err, detachErr)
+		}
 		return false, err
 	}
 	return accepted, nil
@@ -1477,37 +1639,50 @@ func detachEvidenceError(ctx context.Context, message string, cause error) error
 }
 
 func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner string, maxEntries int32, startingToken string) ([]string, error) {
-
-	listingParams := []int{parameters.PoolWhoAll, -1, -1}
-
-	if startingToken != "" {
-		startIndex, err := strconv.Atoi(startingToken)
-		if err != nil || startIndex < 0 {
-			return nil, fmt.Errorf("invalid starting token: %w", err)
-		}
-		listingParams[1] = -int(startIndex) //pagination offset
-	}
-
 	if maxEntries < 0 {
 		return nil, fmt.Errorf("maxEntries must be non-negative")
 	}
 
-	if maxEntries > 0 {
-		listingParams[2] = int(maxEntries) // page size
+	start := 0
+	if strings.TrimSpace(startingToken) != "" {
+		startIndex, err := strconv.Atoi(startingToken)
+		if err != nil || startIndex < 0 {
+			return nil, fmt.Errorf("invalid starting token: %w", err)
+		}
+		start = startIndex
 	}
 
-	images, err := p.ctrl.Images().InfoContext(ctx, listingParams...)
+	images, err := p.ctrl.Images().InfoContext(ctx, parameters.PoolWhoAll, -1, -1)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list volumes: %w", err)
 	}
 
-	//Filter images by the owner tag
-	var volumeIDs []string
-	for _, img := range images.Images {
-		imageOwner, err := img.Template.Get(ownerTag)
+	// Filter images by the owner tag in deterministic ID order before slicing.
+	owned := make([]img.Image, 0, len(images.Images))
+	for _, image := range images.Images {
+		imageOwner, err := image.Template.Get(ownerTag)
 		if err == nil && imageOwner == owner {
-			volumeIDs = append(volumeIDs, img.Name)
+			owned = append(owned, image)
 		}
+	}
+	sort.Slice(owned, func(i, j int) bool {
+		if owned[i].ID != owned[j].ID {
+			return owned[i].ID < owned[j].ID
+		}
+		return owned[i].Name < owned[j].Name
+	})
+	if start > len(owned) {
+		return nil, fmt.Errorf("starting token %q is out of range", startingToken)
+	}
+
+	end := len(owned)
+	if maxEntries > 0 && start+int(maxEntries) < end {
+		end = start + int(maxEntries)
+	}
+
+	volumeIDs := make([]string, 0, end-start)
+	for _, image := range owned[start:end] {
+		volumeIDs = append(volumeIDs, image.Name)
 	}
 	return volumeIDs, nil
 }
@@ -1523,7 +1698,7 @@ func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selectio
 	if err != nil {
 		return 0, err
 	}
-	candidates, err := OrderDatastores(resolved, selection.Policy)
+	candidates, err := orderDatastores(resolved, selection.Policy, p.selectionRuntime)
 	if err != nil {
 		return 0, err
 	}
@@ -1532,7 +1707,7 @@ func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selectio
 }
 
 func (p *PersistentDiskVolumeProvider) ResolveProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
-	return resolveProvisioningDatastores(ctx, p.ctrl, selection)
+	return resolveProvisioningDatastoresWithRuntime(ctx, p.ctrl, selection, p.selectionRuntime)
 }
 
 func (p *PersistentDiskVolumeProvider) resolveDiskProvisioningDatastores(ctx context.Context, selection DatastoreSelectionConfig) ([]Datastore, error) {
@@ -2239,9 +2414,15 @@ func isHotplugStateError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "wrong state hotplug")
 }
 
+var errDetachVMHotplugBusy = errors.New("VM is busy in non-resize HOTPLUG state")
+
 func isDefinitiveHotplugRefusal(err error) bool {
 	var refusal *gocaerrors.ResponseError
 	return errors.As(err, &refusal) && refusal.Code == gocaerrors.OneActionError && isHotplugStateError(refusal)
+}
+
+func isDetachHotplugDeferral(err error) bool {
+	return errors.Is(err, errDetachVMHotplugBusy) || isDefinitiveHotplugRefusal(err)
 }
 
 func (p *PersistentDiskVolumeProvider) VolumeReadyWithTimeout(ctx context.Context, volumeID int) (bool, error) {
@@ -2312,6 +2493,15 @@ func (p *PersistentDiskVolumeProvider) NodeReady(ctx context.Context, node strin
 	return p.nodeReadyContext(ctx, nodeID, vmName)
 }
 
+func imageTemplateErrorDetail(image *img.Image, state img.State) string {
+	if image != nil {
+		if msg, err := image.Template.GetStr("ERROR"); err == nil && strings.TrimSpace(msg) != "" {
+			return strings.TrimSpace(msg)
+		}
+	}
+	return state.String()
+}
+
 func (p *PersistentDiskVolumeProvider) volumeReadyContext(ctx context.Context, volumeID int) (bool, error) {
 	image, err := p.ctrl.Image(volumeID).InfoContext(ctx, true)
 	if err != nil {
@@ -2321,6 +2511,9 @@ func (p *PersistentDiskVolumeProvider) volumeReadyContext(ctx context.Context, v
 	state, err := image.State()
 	if err != nil {
 		return false, fmt.Errorf("failed to get Disk state: %w", err)
+	}
+	if state == img.Error || state == img.Disabled {
+		return false, fmt.Errorf("image %d entered %s state: %s", volumeID, state, imageTemplateErrorDetail(image, state))
 	}
 
 	return state == img.Ready, nil
@@ -2345,7 +2538,7 @@ func (p *PersistentDiskVolumeProvider) volumeDeletedContext(ctx context.Context,
 		return false, err
 	}
 	if state == img.Error {
-		return false, fmt.Errorf("backend deletion failed for image %d", volumeID)
+		return false, fmt.Errorf("backend deletion failed for image %d: %s", volumeID, imageTemplateErrorDetail(info, state))
 	}
 	return false, nil
 }
@@ -2515,7 +2708,7 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 				}
 				if retryErr == nil {
 					retryPending = false
-				} else if !isDefinitiveHotplugRefusal(retryErr) {
+				} else if !isDetachHotplugDeferral(retryErr) {
 					return fmt.Errorf("failed to retry detach of volume %s on node %s: %w", volume, node, retryErr)
 				}
 			}
@@ -2529,55 +2722,55 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 	}
 }
 
-func (p *PersistentDiskVolumeProvider) observeDetachDisk(ctx context.Context, volume string, volumeID, vmID int, vmName string, expectedBackend *string, target string) (int, int64, error) {
+func (p *PersistentDiskVolumeProvider) observeDetachDisk(ctx context.Context, volume string, volumeID, vmID int, vmName string, expectedBackend *string, target string) (int, int64, bool, error) {
 	var required []string
 	if expectedBackend != nil {
 		required = []string{"DATASTORE_ID"}
 	}
 	image, err := p.readAttachmentImageInfo(ctx, volumeID, required...)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	size, err := effectiveImageSize(image)
 	if err != nil || size <= 0 || volumeID < 0 || image.ID != volumeID || image.Name != volume {
-		return 0, 0, fmt.Errorf("durable capacity or identity is unverified for image %d: %v", volumeID, err)
+		return 0, 0, false, fmt.Errorf("durable capacity or identity is unverified for image %d: %v", volumeID, err)
 	}
 	info, err := p.readVMInfo(ctx, vmID, vmDisks|vmState)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if err := verifyVMName(info, vmName); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	diskID, disk, err := volumeDiskFromVM(info, volumeID, vmID, true)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if !usedImageState(img.State(image.StateRaw)) || !slices.Contains(image.VMs.ID, vmID) {
-		return 0, 0, fmt.Errorf("image state or ownership does not verify the selected detach disk")
+		return 0, 0, false, fmt.Errorf("image state or ownership does not verify the selected detach disk")
 	}
 	if expectedBackend != nil {
 		if err := p.verifyObservedAttachmentBackend(ctx, image, *disk, *expectedBackend); err != nil {
-			return 0, 0, err
+			return 0, 0, false, err
 		}
 	}
 	if target != "" {
 		currentTarget, err := verifiedDiskTarget(info.Template.GetDisks(), *disk)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, false, err
 		}
 		if image.RunningVMs != 1 || len(image.VMs.ID) != 1 || image.VMs.ID[0] != vmID || strings.TrimSpace(currentTarget) != target {
-			return 0, 0, fmt.Errorf("final image %d owner or VM %d disk target differs from the census", volumeID, vmID)
+			return 0, 0, false, fmt.Errorf("final image %d owner or VM %d disk target differs from the census", volumeID, vmID)
 		}
 	}
-	completed, err := completedSelectedDiskSize(info, *disk)
+	completed, hotplugBusy, err := resolveDetachVolumeSizeBytes(info, *disk)
 	if err != nil || completed <= 0 {
-		return 0, 0, &datastoreConfigError{message: fmt.Sprintf("completed capacity is not verified for image %d on VM %d: %v", volumeID, vmID, err)}
+		return 0, 0, false, &datastoreConfigError{message: fmt.Sprintf("completed capacity is not verified for image %d on VM %d: %v", volumeID, vmID, err)}
 	}
 	if completed != size {
-		return 0, 0, &datastoreConfigError{message: fmt.Sprintf("disk capacity %d differs from durable image capacity %d; verify expansion and persist capacity before detaching", completed, size)}
+		return 0, 0, false, &datastoreConfigError{message: fmt.Sprintf("disk capacity %d differs from durable image capacity %d; verify expansion and persist capacity before detaching", completed, size)}
 	}
-	return diskID, completed, nil
+	return diskID, completed, hotplugBusy, nil
 }
 
 func (p *PersistentDiskVolumeProvider) waitForResourceStatusContext(parent context.Context, volumeID int, timeout time.Duration, check func(context.Context, int) (bool, error)) error {
@@ -3084,9 +3277,84 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 			})
 		}
 	}
-	var datastorePool []datastoreAuthorityXML
+	hasAttachments := false
+	for _, attachment := range attachments {
+		if !conflictedImages[attachment.ImageID] {
+			hasAttachments = true
+			break
+		}
+	}
+	poolImages := map[int]*img.Image{}
+	ambiguousPoolImages := map[int]bool{}
+	var datastoreCache map[int]Datastore
 	var datastoreErr error
-	poolReads := 0
+	datastorePoolReads := 0
+	loadDatastoreCache := func() {
+		datastorePoolReads++
+		var datastorePool []datastoreAuthorityXML
+		datastorePool, datastoreErr = readDatastoreAuthorityPool(ctx, p.ctrl)
+		if datastoreErr != nil {
+			datastoreCache = nil
+			return
+		}
+		datastoreCache = make(map[int]Datastore, len(datastorePool))
+		for _, row := range datastorePool {
+			if len(row.IDs) != 1 {
+				continue
+			}
+			dsID, convErr := strconv.Atoi(strings.TrimSpace(row.IDs[0].Value))
+			if convErr != nil {
+				continue
+			}
+			if _, seen := datastoreCache[dsID]; seen {
+				continue
+			}
+			if ds, dsErr := attachmentDatastoreFromPool(datastorePool, dsID); dsErr == nil {
+				datastoreCache[dsID] = ds
+			}
+		}
+	}
+	if hasAttachments {
+		body, poolErr := p.readImagePool(ctx)
+		if poolErr != nil {
+			return nil, nil, fmt.Errorf("failed to list images while listing attachments: %w", poolErr)
+		}
+		var pool struct {
+			XMLName xml.Name                 `xml:"IMAGE_POOL"`
+			Images  []pinnedImageIdentityXML `xml:"IMAGE"`
+		}
+		if err := xml.NewDecoder(strings.NewReader(body)).Decode(&pool); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse image pool while listing attachments: %w", err)
+		}
+		for _, row := range pool.Images {
+			id, valid := row.imageID()
+			if !valid {
+				continue
+			}
+			if ambiguousPoolImages[id] {
+				continue
+			}
+			if _, exists := poolImages[id]; exists {
+				delete(poolImages, id)
+				ambiguousPoolImages[id] = true
+				continue
+			}
+			content := body[row.start:row.end]
+			rawXML := "<IMAGE>" + content[:strings.LastIndexByte(content, '<')] + "</IMAGE>"
+			decoded, decodeErr := decodeScopedImageInfo([]byte(rawXML))
+			if decodeErr != nil {
+				if errors.Is(decodeErr, ErrConflictingAttachmentEvidence) {
+					delete(poolImages, id)
+					ambiguousPoolImages[id] = true
+				}
+				continue
+			}
+			poolImages[id] = decoded
+		}
+
+		loadDatastoreCache()
+	}
+	datastoreLookupCount := 0
 	imageCache := map[int]struct {
 		name    string
 		backend string
@@ -3099,13 +3367,21 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 		}
 		imageMeta, ok := imageCache[imageID]
 		if !ok {
-			imageInfo, imageErr := p.readImageInfo(ctx, imageID)
-			if IsAuthoritativeVolumeAbsence(imageErr) || errors.Is(imageErr, ErrConflictingAttachmentEvidence) {
+			if ambiguousPoolImages[imageID] {
 				conflictedImages[imageID] = true
 				continue
 			}
-			if imageErr != nil {
-				return nil, nil, fmt.Errorf("failed to inspect image %d while listing attachments: %w", imageID, imageErr)
+			imageInfo, inPool := poolImages[imageID]
+			if !inPool {
+				var imageErr error
+				imageInfo, imageErr = p.readImageInfo(ctx, imageID)
+				if IsAuthoritativeVolumeAbsence(imageErr) || errors.Is(imageErr, ErrConflictingAttachmentEvidence) {
+					conflictedImages[imageID] = true
+					continue
+				}
+				if imageErr != nil {
+					return nil, nil, fmt.Errorf("failed to inspect image %d while listing attachments: %w", imageID, imageErr)
+				}
 			}
 			if imageInfo.ID != imageID || strings.TrimSpace(imageInfo.Name) == "" {
 				conflictedImages[imageID] = true
@@ -3114,18 +3390,16 @@ func (p *PersistentDiskVolumeProvider) ListCurrentAttachments(ctx context.Contex
 			}
 			imageMeta.name = imageInfo.Name
 			if imageInfo.DatastoreID != nil {
-				if poolReads == 0 || (poolReads == 1 && transientDatastorePoolRead(datastoreErr) && ctx.Err() == nil) {
-					poolReads++
-					datastorePool, datastoreErr = readDatastoreAuthorityPool(ctx, p.ctrl)
+				datastoreLookupCount++
+				if datastoreLookupCount > 1 && datastorePoolReads == 1 && transientDatastorePoolRead(datastoreErr) && ctx.Err() == nil {
+					loadDatastoreCache()
 				}
-				backendErr := datastoreErr
-				if backendErr == nil {
-					var datastore Datastore
-					datastore, backendErr = attachmentDatastoreFromPool(datastorePool, *imageInfo.DatastoreID)
+				if datastoreErr != nil {
+					klog.V(2).InfoS("Attachment inventory backend is unknown", "imageID", imageID, "err", datastoreErr)
+				} else if datastore, found := datastoreCache[*imageInfo.DatastoreID]; found {
 					imageMeta.backend = datastore.Backend
-				}
-				if backendErr != nil {
-					klog.V(2).InfoS("Attachment inventory backend is unknown", "imageID", imageID, "err", backendErr)
+				} else {
+					klog.V(2).InfoS("Attachment inventory backend is unknown", "imageID", imageID, "datastoreID", *imageInfo.DatastoreID)
 				}
 			}
 			imageCache[imageID] = imageMeta

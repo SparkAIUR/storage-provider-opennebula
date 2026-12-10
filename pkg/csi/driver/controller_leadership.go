@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,11 +21,37 @@ import (
 const serviceAccountNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 type ControllerLeadership struct {
-	enabled        bool
-	isLeader       atomic.Bool
-	identity       string
-	leaseName      string
-	leaseNamespace string
+	enabled         bool
+	isLeader        atomic.Bool
+	identity        string
+	leaseName       string
+	leaseNamespace  string
+	mu              sync.RWMutex
+	onStartedLeading func(context.Context)
+}
+
+func (l *ControllerLeadership) SetOnStartedLeading(fn func(context.Context)) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.onStartedLeading = fn
+	l.mu.Unlock()
+}
+
+func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) {
+	if l == nil {
+		return
+	}
+	l.mu.RLock()
+	fn := l.onStartedLeading
+	l.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	reloadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	fn(reloadCtx)
 }
 
 func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*ControllerLeadership, error) {
@@ -89,7 +116,8 @@ func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*
 		ReleaseOnCancel: true,
 		Name:            DefaultDriverName + "-controller",
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(context.Context) {
+			OnStartedLeading: func(leaderCtx context.Context) {
+				leadership.runStartedLeadingHook(leaderCtx)
 				leadership.isLeader.Store(true)
 				klog.InfoS("Controller leader election acquired",
 					"leaseName", leaseName,

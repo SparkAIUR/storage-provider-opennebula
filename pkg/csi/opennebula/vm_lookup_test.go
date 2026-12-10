@@ -43,3 +43,40 @@ func TestResolveNodeVMIDFromOnePoolObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveNodeVMIDPropagatesTransportAndContextErrorsImmediately(t *testing.T) {
+	t.Run("nil controller", func(t *testing.T) {
+		id, path, err := ResolveNodeVMID(context.Background(), nil, "node-test")
+		require.Error(t, err)
+		require.Equal(t, -1, id)
+		require.Equal(t, VMResolutionNotFound, path)
+	})
+
+	t.Run("provider error stops after single pool call", func(t *testing.T) {
+		var calls atomic.Int32
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			calls.Add(1)
+			return false, "xmlrpc unavailable", 0x200
+		})
+		id, path, err := ResolveNodeVMID(context.Background(), p.ctrl, "node-test")
+		require.Error(t, err)
+		require.Equal(t, -1, id)
+		require.Equal(t, VMResolutionNotFound, path)
+		require.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("canceled context returns immediately", func(t *testing.T) {
+		var calls atomic.Int32
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			calls.Add(1)
+			return true, "<VM_POOL/>", 0
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		id, path, err := ResolveNodeVMID(ctx, p.ctrl, "node-test")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, -1, id)
+		require.Equal(t, VMResolutionNotFound, path)
+		require.Zero(t, calls.Load())
+	})
+}

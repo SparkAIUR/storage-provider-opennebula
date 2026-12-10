@@ -50,7 +50,9 @@ func TestHotplugQueueSequentializesSameNodeRequests(t *testing.T) {
 		})
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return manager.Snapshot()["node-a"].QueuedCount == 1
+	}, time.Second, time.Millisecond)
 	orderMu.Lock()
 	assert.Equal(t, []string{"first"}, order)
 	orderMu.Unlock()
@@ -101,7 +103,9 @@ func TestHotplugQueuePrioritizesCriticalWork(t *testing.T) {
 		})
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return manager.Snapshot()["node-a"].QueuedCount == 2
+	}, time.Second, time.Millisecond)
 	close(releaseFirst)
 	require.NoError(t, <-errCh)
 	require.NoError(t, <-errCh)
@@ -162,7 +166,10 @@ func TestHotplugQueueCoalescesDuplicateRequests(t *testing.T) {
 		})
 	}()
 
-	time.Sleep(25 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		snap := manager.Snapshot()["node-a"]
+		return snap.Active != nil && snap.Active.Coalesced == 1
+	}, time.Second, time.Millisecond)
 	close(releaseFirst)
 	require.NoError(t, <-errCh)
 	require.NoError(t, <-errCh)

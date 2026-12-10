@@ -1,9 +1,11 @@
 package opennebula
 
 import (
+	"context"
+	"testing"
+
 	host "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/host"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestCephBridgeFeasibility(t *testing.T) {
@@ -27,4 +29,26 @@ func TestCephBridgeFeasibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProvisioningFeasibleSkipsSystemDatastores(t *testing.T) {
+	systemDS := Datastore{
+		ID:       123,
+		Name:     "ceph-system",
+		Category: "SYSTEM",
+		Backend:  "ceph-rbd",
+		Type:     "ceph",
+		Enabled:  true,
+		Ceph:     nil,
+	}
+	require.NoError(t, ProvisioningFeasible(context.Background(), nil, systemDS, CephBridgeIdentities{}))
+
+	systemDSWithBridge := systemDS
+	systemDSWithBridge.Category = " system "
+	systemDSWithBridge.Ceph = &CephDatastoreAttributes{BridgeList: "unregistered-bridge"}
+	require.NoError(t, ProvisioningFeasible(context.Background(), nil, systemDSWithBridge, CephBridgeIdentities{}))
+
+	disabledSystemDS := systemDS
+	disabledSystemDS.Enabled = false
+	require.Error(t, ProvisioningFeasible(context.Background(), nil, disabledSystemDS, CephBridgeIdentities{}))
 }
