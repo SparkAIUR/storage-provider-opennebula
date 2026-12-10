@@ -393,7 +393,11 @@ func (s *ConfigMapJSONStore[T]) WatchSync(ctx context.Context, watchTimeout, res
 
 func (s *ConfigMapJSONStore[T]) watchOnce(ctx context.Context, watchTimeout, resyncInterval time.Duration) error {
 	timeout := int64(watchTimeout.Seconds())
-	watcher, err := s.runtime.client.CoreV1().ConfigMaps(s.namespace).Watch(ctx, metav1.ListOptions{
+	ns := strings.TrimSpace(s.namespace)
+	if ns == "" {
+		ns = namespaceFromServiceAccount()
+	}
+	watcher, err := s.runtime.client.CoreV1().ConfigMaps(ns).Watch(ctx, metav1.ListOptions{
 		FieldSelector:  fields.OneTermEqualSelector("metadata.name", s.configMapName).String(),
 		TimeoutSeconds: &timeout,
 	})

@@ -80,3 +80,10 @@ func TestStickyAttachmentManagerReloadRemovesDeletedConfigMapEntries(t *testing.
 	_, ok = manager.Get("vol-1")
 	assert.False(t, ok)
 }
+
+func TestStickyAttachmentManagerDefaultsEmptyNamespace(t *testing.T) {
+	runtime := &KubeRuntime{enabled: true}
+	manager := NewStickyAttachmentManager(runtime, "")
+	require.NotEmpty(t, manager.namespace)
+	assert.Equal(t, namespaceFromServiceAccount(), manager.namespace)
+}

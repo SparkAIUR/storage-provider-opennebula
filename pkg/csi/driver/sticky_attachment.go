@@ -43,7 +43,7 @@ type StickyAttachmentManager struct {
 func NewStickyAttachmentManager(runtime *KubeRuntime, namespace string) *StickyAttachmentManager {
 	m := &StickyAttachmentManager{}
 	m.init(runtime, namespace, stickyAttachmentStateConfigMapName, ConfigMapJSONStoreOptions[StickyAttachmentState]{
-		DefaultNamespace: false,
+		DefaultNamespace: true,
 		UseAuthorityJSON: false,
 		StateLabel:       "sticky attachment state",
 		DecodeEntry: func(key, _ string, state *StickyAttachmentState) (string, bool) {
