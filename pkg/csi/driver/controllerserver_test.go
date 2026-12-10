@@ -1009,7 +1009,9 @@ func TestCreateVolumeEnforcesValidationClaimDatastore(t *testing.T) {
 					require.Zero(t, allocations.Load())
 				}
 			}
-			if skipLookup || tc.name == "scoped lookup unavailable" {
+			if skipLookup {
+				require.Eventually(t, func() bool { return lookups.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
+			} else if tc.name == "scoped lookup unavailable" {
 				require.EqualValues(t, 1, lookups.Load())
 			}
 			if sharedValidation || strings.HasSuffix(tc.name, "static CephFS path") || strings.HasSuffix(tc.name, "pending CephFS") {
