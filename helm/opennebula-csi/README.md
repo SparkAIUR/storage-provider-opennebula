@@ -622,6 +622,21 @@ Node replacement follows the [supervised upgrade procedure](../../docs/opennebul
 | `metrics.ports.resizer` | `csi-resizer` metrics port. | `8687` | No |
 | `metrics.ports.registrar` | `csi-node-driver-registrar` metrics port. | `8688` | No |
 
+### Sentry
+
+| Parameter | Description | Default | Required |
+| --- | --- | --- | --- |
+| `sentry.enabled` | Enable optional Sentry error, panic, tracing, and structured log reporting across controller, node, and inventory-controller pods. | `false` | No |
+| `sentry.dsn` | Inline Sentry DSN when `sentry.existingSecret.name` is empty. Prefer `sentry.existingSecret.name` in production. | `""` | Conditional |
+| `sentry.existingSecret.name` | Existing Kubernetes Secret containing the Sentry DSN; takes precedence over `sentry.dsn`. | `""` | Conditional |
+| `sentry.existingSecret.key` | Secret key inside `sentry.existingSecret.name` used for `ONE_CSI_SENTRY_DSN`. | `"SENTRY_DSN"` | No |
+| `sentry.environment` | Sentry environment name (`ONE_CSI_SENTRY_ENVIRONMENT`). | `""` | No |
+| `sentry.cluster` | Cluster identifier tag attached to Sentry events and logs (`ONE_CSI_SENTRY_CLUSTER`). | `""` | No |
+| `sentry.release` | Release override (`ONE_CSI_SENTRY_RELEASE`). | `""` | No |
+| `sentry.sampleRate` | Error event sample rate in `[0.0, 1.0]` (`ONE_CSI_SENTRY_SAMPLE_RATE`). | `"1.0"` | No |
+| `sentry.tracesSampleRate` | Performance tracing sample rate in `[0.0, 1.0]` (`ONE_CSI_SENTRY_TRACES_SAMPLE_RATE`). | `"0.1"` | No |
+| `sentry.logsEnabled` | Enable structured Sentry logger emission (`ONE_CSI_SENTRY_LOGS_ENABLED`). | `true` | No |
+
 ### Inventory Datastore Status
 
 For the meaning of datastore display values and provider prerequisite conditions when `inventoryController.enabled=true`, see [inventory datastore status](../../README.md#inventory-datastore-status).
@@ -719,6 +734,8 @@ The driver image includes cluster-operator modes that work well with a kubeconfi
   - reports per-node hotplug queue diagnostics (`--hotplug-node`)
 - `--mode=volume-health`
   - emits focused JSON diagnostics for a volume selected by `--volume-id`, `--pv`, or `--pvc namespace/name`
+- `--mode=sentry-test`
+  - sends a tagged verification event using `ONE_CSI_SENTRY_*` and prints only the resulting Sentry event ID to stdout (exits non-zero when Sentry is disabled or delivery fails)
 
 ### Preflight
 

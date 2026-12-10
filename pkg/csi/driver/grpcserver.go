@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
 	"google.golang.org/grpc"
@@ -212,6 +213,7 @@ func parseGRPCServerEndpoint(endpoint string) (string, string, error) {
 }
 
 func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	defer telemetry.RecoverPanic("grpc")
 
 	klog.V(3).Infof("GRPC call: %s", info.FullMethod)
 	klog.V(5).Infof("GRPC request: %s", protosanitizer.StripSecrets(req))
@@ -219,6 +221,7 @@ func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, ha
 	resp, err := handler(ctx, req)
 	if err != nil {
 		klog.Errorf("GRPC error: %v", err)
+		telemetry.CaptureGRPCError(ctx, info.FullMethod, err, nil)
 	} else {
 		klog.V(5).Infof("GRPC response: %s", protosanitizer.StripSecrets(resp))
 	}

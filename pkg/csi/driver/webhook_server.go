@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"k8s.io/klog/v2"
 )
 
@@ -76,6 +77,9 @@ func (r *webhookCertReloader) reloadIfNeeded(initial bool) (*tls.Certificate, er
 	if err != nil {
 		if !initial && r.cached != nil {
 			klog.ErrorS(err, "Keeping last valid webhook TLS certificate after reload parse failure", "certPath", r.certPath, "keyPath", r.keyPath)
+			telemetry.CaptureError(context.Background(), "webhook", "tls_reload_parse", err, map[string]string{
+				"cert_path": r.certPath,
+			})
 			return r.cached, nil
 		}
 		return nil, err
@@ -151,6 +155,9 @@ func (d *Driver) maybeStartWebhookServer(ctx context.Context) {
 	server, listener, ready, err := newWebhookHTTPServer(d, addr, certPath, keyPath)
 	if err != nil {
 		klog.ErrorS(err, "Failed to initialize last-node preference webhook server", "addr", addr)
+		telemetry.CaptureError(ctx, "webhook", "startup", err, map[string]string{
+			"addr": addr,
+		})
 		return
 	}
 
@@ -167,6 +174,9 @@ func (d *Driver) maybeStartWebhookServer(ctx context.Context) {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			ready.Store(false)
 			klog.ErrorS(err, "Last-node preference webhook server failed")
+			telemetry.CaptureError(ctx, "webhook", "serve", err, map[string]string{
+				"addr": addr,
+			})
 		}
 	}()
 }

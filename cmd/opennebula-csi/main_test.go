@@ -1,7 +1,10 @@
 package main
 
 import (
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -218,4 +221,59 @@ func TestMainCLIHelpersAndValidation(t *testing.T) {
 	*preflightNodeStageSecrets = ""
 	*preflightProvisionerSecrets = "bad-prov-ref"
 	require.Equal(t, 1, handle(cfg))
+}
+
+func TestComponentForMode(t *testing.T) {
+	require.Equal(t, "controller", componentForMode("driver", ""))
+	require.Equal(t, "controller", componentForMode("", ""))
+	require.Equal(t, "node", componentForMode("driver", "worker-1"))
+	require.Equal(t, "inventory-controller", componentForMode("inventory-controller", ""))
+	require.Equal(t, "cli", componentForMode("sentry-test", ""))
+	require.Equal(t, "preflight", componentForMode("preflight", ""))
+}
+
+func TestSentryTestModeCLI(t *testing.T) {
+	t.Run("disabled returns exit code 1", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "preflight-current-fixture", "--mode=sentry-test")
+		cmd.Env = []string{}
+		var stdout, stderr strings.Builder
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Empty(t, strings.TrimSpace(stdout.String()))
+	})
+
+	t.Run("enabled prints only event ID and never DSN", func(t *testing.T) {
+		received := make(chan string, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			received <- string(raw)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		}))
+		defer srv.Close()
+
+		dsn := "http://publickey@" + strings.TrimPrefix(srv.URL, "http://") + "/42"
+		cmd := exec.Command(os.Args[0], "preflight-current-fixture", "--mode=sentry-test")
+		cmd.Env = []string{
+			"ONE_CSI_SENTRY_DSN=" + dsn,
+			"ONE_CSI_SENTRY_CLUSTER=test-cluster",
+		}
+		var stdout, stderr strings.Builder
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		require.NoError(t, cmd.Run(), "stderr=%s", stderr.String())
+
+		out := strings.TrimSpace(stdout.String())
+		require.NotEmpty(t, out)
+		require.NotContains(t, out, "\n")
+		require.NotContains(t, out, dsn)
+		require.NotContains(t, out, "publickey")
+		require.NotContains(t, stderr.String(), dsn)
+		require.NotContains(t, stderr.String(), "publickey")
+		require.NotEmpty(t, <-received)
+	})
 }

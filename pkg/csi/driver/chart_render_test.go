@@ -658,3 +658,127 @@ func TestChartLastNodeWebhookModesAndDefaults(t *testing.T) {
 	require.True(t, certCM)
 	require.Contains(t, mwcCM.Annotations, "cert-manager.io/inject-ca-from")
 }
+
+func TestChartRendersSentryEnv(t *testing.T) {
+	findContainerEnvs := func(t *testing.T, rendered map[string]string) map[string]map[string]corev1.EnvVar {
+		t.Helper()
+		out := map[string]map[string]corev1.EnvVar{}
+
+		var sts appsv1.StatefulSet
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-controller-server.yaml"]), &sts))
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			if c.Name == "opennebula-csi" {
+				out["controller"] = map[string]corev1.EnvVar{}
+				for _, e := range c.Env {
+					out["controller"][e.Name] = e
+				}
+			}
+		}
+
+		var ds appsv1.DaemonSet
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-node-server.yaml"]), &ds))
+		for _, c := range ds.Spec.Template.Spec.Containers {
+			if c.Name == "opennebula-csi" {
+				out["node"] = map[string]corev1.EnvVar{}
+				for _, e := range c.Env {
+					out["node"][e.Name] = e
+				}
+			}
+		}
+
+		var inv appsv1.Deployment
+		require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/inventory-controller.yaml"]), &inv))
+		for _, c := range inv.Spec.Template.Spec.Containers {
+			if c.Name == "inventory-controller" {
+				out["inventory"] = map[string]corev1.EnvVar{}
+				for _, e := range c.Env {
+					out["inventory"][e.Name] = e
+				}
+			}
+		}
+
+		require.Len(t, out, 3)
+		return out
+	}
+
+	t.Run("disabled emits no sentry env vars or dsn", func(t *testing.T) {
+		inlineDSN := "https://secretkey@sentry.example.invalid/99"
+		rendered := renderChartTemplatesWithInput(t, map[string]interface{}{
+			"inventoryController": map[string]interface{}{"enabled": true},
+			"sentry": map[string]interface{}{
+				"enabled": false,
+				"dsn":     inlineDSN,
+			},
+		})
+		for name, manifest := range rendered {
+			require.NotContains(t, manifest, "ONE_CSI_SENTRY_", "template %s must not emit sentry env vars when disabled", name)
+			require.NotContains(t, manifest, inlineDSN, "template %s must not emit sentry dsn when disabled", name)
+		}
+		envsByComp := findContainerEnvs(t, rendered)
+		for comp, envs := range envsByComp {
+			require.NotContains(t, envs, "ONE_CSI_SENTRY_DSN", comp)
+		}
+	})
+
+	t.Run("enabled with existingSecret prefers secretKeyRef over inline dsn", func(t *testing.T) {
+		inlineDSN := "https://should-not-appear@sentry.example.invalid/1"
+		rendered := renderChartTemplatesWithInput(t, map[string]interface{}{
+			"inventoryController": map[string]interface{}{"enabled": true},
+			"sentry": map[string]interface{}{
+				"enabled": true,
+				"dsn":     inlineDSN,
+				"existingSecret": map[string]interface{}{
+					"name": "sentry-credentials",
+					"key":  "DSN_KEY",
+				},
+				"environment":      "production",
+				"cluster":          "prod-eu-1",
+				"release":          "v0.7.0",
+				"sampleRate":       "0.5",
+				"tracesSampleRate": "0.2",
+				"logsEnabled":      false,
+			},
+		})
+		for name, manifest := range rendered {
+			require.NotContains(t, manifest, inlineDSN, "template %s must not emit inline dsn when existingSecret is set", name)
+		}
+		envsByComp := findContainerEnvs(t, rendered)
+		for comp, envs := range envsByComp {
+			dsnEnv, ok := envs["ONE_CSI_SENTRY_DSN"]
+			require.True(t, ok, "missing ONE_CSI_SENTRY_DSN on %s", comp)
+			require.Empty(t, dsnEnv.Value, comp)
+			require.NotNil(t, dsnEnv.ValueFrom, comp)
+			require.NotNil(t, dsnEnv.ValueFrom.SecretKeyRef, comp)
+			require.Equal(t, "sentry-credentials", dsnEnv.ValueFrom.SecretKeyRef.Name, comp)
+			require.Equal(t, "DSN_KEY", dsnEnv.ValueFrom.SecretKeyRef.Key, comp)
+
+			require.Equal(t, "production", envs["ONE_CSI_SENTRY_ENVIRONMENT"].Value, comp)
+			require.Equal(t, "prod-eu-1", envs["ONE_CSI_SENTRY_CLUSTER"].Value, comp)
+			require.Equal(t, "v0.7.0", envs["ONE_CSI_SENTRY_RELEASE"].Value, comp)
+			require.Equal(t, "0.5", envs["ONE_CSI_SENTRY_SAMPLE_RATE"].Value, comp)
+			require.Equal(t, "0.2", envs["ONE_CSI_SENTRY_TRACES_SAMPLE_RATE"].Value, comp)
+			require.Equal(t, "false", envs["ONE_CSI_SENTRY_LOGS_ENABLED"].Value, comp)
+		}
+	})
+
+	t.Run("enabled with inline dsn emits literal env", func(t *testing.T) {
+		inlineDSN := "https://pub@sentry.example.invalid/2"
+		rendered := renderChartTemplatesWithInput(t, map[string]interface{}{
+			"inventoryController": map[string]interface{}{"enabled": true},
+			"sentry": map[string]interface{}{
+				"enabled": true,
+				"dsn":     inlineDSN,
+			},
+		})
+		envsByComp := findContainerEnvs(t, rendered)
+		for comp, envs := range envsByComp {
+			dsnEnv, ok := envs["ONE_CSI_SENTRY_DSN"]
+			require.True(t, ok, comp)
+			require.Equal(t, inlineDSN, dsnEnv.Value, comp)
+			require.Nil(t, dsnEnv.ValueFrom, comp)
+			require.Equal(t, "1.0", envs["ONE_CSI_SENTRY_SAMPLE_RATE"].Value, comp)
+			require.Equal(t, "0.1", envs["ONE_CSI_SENTRY_TRACES_SAMPLE_RATE"].Value, comp)
+			require.Equal(t, "true", envs["ONE_CSI_SENTRY_LOGS_ENABLED"].Value, comp)
+		}
+	})
+}

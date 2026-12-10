@@ -8,6 +8,7 @@ require (
 	github.com/OpenNebula/one/src/oca/go/src/goca v0.0.0-20260911155801-108d8922c207
 	github.com/container-storage-interface/spec v1.13.0
 	github.com/evanphx/json-patch/v5 v5.9.11
+	github.com/getsentry/sentry-go v0.50.1
 	github.com/google/cel-go v0.29.0
 	github.com/google/uuid v1.6.0
 	github.com/kubernetes-csi/csi-lib-utils v0.24.0

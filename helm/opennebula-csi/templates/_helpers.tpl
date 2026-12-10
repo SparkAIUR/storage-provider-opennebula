@@ -426,6 +426,42 @@ seccompProfile:
 {{- end }}
 {{- end }}
 
+{{- define "opennebula-csi.sentryEnv" -}}
+{{- $sentry := (get .Values "sentry") | default dict -}}
+{{- if (get $sentry "enabled") | default false -}}
+  {{- $existingSecret := (get $sentry "existingSecret") | default dict -}}
+  {{- $secretName := trim (printf "%v" ((get $existingSecret "name") | default "")) -}}
+  {{- $secretKey := trim (printf "%v" ((get $existingSecret "key") | default "SENTRY_DSN")) -}}
+  {{- if eq $secretKey "" -}}{{- $secretKey = "SENTRY_DSN" -}}{{- end -}}
+  {{- $dsn := trim (printf "%v" ((get $sentry "dsn") | default "")) -}}
+  {{- $environment := trim (printf "%v" ((get $sentry "environment") | default "")) -}}
+  {{- $cluster := trim (printf "%v" ((get $sentry "cluster") | default "")) -}}
+  {{- $release := trim (printf "%v" ((get $sentry "release") | default "")) -}}
+  {{- $sampleRate := (get $sentry "sampleRate") | default "1.0" -}}
+  {{- $tracesSampleRate := (get $sentry "tracesSampleRate") | default "0.1" -}}
+  {{- $logsEnabled := dig "logsEnabled" true $sentry -}}
+  {{- $envs := list -}}
+  {{- if $secretName -}}
+    {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_DSN" "valueFrom" (dict "secretKeyRef" (dict "name" $secretName "key" $secretKey))) -}}
+  {{- else if $dsn -}}
+    {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_DSN" "value" $dsn) -}}
+  {{- end -}}
+  {{- if $environment -}}
+    {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_ENVIRONMENT" "value" $environment) -}}
+  {{- end -}}
+  {{- if $cluster -}}
+    {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_CLUSTER" "value" $cluster) -}}
+  {{- end -}}
+  {{- if $release -}}
+    {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_RELEASE" "value" $release) -}}
+  {{- end -}}
+  {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_SAMPLE_RATE" "value" (printf "%v" $sampleRate)) -}}
+  {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_TRACES_SAMPLE_RATE" "value" (printf "%v" $tracesSampleRate)) -}}
+  {{- $envs = append $envs (dict "name" "ONE_CSI_SENTRY_LOGS_ENABLED" "value" (printf "%v" $logsEnabled)) -}}
+  {{- toYaml $envs -}}
+{{- end -}}
+{{- end }}
+
 {{- define "opennebula-csi.normalizedEnv" -}}
 {{- $env := deepCopy . -}}
 {{- range $field := list "value" "valueFrom" -}}

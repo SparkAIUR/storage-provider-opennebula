@@ -326,6 +326,19 @@ sidecarImages:
     tag: v2.20.0
     digest: ""
 
+sentry:
+  enabled: false
+  dsn: ""
+  existingSecret:
+    name: ""
+    key: "SENTRY_DSN"
+  environment: ""
+  cluster: ""
+  release: ""
+  sampleRate: "1.0"
+  tracesSampleRate: "0.1"
+  logsEnabled: true
+
 probes:
   enabled: true
   startup: {periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 60}

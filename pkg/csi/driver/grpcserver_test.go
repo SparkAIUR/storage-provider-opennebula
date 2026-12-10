@@ -2,13 +2,21 @@ package driver
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestParseGRPCServerEndpointUnix(t *testing.T) {
@@ -111,4 +119,66 @@ func TestGRPCServerForceStop(t *testing.T) {
 
 	_, err = os.Stat(socketPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestGRPCServerLogInterceptorTelemetry(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		payloads = append(payloads, string(raw))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("ONE_CSI_SENTRY_DSN", "http://pub@"+strings.TrimPrefix(srv.URL, "http://")+"/1")
+	t.Setenv("ONE_CSI_SENTRY_CLUSTER", "grpc-test")
+	flush, err := telemetry.InitFromEnv("controller", "v0.7.0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		flush()
+		t.Setenv("ONE_CSI_SENTRY_DSN", "")
+		t.Setenv("SENTRY_DSN", "")
+		_, _ = telemetry.InitFromEnv("", "")
+	})
+
+	// Benign / leader-handoff statuses should be suppressed.
+	_, err = logInterceptor(context.Background(), "req", &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}, func(ctx context.Context, req any) (any, error) {
+		return nil, status.Error(codes.Aborted, "busy")
+	})
+	require.Error(t, err)
+
+	_, err = logInterceptor(context.Background(), "req", &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}, func(ctx context.Context, req any) (any, error) {
+		return nil, status.Error(codes.Unavailable, "controller replica is not leader for lease kube-system/opennebula-csi-controller; retry later")
+	})
+	require.Error(t, err)
+
+	// Real gRPC error is captured.
+	_, err = logInterceptor(context.Background(), "req", &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}, func(ctx context.Context, req any) (any, error) {
+		return nil, status.Error(codes.Internal, "disk creation failed ONE_AUTH=oneadmin:pw")
+	})
+	require.Error(t, err)
+
+	// Panic is captured and re-panicked.
+	require.PanicsWithValue(t, "grpc-boom", func() {
+		_, _ = logInterceptor(context.Background(), "req", &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/DeleteVolume"}, func(ctx context.Context, req any) (any, error) {
+			panic("grpc-boom")
+		})
+	})
+
+	flush()
+
+	mu.Lock()
+	joined := strings.Join(payloads, "\n")
+	count := len(payloads)
+	mu.Unlock()
+
+	require.Equal(t, 2, count)
+	require.Contains(t, joined, "/csi.v1.Controller/CreateVolume")
+	require.Contains(t, joined, "grpc-boom")
+	require.NotContains(t, joined, "oneadmin:pw")
+	require.NotContains(t, joined, "not leader for lease")
 }

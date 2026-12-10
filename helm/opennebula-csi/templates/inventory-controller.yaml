@@ -67,6 +67,9 @@ spec:
             {{- end }}
           env:
 {{ include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "inventoryController") | nindent 12 }}
+            {{- with include "opennebula-csi.sentryEnv" . }}
+              {{- . | nindent 12 }}
+            {{- end }}
             {{- with $inventoryExtraEnv }}
 {{ toYaml . | nindent 12 }}
             {{- end }}

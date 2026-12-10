@@ -129,6 +129,9 @@ spec:
             - name: ONE_CSI_CONTROLLER_LEADER_ELECTION_RETRY_PERIOD_SECONDS
               value: {{ $leaderElectionRetryPeriod | quote }}
 {{ include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "controller") | nindent 12 }}
+            {{- with include "opennebula-csi.sentryEnv" . }}
+              {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.controller.extraEnv }}
 {{ toYaml . | nindent 12 }}
             {{- end }}

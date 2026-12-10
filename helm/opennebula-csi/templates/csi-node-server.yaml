@@ -91,6 +91,9 @@ spec:
 {{ include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "node" "inventoryEnabledOverride" false) | nindent 12 }}
             - name: ONE_CSI_NODE_REQUIRE_TOPOLOGY
               value: {{ .Values.node.requireTopology | quote }}
+            {{- with include "opennebula-csi.sentryEnv" . }}
+              {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.node.extraEnv }}
 {{ toYaml . | nindent 12 }}
             {{- end }}

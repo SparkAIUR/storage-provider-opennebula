@@ -10,16 +10,20 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -239,4 +243,50 @@ func TestLastNodePreferenceWebhookHTTPValidation(t *testing.T) {
 		assert.True(t, outReview.Response.Allowed)
 		assert.NotEmpty(t, outReview.Response.Patch)
 	})
+}
+
+func TestWebhookServerReportsErrorsToSentry(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		payloads = append(payloads, string(raw))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("ONE_CSI_SENTRY_DSN", "http://pub@"+strings.TrimPrefix(srv.URL, "http://")+"/1")
+	flush, err := telemetry.InitFromEnv("controller", "v0.7.0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		flush()
+		t.Setenv("ONE_CSI_SENTRY_DSN", "")
+		t.Setenv("SENTRY_DSN", "")
+		_, _ = telemetry.InitFromEnv("", "")
+	})
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, webhookCertFile)
+	keyPath := filepath.Join(dir, webhookKeyFile)
+	writeTestWebhookCert(t, certPath, keyPath, 101)
+
+	reloader, err := newWebhookCertReloader(certPath, keyPath)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(certPath, []byte("invalid-pem"), 0600))
+	cached, err := reloader.getCertificate(nil)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+
+	flush()
+
+	mu.Lock()
+	joined := strings.Join(payloads, "\n")
+	mu.Unlock()
+
+	require.Contains(t, joined, "tls_reload_parse")
+	require.Contains(t, joined, "webhook")
 }

@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"math"
 	"os"
 	"os/signal"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/driver"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	inventorycontroller "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/controller"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -74,6 +76,14 @@ func main() {
 }
 
 func handle(cfg config.CSIPluginConfig) int {
+	component := componentForMode(*mode, *nodeID)
+	flushTelemetry, err := telemetry.InitFromEnv(component, "")
+	if err != nil {
+		klog.Warningf("Sentry telemetry disabled due to initialization error: %s", telemetry.ScrubString(err.Error()))
+	}
+	defer flushTelemetry()
+	defer telemetry.RecoverPanic(component)
+
 	mounter := mount.NewSafeFormatAndMount(
 		mount.New(""), // using default linux mounter implementation
 		exec.New(),
@@ -206,9 +216,33 @@ func handle(cfg config.CSIPluginConfig) int {
 			return 1
 		}
 		return 0
+	case "sentry-test":
+		eventID, err := telemetry.SendTestEvent(ctx, "cli", os.Getenv("ONE_CSI_SENTRY_CLUSTER"), "")
+		if err != nil {
+			klog.Errorf("Sentry test failed: %s", telemetry.ScrubString(err.Error()))
+			return 1
+		}
+		_, _ = fmt.Fprintln(os.Stdout, eventID)
+		return 0
 	default:
 		klog.Errorf("Unsupported mode %q", *mode)
 		return 1
+	}
+}
+
+func componentForMode(runMode, node string) string {
+	switch strings.TrimSpace(runMode) {
+	case "", "driver":
+		if strings.TrimSpace(node) != "" {
+			return "node"
+		}
+		return "controller"
+	case "inventory-controller":
+		return "inventory-controller"
+	case "sentry-test":
+		return "cli"
+	default:
+		return strings.TrimSpace(runMode)
 	}
 }
 
