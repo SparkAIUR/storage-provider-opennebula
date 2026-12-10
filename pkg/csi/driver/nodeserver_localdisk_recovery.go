@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -728,6 +729,16 @@ func (ns *NodeServer) recordLocalDiskRecoveryFailure(session localDiskSession, e
 	session.LastRecoveredAt = &now
 	ns.recordLocalDiskSession(session)
 	ns.recordLocalVolumeHealth("recovery", "failed")
+	if !errors.Is(err, context.Canceled) {
+		nodeID := ""
+		if ns != nil && ns.Driver != nil {
+			nodeID = ns.Driver.nodeID
+		}
+		telemetry.CaptureError(context.Background(), "node", "localdisk_recovery", err, map[string]string{
+			"volume_id": session.VolumeID,
+			"node_id":   nodeID,
+		})
+	}
 	return err
 }
 

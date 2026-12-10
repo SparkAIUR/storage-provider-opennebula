@@ -18,6 +18,7 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -371,6 +372,16 @@ func (m *sharedFilesystemRecoveryManager) recoverQueuedVolume(ctx context.Contex
 		lastFailure := m.lastFailures[volumeID]
 		if lastFailure.IsZero() || time.Since(lastFailure) > 10*time.Minute {
 			klog.ErrorS(err, "Shared filesystem recovery failed", "volumeID", volumeID, "duration", time.Since(started))
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				nodeID := ""
+				if m.ns != nil && m.ns.Driver != nil {
+					nodeID = m.ns.Driver.nodeID
+				}
+				telemetry.CaptureError(ctx, "node", "sharedfs_recovery", err, map[string]string{
+					"volume_id": volumeID,
+					"node_id":   nodeID,
+				})
+			}
 			m.lastFailures[volumeID] = time.Now()
 		}
 		outcome := "failed"

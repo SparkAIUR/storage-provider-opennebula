@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -332,6 +334,8 @@ func (s *Syncer) syncDatastoresOnce(ctx context.Context) error {
 	}
 	if err == nil {
 		s.recordDatastoreSyncSuccess()
+	} else if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		telemetry.CaptureError(ctx, "inventory-controller", "sync_datastores", err, nil)
 	}
 	return err
 }
@@ -347,6 +351,8 @@ func (s *Syncer) syncNodesOnce(ctx context.Context) error {
 	}
 	if err == nil {
 		s.recordNodeSyncSuccess()
+	} else if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		telemetry.CaptureError(ctx, "inventory-controller", "sync_nodes", err, nil)
 	}
 	return err
 }
