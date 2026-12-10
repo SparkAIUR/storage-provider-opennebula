@@ -41,3 +41,6 @@ __pycache__/
 *.pyc
 _candidate/
 _stable/
+/plans
+/.worktrees
+/memory-bank
