@@ -420,7 +420,7 @@ func TestAttachmentReconcilerPrunesDeletedVolumeState(t *testing.T) {
 				state.Mode = recoveryModeManual
 			})
 			require.NoError(t, err)
-			require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+			require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 				VolumeID:     volume,
 				NodeID:       "node-a",
 				Backend:      "local",

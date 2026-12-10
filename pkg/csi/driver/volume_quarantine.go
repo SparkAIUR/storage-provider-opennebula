@@ -53,6 +53,9 @@ func (m *VolumeQuarantineManager) LoadFromConfigMap(ctx context.Context) error {
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeQuarantineStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]VolumeQuarantineState{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err
@@ -153,8 +156,9 @@ func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQ
 	sort.Ints(state.OwnerVMIDs)
 	state.LastObservedAt = now
 
-	m.mu.Lock()
+	m.mu.RLock()
 	previous, hadPrevious := m.entries[state.VolumeID]
+	m.mu.RUnlock()
 	if hadPrevious && sameQuarantineSeries(previous, state) {
 		state.FirstObservedAt = previous.FirstObservedAt
 		state.FailureCount = previous.FailureCount + 1
@@ -168,12 +172,13 @@ func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQ
 	} else {
 		state.ExpiresAt = time.Time{}
 	}
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
 
 	if err := m.persistEntry(ctx, state); err != nil {
 		return state, active, err
 	}
+	m.mu.Lock()
+	m.entries[state.VolumeID] = state
+	m.mu.Unlock()
 	return state, active, nil
 }
 
@@ -188,13 +193,15 @@ func (m *VolumeQuarantineManager) Clear(ctx context.Context, volumeID string) er
 		return nil
 	}
 	volumeID = strings.TrimSpace(volumeID)
+	if m.runtime != nil && m.runtime.enabled {
+		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeQuarantineStateConfigMapName, volumeID); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	delete(m.entries, volumeID)
 	m.mu.Unlock()
-	if m.runtime == nil || !m.runtime.enabled {
-		return nil
-	}
-	return m.runtime.DeleteConfigMapKey(ctx, m.namespace, volumeQuarantineStateConfigMapName, volumeID)
+	return nil
 }
 
 func (m *VolumeQuarantineManager) Snapshot() map[string]VolumeQuarantineState {

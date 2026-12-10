@@ -3802,7 +3802,7 @@ func TestControllerPublishVolumeReusesStickyAttachmentOnSameNode(t *testing.T) {
 		annotationRestartOpt: restartOptimizationAnnotationValue,
 	})
 	driver := newStickyTestDriver(t, pv, pvc)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-reuse",
 		NodeID:       "node-1",
 		Backend:      "local",
@@ -3837,7 +3837,7 @@ func TestControllerPublishVolumeBlocksStickyAttachmentOnDifferentNode(t *testing
 		annotationRestartOpt: restartOptimizationAnnotationValue,
 	})
 	driver := newStickyTestDriver(t, pv, pvc)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-move",
 		NodeID:       "node-old",
 		Backend:      "local",
@@ -3874,7 +3874,7 @@ func TestControllerPublishVolumeAllowsOverrideForProtectedCrossNodeAttach(t *tes
 	pv.Annotations[annotationAllowCrossNodeUntil] = time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339)
 	pv.ResourceVersion = "1"
 	driver := newStickyTestDriver(t, pv, pvc, newReadyNode("node-old", true), newReadyNode("node-new", true))
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-move-override",
 		NodeID:       "node-old",
 		Backend:      "local",
@@ -3915,7 +3915,7 @@ func TestControllerPublishVolumeClearsStickyWhenOldAttachmentAlreadyAbsent(t *te
 		annotationRestartOpt: restartOptimizationAnnotationValue,
 	})
 	driver := newStickyTestDriver(t, pv, pvc)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-absent",
 		NodeID:       "node-old",
 		Backend:      "local",
@@ -3961,7 +3961,7 @@ func TestControllerPublishVolumeBlocksCrossNodeWhenOldNodeHotplugStuck(t *testin
 			},
 		},
 	})
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-stuck",
 		NodeID:       "node-old",
 		Backend:      "local",
@@ -4035,7 +4035,7 @@ func TestExpireStickyDetachClearsAlreadyAbsentAttachment(t *testing.T) {
 		GraceSeconds: 60,
 		Reason:       "stateful_restart",
 	}
-	require.NoError(t, driver.stickyAttachments.StartGrace(state))
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), state))
 
 	mockProvider := new(MockOpenNebulaVolumeProviderTestify)
 	mockProvider.On("VolumeExists", mock.Anything, "vol-expired-absent").Return(1, 1, nil)

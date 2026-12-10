@@ -68,6 +68,9 @@ func (m *HostArtifactQuarantineManager) LoadFromConfigMap(ctx context.Context) e
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, hostArtifactStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]HostArtifactQuarantineState{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err
@@ -306,8 +309,9 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 	}
 	state.LastObservedAt = now
 
-	m.mu.Lock()
+	m.mu.RLock()
 	previous, hadPrevious := m.entries[state.Key]
+	m.mu.RUnlock()
 	if hadPrevious && sameHostArtifactSeries(previous, state) {
 		state.FirstObservedAt = previous.FirstObservedAt
 		state.FailureCount = previous.FailureCount + 1
@@ -321,12 +325,13 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 	} else {
 		state.ExpiresAt = time.Time{}
 	}
-	m.entries[state.Key] = state
-	m.mu.Unlock()
 
 	if err := m.persistEntry(ctx, state); err != nil {
 		return state, active, err
 	}
+	m.mu.Lock()
+	m.entries[state.Key] = state
+	m.mu.Unlock()
 	return state, active, nil
 }
 
@@ -342,13 +347,53 @@ func (m *HostArtifactQuarantineManager) Clear(ctx context.Context, key string) e
 		return nil
 	}
 	key = strings.TrimSpace(key)
+	if m.runtime != nil && m.runtime.enabled {
+		if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, hostArtifactStateConfigMapName, key); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	delete(m.entries, key)
 	m.mu.Unlock()
-	if m.runtime == nil || !m.runtime.enabled {
+	return nil
+}
+
+func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volumeID string) error {
+	volumeID = strings.TrimSpace(volumeID)
+	if m == nil || volumeID == "" {
 		return nil
 	}
-	return m.runtime.DeleteConfigMapKey(ctx, m.namespace, hostArtifactStateConfigMapName, key)
+	keys := map[string]struct{}{}
+	for key, state := range m.Snapshot() {
+		if strings.TrimSpace(state.VolumeID) == volumeID || strings.TrimSpace(key) == volumeID {
+			keys[key] = struct{}{}
+		}
+	}
+	if m.runtime != nil && m.runtime.enabled {
+		cm, err := m.runtime.GetConfigMap(ctx, m.namespace, hostArtifactStateConfigMapName)
+		if err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+		if err == nil && cm != nil {
+			for key, raw := range cm.Data {
+				var state HostArtifactQuarantineState
+				if jsonErr := json.Unmarshal([]byte(raw), &state); jsonErr == nil {
+					if strings.TrimSpace(state.VolumeID) == volumeID || strings.TrimSpace(key) == volumeID {
+						keys[key] = struct{}{}
+					}
+				} else if strings.TrimSpace(key) == volumeID {
+					keys[key] = struct{}{}
+				}
+			}
+		}
+	}
+	var firstErr error
+	for key := range keys {
+		if err := m.Clear(ctx, key); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (m *HostArtifactQuarantineManager) Snapshot() map[string]HostArtifactQuarantineState {

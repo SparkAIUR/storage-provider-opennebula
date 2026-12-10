@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,12 +163,20 @@ func TestSharedFilesystemDiscoverySeparatesGenericFuseSources(t *testing.T) {
 }
 
 func TestSharedFilesystemCommandCancellationPreventsLateWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "late-write")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "late-write")
+	pidPath := filepath.Join(dir, "child.pid")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, err := runSharedFilesystemCommand(ctx, "sh", "-c", "sleep 0.2; printf late > \"$1\"", "test", path)
+	_, err := runSharedFilesystemCommand(ctx, "sh", "-c", "printf '%s' \"$$\" > \"$2\"; sleep 0.2; printf late > \"$1\"", "test", path, pidPath)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	time.Sleep(250 * time.Millisecond)
+	if rawPID, readErr := os.ReadFile(pidPath); readErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
+			require.Eventually(t, func() bool {
+				return syscall.Kill(-pid, 0) != nil
+			}, 2*time.Second, 2*time.Millisecond)
+		}
+	}
 	_, err = os.Stat(path)
 	require.True(t, os.IsNotExist(err), fmt.Sprint(err))
 }

@@ -125,13 +125,17 @@ func (m *MaintenanceModeManager) Reconcile(ctx context.Context) error {
 	}
 
 	active, aliasPresent := maintenanceModeActive(cm.Data)
+	isLeader := m.driver == nil || m.driver.controllerLeadership == nil || m.driver.controllerLeadership.IsLeader()
 	if !active {
 		m.setState(false, false, aliasPresent)
 		if m.driver != nil && m.driver.metrics != nil {
 			m.driver.metrics.SetMaintenanceActive(false)
 			m.driver.metrics.SetMaintenanceProtectedVolumes(0)
 		}
-		if err := m.clearReadyKeys(ctx); err != nil {
+		if !isLeader {
+			return nil
+		}
+		if err := m.clearReadyKeys(ctx, cm); err != nil {
 			return err
 		}
 		m.releaseMaintenanceHolds(ctx)
@@ -139,6 +143,9 @@ func (m *MaintenanceModeManager) Reconcile(ctx context.Context) error {
 	}
 
 	m.setState(true, false, aliasPresent)
+	if !isLeader {
+		return nil
+	}
 	if m.driver != nil && m.driver.metrics != nil {
 		m.driver.metrics.SetMaintenanceActive(true)
 		m.driver.metrics.RecordMaintenance("mode", "active")
@@ -242,11 +249,35 @@ func (m *MaintenanceModeManager) publishReady(ctx context.Context, aliasReady bo
 	return m.runtime.UpsertConfigMapData(ctx, m.namespace, hotplugStateConfigMapName, data)
 }
 
-func (m *MaintenanceModeManager) clearReadyKeys(ctx context.Context) error {
-	if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, hotplugStateConfigMapName, maintenanceReadyKey); err != nil {
-		return err
+func (m *MaintenanceModeManager) clearReadyKeys(ctx context.Context, cm *corev1.ConfigMap) error {
+	if cm == nil {
+		var err error
+		cm, err = m.runtime.GetConfigMap(ctx, m.namespace, hotplugStateConfigMapName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
 	}
-	return m.runtime.DeleteConfigMapKey(ctx, m.namespace, hotplugStateConfigMapName, maintenanceReadyAliasKey)
+	if cm.Data != nil {
+		if _, exists := cm.Data[maintenanceReadyKey]; exists {
+			if err := m.runtime.DeleteConfigMapKey(ctx, m.namespace, hotplugStateConfigMapName, maintenanceReadyKey); err != nil {
+				return err
+			}
+		}
+		if _, exists := cm.Data[maintenanceReadyAliasKey]; exists {
+			return m.runtime.DeleteConfigMapKey(ctx, m.namespace, hotplugStateConfigMapName, maintenanceReadyAliasKey)
+		}
+	}
+	return nil
+}
+
+func driverCSIName(d *Driver) string {
+	if d != nil && strings.TrimSpace(d.name) != "" {
+		return strings.TrimSpace(d.name)
+	}
+	return DefaultDriverName
 }
 
 func (m *MaintenanceModeManager) prepare(ctx context.Context) maintenancePrepareReport {
@@ -265,10 +296,11 @@ func (m *MaintenanceModeManager) prepare(ctx context.Context) maintenancePrepare
 		return report
 	}
 	attachedByPV, conflicts := maintenanceAttachedNodesByPV(vas.Items)
+	driverName := driverCSIName(m.driver)
 
 	for i := range pvs.Items {
 		pv := &pvs.Items[i]
-		if !eligibleForLastNodePreference(pv) {
+		if !eligibleForLastNodePreferenceForDriver(pv, driverName) {
 			continue
 		}
 		volumeHandle := strings.TrimSpace(pv.Spec.CSI.VolumeHandle)
@@ -442,7 +474,7 @@ func (m *MaintenanceModeManager) releaseMaintenanceHolds(ctx context.Context) {
 		state.StartedAt = now
 		state.ExpiresAt = now.Add(delay)
 		state.GraceSeconds = int(delay.Seconds())
-		if err := m.driver.stickyAttachments.Update(state); err != nil {
+		if err := m.driver.stickyAttachments.Update(ctx, state); err != nil {
 			klog.V(2).InfoS("Failed to release maintenance sticky attachment", "volumeID", state.VolumeID, "err", err)
 			m.recordMaintenanceOutcome("release", "error")
 			continue

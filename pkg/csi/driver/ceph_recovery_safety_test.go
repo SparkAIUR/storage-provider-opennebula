@@ -150,9 +150,8 @@ func TestControllerManualUnpublishPreservesUnobservedProvenance(t *testing.T) {
 				require.NoError(t, err)
 				detached, err := f.server.readAttachmentHistory(ctx, cephRestartVolume)
 				require.NoError(t, err)
-				require.False(t, detached.LastSafeDetachTime.IsZero())
-				require.Equal(t, f.node.Name, detached.LastSafeDetachNodeName)
-				record.LastSafeDetachTime, record.LastSafeDetachNodeName = detached.LastSafeDetachTime, detached.LastSafeDetachNodeName
+				require.True(t, detached.LastSafeDetachTime.IsZero())
+				require.Empty(t, detached.LastSafeDetachNodeName)
 				require.Equal(t, record, detached)
 
 				delete(f.pvc.Annotations, annotationRecoveryMode)
@@ -797,7 +796,8 @@ func TestControllerUnpublishCephPreservesPersistedRecoveryControlsForAUTO(t *tes
 					var control VolumeRecoveryControlState
 					require.NoError(t, json.Unmarshal([]byte(after.Data[cephRestartVolume]), &control))
 					require.Equal(t, recoveryModeManual, control.Mode)
-					require.False(t, historyAfter.LastSafeDetachTime.IsZero())
+					require.True(t, historyAfter.LastSafeDetachTime.IsZero())
+					require.Equal(t, historyBefore, historyAfter)
 					require.Zero(t, f.provider.inspections.Load())
 				} else {
 					require.Equal(t, before.Data, after.Data)

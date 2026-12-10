@@ -332,10 +332,8 @@ func (s *ControllerServer) settlePublishMoveDetach(ctx context.Context, volume s
 }
 
 func (s *ControllerServer) retryPublishMoveDetach(ctx context.Context, volume string, move *pendingPublishMove, requireRetired bool) error {
-	releaseNode := s.driver.operationLocks.Acquire(controllerNodeLockKey(move.Destination.Name))
-	defer releaseNode()
-	releaseVolume := s.driver.operationLocks.Acquire(controllerVolumeLockKey(volume))
-	defer releaseVolume()
+	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(move.Destination.Name), controllerVolumeLockKey(volume))
+	defer releaseLocks()
 	history, err := s.readAttachmentHistory(ctx, volume)
 	if err != nil {
 		return attachmentEvidenceUnavailable("pending Publish destination history is unverified", err)

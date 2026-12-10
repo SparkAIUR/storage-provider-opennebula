@@ -56,22 +56,19 @@ func NewStickyAttachmentManager(runtime *KubeRuntime, namespace string) *StickyA
 	}
 }
 
-func (m *StickyAttachmentManager) StartGrace(state StickyAttachmentState) error {
+func (m *StickyAttachmentManager) StartGrace(ctx context.Context, state StickyAttachmentState) error {
 	if m == nil {
 		return nil
 	}
 	if strings.TrimSpace(state.VolumeID) == "" {
 		return fmt.Errorf("volumeID is required")
 	}
+	if err := m.persistEntry(ctx, state); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.entries[state.VolumeID] = state
 	m.mu.Unlock()
-	if err := m.persistEntry(context.Background(), state); err != nil {
-		m.mu.Lock()
-		delete(m.entries, state.VolumeID)
-		m.mu.Unlock()
-		return err
-	}
 	return nil
 }
 
@@ -98,14 +95,17 @@ func (m *StickyAttachmentManager) Snapshot() map[string]StickyAttachmentState {
 	return snapshot
 }
 
-func (m *StickyAttachmentManager) Clear(volumeID string) error {
+func (m *StickyAttachmentManager) Clear(ctx context.Context, volumeID string) error {
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
+	}
+	if err := m.deleteEntry(ctx, volumeID); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	delete(m.entries, volumeID)
 	m.mu.Unlock()
-	return m.deleteEntry(context.Background(), volumeID)
+	return nil
 }
 
 func (state StickyAttachmentState) maintenanceHold() bool {
@@ -206,27 +206,19 @@ func (m *StickyAttachmentManager) clearReleasedPublishMoveGrace(ctx context.Cont
 	return nil
 }
 
-func (m *StickyAttachmentManager) Update(state StickyAttachmentState) error {
+func (m *StickyAttachmentManager) Update(ctx context.Context, state StickyAttachmentState) error {
 	if m == nil {
 		return nil
 	}
 	if strings.TrimSpace(state.VolumeID) == "" {
 		return fmt.Errorf("volumeID is required")
 	}
-	m.mu.Lock()
-	previous, hadPrevious := m.entries[state.VolumeID]
-	m.entries[state.VolumeID] = state
-	m.mu.Unlock()
-	if err := m.persistEntry(context.Background(), state); err != nil {
-		m.mu.Lock()
-		if hadPrevious {
-			m.entries[state.VolumeID] = previous
-		} else {
-			delete(m.entries, state.VolumeID)
-		}
-		m.mu.Unlock()
+	if err := m.persistEntry(ctx, state); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	m.entries[state.VolumeID] = state
+	m.mu.Unlock()
 	return nil
 }
 
@@ -271,6 +263,9 @@ func (m *StickyAttachmentManager) LoadFromConfigMap(ctx context.Context) error {
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, stickyAttachmentStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]StickyAttachmentState{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err

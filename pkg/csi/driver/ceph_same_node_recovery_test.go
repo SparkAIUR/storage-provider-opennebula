@@ -583,7 +583,7 @@ func TestControllerUnpublishCephPreservesExplicitManualRecovery(t *testing.T) {
 				require.NotNil(t, response)
 				require.Zero(t, f.provider.inspections.Load(), "explicit manual contract must not invoke automatic retention")
 				history, _ := f.server.driver.volumeHistory.Get(cephRestartVolume)
-				require.False(t, history.LastSafeDetachTime.IsZero(), "manual acknowledgement retains historical bookkeeping")
+				require.True(t, history.LastSafeDetachTime.IsZero(), "manual acknowledgement does not record safe detach while attached")
 				f.requireNoProviderMutation(t)
 			})
 		}

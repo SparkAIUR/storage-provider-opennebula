@@ -38,7 +38,7 @@ func auditVolumeAnnotations(scope string, annotations map[string]string) []Annot
 			Key:          annotationPreferredLastNode,
 			Value:        value,
 			Severity:     "warning",
-			Message:      "preferred-last-node is deprecated and will be removed in v0.6.0",
+			Message:      "preferred-last-node is deprecated and will be removed in a future release",
 			CanonicalKey: annotationPreferredNode,
 		})
 	}

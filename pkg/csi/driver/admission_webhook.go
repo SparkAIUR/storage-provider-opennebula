@@ -18,9 +18,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
-const lastNodePreferenceWebhookPath = "/mutate-v1-pod-last-node-preference"
+const (
+	lastNodePreferenceWebhookPath = "/mutate-v1-pod-last-node-preference"
+	maxAdmissionReviewBodyBytes   = 2 << 20
+)
 
 type jsonPatchOperation struct {
 	Op    string `json:"op"`
@@ -49,6 +53,36 @@ func NewLastNodePreferenceWebhook(driver *Driver) *LastNodePreferenceWebhook {
 	return &LastNodePreferenceWebhook{driver: driver}
 }
 
+func admissionReviewTypeMeta() metav1.TypeMeta {
+	return metav1.TypeMeta{
+		APIVersion: admissionv1.SchemeGroupVersion.String(),
+		Kind:       "AdmissionReview",
+	}
+}
+
+func writeAdmissionReviewResponse(rw http.ResponseWriter, statusCode int, review admissionv1.AdmissionReview) {
+	review.TypeMeta = admissionReviewTypeMeta()
+	rw.Header().Set("Content-Type", "application/json")
+	if statusCode > 0 {
+		rw.WriteHeader(statusCode)
+	}
+	_ = json.NewEncoder(rw).Encode(review)
+}
+
+func writeAdmissionReviewError(rw http.ResponseWriter, statusCode int, uid types.UID, err error) {
+	msg := "invalid admission review request"
+	if err != nil {
+		msg = err.Error()
+	}
+	writeAdmissionReviewResponse(rw, statusCode, admissionv1.AdmissionReview{
+		Response: &admissionv1.AdmissionResponse{
+			UID:     uid,
+			Allowed: false,
+			Result:  &metav1.Status{Message: msg},
+		},
+	})
+}
+
 func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
@@ -56,15 +90,22 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 	}
 
 	var review admissionv1.AdmissionReview
-	if err := json.NewDecoder(req.Body).Decode(&review); err != nil {
-		rw.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(rw).Encode(admissionv1.AdmissionReview{
-			Response: &admissionv1.AdmissionResponse{
-				UID:     review.Request.UID,
-				Allowed: false,
-				Result:  &metav1.Status{Message: err.Error()},
-			},
-		})
+	limitedBody := http.MaxBytesReader(rw, req.Body, maxAdmissionReviewBodyBytes)
+	if err := json.NewDecoder(limitedBody).Decode(&review); err != nil {
+		statusCode := http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			statusCode = http.StatusRequestEntityTooLarge
+		}
+		var uid types.UID
+		if review.Request != nil {
+			uid = review.Request.UID
+		}
+		writeAdmissionReviewError(rw, statusCode, uid, err)
+		return
+	}
+	if review.Request == nil {
+		writeAdmissionReviewError(rw, http.StatusBadRequest, "", errors.New("admission review request is missing"))
 		return
 	}
 
@@ -72,9 +113,9 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 		UID:     review.Request.UID,
 		Allowed: true,
 	}
-	if review.Request == nil || review.Request.Kind.Kind != "Pod" {
+	if review.Request.Kind.Kind != "Pod" {
 		review.Response = response
-		_ = json.NewEncoder(rw).Encode(review)
+		writeAdmissionReviewResponse(rw, http.StatusOK, review)
 		return
 	}
 
@@ -83,8 +124,11 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 		response.Allowed = false
 		response.Result = &metav1.Status{Message: err.Error()}
 		review.Response = response
-		_ = json.NewEncoder(rw).Encode(review)
+		writeAdmissionReviewResponse(rw, http.StatusOK, review)
 		return
+	}
+	if strings.TrimSpace(pod.Namespace) == "" {
+		pod.Namespace = strings.TrimSpace(review.Request.Namespace)
 	}
 
 	patch, warnings, err := w.buildPatch(req.Context(), &pod)
@@ -92,7 +136,7 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 		response.Allowed = false
 		response.Result = &metav1.Status{Message: err.Error()}
 		review.Response = response
-		_ = json.NewEncoder(rw).Encode(review)
+		writeAdmissionReviewResponse(rw, http.StatusOK, review)
 		return
 	}
 	if len(warnings) > 0 {
@@ -104,7 +148,7 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 			response.Allowed = false
 			response.Result = &metav1.Status{Message: err.Error()}
 			review.Response = response
-			_ = json.NewEncoder(rw).Encode(review)
+			writeAdmissionReviewResponse(rw, http.StatusOK, review)
 			return
 		}
 		patchType := admissionv1.PatchTypeJSONPatch
@@ -112,7 +156,7 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 		response.Patch = rawPatch
 	}
 	review.Response = response
-	_ = json.NewEncoder(rw).Encode(review)
+	writeAdmissionReviewResponse(rw, http.StatusOK, review)
 }
 
 func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.Pod) ([]jsonPatchOperation, []string, error) {
@@ -228,6 +272,13 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		w.driver.metrics.RecordLastNodePreference("skipped", softPlacementMetricReason(validation.Status))
 		return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
 	}
+	if placement.Source == protectionSourceHistoricalOwnership || placement.Source == placementSourceLastAttachedNode {
+		if validation := nodeSchedulingValidation(node, pod, placement.TargetNode, placementSourceTargetKind(placement.Source)); !validation.Valid() {
+			warnings = append(warnings, softPlacementWarning(placement.Source, validation))
+			w.driver.metrics.RecordLastNodePreference("skipped", softPlacementMetricReason(validation.Status))
+			return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
+		}
+	}
 	hostname := strings.TrimSpace(node.Labels[corev1.LabelHostname])
 	if hostname == "" {
 		hostname = strings.TrimSpace(placement.TargetNode)
@@ -271,7 +322,7 @@ func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, bi
 		if protection.PlacementDecision == placementDecisionIgnored && strings.TrimSpace(protection.Message) != "" {
 			warnings = append(warnings, protection.Message)
 		}
-		if !eligibleForLastNodePreference(pv) {
+		if !eligibleForLastNodePreferenceForDriver(pv, w.driverName()) {
 			continue
 		}
 		if protection.Protected && strings.TrimSpace(protection.RequiredNode) != "" {
@@ -400,7 +451,7 @@ func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespac
 		return nil, nil, fmt.Errorf("skipping PV %s: %w", pvc.Spec.VolumeName, err)
 	}
 	if pv.Name != pvc.Spec.VolumeName || pv.UID == "" || pv.Status.Phase != corev1.VolumeBound ||
-		pv.DeletionTimestamp != nil || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != DefaultDriverName {
+		pv.DeletionTimestamp != nil || pv.Spec.CSI == nil || strings.TrimSpace(pv.Spec.CSI.Driver) != w.driverName() {
 		return nil, nil, nil
 	}
 	ref := pv.Spec.ClaimRef
@@ -445,11 +496,25 @@ func (w *LastNodePreferenceWebhook) lastNodePreferenceEnabled() bool {
 	return enabled
 }
 
+func (w *LastNodePreferenceWebhook) driverName() string {
+	if w != nil && w.driver != nil && strings.TrimSpace(w.driver.name) != "" {
+		return strings.TrimSpace(w.driver.name)
+	}
+	return DefaultDriverName
+}
+
 func eligibleForLastNodePreference(pv *corev1.PersistentVolume) bool {
+	return eligibleForLastNodePreferenceForDriver(pv, DefaultDriverName)
+}
+
+func eligibleForLastNodePreferenceForDriver(pv *corev1.PersistentVolume, driverName string) bool {
 	if pv == nil || pv.Spec.CSI == nil {
 		return false
 	}
-	if strings.TrimSpace(pv.Spec.CSI.Driver) != DefaultDriverName {
+	if strings.TrimSpace(driverName) == "" {
+		driverName = DefaultDriverName
+	}
+	if strings.TrimSpace(pv.Spec.CSI.Driver) != strings.TrimSpace(driverName) {
 		return false
 	}
 	if !strings.EqualFold(strings.TrimSpace(pv.Annotations[annotationBackend]), "local") {

@@ -170,7 +170,15 @@ func TestLastNodePreferenceWebhookPinsHistoricalOwner(t *testing.T) {
 	assert.Empty(t, warnings)
 	require.NotEmpty(t, patch)
 
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, node.Name, patched.Annotations[annotationPreferredNodeInjected])
+	assert.NotContains(t, patched.Annotations, annotationRequiredNodeInjected)
+	assert.Equal(t, placementDecisionPreferred, patched.Annotations[annotationPlacementDecision])
+	assert.Equal(t, protectionSourceHistoricalOwnership, patched.Annotations[annotationPlacementSource])
+	require.NotNil(t, patched.Spec.Affinity)
+	require.NotNil(t, patched.Spec.Affinity.NodeAffinity)
+	assert.Nil(t, patched.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+	require.Len(t, patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution, 1)
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *testing.T) {
@@ -213,7 +221,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForCordonedNode(t *
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	require.NotEmpty(t, warnings)
-	assert.Contains(t, warnings[len(warnings)-1], "historical ownership required-node was ignored")
+	assert.Contains(t, warnings[len(warnings)-1], "historical last-attached-node was ignored")
 	require.NotEmpty(t, patch)
 
 	patched := applyWebhookPatch(t, pod, patch)
@@ -250,7 +258,7 @@ func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForNotReadyNode(t *
 	require.NoError(t, err)
 	assert.Empty(t, patch)
 	require.NotEmpty(t, warnings)
-	assert.Contains(t, warnings[len(warnings)-1], "historical ownership required-node was ignored")
+	assert.Contains(t, warnings[len(warnings)-1], "historical last-attached-node was ignored")
 }
 
 func TestLastNodePreferenceWebhookSkipsHistoricalHardAffinityForUntoleratedTaint(t *testing.T) {
@@ -317,7 +325,7 @@ func TestLastNodePreferenceWebhookInjectsHardAffinityForProtectedStickyVolume(t 
 	pvc.Spec.VolumeName = pv.Name
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{corev1.LabelHostname: "host-a"}}}
 	driver := newWebhookTestDriver(pv, pvc, node)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-1",
 		NodeID:       "node-a",
 		Backend:      "local",
@@ -388,10 +396,12 @@ func TestLastNodePreferenceWebhookSkipsConflictingPVCs(t *testing.T) {
 	pv2.Annotations[annotationLastAttachedNode] = "node-b"
 	pvc1.Spec.VolumeName = pv1.Name
 	pvc2.Spec.VolumeName = pv2.Name
-	driver := newWebhookTestDriver(pv1, pvc1, pv2, pvc2)
+	nodeA := newReadyNode("node-a", true)
+	nodeB := newReadyNode("node-b", true)
+	driver := newWebhookTestDriver(pv1, pvc1, pv2, pvc2, nodeA, nodeB)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
-	patch, warnings, err := webhook.buildPatch(context.Background(), &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "minio-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{
@@ -399,7 +409,17 @@ func TestLastNodePreferenceWebhookSkipsConflictingPVCs(t *testing.T) {
 				{Name: "data-b", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc2.Name}}},
 			},
 		},
-	})
+	}
+
+	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
+	require.NoError(t, err)
+	assert.Empty(t, patch)
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, warnings[len(warnings)-1], "skipping soft last-node preference because referenced PVCs disagree")
+
+	driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+	driver.maintenanceMode.setState(true, true, false)
+	patch, warnings, err = webhook.buildPatch(context.Background(), pod)
 	require.Error(t, err)
 	assert.Empty(t, patch)
 	assert.NotEmpty(t, warnings)
@@ -413,6 +433,8 @@ func TestLastNodePreferenceWebhookKeepsHardPinWhenSoftPlacementOptsOut(t *testin
 	node := newReadyNode("node-a", true)
 	node.Labels = map[string]string{corev1.LabelHostname: hostLabel("a")}
 	driver := newWebhookTestDriver(pv, pvc, node)
+	driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+	driver.maintenanceMode.setState(true, true, false)
 	webhook := NewLastNodePreferenceWebhook(driver)
 
 	pod := &corev1.Pod{
@@ -533,7 +555,7 @@ func TestLastNodePreferenceWebhookRejectsConflictingExplicitRequiredNode(t *test
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-conflict",
 		NodeID:       "node-a",
 		Backend:      "local",
@@ -647,10 +669,10 @@ func TestLastNodePreferenceWebhookSkipsMissingHistoricalLastAttachedNode(t *test
 			}},
 		},
 	})
-	require.Error(t, err)
+	require.NoError(t, err)
 	assert.Empty(t, patch)
-	assert.Empty(t, warnings)
-	assert.Contains(t, err.Error(), "node-missing")
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, warnings[len(warnings)-1], "node-missing")
 }
 
 func TestLastNodePreferenceWebhookKeepsPinForTombstonedHistoricalOwner(t *testing.T) {
@@ -702,8 +724,22 @@ func TestLastNodePreferenceWebhookKeepsPinForTombstonedHistoricalOwner(t *testin
 	}
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, warnings[len(warnings)-1], "tombstoned in OpenNebula inventory")
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, "true", patched.Annotations[annotationSystemDSInjected])
+	assert.NotContains(t, patched.Annotations, annotationRequiredNodeInjected)
+	assert.NotContains(t, patched.Annotations, annotationPreferredNodeInjected)
+
+	// Active sticky attachment still hard-pins tombstoned owner when explicit/sticky protection holds.
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
+		VolumeID: "vol-tombstoned-last", NodeID: "node-a", Backend: "local",
+		StartedAt: time.Now().Add(-10 * time.Second), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60, Reason: "stateful_restart",
+	}))
+	patch, warnings, err = webhook.buildPatch(context.Background(), pod)
+	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	patched := requirePatchedPodNodePin(t, pod, patch, node)
+	patched = requirePatchedPodNodePin(t, pod, patch, node)
 	wrongDatastoreLabels := node.DeepCopy().Labels
 	wrongDatastoreLabels[topologySystemDSLabel] = "106"
 	assertWebhookNodeEligibility(t, patched, node.Name, wrongDatastoreLabels, false)
@@ -783,7 +819,14 @@ func TestLastNodePreferenceWebhookIgnoresExpiredExplicitRequiredNode(t *testing.
 	patch, warnings, err := webhook.buildPatch(context.Background(), pod)
 	require.NoError(t, err)
 	assert.NotEmpty(t, warnings)
-	assert.Empty(t, requirePatchedPodNodePin(t, pod, patch, node).Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution)
+	patched := applyWebhookPatch(t, pod, patch)
+	assert.Equal(t, node.Name, patched.Annotations[annotationPreferredNodeInjected])
+	assert.NotContains(t, patched.Annotations, annotationRequiredNodeInjected)
+	assert.Equal(t, placementDecisionPreferred, patched.Annotations[annotationPlacementDecision])
+	require.NotNil(t, patched.Spec.Affinity)
+	require.NotNil(t, patched.Spec.Affinity.NodeAffinity)
+	assert.Nil(t, patched.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+	require.Len(t, patched.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution, 1)
 }
 
 func hostLabel(suffix string) string {
@@ -877,7 +920,15 @@ func TestLastNodePreferenceWebhookUsesOnlyBoundClaimPlacement(t *testing.T) {
 			node := newReadyNode("node-a", true)
 			node.Labels = map[string]string{corev1.LabelHostname: "host-a", topologySystemDSLabel: "104"}
 			driver := newWebhookTestDriver(pv, pvc, node)
-			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104))
+			driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+			driver.maintenanceMode.setState(true, true, false)
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104), &inventoryv1alpha1.OpenNebulaNode{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+				Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+					Phase:      inventoryv1alpha1.NodePhaseReady,
+					OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)},
+				},
+			})
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: pvc.Namespace},
 				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
@@ -918,7 +969,15 @@ func TestLastNodePreferenceWebhookRechecksBindingAcrossProjections(t *testing.T)
 			node := newReadyNode("node-before", true)
 			node.Labels = map[string]string{topologySystemDSLabel: "104"}
 			driver := newWebhookTestDriver(pv, pvc, node)
-			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104))
+			driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+			driver.maintenanceMode.setState(true, true, false)
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104), &inventoryv1alpha1.OpenNebulaNode{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-before"},
+				Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+					Phase:      inventoryv1alpha1.NodePhaseReady,
+					OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)},
+				},
+			})
 			client := driver.kubeRuntime.client.(*fake.Clientset)
 			claimReads := 0
 			client.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -981,7 +1040,23 @@ func TestLastNodePreferenceWebhookChecksCombinedRequiredAffinity(t *testing.T) {
 			other := node.DeepCopy()
 			other.Name = "other-node"
 			driver := newWebhookTestDriver(first, claim1, second, claim2, node, other)
-			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t, topologyRecord("ds-111", 111, 111, 104, 105), topologyRecord("ds-112", 112, 112, 105))
+			driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
+			driver.maintenanceMode.setState(true, true, false)
+			sysDS := 105
+			if tc.nodeDatastore == "104" {
+				sysDS = 104
+			}
+			driver.kubeRuntime.inventoryClient = newInventoryFakeClient(t,
+				topologyRecord("ds-111", 111, 111, 104, 105),
+				topologyRecord("ds-112", 112, 112, 105),
+				&inventoryv1alpha1.OpenNebulaNode{
+					ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+					Status: inventoryv1alpha1.OpenNebulaNodeStatus{
+						Phase:      inventoryv1alpha1.NodePhaseReady,
+						OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(sysDS)},
+					},
+				},
+			)
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: claim1.Namespace},
 				Spec: corev1.PodSpec{

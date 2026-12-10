@@ -265,7 +265,7 @@ func TestMaintenanceModeReconcileClearsReadyAndStaggersRelease(t *testing.T) {
 		},
 	}
 	driver := newMaintenanceTestDriver(t, cm)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-held",
 		NodeID:       "node-a",
 		Backend:      "local",

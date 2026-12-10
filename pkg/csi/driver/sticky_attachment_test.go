@@ -31,7 +31,7 @@ func TestStickyAttachmentManagerPersistsAndLoadsState(t *testing.T) {
 		Reason:       "stateful_restart",
 	}
 
-	require.NoError(t, manager.StartGrace(state))
+	require.NoError(t, manager.StartGrace(context.Background(), state))
 
 	restored := NewStickyAttachmentManager(runtime, "default")
 	require.NoError(t, restored.LoadFromConfigMap(context.Background()))

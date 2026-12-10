@@ -105,11 +105,41 @@ const (
 )
 
 type HotplugQueueValidation struct {
-	Err              error
-	Decision         HotplugQueueValidationDecision
-	Reason           string
-	Message          string
-	AttachmentTarget string
+	Err                 error
+	Decision            HotplugQueueValidationDecision
+	Reason              string
+	Message             string
+	AttachmentTarget    string
+	PauseRescueEligible bool
+	ReconcileDecision   *VolumeReconcileDecision
+}
+
+type (
+	hotplugQueueAllowPauseRescueKey  struct{}
+	hotplugQueueReconcileDecisionKey struct{}
+)
+
+func withAllowDetachPauseRescue(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, hotplugQueueAllowPauseRescueKey{}, true)
+}
+
+func allowsDetachPauseRescue(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allowed, _ := ctx.Value(hotplugQueueAllowPauseRescueKey{}).(bool)
+	return allowed
+}
+
+func hotplugQueueReconcileDecisionFromContext(ctx context.Context) (*VolumeReconcileDecision, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	decision, ok := ctx.Value(hotplugQueueReconcileDecisionKey{}).(*VolumeReconcileDecision)
+	return decision, ok && decision != nil
 }
 
 type HotplugQueueValidator func(ctx context.Context, node, operation, volume string) HotplugQueueValidation
@@ -136,21 +166,24 @@ type HotplugQueueNodeSnapshot struct {
 }
 
 type hotplugQueueRequest struct {
-	id         uint64
-	node       string
-	operation  string
-	volume     string
-	priority   HotplugQueuePriority
-	enqueuedAt time.Time
-	startedAt  time.Time
-	waitLimit  time.Duration
-	coalesced  int
-	ctx        context.Context
-	fn         func(context.Context) error
-	started    chan struct{}
-	done       chan struct{}
-	once       sync.Once
-	err        error
+	id               uint64
+	node             string
+	operation        string
+	volume           string
+	allowPauseRescue bool
+	priority         HotplugQueuePriority
+	enqueuedAt       time.Time
+	startedAt        time.Time
+	waitLimit        time.Duration
+	coalesced        int
+	waiters          int
+	ctx              context.Context
+	cancelReq        context.CancelCauseFunc
+	fn               func(context.Context) error
+	started          chan struct{}
+	done             chan struct{}
+	once             sync.Once
+	err              error
 }
 
 type hotplugNodeQueue struct {
@@ -236,17 +269,21 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 	if m == nil || node == "" {
 		return fn(ctx)
 	}
+	reqCtx, cancelReq := context.WithCancelCause(context.WithoutCancel(ctx))
 	req := &hotplugQueueRequest{
-		id:         m.seq.Add(1),
-		node:       node,
-		operation:  operation,
-		volume:     volume,
-		priority:   priority,
-		enqueuedAt: time.Now().UTC(),
-		ctx:        ctx,
-		fn:         fn,
-		started:    make(chan struct{}),
-		done:       make(chan struct{}),
+		id:               m.seq.Add(1),
+		node:             node,
+		operation:        operation,
+		volume:           volume,
+		allowPauseRescue: allowsDetachPauseRescue(ctx),
+		priority:         priority,
+		enqueuedAt:       time.Now().UTC(),
+		waiters:          1,
+		ctx:              reqCtx,
+		cancelReq:        cancelReq,
+		fn:               fn,
+		started:          make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 
 	req, coalesced := m.enqueue(req)
@@ -270,6 +307,12 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			var pausedErr *HotplugQueuePausedError
+			if !req.allowPauseRescue && allowsDetachPauseRescue(ctx) &&
+				errors.As(req.err, &pausedErr) && detachPauseCanReturnSuccess(pausedErr.Reason) {
+				m.metrics.RecordHotplugQueueWait(operation, "coalesced_paused_rescue_retry", time.Since(req.enqueuedAt))
+				return m.Run(ctx, node, operation, volume, priority, fn)
+			}
 			outcome := "coalesced_success"
 			if req.err != nil {
 				outcome = "coalesced_error"
@@ -279,6 +322,7 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 			return req.err
 		case <-waitCtx.Done():
 			outcome, err := waitError()
+			m.leaveRequest(req, node, err, true)
 			m.metrics.RecordHotplugQueueWait(operation, "coalesced_"+outcome, time.Since(req.enqueuedAt))
 			m.metrics.RecordHotplugQueueDispatch(operation, string(priority), "coalesced_"+outcome)
 			return err
@@ -290,25 +334,33 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 	case <-req.done:
 	case <-waitCtx.Done():
 		outcome, err := waitError()
-		if m.cancel(req.id, node, err) {
+		if m.leaveRequest(req, node, err, ctx.Err() != nil) {
 			m.metrics.RecordHotplugQueueWait(operation, outcome, time.Since(req.enqueuedAt))
 			m.metrics.RecordHotplugQueueDispatch(operation, string(priority), outcome)
 			return err
 		}
 	}
 
-	<-req.done
-	err := req.err
-	if callerErr := ctx.Err(); callerErr != nil {
-		err = callerErr
+	select {
+	case <-req.done:
+		err := req.err
+		if callerErr := ctx.Err(); callerErr != nil {
+			err = callerErr
+		}
+		outcome := "success"
+		if err != nil {
+			outcome = "error"
+		}
+		m.metrics.RecordHotplugQueueWait(operation, outcome, time.Since(req.enqueuedAt))
+		m.metrics.RecordHotplugQueueDispatch(operation, string(priority), outcome)
+		return err
+	case <-ctx.Done():
+		callerErr := ctx.Err()
+		m.releaseWaiter(req, callerErr)
+		m.metrics.RecordHotplugQueueWait(operation, "caller_done", time.Since(req.enqueuedAt))
+		m.metrics.RecordHotplugQueueDispatch(operation, string(priority), "caller_done")
+		return callerErr
 	}
-	outcome := "success"
-	if err != nil {
-		outcome = "error"
-	}
-	m.metrics.RecordHotplugQueueWait(operation, outcome, time.Since(req.enqueuedAt))
-	m.metrics.RecordHotplugQueueDispatch(operation, string(priority), outcome)
-	return err
 }
 
 func (m *HotplugQueueManager) Snapshot() map[string]HotplugQueueNodeSnapshot {
@@ -360,8 +412,10 @@ func (m *HotplugQueueManager) enqueue(req *hotplugQueueRequest) (*hotplugQueueRe
 	if m.dedupe {
 		if existing := findDuplicateRequest(nodeQueue, req); existing != nil {
 			existing.coalesced++
+			existing.waiters++
 			snapshot := m.snapshotLocked(req.node)
 			m.mu.Unlock()
+			req.cleanup(nil)
 			m.metrics.RecordHotplugQueueDispatch(req.operation, string(req.priority), "coalesced")
 			m.metrics.RecordHotplugQueueCoalesced(req.operation, "joined")
 			m.persistSnapshot(snapshot)
@@ -385,25 +439,58 @@ func (m *HotplugQueueManager) enqueue(req *hotplugQueueRequest) (*hotplugQueueRe
 	return req, false
 }
 
-func (m *HotplugQueueManager) cancel(id uint64, node string, err error) bool {
+func (m *HotplugQueueManager) leaveRequest(req *hotplugQueueRequest, node string, cancelErr error, callerCanceled bool) bool {
+	if req == nil {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	nodeQueue := m.nodes[node]
 	if nodeQueue == nil {
 		return false
 	}
-	for idx, req := range nodeQueue.pending {
-		if req.id != id {
+	for idx, pending := range nodeQueue.pending {
+		if pending.id != req.id {
 			continue
+		}
+		if req.waiters > 0 {
+			req.waiters--
+		}
+		if req.waiters > 0 {
+			return true
 		}
 		nodeQueue.pending = slices.Delete(nodeQueue.pending, idx, idx+1)
 		snapshot := m.snapshotLocked(node)
 		m.recordDepthMetricsLocked()
 		go m.persistSnapshot(snapshot)
-		req.complete(err)
+		req.cleanup(cancelErr)
+		req.complete(cancelErr)
 		return true
 	}
-	return false
+	if !callerCanceled {
+		return false
+	}
+	if req.waiters > 0 {
+		req.waiters--
+	}
+	if req.waiters == 0 {
+		req.cleanup(cancelErr)
+	}
+	return true
+}
+
+func (m *HotplugQueueManager) releaseWaiter(req *hotplugQueueRequest, cancelErr error) {
+	if m == nil || req == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.waiters > 0 {
+		req.waiters--
+	}
+	if req.waiters == 0 {
+		req.cleanup(cancelErr)
+	}
 }
 
 func (m *HotplugQueueManager) runNodeQueue(node string) {
@@ -414,6 +501,7 @@ func (m *HotplugQueueManager) runNodeQueue(node string) {
 		}
 		close(req.started)
 		err := m.runRequest(req)
+		req.cleanup(nil)
 		req.complete(err)
 		m.finish(node, req.id)
 	}
@@ -426,10 +514,14 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 	if err := req.ctx.Err(); err != nil {
 		return err
 	}
+	runCtx := req.ctx
 	if m.validator != nil {
 		validation := m.validator(req.ctx, req.node, req.operation, req.volume)
 		if err := req.ctx.Err(); err != nil {
 			return err
+		}
+		if validation.ReconcileDecision != nil {
+			runCtx = context.WithValue(runCtx, hotplugQueueReconcileDecisionKey{}, validation.ReconcileDecision)
 		}
 		switch validation.Decision {
 		case HotplugQueueValidationCompleted:
@@ -448,21 +540,22 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 				Message:   validation.Message,
 			}
 		case HotplugQueueValidationPaused:
-			m.metrics.RecordHotplugQueueDispatch(req.operation, string(req.priority), "paused")
-			return &HotplugQueuePausedError{
-				Node:      req.node,
-				Operation: req.operation,
-				Volume:    req.volume,
-				Reason:    validation.Reason,
-				Message:   validation.Message,
+			if !(req.allowPauseRescue && validation.PauseRescueEligible) {
+				m.metrics.RecordHotplugQueueDispatch(req.operation, string(req.priority), "paused")
+				return &HotplugQueuePausedError{
+					Node:      req.node,
+					Operation: req.operation,
+					Volume:    req.volume,
+					Reason:    validation.Reason,
+					Message:   validation.Message,
+				}
 			}
 		}
 	}
 
-	runCtx := req.ctx
 	var cancel context.CancelFunc
 	if m.maxActive > 0 {
-		runCtx, cancel = context.WithTimeoutCause(req.ctx, m.maxActive, errHotplugQueueActiveLimit)
+		runCtx, cancel = context.WithTimeoutCause(runCtx, m.maxActive, errHotplugQueueActiveLimit)
 		defer cancel()
 	}
 	err := req.fn(runCtx)
@@ -737,6 +830,13 @@ func requestSnapshot(req *hotplugQueueRequest) HotplugQueueItemSnapshot {
 		item.StartedAt = &started
 	}
 	return item
+}
+
+func (req *hotplugQueueRequest) cleanup(cause error) {
+	if req == nil || req.cancelReq == nil {
+		return
+	}
+	req.cancelReq(cause)
 }
 
 func (req *hotplugQueueRequest) complete(err error) {

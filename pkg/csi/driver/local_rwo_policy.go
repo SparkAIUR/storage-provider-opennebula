@@ -84,6 +84,35 @@ type LocalRWOProtectionDecision struct {
 	Warnings                    []string
 }
 
+type runtimeContextContextKey struct{}
+
+func withRuntimeContext(ctx context.Context, runtimeCtx *VolumeRuntimeContext) context.Context {
+	if ctx == nil || runtimeCtx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeContextContextKey{}, runtimeCtx)
+}
+
+func runtimeContextFromContext(ctx context.Context) (*VolumeRuntimeContext, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	runtimeCtx, ok := ctx.Value(runtimeContextContextKey{}).(*VolumeRuntimeContext)
+	return runtimeCtx, ok && runtimeCtx != nil
+}
+
+func (d LocalRWOProtectionDecision) crossNodeMoveOverride(targetNode string) bool {
+	if !d.OverrideUsed {
+		return false
+	}
+	ownerNode := strings.TrimSpace(firstNonEmpty(d.InferredRequiredNode, d.RequiredNode))
+	targetNode = strings.TrimSpace(targetNode)
+	if ownerNode == "" || targetNode == "" {
+		return true
+	}
+	return targetNode != ownerNode
+}
+
 func (s *ControllerServer) localRWOProtectionDecision(ctx context.Context, volumeID, requestedNode string) (LocalRWOProtectionDecision, error) {
 	return s.localRWOProtectionProjection(ctx, volumeID, requestedNode, nil, true, false)
 }
@@ -94,6 +123,11 @@ func (s *ControllerServer) localRWOProtectionProjection(ctx context.Context, vol
 		return decision, nil
 	}
 
+	if runtimeCtx == nil {
+		if ctxRuntime, ok := runtimeContextFromContext(ctx); ok && ctxRuntime != nil {
+			runtimeCtx = ctxRuntime
+		}
+	}
 	if runtimeCtx == nil && s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
 		if resolved, err := s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, volumeID); err == nil {
 			runtimeCtx = resolved
@@ -205,13 +239,17 @@ func (s *ControllerServer) localRWOProtectionProjection(ctx context.Context, vol
 		decision.Source = inferredSource
 		decision.PlacementSource = inferredSource
 		decision.PlacementDecision = placementDecisionRequired
+		if strings.TrimSpace(requestedNode) != "" {
+			if deadline, ok := crossNodeOverrideDeadline(runtimeCtx); ok && deadline.After(time.Now().UTC()) {
+				decision.OverrideUsed = true
+				decision.OverrideExpiresAt = deadline
+			}
+		}
 		if strings.TrimSpace(requestedNode) == "" || strings.TrimSpace(requestedNode) == inferredRequiredNode {
 			return decision, nil
 		}
-		if deadline, ok := crossNodeOverrideDeadline(runtimeCtx); ok && deadline.After(time.Now().UTC()) {
-			decision.OverrideUsed = true
-			decision.OverrideExpiresAt = deadline
-			decision.Message = fmt.Sprintf("allowing protected cross-node attach for local RWO volume %s from %s to %s until %s because override annotation %s is active", volumeID, inferredRequiredNode, requestedNode, deadline.Format(time.RFC3339), annotationAllowCrossNodeUntil)
+		if decision.OverrideUsed {
+			decision.Message = fmt.Sprintf("allowing protected cross-node attach for local RWO volume %s from %s to %s until %s because override annotation %s is active", volumeID, inferredRequiredNode, requestedNode, decision.OverrideExpiresAt.Format(time.RFC3339), annotationAllowCrossNodeUntil)
 			return decision, nil
 		}
 		decision.Message = localRWOProtectionMessage(volumeID, requestedNode, inferredRequiredNode, decision)
@@ -233,18 +271,43 @@ func (s *ControllerServer) localRWOProtectionProjection(ctx context.Context, vol
 		}
 	}
 
-	if runtimeCtx != nil && strings.TrimSpace(runtimeCtx.PVAnnotations[annotationLastAttachedNode]) != "" {
+	if historySupportsSameNodeProtection(history, runtimeCtx) {
+		historicalNode := strings.TrimSpace(history.LastSuccessfulNodeName)
+		if historicalNode != "" {
+			if s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled {
+				decision.PreferredNode = historicalNode
+				decision.Source = protectionSourceHistoricalOwnership
+				decision.PlacementSource = protectionSourceHistoricalOwnership
+				decision.PlacementDecision = placementDecisionPreferred
+			} else if validation := s.driver.kubeRuntime.inspectNodeCandidate(ctx, runtimeCtx, historicalNode, "historical owner"); !validation.Valid() {
+				decision.PlacementDecision = placementDecisionIgnored
+				decision.Warnings = append(decision.Warnings, softPlacementWarning(protectionSourceHistoricalOwnership, validation))
+			} else if schedValidation := s.driver.kubeRuntime.inspectNodeSchedulingReadiness(ctx, historicalNode, "historical owner"); !schedValidation.Valid() {
+				decision.PlacementDecision = placementDecisionIgnored
+				decision.Warnings = append(decision.Warnings, softPlacementWarning(protectionSourceHistoricalOwnership, schedValidation))
+			} else {
+				decision.PreferredNode = historicalNode
+				decision.Source = protectionSourceHistoricalOwnership
+				decision.PlacementSource = protectionSourceHistoricalOwnership
+				decision.PlacementDecision = placementDecisionPreferred
+			}
+		}
+	}
+
+	if decision.PreferredNode == "" && runtimeCtx != nil && strings.TrimSpace(runtimeCtx.PVAnnotations[annotationLastAttachedNode]) != "" {
 		lastAttachedNode := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationLastAttachedNode])
-		if s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled {
-			decision.PreferredNode = lastAttachedNode
-			decision.PlacementSource = placementSourceLastAttachedNode
-			decision.PlacementDecision = placementDecisionPreferred
-		} else if validation := s.driver.kubeRuntime.inspectNodeCandidate(ctx, runtimeCtx, lastAttachedNode, "last-attached-node"); !validation.Valid() {
-			decision.Warnings = append(decision.Warnings, softPlacementWarning(placementSourceLastAttachedNode, validation))
-		} else {
-			decision.PreferredNode = lastAttachedNode
-			decision.PlacementSource = placementSourceLastAttachedNode
-			decision.PlacementDecision = placementDecisionPreferred
+		if strings.TrimSpace(history.LastSuccessfulNodeName) != lastAttachedNode || !historySupportsSameNodeProtection(history, runtimeCtx) {
+			if s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled {
+				decision.PreferredNode = lastAttachedNode
+				decision.PlacementSource = placementSourceLastAttachedNode
+				decision.PlacementDecision = placementDecisionPreferred
+			} else if validation := s.driver.kubeRuntime.inspectNodeCandidate(ctx, runtimeCtx, lastAttachedNode, "last-attached-node"); !validation.Valid() {
+				decision.Warnings = append(decision.Warnings, softPlacementWarning(placementSourceLastAttachedNode, validation))
+			} else {
+				decision.PreferredNode = lastAttachedNode
+				decision.PlacementSource = placementSourceLastAttachedNode
+				decision.PlacementDecision = placementDecisionPreferred
+			}
 		}
 	}
 	if decision.PreferredNode == "" && explicitPlacement.LegacyPreferredNode != "" {
@@ -304,21 +367,24 @@ func (s *ControllerServer) inferredLocalRWORequiredNode(ctx context.Context, vol
 		}
 	}
 	if requiredNode == "" && historySupportsSameNodeProtection(history, runtimeCtx) {
-		requiredNode = strings.TrimSpace(history.LastSuccessfulNodeName)
-		reason = protectionReasonHistory
-		source = protectionSourceHistoricalOwnership
+		historicalNode := strings.TrimSpace(history.LastSuccessfulNodeName)
+		if historicalNode != "" && s.driver.featureGates.LocalRWOAutoProtection && s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
+			if trigger, ok, err := s.driver.kubeRuntime.AutomaticMaintenanceTrigger(ctx, historicalNode); err == nil && ok {
+				requiredNode = historicalNode
+				reason = protectionReasonAutomaticMaintenance
+				source = protectionSourceAutomaticMaintenance
+				automaticTrigger = trigger
+			} else if err != nil {
+				// Fail closed when automatic maintenance node-health lookup fails.
+				requiredNode = historicalNode
+				reason = protectionReasonHistory
+				source = protectionSourceHistoricalOwnership
+				automaticTrigger = protectionTriggerControllerInferredSameNode
+			}
+		}
 	}
 	if requiredNode == "" {
 		return "", "", "", "", nil
-	}
-	if s.driver.featureGates.LocalRWOAutoProtection && reason == protectionReasonHistory && s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
-		if trigger, ok, err := s.driver.kubeRuntime.AutomaticMaintenanceTrigger(ctx, requiredNode); err == nil && ok {
-			reason = protectionReasonAutomaticMaintenance
-			source = protectionSourceAutomaticMaintenance
-			automaticTrigger = trigger
-		} else if err != nil {
-			automaticTrigger = protectionTriggerControllerInferredSameNode
-		}
 	}
 	return requiredNode, reason, source, automaticTrigger, nil
 }
@@ -1268,11 +1334,15 @@ func (s *ControllerServer) classifyRepairRequiredLookup(ctx context.Context, vol
 }
 
 func (s *ControllerServer) lookupVolumeForPublish(ctx context.Context, volumeID, requestedNode string) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
-	result, history, runtimeCtx, err := s.lookupVolumeForAttachment(ctx, volumeID, requestedNode)
+	return s.lookupVolumeForPublishWithContext(ctx, volumeID, requestedNode, nil)
+}
+
+func (s *ControllerServer) lookupVolumeForPublishWithContext(ctx context.Context, volumeID, requestedNode string, runtimeCtx *VolumeRuntimeContext) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
+	result, history, resolvedCtx, err := s.lookupVolumeForAttachmentWithContext(ctx, volumeID, requestedNode, runtimeCtx)
 	if err == nil && result.ImageID == 0 {
-		return result, history, runtimeCtx, status.Error(codes.Unavailable, "volume identity is unknown")
+		return result, history, resolvedCtx, status.Error(codes.Unavailable, "volume identity is unknown")
 	}
-	return result, history, runtimeCtx, err
+	return result, history, resolvedCtx, err
 }
 
 func lookupProvesImageZero(result *opennebula.VolumeLookupResult, volumeID string) bool {
@@ -1282,9 +1352,17 @@ func lookupProvesImageZero(result *opennebula.VolumeLookupResult, volumeID strin
 }
 
 func (s *ControllerServer) lookupVolumeForAttachment(ctx context.Context, volumeID, requestedNode string) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
+	return s.lookupVolumeForAttachmentWithContext(ctx, volumeID, requestedNode, nil)
+}
+
+func (s *ControllerServer) lookupVolumeForAttachmentWithContext(ctx context.Context, volumeID, requestedNode string, runtimeCtx *VolumeRuntimeContext) (*opennebula.VolumeLookupResult, VolumeHistoryRecord, *VolumeRuntimeContext, error) {
 	history := s.currentVolumeHistory(volumeID)
-	var runtimeCtx *VolumeRuntimeContext
-	if s != nil && s.driver != nil && s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
+	if runtimeCtx == nil {
+		if ctxRuntime, ok := runtimeContextFromContext(ctx); ok && ctxRuntime != nil {
+			runtimeCtx = ctxRuntime
+		}
+	}
+	if runtimeCtx == nil && s != nil && s.driver != nil && s.driver.kubeRuntime != nil && s.driver.kubeRuntime.enabled {
 		if resolved, err := s.driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, volumeID); err == nil {
 			runtimeCtx = resolved
 		}

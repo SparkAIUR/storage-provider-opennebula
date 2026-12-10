@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/fields"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -593,12 +594,16 @@ func (r *KubeRuntime) UpsertConfigMapData(ctx context.Context, namespace, name s
 	return err
 }
 
+func hotplugSnapshotAnnotationKey(key string) string {
+	keyHash := sha256.Sum256([]byte(key))
+	return fmt.Sprintf("storage-provider.opennebula.sparkaiur.io/snapshot-%x", keyHash[:16])
+}
+
 // Snapshot writes carry the fetched resourceVersion, including deletion. A delayed
 // request that outlives its timeout cannot overwrite a newer successful snapshot.
 func (r *KubeRuntime) setConfigMapSnapshot(ctx context.Context, namespace, name, key, payload string) error {
 	client := r.client.CoreV1().ConfigMaps(namespace)
-	keyHash := sha256.Sum256([]byte(key))
-	annotations := map[string]string{fmt.Sprintf("storage-provider.opennebula.sparkaiur.io/snapshot-%x", keyHash[:16]): uuid.NewString()}
+	annotations := map[string]string{hotplugSnapshotAnnotationKey(key): uuid.NewString()}
 	result := retryOnConflict(retry.DefaultRetry, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -861,6 +866,10 @@ func volumeRuntimeContextForClaim(pv *corev1.PersistentVolume, pvc *corev1.Persi
 }
 
 func (r *KubeRuntime) PodUIDExists(ctx context.Context, uid string) (bool, error) {
+	return r.PodUIDExistsOnNode(ctx, "", uid)
+}
+
+func (r *KubeRuntime) PodUIDExistsOnNode(ctx context.Context, nodeName, uid string) (bool, error) {
 	if r == nil || !r.enabled {
 		return false, fmt.Errorf("kubernetes runtime is not enabled")
 	}
@@ -868,7 +877,11 @@ func (r *KubeRuntime) PodUIDExists(ctx context.Context, uid string) (bool, error
 	if uid == "" {
 		return false, fmt.Errorf("pod UID is required")
 	}
-	pods, err := r.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	opts := metav1.ListOptions{}
+	if trimmedNode := strings.TrimSpace(nodeName); trimmedNode != "" {
+		opts.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", trimmedNode).String()
+	}
+	pods, err := r.client.CoreV1().Pods("").List(ctx, opts)
 	if err != nil {
 		return false, err
 	}

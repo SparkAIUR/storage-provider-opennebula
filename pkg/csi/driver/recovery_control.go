@@ -132,6 +132,9 @@ func (m *VolumeRecoveryControlManager) LoadFromConfigMap(ctx context.Context) er
 	cm, err := m.runtime.GetConfigMap(ctx, m.namespace, volumeRecoveryControlStateConfigMapName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			m.mu.Lock()
+			m.entries = map[string]VolumeRecoveryControlState{}
+			m.mu.Unlock()
 			return nil
 		}
 		return err
@@ -271,6 +274,19 @@ func (m *VolumeRecoveryControlManager) Upsert(ctx context.Context, volumeID stri
 		mutate(&current)
 		return &current, nil
 	})
+}
+
+func (m *VolumeRecoveryControlManager) Clear(ctx context.Context, volumeID string) error {
+	if m == nil || strings.TrimSpace(volumeID) == "" {
+		return nil
+	}
+	if _, ok := m.Get(volumeID); !ok && (m.runtime == nil || !m.runtime.enabled) {
+		return nil
+	}
+	_, err := m.updateEntry(ctx, volumeID, func(VolumeRecoveryControlState) (*VolumeRecoveryControlState, error) {
+		return nil, nil
+	})
+	return err
 }
 
 func (m *VolumeRecoveryControlManager) clearIfCurrent(ctx context.Context, volumeID string, expected VolumeRecoveryControlState) error {

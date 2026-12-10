@@ -687,11 +687,8 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 	episode := report
 	started := false
 	err := s.withQueuedHotplug(ctx, node, "reattach", volumeID, hotplugQueuePriorityCritical, func(queueCtx context.Context) error {
-		nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(node))
-		defer nodeRelease()
-
-		volumeRelease := s.driver.operationLocks.Acquire(controllerVolumeLockKey(volumeID))
-		defer volumeRelease()
+		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(node), controllerVolumeLockKey(volumeID))
+		defer releaseLocks()
 
 		publishNode, err := s.publishNodeIdentity(queueCtx, node)
 		if err != nil || !publishNode.Exists || publishNode.UID == "" {
@@ -913,9 +910,10 @@ func (s *ControllerServer) markLocalDeviceRecoverySkipped(ctx context.Context, k
 	if s.driver != nil && s.driver.metrics != nil {
 		s.driver.metrics.RecordLocalVolumeHealth("device_recovery", "skipped_"+reason)
 	}
-	if strings.TrimSpace(report.LastRecoveryOutcome) != "skipped" || strings.TrimSpace(report.LastRecoveryError) != message {
-		s.recordLocalDeviceRecoveryEvent(ctx, report, nil, eventReasonLocalDeviceRecoverySkipped, fmt.Sprintf("skipped local device recovery for volume %s on node %s: %s", report.VolumeID, report.Node, message))
+	if strings.TrimSpace(report.LastRecoveryOutcome) == "skipped" && strings.TrimSpace(report.LastRecoveryError) == strings.TrimSpace(message) {
+		return nil
 	}
+	s.recordLocalDeviceRecoveryEvent(ctx, report, nil, eventReasonLocalDeviceRecoverySkipped, fmt.Sprintf("skipped local device recovery for volume %s on node %s: %s", report.VolumeID, report.Node, message))
 	_, _, err := s.updateLocalDeviceRecoveryReport(ctx, key, report, func(current *LocalDeviceMissingReport) {
 		current.LastRecoveryError = message
 		current.LastRecoveryOutcome = "skipped"

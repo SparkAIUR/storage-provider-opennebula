@@ -74,29 +74,36 @@ type VolumeReconcileDecision struct {
 }
 
 func (d VolumeReconcileDecision) HotplugQueueValidation() HotplugQueueValidation {
+	decisionCopy := d
 	switch d.Action {
 	case VolumeReconcileComplete:
 		return HotplugQueueValidation{
-			Decision:         HotplugQueueValidationCompleted,
-			Reason:           d.Reason,
-			Message:          d.Message,
-			AttachmentTarget: d.AttachmentTarget,
+			Decision:          HotplugQueueValidationCompleted,
+			Reason:            d.Reason,
+			Message:           d.Message,
+			AttachmentTarget:  d.AttachmentTarget,
+			ReconcileDecision: &decisionCopy,
 		}
 	case VolumeReconcilePause:
 		return HotplugQueueValidation{
-			Decision: HotplugQueueValidationPaused,
-			Reason:   d.Reason,
-			Message:  d.Message,
+			Decision:          HotplugQueueValidationPaused,
+			Reason:            d.Reason,
+			Message:           d.Message,
+			ReconcileDecision: &decisionCopy,
 		}
 	case VolumeReconcileReject, VolumeReconcileStale:
 		return HotplugQueueValidation{
-			Err:      d.Err(),
-			Decision: HotplugQueueValidationStale,
-			Reason:   d.Reason,
-			Message:  d.Message,
+			Err:               d.Err(),
+			Decision:          HotplugQueueValidationStale,
+			Reason:            d.Reason,
+			Message:           d.Message,
+			ReconcileDecision: &decisionCopy,
 		}
 	default:
-		return HotplugQueueValidation{Decision: HotplugQueueValidationValid}
+		return HotplugQueueValidation{
+			Decision:          HotplugQueueValidationValid,
+			ReconcileDecision: &decisionCopy,
+		}
 	}
 }
 
@@ -112,6 +119,15 @@ func (d VolumeReconcileDecision) Err() error {
 }
 
 func (s *ControllerServer) evaluateVolumeReconcile(ctx context.Context, node, operation, volume string) VolumeReconcileDecision {
+	return s.evaluateVolumeReconcileWithContext(ctx, node, operation, volume, nil)
+}
+
+func (s *ControllerServer) evaluateVolumeReconcileWithContext(ctx context.Context, node, operation, volume string, runtimeCtx *VolumeRuntimeContext) VolumeReconcileDecision {
+	if runtimeCtx == nil {
+		if ctxRuntime, ok := runtimeContextFromContext(ctx); ok && ctxRuntime != nil {
+			runtimeCtx = ctxRuntime
+		}
+	}
 	evidence := VolumeReconcileEvidence{
 		VolumeID:  strings.TrimSpace(volume),
 		NodeID:    strings.TrimSpace(node),
@@ -126,15 +142,18 @@ func (s *ControllerServer) evaluateVolumeReconcile(ctx context.Context, node, op
 		return decision
 	}
 
-	lookupVolume := s.lookupVolumeForPublish
+	lookupVolume := s.lookupVolumeForPublishWithContext
 	if evidence.Operation == VolumeReconcileDetach {
-		lookupVolume = s.lookupVolumeForAttachment
+		lookupVolume = s.lookupVolumeForAttachmentWithContext
 	}
-	lookup, history, runtimeCtx, lookupErr := lookupVolume(ctx, evidence.VolumeID, evidence.NodeID)
+	lookup, history, resolvedCtx, lookupErr := lookupVolume(ctx, evidence.VolumeID, evidence.NodeID, runtimeCtx)
 	evidence.Lookup = lookup
 	evidence.LookupErr = lookupErr
 	evidence.History = history
-	evidence.RuntimeCtx = runtimeCtx
+	evidence.RuntimeCtx = resolvedCtx
+	if resolvedCtx != nil {
+		ctx = withRuntimeContext(ctx, resolvedCtx)
+	}
 	if lookupErr != nil {
 		decision.Evidence = evidence
 		if evidence.Operation == VolumeReconcileDetach && !errors.Is(lookupErr, opennebula.ErrVolumeNotFound) {
@@ -275,7 +294,7 @@ func (s *ControllerServer) evaluateVolumeAttachDecision(ctx context.Context, dec
 		return decision.with(VolumeReconcileReject, queueReasonRepairRequired, codes.FailedPrecondition,
 			fmt.Sprintf("host artifact quarantine is active for volume %s", evidence.VolumeID))
 	}
-	protection, protectionErr := s.localRWOProtectionDecision(ctx, evidence.VolumeID, evidence.NodeID)
+	protection, protectionErr := s.localRWOProtectionProjection(ctx, evidence.VolumeID, evidence.NodeID, evidence.RuntimeCtx, true, false)
 	evidence.Protection = protection
 	evidence.ProtectionErr = protectionErr
 	decision = decision.withEvidence(evidence)
@@ -338,7 +357,7 @@ func (s *ControllerServer) evaluateVolumeDetachDecision(ctx context.Context, dec
 	evidence.Protection = protection
 	evidence.ProtectionErr = protectionErr
 	decision = decision.withEvidence(evidence)
-	if protectionErr == nil && protection.Protected && strings.TrimSpace(protection.RequiredNode) == strings.TrimSpace(evidence.NodeID) && !bypassProtectionForOrphanTeardown(protection, orphanTeardown) {
+	if protectionErr == nil && protection.Protected && strings.TrimSpace(protection.RequiredNode) == strings.TrimSpace(evidence.NodeID) && !protection.OverrideUsed && !bypassProtectionForOrphanTeardown(protection, orphanTeardown) {
 		return decision.with(VolumeReconcilePause, protection.Reason, codes.Unavailable,
 			fmt.Sprintf("queued detach for volume %s on node %s is paused while local RWO protection is active (%s)", evidence.VolumeID, evidence.NodeID, protection.Reason))
 	}

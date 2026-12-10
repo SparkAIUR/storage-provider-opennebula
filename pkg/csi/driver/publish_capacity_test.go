@@ -173,7 +173,7 @@ func TestControllerPublishCapacityRestorationRetries(t *testing.T) {
 			if path == "sticky_reuse" {
 				pv, pvc := newLocalPVAndPVC("volume-test", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 				driver = newStickyTestDriver(t, pv, pvc, newReadyNode("node-test", true), activePodForPVC("capacity-pod", pvc.Name, "node-test"))
-				require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
+				require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
 			}
 			controller := NewControllerServer(driver, &capacityProtocolProvider{provider, capacity}, &MockSharedFilesystemProviderTestify{})
 			client := reviewControllerClient(t, controller)
@@ -205,7 +205,7 @@ func TestControllerPublishCapacityRestorationRetries(t *testing.T) {
 
 func TestStickyCapacityFailurePreservesReuseState(t *testing.T) {
 	driver := newStickyTestDriver(t)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
 	provider := &MockOpenNebulaVolumeProviderTestify{}
 	provider.On("GetVolumeInNode", mock.Anything, 7, 11).Return("vdb", nil)
 	provider.On("VolumeExists", mock.Anything, "volume-test").Return(7, 128*1024*1024, nil)
@@ -468,7 +468,7 @@ func TestControllerProviderGrowthCompatibilityFailedPrecondition(t *testing.T) {
 					if path == "sticky_reuse" {
 						pv, pvc := newLocalPVAndPVC("volume-test", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 						driver = newStickyTestDriver(t, pv, pvc, newReadyNode("node-test", true), activePodForPVC("capacity-pod", pvc.Name, "node-test"))
-						require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
+						require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
 					}
 				}
 				controller := NewControllerServer(driver, &capacityProtocolProvider{mockProvider, provider}, &MockSharedFilesystemProviderTestify{})
@@ -531,7 +531,7 @@ func TestControllerPublishCapacityRestorationContextErrors(t *testing.T) {
 					if path == "sticky_reuse" {
 						pv, pvc := newLocalPVAndPVC("volume-test", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, nil)
 						driver = newStickyTestDriver(t, pv, pvc, newReadyNode("node-test", true), activePodForPVC("capacity-pod", pvc.Name, "node-test"))
-						require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
+						require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{VolumeID: "volume-test", NodeID: "node-test", Backend: "local", StartedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), GraceSeconds: 60}))
 					}
 					controller := NewControllerServer(driver, provider, &MockSharedFilesystemProviderTestify{})
 					if queued {

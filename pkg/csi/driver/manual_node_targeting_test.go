@@ -207,7 +207,7 @@ func TestLocalRWOProtectionDecisionRejectsConflictingRequiredNodeWithoutOverride
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.OpenNebulaNodeStatus{}.Phase, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-conflict",
 		NodeID:       "node-a",
 		Backend:      "local",
@@ -252,7 +252,7 @@ func TestLocalRWOProtectionDecisionAllowsConflictingRequiredNodeWithOverride(t *
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 		&inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}, Status: inventoryv1alpha1.OpenNebulaNodeStatus{Phase: inventoryv1alpha1.NodePhaseReady, OpenNebula: inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{SystemDatastoreID: ptr.To(104)}}},
 	)
-	require.NoError(t, driver.stickyAttachments.StartGrace(StickyAttachmentState{
+	require.NoError(t, driver.stickyAttachments.StartGrace(context.Background(), StickyAttachmentState{
 		VolumeID:     "vol-override",
 		NodeID:       "node-a",
 		Backend:      "local",
@@ -279,14 +279,17 @@ func TestLocalRWOProtectionDecisionFallsBackAfterExpiredRequiredNode(t *testing.
 	pvc.Spec.VolumeName = pv.Name
 	pvc.Annotations[annotationRequiredNode] = "node-b"
 	pvc.Annotations[annotationRequiredNodeUntil] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
-	driver := newWebhookTestDriver(pv, pvc, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{corev1.LabelHostname: hostLabel("a")}}})
+	node := newReadyNode("node-a", true)
+	node.Labels = map[string]string{corev1.LabelHostname: hostLabel("a")}
+	driver := newWebhookTestDriver(pv, pvc, node)
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-expired", "")
 	require.NoError(t, err)
-	assert.True(t, decision.Protected)
+	assert.False(t, decision.Protected)
 	assert.True(t, decision.ExplicitRequiredNodeExpired)
-	assert.Equal(t, "node-a", decision.RequiredNode)
-	assert.Equal(t, protectionReasonHistory, decision.Reason)
+	assert.Empty(t, decision.RequiredNode)
+	assert.Equal(t, "node-a", decision.PreferredNode)
+	assert.Equal(t, placementDecisionPreferred, decision.PlacementDecision)
 	assert.Equal(t, protectionSourceHistoricalOwnership, decision.Source)
 	assert.NotEmpty(t, decision.Warnings)
 }
@@ -299,12 +302,13 @@ func TestLocalRWOProtectionDecisionSkipsMissingHistoricalLastAttachedNode(t *tes
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-missing-last", "")
 	require.NoError(t, err)
-	assert.True(t, decision.Protected)
-	assert.Equal(t, "node-missing", decision.RequiredNode)
-	assert.Equal(t, protectionReasonHistory, decision.Reason)
-	assert.Equal(t, protectionSourceHistoricalOwnership, decision.Source)
+	assert.False(t, decision.Protected)
+	assert.Empty(t, decision.RequiredNode)
+	assert.Empty(t, decision.PreferredNode)
+	assert.Equal(t, placementDecisionIgnored, decision.PlacementDecision)
 	assert.False(t, decision.Invalid)
-	assert.Empty(t, decision.Warnings)
+	require.NotEmpty(t, decision.Warnings)
+	assert.Contains(t, decision.Warnings[len(decision.Warnings)-1], "historical last-attached-node was ignored")
 }
 
 func TestLocalRWOProtectionDecisionSkipsTopologyIncompatibleHistoricalLastAttachedNode(t *testing.T) {
@@ -338,12 +342,13 @@ func TestLocalRWOProtectionDecisionSkipsTopologyIncompatibleHistoricalLastAttach
 
 	decision, err := localRWOProtectionDecisionForDriver(context.Background(), driver, "vol-incompatible-last", "")
 	require.NoError(t, err)
-	assert.True(t, decision.Protected)
-	assert.Equal(t, "node-a", decision.RequiredNode)
-	assert.Equal(t, protectionReasonHistory, decision.Reason)
-	assert.Equal(t, protectionSourceHistoricalOwnership, decision.Source)
+	assert.False(t, decision.Protected)
+	assert.Empty(t, decision.RequiredNode)
+	assert.Empty(t, decision.PreferredNode)
+	assert.Equal(t, placementDecisionIgnored, decision.PlacementDecision)
 	assert.False(t, decision.Invalid)
-	assert.Empty(t, decision.Warnings)
+	require.NotEmpty(t, decision.Warnings)
+	assert.Contains(t, decision.Warnings[len(decision.Warnings)-1], "historical last-attached-node was ignored")
 }
 
 func TestLocalRWOProtectionDecisionIgnoresHistoricalOwnerWhenUnschedulableForCrossNodePublish(t *testing.T) {
@@ -359,9 +364,10 @@ func TestLocalRWOProtectionDecisionIgnoresHistoricalOwnerWhenUnschedulableForCro
 	require.NoError(t, err)
 	assert.False(t, decision.Protected)
 	assert.Empty(t, decision.RequiredNode)
+	assert.Empty(t, decision.PreferredNode)
 	assert.Equal(t, placementDecisionIgnored, decision.PlacementDecision)
 	require.NotEmpty(t, decision.Warnings)
-	assert.Contains(t, decision.Warnings[len(decision.Warnings)-1], "historical ownership required-node was ignored")
+	assert.Contains(t, decision.Warnings[len(decision.Warnings)-1], "historical last-attached-node was ignored")
 }
 
 func TestLocalRWOProtectionDecisionWarnsOnInvalidExplicitPreferredNode(t *testing.T) {
