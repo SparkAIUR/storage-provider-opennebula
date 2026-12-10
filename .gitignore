@@ -44,3 +44,4 @@ _stable/
 /plans
 /.worktrees
 /memory-bank
+/.agents/skills/debug-csi-sentry/
