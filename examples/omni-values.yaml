@@ -48,5 +48,7 @@ storageClasses:
       datastoreIDs: "100,101,102"
       datastoreSelectionPolicy: "least-used"
       fsType: "ext4"
-      devPrefix: "vd"
+      # Requires OpenNebula VM OS=[SD_DISK_BUS="scsi"] and FEATURES=[VIRTIO_SCSI_QUEUES="auto"] on q35 VMs.
+      devPrefix: "sd"
+      discard: "unmap"
       cache: "none"

@@ -281,7 +281,7 @@ func TestCreateVolume(t *testing.T) {
 					mock.Anything,
 					false,
 					"",
-					map[string]string{"type": "BLOCK"},
+					map[string]string{"type": "BLOCK", "devPrefix": "sd"},
 					opennebula.DatastoreSelectionConfig{
 						Identifiers:  []string{"100"},
 						Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
@@ -416,7 +416,7 @@ func TestCreateVolumeAddsUUIDToVolumeContext(t *testing.T) {
 		mock.Anything,
 		false,
 		"",
-		map[string]string{"type": "BLOCK"},
+		map[string]string{"type": "BLOCK", "devPrefix": "sd"},
 		opennebula.DatastoreSelectionConfig{
 			Identifiers:  []string{"100"},
 			Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
@@ -1979,7 +1979,7 @@ func TestCreateVolumeIncludesAccessibleTopologyWhenEnabled(t *testing.T) {
 		mock.Anything,
 		false,
 		"",
-		map[string]string{},
+		map[string]string{"devPrefix": "sd"},
 		opennebula.DatastoreSelectionConfig{
 			VerifyProvisionedTopology: true,
 			Identifiers:               []string{"100"},
@@ -2061,7 +2061,7 @@ func TestCreateVolumePassesSelectedTopologyToDatastoreSelection(t *testing.T) {
 		mock.Anything,
 		false,
 		"",
-		map[string]string{},
+		map[string]string{"devPrefix": "sd"},
 		expectedSelection,
 	).Return(&opennebula.VolumeCreateResult{
 		ImageID:       ptr.To(7),
@@ -4756,4 +4756,57 @@ func (m *MockSharedFilesystemProviderTestify) ValidateSharedVolume(ctx context.C
 		return result.(*opennebula.SharedVolumeMetadata), args.Error(1)
 	}
 	return nil, args.Error(1)
+}
+
+func TestCreateVolumePersistsDefaultSDDevPrefixAndRejectsInvalidDiscard(t *testing.T) {
+	blockCap := func(fsType string) *csi.VolumeCapability {
+		return &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: fsType}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		}
+	}
+	t.Run("block volume defaults omitted devPrefix to sd and normalizes discard", func(t *testing.T) {
+		mockProvider := &MockOpenNebulaVolumeProviderTestify{}
+		cs := getTestControllerServer(mockProvider)
+		mockProvider.On("VolumeExists", mock.Anything, "vol-sd").Return(-1, -1, nil)
+		imageID := 55
+		mockProvider.On("CreateVolume", mock.Anything, "vol-sd", mock.Anything, mock.Anything, false, "ext4", mock.MatchedBy(func(params map[string]string) bool {
+			return params["devPrefix"] == "sd" && params["discard"] == "unmap"
+		}), mock.Anything).Return(&opennebula.VolumeCreateResult{
+			ImageID:       &imageID,
+			Datastore:     opennebula.Datastore{ID: 100, Name: "ds-100", Category: "IMAGE", Type: "local", Backend: "local"},
+			CapacityBytes: 1 << 30,
+		}, nil)
+
+		resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name:               "vol-sd",
+			CapacityRange:      &csi.CapacityRange{RequiredBytes: 1 << 30},
+			VolumeCapabilities: []*csi.VolumeCapability{blockCap("ext4")},
+			Parameters: map[string]string{
+				"datastoreIDs": "100",
+				"discard":      " UNMAP ",
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, "sd", resp.GetVolume().GetVolumeContext()["devPrefix"])
+		require.Equal(t, "unmap", resp.GetVolume().GetVolumeContext()["discard"])
+		mockProvider.AssertExpectations(t)
+	})
+
+	t.Run("invalid discard returns InvalidArgument", func(t *testing.T) {
+		mockProvider := &MockOpenNebulaVolumeProviderTestify{}
+		cs := getTestControllerServer(mockProvider)
+
+		_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name:               "vol-bad-discard",
+			CapacityRange:      &csi.CapacityRange{RequiredBytes: 1 << 30},
+			VolumeCapabilities: []*csi.VolumeCapability{blockCap("ext4")},
+			Parameters: map[string]string{
+				"datastoreIDs": "100",
+				"discard":      "always",
+			},
+		})
+		require.Error(t, err)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
 }

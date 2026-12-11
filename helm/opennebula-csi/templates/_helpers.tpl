@@ -158,6 +158,10 @@ seccompProfile:
 {{- $nodeExpand := (get $root.Values.driver "nodeExpand") | default dict -}}
 {{- $nodeDeviceCache := (get $root.Values.driver "nodeDeviceCache") | default dict -}}
 {{- $hotplugQueue := (get $root.Values.driver "hotplugQueue") | default dict -}}
+{{- $diskBus := (get $root.Values.driver "diskBus") | default dict -}}
+{{- $diskBusDefaultDevPrefix := (get $diskBus "defaultDevPrefix") | default "" -}}
+{{- $diskBusQ35GuardMode := (get $diskBus "q35SCSIGuardMode") | default "warn" -}}
+{{- $diskBusVirtioSCSIMigrationOverride := dig "virtioSCSIMigrationOverride" false $diskBus -}}
 {{- $hotplugDiagnostics := (get $root.Values.driver "hotplugDiagnostics") | default dict -}}
 {{- $nodeHotplugGuard := (get $root.Values.driver "nodeHotplugGuard") | default dict -}}
 {{- $localRestart := (get $root.Values.driver "localRestartOptimization") | default dict -}}
@@ -419,6 +423,12 @@ seccompProfile:
   value: {{ $inventoryValidationEnabled | quote }}
 - name: ONE_CSI_INVENTORY_VALIDATION_DEFAULT_IMAGE
   value: {{ $inventoryValidationDefaultImage | quote }}
+- name: ONE_CSI_DEFAULT_DEV_PREFIX
+  value: {{ $diskBusDefaultDevPrefix | quote }}
+- name: ONE_CSI_Q35_SCSI_GUARD_MODE
+  value: {{ $diskBusQ35GuardMode | quote }}
+- name: ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE
+  value: {{ $diskBusVirtioSCSIMigrationOverride | quote }}
 - name: ONE_CSI_FEATURE_GATES
   value: "compatibilityAwareSelection={{ $root.Values.featureGates.compatibilityAwareSelection }},detachedDiskExpansion={{ $root.Values.featureGates.detachedDiskExpansion }},cephfsExpansion={{ $root.Values.featureGates.cephfsExpansion }},cephfsSnapshots={{ $root.Values.featureGates.cephfsSnapshots }},cephfsClones={{ $root.Values.featureGates.cephfsClones }},cephfsSelfHealing={{ $root.Values.featureGates.cephfsSelfHealing }},cephfsPersistentRecovery={{ $root.Values.featureGates.cephfsPersistentRecovery }},cephfsKernelMounts={{ $root.Values.featureGates.cephfsKernelMounts }},localRWOStaleMountRecovery={{ $root.Values.featureGates.localRWOStaleMountRecovery }},localRWOAutoProtection={{ $root.Values.featureGates.localRWOAutoProtection }},topologyAccessibility={{ $root.Values.featureGates.topologyAccessibility }}"
 {{- with $root.Values.driver.env }}

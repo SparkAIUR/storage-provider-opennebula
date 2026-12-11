@@ -56,6 +56,14 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		return nil, status.Error(codes.OutOfRange, "rounded disk capacity exceeds the requested limit")
 	}
 
+	if params != nil {
+		if rawDiscard, present := params["discard"]; present {
+			if _, err := ValidateDiscardParam(rawDiscard); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	candidates, err := p.resolveDiskProvisioningDatastores(ctx, selection)
 	if err != nil {
 		return nil, err
@@ -82,9 +90,17 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		tpl.Add(fsTypeTag, fsType)
 	}
 
-	if params != nil && params["devPrefix"] != "" {
-		tpl.Add(imk.DevPrefix, params["devPrefix"])
+	devPrefix := ""
+	if params != nil {
+		devPrefix = strings.TrimSpace(params["devPrefix"])
 	}
+	if devPrefix == "" {
+		devPrefix = strings.TrimSpace(p.diskBusPolicy.DefaultDevPrefix)
+	}
+	if devPrefix == "" {
+		devPrefix = "sd"
+	}
+	tpl.Add(imk.DevPrefix, devPrefix)
 
 	var insufficientCapacity []string
 	var candidateErrors []error

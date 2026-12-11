@@ -21,6 +21,9 @@ metadata:
   annotations: {"helm.sh/resource-policy": "keep"}
   {{- end }}
 rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csidrivers"]
     verbs: ["get", "list"]

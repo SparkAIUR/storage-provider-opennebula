@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	gocaerrors "github.com/OpenNebula/one/src/oca/go/src/goca/errors"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
+	imk "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image/keys"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"google.golang.org/grpc/codes"
@@ -78,6 +80,10 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			klog.Warningf("volume %s attach validation warning: %s", volume, warning)
 		}
 	}
+	effectiveParams, err := p.prepareAttachDiskParams(ctx, volume, volumeImage, volumeID, nodeID, vmName, params, report)
+	if err != nil {
+		return err
+	}
 	var hostArtifactTarget *HostArtifactAttachmentTarget
 	authorize, _ := ctx.Value(attachAuthorizationKey{}).(func(context.Context, *HostArtifactAttachmentTarget) error)
 	disk := shared.NewDisk()
@@ -86,7 +92,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 	if attempt != "" {
 		disk.Add(attachAttemptField, attempt)
 	}
-	addDiskParams(disk, params)
+	addDiskParams(disk, effectiveParams)
 	if immutable {
 		disk.Add("READONLY", "YES")
 	}
@@ -103,7 +109,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		}
 		err := p.verifyPublishMutation(ctx, nodeID, volumeID, vmName, func() error {
 			var err error
-			hostArtifactTarget, err = p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, params, report)
+			hostArtifactTarget, err = p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, effectiveParams, report)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -331,6 +337,11 @@ func nextAvailableDiskTarget(vmInfo *vm.VM, params map[string]string) string {
 				used[index] = struct{}{}
 			}
 		}
+		if raw, err := vmInfo.Template.GetStrFromVec("CONTEXT", "TARGET"); err == nil {
+			if index, ok := linuxDiskTargetIndex(strings.TrimSpace(raw), prefix); ok {
+				used[index] = struct{}{}
+			}
+		}
 	}
 	for index := 0; index < 512; index++ {
 		if _, ok := used[index]; !ok {
@@ -526,6 +537,9 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx 
 	if err := verifyVMName(vmInfo, vmName); err != nil {
 		return nil, err
 	}
+	if len(vmInfo.Template.Elements) > 0 {
+		report.VMVirtioSCSI = InspectVMVirtioSCSI(vmInfo)
+	}
 
 	systemDatastoreID, err := latestHistoryDatastoreID(vmInfo)
 	if err != nil {
@@ -553,7 +567,91 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx 
 	return report, nil
 }
 
+func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Context, volume string, volumeImage *img.Image, volumeID, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (map[string]string, error) {
+	effective := make(map[string]string, len(params)+1)
+	for k, v := range params {
+		effective[k] = v
+	}
+	if discardRaw, present := effective["discard"]; present {
+		discard, err := ValidateDiscardParam(discardRaw)
+		if err != nil {
+			return nil, err
+		}
+		if discard != "" {
+			effective["discard"] = discard
+		} else {
+			delete(effective, "discard")
+		}
+	}
+
+	policy := p.DiskBusPolicy()
+	devPrefix := strings.TrimSpace(effective["devPrefix"])
+	if devPrefix == "" && policy.DefaultDevPrefix != "" {
+		devPrefix = policy.DefaultDevPrefix
+		effective["devPrefix"] = devPrefix
+	}
+
+	scsiStatus := VMVirtioSCSIStatus{}
+	if report != nil {
+		scsiStatus = report.VMVirtioSCSI
+	}
+
+	if policy.VirtioSCSIMigrationOverride && (devPrefix == "" || strings.EqualFold(devPrefix, "vd")) {
+		switch {
+		case !scsiStatus.Observed:
+			klog.Warningf("Skipping virtio-scsi migration override for volume %s onto VM %s (ID %d): VM template was not observed", volume, vmName, nodeID)
+		case scsiStatus.HasVirtioSCSIController:
+			if err := p.reconcileImageDevPrefix(ctx, volumeImage, volumeID, "sd"); err != nil {
+				return nil, status.Errorf(codes.Unavailable, "failed to migrate image %d DEV_PREFIX to \"sd\" for volume %s: %v", volumeID, volume, err)
+			}
+			devPrefix = "sd"
+			effective["devPrefix"] = "sd"
+			delete(effective, "virtioBLKQueues")
+		case scsiStatus.IsQ35 && policy.Q35SCSIGuardMode == Q35SCSIGuardModeStrict:
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"cannot migrate volume %s to devPrefix=sd on q35 VM %s (ID %d): OS/SD_DISK_BUS is %q (expected \"scsi\") and no virtio-scsi controller is present",
+				volume, vmName, nodeID, scsiStatus.SDDiskBus)
+		default:
+			klog.Warningf("Skipping virtio-scsi migration override for volume %s on VM %s (ID %d): configure OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] to avoid SATA fallback", volume, vmName, nodeID)
+		}
+	}
+
+	if strings.EqualFold(devPrefix, "sd") && scsiStatus.Observed {
+		if scsiStatus.IsQ35 && !scsiStatus.HasVirtioSCSIController {
+			msg := fmt.Sprintf("attaching devPrefix=sd volume %s to q35 VM %s (ID %d) without OS/SD_DISK_BUS=\"scsi\" (observed %q) or virtio-scsi controller: libvirt will attach sd* to the 6-port SATA/AHCI controller; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]",
+				volume, vmName, nodeID, scsiStatus.SDDiskBus)
+			switch policy.Q35SCSIGuardMode {
+			case Q35SCSIGuardModeStrict:
+				return nil, status.Error(codes.FailedPrecondition, msg)
+			case Q35SCSIGuardModeWarn:
+				if report != nil {
+					report.Warnings = append(report.Warnings, msg)
+				}
+				klog.Warningf("volume %s attach validation warning: %s", volume, msg)
+			}
+		} else if scsiStatus.HasVirtioSCSIController && scsiStatus.VirtioSCSIQueues == "" {
+			klog.V(1).InfoS("VM exposes virtio-scsi without explicit FEATURES/VIRTIO_SCSI_QUEUES; consider setting VIRTIO_SCSI_QUEUES=\"auto\" for multi-queue SCSI performance",
+				"volume", volume, "node", vmName, "vmID", nodeID)
+		}
+	}
+
+	return effective, nil
+}
+
+func (p *PersistentDiskVolumeProvider) reconcileImageDevPrefix(ctx context.Context, volumeImage *img.Image, volumeID int, targetPrefix string) error {
+	if p == nil || p.ctrl == nil {
+		return fmt.Errorf("OpenNebula controller is not initialized")
+	}
+	if volumeImage != nil {
+		if current, err := volumeImage.Template.Get(imk.DevPrefix); err == nil && strings.EqualFold(strings.TrimSpace(current), targetPrefix) {
+			return nil
+		}
+	}
+	return p.ctrl.Image(volumeID).UpdateContext(ctx, fmt.Sprintf("%s = %q", imk.DevPrefix, targetPrefix), parameters.Merge)
+}
+
 func addDiskParams(disk *shared.Disk, params map[string]string) {
+	isSCSIPrefix := params != nil && strings.EqualFold(strings.TrimSpace(params["devPrefix"]), "sd")
 	for key, val := range params {
 		if val == "" {
 			continue
@@ -561,6 +659,10 @@ func addDiskParams(disk *shared.Disk, params map[string]string) {
 		switch key {
 		case "devPrefix":
 			disk.Add(shared.DevPrefix, val)
+		case "discard":
+			if norm, err := ValidateDiscardParam(val); err == nil && norm != "" {
+				disk.Add(shared.Discard, norm)
+			}
 		case "cache":
 			disk.Add(shared.Cache, val)
 		case "driver":
@@ -570,7 +672,9 @@ func addDiskParams(disk *shared.Disk, params map[string]string) {
 		case "ioThread":
 			disk.Add(shared.IOThread, val)
 		case "virtioBLKQueues":
-			disk.Add(shared.VirtioBLKQueues, val)
+			if !isSCSIPrefix {
+				disk.Add(shared.VirtioBLKQueues, val)
+			}
 		case "totalBytesSec":
 			disk.Add(shared.TotalBytesSec, val)
 		case "readBytesSec":

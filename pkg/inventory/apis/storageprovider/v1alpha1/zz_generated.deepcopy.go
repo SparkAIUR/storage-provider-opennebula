@@ -407,6 +407,10 @@ func (in *OpenNebulaNodeOpenNebulaStatus) DeepCopyInto(out *OpenNebulaNodeOpenNe
 		*out = new(int)
 		**out = **in
 	}
+	if in.VirtioSCSIReady != nil {
+		value := *in.VirtioSCSIReady
+		out.VirtioSCSIReady = &value
+	}
 }
 
 func (in *OpenNebulaNodeStorageStatus) DeepCopyInto(out *OpenNebulaNodeStorageStatus) {

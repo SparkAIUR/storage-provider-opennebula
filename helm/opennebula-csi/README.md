@@ -841,7 +841,28 @@ Common `storageClasses[].parameters` used by this driver:
 - `csi.storage.k8s.io/provisioner-secret-namespace`
 - `csi.storage.k8s.io/node-stage-secret-name`
 - `csi.storage.k8s.io/node-stage-secret-namespace`
-- OpenNebula disk tuning keys such as `cache`, `driver`, `io`, `devPrefix`
+- OpenNebula disk tuning keys such as `cache`, `driver`, `io`, `devPrefix` (defaults to `"sd"` on newly provisioned block volumes via `CreateVolume` and `VolumeContext`), `discard` (`"unmap"` or `"ignore"`), and `virtioBLKQueues` (`"vd"` disks only; SCSI multi-queue is configured at the VM level via `FEATURES=[VIRTIO_SCSI_QUEUES="auto"]`)
+
+### Disk Bus (`virtio-scsi`) & `q35` VM Prerequisites
+
+New block volumes default to `devPrefix: "sd"` (`virtio-scsi`) so all attached CSI disks share a single SCSI controller (up to 256 targets/LUNs) instead of consuming one `pcie-root-port` per disk on QEMU/KVM `q35` VMs.
+
+On `MACHINE = "q35"` OpenNebula VMs, `DEV_PREFIX = "sd"` requires the VM template to declare a `virtio-scsi` controller:
+
+```ini
+OS = [ SD_DISK_BUS = "scsi" ]
+FEATURES = [ VIRTIO_SCSI_QUEUES = "auto" ]
+```
+
+Without `OS/SD_DISK_BUS = "scsi"`, OpenNebula/libvirt falls back to the 6-port `q35` SATA/AHCI controller. Existing VMs must be powered off (`onevm poweroff`), updated via `onevm updateconf`, and resumed (`onevm resume`) so libvirt materializes the `virtio-scsi` controller before scheduling `sd*` volumes.
+
+Controller behavior is controlled via `driver.diskBus.*` (`values.yaml`) and surfaced on `OpenNebulaNode.status.opennebula` (`machine`, `sdDiskBus`, `virtioSCSIQueues`, `virtioSCSIReady`) and `VirtioSCSIReady` conditions, as well as the `vm_virtio_scsi_readiness` preflight check:
+
+| Parameter | Description | Default |
+| --- | --- | --- |
+| `driver.diskBus.defaultDevPrefix` | Default `devPrefix` when omitted by a StorageClass (new `CreateVolume` defaults to `"sd"` when unset; existing PVs with empty `devPrefix` stay compatible unless set). | `""` |
+| `driver.diskBus.q35SCSIGuardMode` | Guard when attaching `sd*` to a `q35` VM missing `OS/SD_DISK_BUS="scsi"`: `warn`, `strict` (`FailedPrecondition`), or `off`. | `"warn"` |
+| `driver.diskBus.virtioSCSIMigrationOverride` | Opt-in attach override that migrates `vd`/empty PV attachments to `sd` and updates OpenNebula image `DEV_PREFIX="sd"` when the target VM already exposes `virtio-scsi`. | `false` |
 
 ### Required Values by Scenario
 

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	utilexec "k8s.io/utils/exec"
@@ -298,7 +300,7 @@ func (r *PreflightRunner) Run(ctx context.Context) PreflightReport {
 		if !r.Options.RequirePendingStorageClasses {
 			validationResolve, _ = opennebula.ReadProvisioningDatastoreResolver(ctx, ctrl)
 		}
-		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, resolve, validationResolve, appendResult)
+		storageClassSummaries := r.auditStorageClasses(ctx, kubeClient, ctrl, resolve, validationResolve, appendResult)
 		return PreflightReport{
 			Passed:         !failed,
 			Results:        results,
@@ -410,7 +412,8 @@ func ParsePendingStorageClassesForDriver(raw, driverName string) ([]storagev1.St
 					return nil, fmt.Errorf("pending StorageClass at index %d has an invalid presence marker", index)
 				}
 			case storageClassParamDatastoreIDs, storageClassParamDatastoreSelectionPolicy,
-				preflightBackendDriverParameter, storageClassParamCephFSMounter:
+				preflightBackendDriverParameter, storageClassParamCephFSMounter,
+				"devPrefix", "discard":
 				if value == nil {
 					return nil, fmt.Errorf("pending StorageClass at index %d has a non-string parameter", index)
 				}
@@ -641,7 +644,7 @@ func preflightStorageClassName(name string, pending bool) string {
 	return name
 }
 
-func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, resolve, validationResolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error), appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
+func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubernetes.Interface, ctrl *goca.Controller, resolve, validationResolve func(opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error), appendResult func(check, outcome, message string)) []PreflightStorageClassSummary {
 	live, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		appendResult("cephfs_kernel_mount_prereqs", "skip", "live StorageClass list unavailable")
@@ -762,8 +765,109 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	}
 	outcome, message := r.checkLocalImmediateBinding(census)
 	appendResult("local_immediate_binding", outcome, message)
+	var invalidDiscard []string
+	for _, entry := range census {
+		if rawDiscard, present := entry.class.Parameters["discard"]; present {
+			if _, discardErr := opennebula.ValidateDiscardParam(rawDiscard); discardErr != nil {
+				invalidDiscard = append(invalidDiscard, fmt.Sprintf("%s (%v)", preflightStorageClassName(entry.class.Name, entry.pending), discardErr))
+			}
+		}
+	}
+	if len(invalidDiscard) > 0 {
+		appendResult("storageclass_discard_param", "fail", strings.Join(invalidDiscard, "; "))
+	}
+	r.auditVMVirtioSCSIReadiness(ctx, client, ctrl, census, appendResult)
 	appendResult("storageclass_audit", "pass", fmt.Sprintf("inspected %d CSI StorageClasses", len(summaries)))
 	return summaries
+}
+
+func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client kubernetes.Interface, ctrl *goca.Controller, census []preflightStorageClass, appendResult func(check, outcome, message string)) {
+	if client == nil || ctrl == nil {
+		appendResult("vm_virtio_scsi_readiness", "skip", "Kubernetes or OpenNebula client unavailable; skipping VM SCSI bus readiness check")
+		return
+	}
+	nodeList, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil || len(nodeList.Items) == 0 {
+		appendResult("vm_virtio_scsi_readiness", "skip", "no Kubernetes nodes available for OpenNebula VM SCSI readiness check")
+		return
+	}
+	vmPool, err := ctrl.VMs().InfoExtendedContext(ctx, int(parameters.PoolWhoAll), -1, -1, -1)
+	if err != nil || vmPool == nil {
+		appendResult("vm_virtio_scsi_readiness", "warn", "unable to inspect OpenNebula VM pool for q35 virtio-scsi readiness")
+		return
+	}
+
+	exactVMs := make(map[string][]*vm.VM, len(vmPool.VMs))
+	lowerVMs := make(map[string][]*vm.VM, len(vmPool.VMs))
+	for i := range vmPool.VMs {
+		candidate := &vmPool.VMs[i]
+		exactVMs[candidate.Name] = append(exactVMs[candidate.Name], candidate)
+		lowerVMs[strings.ToLower(candidate.Name)] = append(lowerVMs[strings.ToLower(candidate.Name)], candidate)
+	}
+
+	matched := 0
+	var nonCompliant []string
+	var missingQueues []string
+	for _, node := range nodeList.Items {
+		matches := exactVMs[node.Name]
+		if len(matches) == 0 {
+			matches = lowerVMs[strings.ToLower(node.Name)]
+		}
+		if len(matches) != 1 {
+			continue
+		}
+		matched++
+		vmInfo := matches[0]
+		scsi := opennebula.InspectVMVirtioSCSI(vmInfo)
+		if !scsi.Observed {
+			continue
+		}
+		if scsi.IsQ35 && !scsi.HasVirtioSCSIController {
+			nonCompliant = append(nonCompliant, fmt.Sprintf("%s(vm=%d,sdDiskBus=%q)", node.Name, vmInfo.ID, scsi.SDDiskBus))
+		} else if scsi.HasVirtioSCSIController && scsi.VirtioSCSIQueues == "" {
+			missingQueues = append(missingQueues, fmt.Sprintf("%s(vm=%d)", node.Name, vmInfo.ID))
+		}
+	}
+	if matched == 0 {
+		appendResult("vm_virtio_scsi_readiness", "skip", "no cluster nodes matched OpenNebula VMs for SCSI bus inspection")
+		return
+	}
+
+	configuredDefaultDevPrefix, _ := r.Config.GetString(config.DefaultDevPrefixVar)
+	usesSDBlock := false
+	for _, entry := range census {
+		if storageClassRequestsSharedFilesystem(entry.class.Parameters) || anyCandidateBackend(entry.datastores, "cephfs") {
+			continue
+		}
+		prefix := strings.TrimSpace(entry.class.Parameters["devPrefix"])
+		if prefix == "" {
+			prefix = strings.TrimSpace(configuredDefaultDevPrefix)
+		}
+		if prefix == "" || strings.EqualFold(prefix, "sd") {
+			usesSDBlock = true
+			break
+		}
+	}
+
+	rawMode, _ := r.Config.GetString(config.Q35SCSIGuardModeVar)
+	guardMode := opennebula.NormalizeQ35SCSIGuardMode(rawMode)
+	if len(nonCompliant) > 0 {
+		msg := fmt.Sprintf("q35 worker VM(s) lack OS/SD_DISK_BUS=\"scsi\" and virtio-scsi controller (%s); sd* attachments fall back to 6-port SATA/AHCI unless OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] are set", strings.Join(nonCompliant, ", "))
+		switch {
+		case guardMode == opennebula.Q35SCSIGuardModeOff:
+			appendResult("vm_virtio_scsi_readiness", "skip", msg)
+		case guardMode == opennebula.Q35SCSIGuardModeStrict && usesSDBlock:
+			appendResult("vm_virtio_scsi_readiness", "fail", msg)
+		default:
+			appendResult("vm_virtio_scsi_readiness", "warn", msg)
+		}
+		return
+	}
+	if len(missingQueues) > 0 {
+		appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi readiness on %d node(s); consider FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] on: %s", matched, strings.Join(missingQueues, ", ")))
+		return
+	}
+	appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi controller and queues on %d node(s)", matched))
 }
 
 func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass) (string, string) {

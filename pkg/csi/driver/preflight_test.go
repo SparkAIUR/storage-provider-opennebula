@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -378,7 +379,7 @@ func runPreflightStorageClassAudit(runner *PreflightRunner, client kubernetes.In
 	resolve := func(selection opennebula.DatastoreSelectionConfig) ([]opennebula.Datastore, error) {
 		return opennebula.ResolveDatastores(pool, selection)
 	}
-	summaries := runner.auditStorageClasses(context.Background(), client, resolve, resolve, func(check, outcome, message string) {
+	summaries := runner.auditStorageClasses(context.Background(), client, nil, resolve, resolve, func(check, outcome, message string) {
 		checks[check] = PreflightCheckResult{Check: check, Outcome: outcome, Message: message}
 	})
 	return summaries, checks
@@ -448,4 +449,105 @@ func TestPreflightRunnerRunEndToEndAndCustomDriverName(t *testing.T) {
 	})
 	report = runner.Run(context.Background())
 	require.True(t, report.Passed, "all preflight checks should pass: %+v", report.Results)
+}
+
+func TestPreflightVMVirtioSCSIReadinessAndDiscardValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		guardMode     string
+		vmTemplate    string
+		scParams      map[string]string
+		expectOutcome string
+		expectPassed  bool
+	}{
+		{
+			name:          "compliant q35 node passes",
+			guardMode:     "strict",
+			vmTemplate:    `<OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES>`,
+			scParams:      map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "sd", "discard": "unmap"},
+			expectOutcome: "pass",
+			expectPassed:  true,
+		},
+		{
+			name:          "non-compliant q35 node warns in warn mode",
+			guardMode:     "warn",
+			vmTemplate:    `<OS><MACHINE>q35</MACHINE></OS>`,
+			scParams:      map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "sd"},
+			expectOutcome: "warn",
+			expectPassed:  true,
+		},
+		{
+			name:          "non-compliant q35 node fails in strict mode with sd class",
+			guardMode:     "strict",
+			vmTemplate:    `<OS><MACHINE>q35</MACHINE></OS>`,
+			scParams:      map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "sd"},
+			expectOutcome: "fail",
+			expectPassed:  false,
+		},
+		{
+			name:          "invalid discard parameter fails preflight",
+			guardMode:     "warn",
+			vmTemplate:    `<OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES>`,
+			scParams:      map[string]string{storageClassParamDatastoreIDs: "100", "discard": "invalid"},
+			expectOutcome: "pass",
+			expectPassed:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vmPoolXML := fmt.Sprintf(`<VM_POOL><VM><ID>574</ID><NAME>worker-1</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE>%s</TEMPLATE></VM></VM_POOL>`, tc.vmTemplate)
+			esc := func(s string) string {
+				return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+			}
+			oneServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				text := string(body)
+				w.Header().Set("Content-Type", "text/xml")
+				switch {
+				case strings.Contains(text, "one.system.version"):
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>7.4.2</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+				case strings.Contains(text, "one.datastorepool.info"):
+					dsPool := `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>local-ds</NAME><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TYPE>0</TYPE><STATE>0</STATE><FREE_MB>8192</FREE_MB><TEMPLATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TYPE>IMAGE_DS</TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>`
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>` + esc(dsPool) + `</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+				case strings.Contains(text, "one.vmpool.infoextended"):
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>` + esc(vmPoolXML) + `</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+				default:
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>0</boolean></value><value><string>unsupported</string></value><value><int>1</int></value></data></array></value></param></params></methodResponse>`))
+				}
+			}))
+			t.Cleanup(oneServer.Close)
+
+			wffc := storagev1.VolumeBindingWaitForFirstConsumer
+			kubeClient := fake.NewSimpleClientset(
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}},
+				&storagev1.StorageClass{
+					ObjectMeta:        metav1.ObjectMeta{Name: "ceph-sd"},
+					Provisioner:       DefaultDriverName,
+					VolumeBindingMode: &wffc,
+					Parameters:        tc.scParams,
+				},
+			)
+			origKubeClients := preflightKubeClients
+			preflightKubeClients = func() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
+				return kubeClient, kubeClient.Discovery(), nil
+			}
+			t.Cleanup(func() { preflightKubeClients = origKubeClients })
+
+			cfg := config.LoadConfiguration()
+			cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, oneServer.URL)
+			cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+			cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+			cfg.OverrideVal(config.Q35SCSIGuardModeVar, tc.guardMode)
+
+			runner := NewPreflightRunner(cfg, &testingexec.FakeExec{
+				LookPathFunc: func(path string) (string, error) { return path, nil },
+			}, PreflightOptions{Datastores: []string{"100"}})
+			report := runner.Run(context.Background())
+			require.Equal(t, tc.expectPassed, report.Passed, "%+v", report.Results)
+			checks := map[string]PreflightCheckResult{}
+			for _, res := range report.Results {
+				checks[res.Check] = res
+			}
+			require.Equal(t, tc.expectOutcome, checks["vm_virtio_scsi_readiness"].Outcome)
+		})
+	}
 }

@@ -301,6 +301,10 @@ type OpenNebulaNodeOpenNebulaStatus struct {
 	ClusterID           int    `json:"clusterID,omitempty"`
 	SystemDatastoreID   *int   `json:"systemDatastoreID,omitempty"`
 	SystemDatastoreName string `json:"systemDatastoreName,omitempty"`
+	Machine             string `json:"machine,omitempty"`
+	SDDiskBus           string `json:"sdDiskBus,omitempty"`
+	VirtioSCSIQueues    string `json:"virtioSCSIQueues,omitempty"`
+	VirtioSCSIReady     *bool  `json:"virtioSCSIReady,omitempty"`
 }
 
 type OpenNebulaNodeStorageStatus struct {

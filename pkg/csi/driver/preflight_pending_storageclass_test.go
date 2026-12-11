@@ -411,14 +411,23 @@ func TestPreflightUsesControllerDatastoreEnvironment(t *testing.T) {
 	}))
 	t.Cleanup(provider.Close)
 	kube := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/apis/storage.k8s.io/v1/storageclasses" {
+		if r.Method != http.MethodGet {
 			t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, err := fmt.Fprintf(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":%s}`, liveClasses.Load().(string))
-		require.NoError(t, err)
+		switch r.URL.Path {
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			_, err := fmt.Fprintf(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":%s}`, liveClasses.Load().(string))
+			require.NoError(t, err)
+		case "/api/v1/nodes":
+			_, err := w.Write([]byte(`{"apiVersion":"v1","kind":"NodeList","items":[]}`))
+			require.NoError(t, err)
+		default:
+			t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	t.Cleanup(kube.Close)
 	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
@@ -1517,4 +1526,23 @@ func pendingStorageClassJobInput(t *testing.T, rendered map[string]string) strin
 	}
 	t.Fatal("mandatory Job is missing the pending StorageClass input")
 	return ""
+}
+
+func TestPreflightPendingStorageClassesProjectDevPrefixAndDiscard(t *testing.T) {
+	rendered, err := renderMandatoryPreflightClasses(t, map[string]any{
+		"name":              "ceph-scsi",
+		"volumeBindingMode": "WaitForFirstConsumer",
+		"parameters": map[string]any{
+			"datastoreIDs": "124",
+			"devPrefix":    "sd",
+			"discard":      "unmap",
+		},
+	})
+	require.NoError(t, err)
+	raw := pendingStorageClassJobInput(t, rendered)
+	classes, parseErr := ParsePendingStorageClasses(raw)
+	require.NoError(t, parseErr)
+	require.Len(t, classes, 1)
+	require.Equal(t, "sd", classes[0].Parameters["devPrefix"])
+	require.Equal(t, "unmap", classes[0].Parameters["discard"])
 }

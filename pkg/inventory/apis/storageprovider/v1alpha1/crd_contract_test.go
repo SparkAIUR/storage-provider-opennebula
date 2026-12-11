@@ -149,11 +149,18 @@ func TestNodeCRDIncludesHotplugDiagnosisStatus(t *testing.T) {
 		t.Run(version.Name, func(t *testing.T) {
 			require.NotNil(t, version.Schema)
 			require.NotNil(t, version.Schema.OpenAPIV3Schema)
-			diagnosis := crdProperty(t, *version.Schema.OpenAPIV3Schema, "status", "hotplug", "diagnosis")
+			root := *version.Schema.OpenAPIV3Schema
+			diagnosis := crdProperty(t, root, "status", "hotplug", "diagnosis")
 			for name, fieldType := range map[string]string{"classification": "string", "volumeHandle": "string", "stuckAfterSeconds": "integer", "recommendedAction": "string"} {
 				require.Equal(t, fieldType, crdProperty(t, diagnosis, name).Type, name)
 			}
 			require.Equal(t, "int64", crdProperty(t, diagnosis, "stuckAfterSeconds").Format)
+			openNebulaStatus := crdProperty(t, root, "status", "opennebula")
+			for name, fieldType := range map[string]string{
+				"machine": "string", "sdDiskBus": "string", "virtioSCSIQueues": "string", "virtioSCSIReady": "boolean",
+			} {
+				require.Equal(t, fieldType, crdProperty(t, openNebulaStatus, name).Type, name)
+			}
 			columns := map[string]apiextensionsv1.CustomResourceColumnDefinition{}
 			for _, column := range version.AdditionalPrinterColumns {
 				require.NotContains(t, columns, column.Name, "duplicate printer column")

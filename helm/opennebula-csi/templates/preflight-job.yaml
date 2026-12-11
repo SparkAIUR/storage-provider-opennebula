@@ -94,7 +94,7 @@ spec:
               {{- . | nindent 12 }}
             {{- end }}
             {{- $pending := list }}
-            {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" }}
+            {{- $valueParameters := list "datastoreIDs" "datastoreSelectionPolicy" "driver" "cephfsMounter" "devPrefix" "discard" }}
             {{- $presenceParameters := list
               "sharedFilesystemPath" "sharedFilesystemSubvolumeGroup"
               "csi.storage.k8s.io/provisioner-secret-name" "csi.storage.k8s.io/provisioner-secret-namespace"

@@ -41,6 +41,7 @@ type statusWriteProvider struct {
 	freeMB              int
 	vmLCMState          int
 	vmHistory           string
+	vmTemplate          string
 	vmInfoPrefix        string
 	validationImages    map[int]string
 	datastoreIDs        []int
@@ -68,7 +69,11 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		provider.mu.Lock()
 		defer provider.mu.Unlock()
 		ok, body, code := 1, "", 0
-		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE><TEMPLATE/>%s</VM>`, provider.vmLCMState, provider.vmHistory)
+		tplXML := `<TEMPLATE/>`
+		if provider.vmTemplate != "" {
+			tplXML = `<TEMPLATE>` + provider.vmTemplate + `</TEMPLATE>`
+		}
+		vm := fmt.Sprintf(`<VM><ID>11</ID><NAME>node-test</NAME><STATE>3</STATE><LCM_STATE>%d</LCM_STATE>%s%s</VM>`, provider.vmLCMState, tplXML, provider.vmHistory)
 		switch call.Method {
 		case "one.datastorepool.info":
 			if provider.beforeDatastoreRead != nil {
@@ -1165,4 +1170,34 @@ func TestNodeSyncSelectsMaxSeqHistoryRecordForHostAndDatastore(t *testing.T) {
 	require.Equal(t, "host-latest", current.Status.OpenNebula.HostName)
 	require.Equal(t, ptr.To(106), current.Status.OpenNebula.SystemDatastoreID)
 	require.Equal(t, "sys-latest", current.Status.OpenNebula.SystemDatastoreName)
+}
+
+func TestNodeSyncPopulatesVirtioSCSIStatusAndCondition(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, provider, _ := statusWriteFixture(t)
+
+	provider.mu.Lock()
+	provider.vmTemplate = `<OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES>`
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncNodes(ctx))
+
+	var current inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, "q35", current.Status.OpenNebula.Machine)
+	require.Equal(t, "scsi", current.Status.OpenNebula.SDDiskBus)
+	require.Equal(t, "auto", current.Status.OpenNebula.VirtioSCSIQueues)
+	require.Equal(t, ptr.To(true), current.Status.OpenNebula.VirtioSCSIReady)
+	conds := conditionsByType(current.Status.Conditions)
+	require.Equal(t, metav1.ConditionTrue, conds["VirtioSCSIReady"].Status)
+	require.Equal(t, "VirtioSCSIConfigured", conds["VirtioSCSIReady"].Reason)
+
+	provider.mu.Lock()
+	provider.vmTemplate = `<OS><MACHINE>q35</MACHINE></OS>`
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncNodes(ctx))
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, ptr.To(false), current.Status.OpenNebula.VirtioSCSIReady)
+	conds = conditionsByType(current.Status.Conditions)
+	require.Equal(t, metav1.ConditionFalse, conds["VirtioSCSIReady"].Status)
+	require.Equal(t, "Q35SATAFallbackRisk", conds["VirtioSCSIReady"].Reason)
 }

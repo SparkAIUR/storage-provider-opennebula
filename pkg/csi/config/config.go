@@ -120,6 +120,9 @@ const (
 	InventoryControllerNamespaceVar            = "ONE_CSI_INVENTORY_CONTROLLER_NAMESPACE"
 	InventoryValidationEnabledVar              = "ONE_CSI_INVENTORY_VALIDATION_ENABLED"
 	InventoryValidationDefaultImageVar         = "ONE_CSI_INVENTORY_VALIDATION_DEFAULT_IMAGE"
+	DefaultDevPrefixVar                        = "ONE_CSI_DEFAULT_DEV_PREFIX"
+	Q35SCSIGuardModeVar                        = "ONE_CSI_Q35_SCSI_GUARD_MODE"
+	VirtioSCSIMigrationOverrideVar             = "ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE"
 
 	//Default values
 	defaultOpenNebulaRPCEndpoint                   = "http://localhost:2633/RPC2"
@@ -206,6 +209,9 @@ const (
 	defaultInventoryControllerNamespace            = "kube-system"
 	defaultInventoryValidationEnabled              = true
 	defaultInventoryValidationDefaultImage         = ""
+	defaultDevPrefix                               = ""
+	defaultQ35SCSIGuardMode                        = "warn"
+	defaultVirtioSCSIMigrationOverride             = false
 )
 
 // CSIPluginConfig holds the configuration for the CSI plugin.
@@ -337,6 +343,9 @@ func initViper() *viper.Viper {
 	viper.SetDefault(InventoryControllerNamespaceVar, defaultInventoryControllerNamespace)
 	viper.SetDefault(InventoryValidationEnabledVar, defaultInventoryValidationEnabled)
 	viper.SetDefault(InventoryValidationDefaultImageVar, defaultInventoryValidationDefaultImage)
+	viper.SetDefault(DefaultDevPrefixVar, defaultDevPrefix)
+	viper.SetDefault(Q35SCSIGuardModeVar, defaultQ35SCSIGuardMode)
+	viper.SetDefault(VirtioSCSIMigrationOverrideVar, defaultVirtioSCSIMigrationOverride)
 
 	viper.AutomaticEnv()
 	viper.SetTypeByDefaultValue(true)

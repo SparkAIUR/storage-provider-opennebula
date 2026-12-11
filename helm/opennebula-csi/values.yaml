@@ -24,6 +24,10 @@ debugPort: null
 driver:
   # Version1 operator bindings for nonliteral Ceph bridge identities; empty denies unknown aliases.
   cephBridgeIdentities: {}
+  diskBus:
+    defaultDevPrefix: ""
+    q35SCSIGuardMode: "warn"
+    virtioSCSIMigrationOverride: false
   logLevel: 5
   defaultDatastores: []
   datastoreSelectionPolicy: "least-used"

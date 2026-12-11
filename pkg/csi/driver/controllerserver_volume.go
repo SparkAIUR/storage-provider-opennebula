@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
@@ -480,6 +481,30 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return response, nil
 	}
 	backend = "disk"
+	if rawDiscard, present := params["discard"]; present {
+		discard, discardErr := opennebula.ValidateDiscardParam(rawDiscard)
+		if discardErr != nil {
+			s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
+			return nil, status.Error(codes.InvalidArgument, discardErr.Error())
+		}
+		if discard != "" {
+			params["discard"] = discard
+			volumeContext["discard"] = discard
+		} else {
+			delete(params, "discard")
+			delete(volumeContext, "discard")
+		}
+	}
+	effectiveDevPrefix := strings.TrimSpace(params["devPrefix"])
+	if effectiveDevPrefix == "" {
+		if configured, ok := s.driver.PluginConfig.GetString(config.DefaultDevPrefixVar); ok && strings.TrimSpace(configured) != "" {
+			effectiveDevPrefix = strings.TrimSpace(configured)
+		} else {
+			effectiveDevPrefix = "sd"
+		}
+	}
+	params["devPrefix"] = effectiveDevPrefix
+	volumeContext["devPrefix"] = effectiveDevPrefix
 	selection.VerifyProvisionedTopology = s.driver.featureGates.TopologyAccessibility
 	selection.LimitBytes = limitBytes
 

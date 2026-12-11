@@ -384,13 +384,20 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 		hostID = systemHistory.HID
 		hostName = systemHistory.Hostname
 	}
+	scsi := opennebula.InspectVMVirtioSCSI(vmInfo)
 	status.OpenNebula = inventoryv1alpha1.OpenNebulaNodeOpenNebulaStatus{
-		VMID:     vmInfo.ID,
-		VMName:   vmInfo.Name,
-		State:    vmState.String(),
-		LCMState: vmLCM.String(),
-		HostID:   hostID,
-		HostName: hostName,
+		VMID:             vmInfo.ID,
+		VMName:           vmInfo.Name,
+		State:            vmState.String(),
+		LCMState:         vmLCM.String(),
+		HostID:           hostID,
+		HostName:         hostName,
+		Machine:          scsi.Machine,
+		SDDiskBus:        scsi.SDDiskBus,
+		VirtioSCSIQueues: scsi.VirtioSCSIQueues,
+	}
+	if scsi.Observed {
+		status.OpenNebula.VirtioSCSIReady = ptr.To(scsi.HasVirtioSCSIController)
 	}
 	status.Hotplug.Ready = vmLCM == vmSchema.Running
 	status.Hotplug.InCooldown = false
@@ -455,6 +462,20 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 	case opennebula.HotplugClassificationProgressing:
 		status.DisplayState = "HotplugProgressing"
 	}
+	scsiCond := newCondition("VirtioSCSIReady", metav1.ConditionUnknown, "VMTemplateMissing", "OpenNebula VM template was unavailable for SCSI bus inspection")
+	if scsi.Observed {
+		switch {
+		case scsi.HasVirtioSCSIController:
+			msg := fmt.Sprintf("VM machine=%q exposes virtio-scsi controller (SD_DISK_BUS=%q, VIRTIO_SCSI_QUEUES=%q)", scsi.Machine, scsi.SDDiskBus, scsi.VirtioSCSIQueues)
+			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionTrue, "VirtioSCSIConfigured", msg)
+		case scsi.IsQ35:
+			msg := fmt.Sprintf("q35 VM has SD_DISK_BUS=%q without virtio-scsi controller; sd* disks fall back to 6-port SATA/AHCI; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]", scsi.SDDiskBus)
+			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionFalse, "Q35SATAFallbackRisk", msg)
+		default:
+			msg := fmt.Sprintf("VM machine=%q has SD_DISK_BUS=%q without virtio-scsi controller", scsi.Machine, scsi.SDDiskBus)
+			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionFalse, "SDDiskBusNotSCSI", msg)
+		}
+	}
 	status.Conditions = []metav1.Condition{
 		newCondition("KubernetesNodeFound", metav1.ConditionTrue, "NodeFound", "Kubernetes node was found"),
 		newCondition("OpenNebulaVMFound", metav1.ConditionTrue, "VMFound", "OpenNebula VM was found"),
@@ -463,6 +484,7 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 		newCondition("HotplugProgressing", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationProgressing, "HotplugProgressing", "HotplugNotProgressing"), status.Hotplug.Diagnosis.Message),
 		newCondition("HotplugStuck", boolCondition(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck), boolReason(status.Hotplug.Diagnosis.Classification == opennebula.HotplugClassificationStuck, "HotplugStuck", "HotplugNotStuck"), status.Hotplug.Diagnosis.Message),
 		newCondition("HotplugPressureAcceptable", boolCondition(status.ActiveHotplugPressure < 8), boolReason(status.ActiveHotplugPressure < 8, "HotplugPressureNormal", "HotplugPressureHigh"), fmt.Sprintf("Node has %d active CSI attachment(s)", status.ActiveHotplugPressure)),
+		scsiCond,
 	}
 	return status, &observation
 }

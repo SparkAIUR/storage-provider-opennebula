@@ -50,6 +50,28 @@ type PersistentDiskVolumeProvider struct {
 	hotplugPolicy    HotplugTimeoutPolicy
 	hotplugPollWait  time.Duration
 	selectionRuntime *datastoreSelectionRuntime
+	diskBusPolicy    DiskBusPolicy
+}
+
+// SetDiskBusPolicy configures default devPrefix, q35 SATA-fallback checks,
+// and opt-in vd->sd migration overrides on the volume provider.
+func (p *PersistentDiskVolumeProvider) SetDiskBusPolicy(policy DiskBusPolicy) {
+	if p == nil {
+		return
+	}
+	policy.DefaultDevPrefix = strings.TrimSpace(policy.DefaultDevPrefix)
+	policy.Q35SCSIGuardMode = NormalizeQ35SCSIGuardMode(policy.Q35SCSIGuardMode)
+	p.diskBusPolicy = policy
+}
+
+// DiskBusPolicy returns the active disk bus policy for the provider.
+func (p *PersistentDiskVolumeProvider) DiskBusPolicy() DiskBusPolicy {
+	if p == nil {
+		return DiskBusPolicy{Q35SCSIGuardMode: Q35SCSIGuardModeWarn}
+	}
+	policy := p.diskBusPolicy
+	policy.Q35SCSIGuardMode = NormalizeQ35SCSIGuardMode(policy.Q35SCSIGuardMode)
+	return policy
 }
 
 func NewPersistentDiskVolumeProvider(client *OpenNebulaClient, policy HotplugTimeoutPolicy, identities CephBridgeIdentities) (*PersistentDiskVolumeProvider, error) {

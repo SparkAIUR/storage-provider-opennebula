@@ -216,6 +216,7 @@ func (d *Driver) Run(ctx context.Context) error {
 		if err != nil || volumeProvider == nil {
 			return fmt.Errorf("failed to create PersistentDiskVolumeProvider: %v", err)
 		}
+		volumeProvider.SetDiskBusPolicy(loadDiskBusPolicy(d.PluginConfig))
 
 		sharedFilesystemProvider, err := opennebula.NewCephFSVolumeProvider(
 			opennebula.NewClient(opennebula.OpenNebulaConfig{
@@ -367,6 +368,17 @@ func loadHotplugQueueAgeBoost(cfg config.CSIPluginConfig) time.Duration {
 		seconds = 30
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+func loadDiskBusPolicy(cfg config.CSIPluginConfig) opennebula.DiskBusPolicy {
+	defaultDevPrefix, _ := cfg.GetString(config.DefaultDevPrefixVar)
+	guardMode, _ := cfg.GetString(config.Q35SCSIGuardModeVar)
+	migrationOverride, _ := cfg.GetBool(config.VirtioSCSIMigrationOverrideVar)
+	return opennebula.DiskBusPolicy{
+		DefaultDevPrefix:            strings.TrimSpace(defaultDevPrefix),
+		Q35SCSIGuardMode:            opennebula.NormalizeQ35SCSIGuardMode(guardMode),
+		VirtioSCSIMigrationOverride: migrationOverride,
+	}
 }
 
 func loadHotplugQueueDedupe(cfg config.CSIPluginConfig) bool {

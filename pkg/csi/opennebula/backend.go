@@ -72,6 +72,7 @@ type DatastoreEnvironmentReport struct {
 	ImageDatastore  Datastore
 	SystemDatastore *Datastore
 	DeploymentMode  DeploymentMode
+	VMVirtioSCSI    VMVirtioSCSIStatus
 	Warnings        []string
 }
 

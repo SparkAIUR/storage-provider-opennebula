@@ -226,6 +226,7 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 
 				require.Contains(t, rendered.clusterRoles, account)
 				require.ElementsMatch(t, []rbacv1.PolicyRule{
+					{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list"}},
 					{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses", "csidrivers"}, Verbs: []string{"get", "list"}},
 					{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"}, Verbs: []string{"get", "list"}},
 				}, rendered.clusterRoles[account].Rules)

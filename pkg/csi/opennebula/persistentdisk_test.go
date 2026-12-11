@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,11 +286,27 @@ func TestNextAvailableDiskIDIncludesContextDisk(t *testing.T) {
 	rootVector := root.Vector
 	tpl.Elements = append(tpl.Elements, &rootVector)
 	require.NoError(t, tpl.AddPairToVec("CONTEXT", "DISK_ID", 1))
+	require.NoError(t, tpl.AddPairToVec("CONTEXT", "TARGET", "sdb"))
 
 	vmInfo := &vm.VM{ID: 161, Template: *tpl}
 
 	assert.Equal(t, 2, nextAvailableDiskID(vmInfo))
-	assert.Equal(t, "sdb", nextAvailableDiskTarget(vmInfo, map[string]string{"devPrefix": "sd"}))
+	assert.Equal(t, "sdc", nextAvailableDiskTarget(vmInfo, map[string]string{"devPrefix": "sd"}))
+}
+
+func TestNextAvailableDiskTargetSkipsContextTargetWithWhitespaceAndCase(t *testing.T) {
+	tpl := vm.NewTemplate()
+	root := shared.NewDisk()
+	root.Add(shared.DiskID, 0)
+	root.Add(shared.TargetDisk, "sda")
+	rootVector := root.Vector
+	tpl.Elements = append(tpl.Elements, &rootVector)
+	require.NoError(t, tpl.AddPairToVec("CONTEXT", "DISK_ID", 1))
+	require.NoError(t, tpl.AddPairToVec("CONTEXT", "TARGET", " sdb "))
+
+	vmInfo := &vm.VM{ID: 552, Template: *tpl}
+	assert.Equal(t, "sdc", nextAvailableDiskTarget(vmInfo, map[string]string{"devPrefix": "sd"}))
+	assert.Equal(t, "vda", nextAvailableDiskTarget(vmInfo, map[string]string{"devPrefix": "vd"}))
 }
 
 func TestComputeHotplugTimeoutScalesWithVolumeSize(t *testing.T) {
@@ -1001,4 +1018,278 @@ func TestAttachVolumeReusesLookupAndPollsWithPinnedIDs(t *testing.T) {
 	assert.EqualValues(t, 1, setupImagePoolCalls.Load(), "setup should look up image pool once")
 	assert.EqualValues(t, 1, setupImageInfoCalls.Load(), "setup should read image info once")
 	assert.Zero(t, poolCallsDuringPoll.Load(), "waitForAttachState must not download VM or image pools")
+}
+
+func TestInspectVMVirtioSCSI(t *testing.T) {
+	decodeVM := func(t *testing.T, xmlBody string) *vm.VM {
+		t.Helper()
+		var parsed vm.VM
+		require.NoError(t, xml.Unmarshal([]byte(xmlBody), &parsed))
+		return &parsed
+	}
+
+	assert.False(t, InspectVMVirtioSCSI(nil).Observed)
+	assert.False(t, InspectVMVirtioSCSI(&vm.VM{ID: 1}).Observed)
+
+	compliant := InspectVMVirtioSCSI(decodeVM(t, `<VM><ID>574</ID><TEMPLATE><OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES></TEMPLATE></VM>`))
+	assert.True(t, compliant.Observed)
+	assert.Equal(t, "q35", compliant.Machine)
+	assert.True(t, compliant.IsQ35)
+	assert.Equal(t, "scsi", compliant.SDDiskBus)
+	assert.Equal(t, "auto", compliant.VirtioSCSIQueues)
+	assert.True(t, compliant.HasVirtioSCSIController)
+
+	rawSCSI := InspectVMVirtioSCSI(decodeVM(t, `<VM><ID>2</ID><TEMPLATE><OS><MACHINE>pc-q35-8.2</MACHINE></OS><RAW><DATA>&lt;devices&gt;&lt;controller type='scsi' index='0' model='virtio-scsi'/&gt;&lt;/devices&gt;</DATA></RAW></TEMPLATE></VM>`))
+	assert.True(t, rawSCSI.IsQ35)
+	assert.True(t, rawSCSI.HasRawVirtioSCSIController)
+	assert.True(t, rawSCSI.HasVirtioSCSIController)
+
+	missing := InspectVMVirtioSCSI(decodeVM(t, `<VM><ID>3</ID><TEMPLATE><OS><MACHINE>q35</MACHINE></OS></TEMPLATE></VM>`))
+	assert.True(t, missing.Observed)
+	assert.True(t, missing.IsQ35)
+	assert.False(t, missing.HasVirtioSCSIController)
+
+	i440 := InspectVMVirtioSCSI(decodeVM(t, `<VM><ID>4</ID><TEMPLATE><OS><MACHINE>pc-i440fx-8.2</MACHINE></OS></TEMPLATE></VM>`))
+	assert.True(t, i440.Observed)
+	assert.False(t, i440.IsQ35)
+}
+
+func TestAttachVolumeQ35SCSIGuardAndDiskParams(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		guardMode        string
+		vmTemplate       string
+		params           map[string]string
+		expectCode       codes.Code
+		expectAttach     bool
+		expectDiscard    bool
+		expectVirtioBLKQ bool
+	}{
+		{
+			name:         "strict mode blocks q35 without scsi bus",
+			guardMode:    Q35SCSIGuardModeStrict,
+			vmTemplate:   `<OS><MACHINE>q35</MACHINE></OS><CONTEXT><DISK_ID>1</DISK_ID><TARGET>sdb</TARGET></CONTEXT>`,
+			params:       map[string]string{"devPrefix": "sd", "discard": "unmap"},
+			expectCode:   codes.FailedPrecondition,
+			expectAttach: false,
+		},
+		{
+			name:             "warn mode allows attach and sets DISCARD without VIRTIO_BLK_QUEUES",
+			guardMode:        Q35SCSIGuardModeWarn,
+			vmTemplate:       `<OS><MACHINE>q35</MACHINE></OS>`,
+			params:           map[string]string{"devPrefix": "sd", "discard": "UNMAP", "virtioBLKQueues": "4"},
+			expectAttach:     true,
+			expectDiscard:    true,
+			expectVirtioBLKQ: false,
+		},
+		{
+			name:             "compliant q35 VM succeeds in strict mode",
+			guardMode:        Q35SCSIGuardModeStrict,
+			vmTemplate:       `<OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES>`,
+			params:           map[string]string{"devPrefix": "sd", "discard": "unmap", "virtioBLKQueues": "4"},
+			expectAttach:     true,
+			expectDiscard:    true,
+			expectVirtioBLKQ: false,
+		},
+		{
+			name:             "vd disk retains VIRTIO_BLK_QUEUES",
+			guardMode:        Q35SCSIGuardModeStrict,
+			vmTemplate:       `<OS><MACHINE>q35</MACHINE></OS>`,
+			params:           map[string]string{"devPrefix": "vd", "virtioBLKQueues": "4"},
+			expectAttach:     true,
+			expectVirtioBLKQ: true,
+		},
+		{
+			name:         "invalid discard is rejected before attach",
+			guardMode:    Q35SCSIGuardModeWarn,
+			vmTemplate:   `<OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS>`,
+			params:       map[string]string{"devPrefix": "sd", "discard": "bogus"},
+			expectCode:   codes.Internal, // provider returns *datastoreConfigError mapped in ControllerServer
+			expectAttach: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attached atomic.Bool
+			var attachPayload string
+			p := lifecycleFixture(t, func(method string) (bool, string, int) {
+				switch method {
+				case "one.vmpool.info":
+					return true, `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM></VM_POOL>`, 0
+				case "one.imagepool.info":
+					return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>vol-7</NAME></IMAGE></IMAGE_POOL>`, 0
+				case "one.image.info":
+					if attached.Load() {
+						return true, `<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>8</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS></IMAGE>`, 0
+					}
+					return true, `<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>1</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/></IMAGE>`, 0
+				case "one.datastorepool.info":
+					return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+				case "one.vm.info":
+					disk := ""
+					if attached.Load() {
+						target := "sda"
+						if tc.params["devPrefix"] == "vd" {
+							target = "vda"
+						}
+						disk = fmt.Sprintf(`<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>0</DISK_ID><TARGET>%s</TARGET><SERIAL>onecsi-7</SERIAL><SIZE>128</SIZE></DISK>`, target)
+					}
+					return true, fmt.Sprintf(`<VM><ID>11</ID><NAME>node-a</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE>%s%s</TEMPLATE><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS></VM>`, tc.vmTemplate, disk), 0
+				case "one.vm.attach":
+					attached.Store(true)
+					return true, "11", 0
+				default:
+					return false, "unexpected " + method, 0x800
+				}
+			}, func(method string, raw []byte) {
+				if method == "one.vm.attach" {
+					attachPayload = string(raw)
+				}
+			})
+			p.SetDiskBusPolicy(DiskBusPolicy{Q35SCSIGuardMode: tc.guardMode})
+
+			err := p.AttachVolume(context.Background(), "vol-7", "node-a", false, tc.params)
+			if tc.expectAttach {
+				require.NoError(t, err)
+				assert.True(t, attached.Load())
+				if tc.expectDiscard {
+					assert.Contains(t, attachPayload, `DISCARD`)
+					assert.Contains(t, attachPayload, `unmap`)
+				} else {
+					assert.NotContains(t, attachPayload, `DISCARD`)
+				}
+				if tc.expectVirtioBLKQ {
+					assert.Contains(t, attachPayload, `VIRTIO_BLK_QUEUES`)
+				} else {
+					assert.NotContains(t, attachPayload, `VIRTIO_BLK_QUEUES`)
+				}
+				return
+			}
+			require.Error(t, err)
+			assert.False(t, attached.Load())
+			if tc.name == "invalid discard is rejected before attach" {
+				assert.True(t, IsDatastoreConfigError(err))
+			} else {
+				assert.Equal(t, tc.expectCode, status.Code(err))
+			}
+		})
+	}
+}
+
+func TestAttachVolumeVirtioSCSIMigrationOverrideAndDefaultDevPrefix(t *testing.T) {
+	t.Run("migration override rewrites vd to sd and merges image DEV_PREFIX on compliant VM", func(t *testing.T) {
+		var attached, imageUpdated atomic.Bool
+		var attachPayload, updatePayload string
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.vmpool.info":
+				return true, `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM></VM_POOL>`, 0
+			case "one.imagepool.info":
+				return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>vol-7</NAME></IMAGE></IMAGE_POOL>`, 0
+			case "one.image.info":
+				devPrefix := "vd"
+				if imageUpdated.Load() {
+					devPrefix = "sd"
+				}
+				if attached.Load() {
+					return true, fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>8</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>1</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS><ID>11</ID></VMS><TEMPLATE><DEV_PREFIX>%s</DEV_PREFIX></TEMPLATE></IMAGE>`, devPrefix), 0
+				}
+				return true, fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>1</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/><TEMPLATE><DEV_PREFIX>%s</DEV_PREFIX></TEMPLATE></IMAGE>`, devPrefix), 0
+			case "one.image.update":
+				imageUpdated.Store(true)
+				return true, "7", 0
+			case "one.datastorepool.info":
+				return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+			case "one.vm.info":
+				disk := ""
+				if attached.Load() {
+					disk = `<DISK><IMAGE_ID>7</IMAGE_ID><DISK_ID>0</DISK_ID><TARGET>sda</TARGET><SERIAL>onecsi-7</SERIAL><SIZE>128</SIZE></DISK>`
+				}
+				return true, fmt.Sprintf(`<VM><ID>11</ID><NAME>node-a</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS>%s</TEMPLATE><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS></VM>`, disk), 0
+			case "one.vm.attach":
+				attached.Store(true)
+				return true, "11", 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		}, func(method string, raw []byte) {
+			if method == "one.image.update" {
+				updatePayload = string(raw)
+			}
+			if method == "one.vm.attach" {
+				attachPayload = string(raw)
+			}
+		})
+		p.SetDiskBusPolicy(DiskBusPolicy{Q35SCSIGuardMode: Q35SCSIGuardModeStrict, VirtioSCSIMigrationOverride: true})
+
+		require.NoError(t, p.AttachVolume(context.Background(), "vol-7", "node-a", false, map[string]string{"devPrefix": "vd", "virtioBLKQueues": "4"}))
+		assert.True(t, imageUpdated.Load())
+		assert.Contains(t, updatePayload, `DEV_PREFIX = &#34;sd&#34;`)
+		assert.Contains(t, strings.ReplaceAll(attachPayload, "&#34;", `"`), `DEV_PREFIX="sd"`)
+		assert.NotContains(t, attachPayload, `VIRTIO_BLK_QUEUES`)
+	})
+
+	t.Run("migration override refuses non-compliant q35 VM in strict mode", func(t *testing.T) {
+		var attached atomic.Bool
+		p := lifecycleFixture(t, func(method string) (bool, string, int) {
+			switch method {
+			case "one.vmpool.info":
+				return true, `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM></VM_POOL>`, 0
+			case "one.imagepool.info":
+				return true, `<IMAGE_POOL><IMAGE><ID>7</ID><NAME>vol-7</NAME></IMAGE></IMAGE_POOL>`, 0
+			case "one.image.info":
+				return true, `<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>1</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/><TEMPLATE><DEV_PREFIX>vd</DEV_PREFIX></TEMPLATE></IMAGE>`, 0
+			case "one.datastorepool.info":
+				return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+			case "one.vm.info":
+				return true, `<VM><ID>11</ID><NAME>node-a</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE></OS></TEMPLATE><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID></HISTORY></HISTORY_RECORDS></VM>`, 0
+			case "one.vm.attach":
+				attached.Store(true)
+				return true, "11", 0
+			default:
+				return false, "unexpected " + method, 0x800
+			}
+		})
+		p.SetDiskBusPolicy(DiskBusPolicy{Q35SCSIGuardMode: Q35SCSIGuardModeStrict, VirtioSCSIMigrationOverride: true})
+
+		err := p.AttachVolume(context.Background(), "vol-7", "node-a", false, map[string]string{"devPrefix": "vd"})
+		require.Error(t, err)
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.False(t, attached.Load())
+	})
+}
+
+func TestCreateVolumeDefaultsDevPrefixToSDAndValidatesDiscard(t *testing.T) {
+	var createPayload string
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.datastorepool.info":
+			return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>4096</FREE_MB></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0
+		case "one.image.allocate":
+			return true, "42", 0
+		case "one.image.info":
+			return true, `<IMAGE><ID>42</ID><NAME>vol-sd</NAME><STATE>1</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS/></IMAGE>`, 0
+		default:
+			return false, "unexpected " + method, 0x800
+		}
+	}, func(method string, raw []byte) {
+		if method == "one.image.allocate" {
+			createPayload = string(raw)
+		}
+	})
+
+	_, err := p.CreateVolume(context.Background(), "vol-sd", 128*1024*1024, "csi", false, "ext4", map[string]string{}, DatastoreSelectionConfig{
+		Identifiers:  []string{"100"},
+		Policy:       DatastoreSelectionPolicyLeastUsed,
+		AllowedTypes: []string{"local"},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, strings.ReplaceAll(createPayload, "&#34;", `"`), `DEV_PREFIX="sd"`)
+
+	_, err = p.CreateVolume(context.Background(), "vol-bad", 128*1024*1024, "csi", false, "ext4", map[string]string{"discard": "trim"}, DatastoreSelectionConfig{
+		Identifiers:  []string{"100"},
+		Policy:       DatastoreSelectionPolicyLeastUsed,
+		AllowedTypes: []string{"local"},
+	})
+	require.Error(t, err)
+	assert.True(t, IsDatastoreConfigError(err))
 }
