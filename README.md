@@ -48,6 +48,7 @@ See the [feature-gate reference](helm/opennebula-csi/README.md#feature-gates) fo
   `docker.io/nudevco/opennebula-csi:<tag>`
 - Release versions and changes: [CHANGELOG.md](CHANGELOG.md).
 - Exact OpenNebula patch claims and release records: [release compatibility policy](docs/release-compatibility.md).
+- `virtio-scsi` VM configuration and migration notes: [virtio-scsi VM preparation and migration guide](docs/virtio-scsi-vm-preparation.md).
 - Validation and rollout evidence: [node expansion](docs/node-expansion.md) and [CephFS recovery](docs/cephfs-recovery.md).
 - Historical Helm repo: `https://sparkaiur.github.io/storage-provider-opennebula/charts/`. For current publication channels, see the [upgrade runbook](docs/opennebula-74-upgrade.md).
 - Chart name: `opennebula-csi`
@@ -87,6 +88,7 @@ All other StorageClass parameters are passed through to the existing disk/image 
 - `ONE_CSI_LOCAL_RESTART_OPTIMIZATION_ENABLED`: enable best-effort same-node restart reuse for opted-in local PVCs, default `true`
 - `ONE_CSI_LOCAL_RESTART_DETACH_GRACE_SECONDS`: default delayed-detach grace for opted-in local PVCs, default `90`
 - `ONE_CSI_LOCAL_RESTART_DETACH_GRACE_MAX_SECONDS`: maximum delayed-detach grace allowed by per-PVC override, default `300`
+- `ONE_CSI_DEFAULT_DEV_PREFIX`, `ONE_CSI_Q35_SCSI_GUARD_MODE`, `ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE`: controller-only disk bus defaults, `q35` `OS/SD_DISK_BUS="scsi"` guard (`warn`, `strict`, `off`), and opt-in `vd` -> `sd` attach migration override (see [virtio-scsi VM preparation](docs/virtio-scsi-vm-preparation.md)).
 - `ONE_CSI_LOCAL_RESTART_REQUIRE_NODE_READY`: require Kubernetes node and OpenNebula VM readiness before using delayed detach, default `true`
 - `ONE_CSI_FEATURE_GATES=...localRWOAutoProtection=false...`: optional protect-only inferred maintenance gate for local `RWO` volumes. When enabled, a last-good node that is `NotReady`, `unschedulable`, or actively draining blocks cross-node publish and forces required affinity, but it does not publish maintenance-ready keys or create/release maintenance holds.
 

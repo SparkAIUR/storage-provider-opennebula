@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.6.0-rc.3.one.7.4.2, 2026-12-11
+
+OpenNebula 7.4.2 release candidate adding default `virtio-scsi` (`sd`) block volume provisioning, `q35` SATA fallback protection, SCSI identity recovery, and online SCSI expansion rescanning.
+
+- Default new block volume `devPrefix` to `"sd"` (`virtio-scsi`) when omitted in `CreateVolume` and `VolumeContext`, reserve `CONTEXT/TARGET` case-insensitively in `nextAvailableDiskTarget`, and pass `discard` (`"unmap"` / `"ignore"`) to OpenNebula `vm.diskattach`.
+- Add `driver.diskBus.{defaultDevPrefix,q35SCSIGuardMode,virtioSCSIMigrationOverride}` controller configuration (gated off node DaemonSet pods).
+- Harden `q35` and implicit-`q35` (omitted `OS/MACHINE` on `x86_64`) detection: require `OS/SD_DISK_BUS="scsi"` instead of trusting `RAW` XML alone, validate `VIRTIO_SCSI_QUEUES`, `devPrefix`, and `q35SCSIGuardMode`, defer `DEV_PREFIX` image updates until after publish admission succeeds, and reconcile `DEV_PREFIX` on newly cloned images.
+- Extend `OpenNebulaNode.status.opennebula` (`machine`, `sdDiskBus`, `virtioSCSIQueues`, `virtioSCSIReady`), `VirtioSCSIReady` conditions, and the `SCSIReady` printer column; filter `strict` `vm_virtio_scsi_readiness` preflight failures to schedulable worker nodes and audit pending StorageClass updates before `storageclass-reconcile` hooks run.
+- Accept `virtio-*` <-> `scsi-*` `/dev/disk/by-id` transitions in node local-disk identity recovery when serial and filesystem UUID match, and write `"1\n"` to `/sys/dev/block/<maj>:<min>/device/rescan` on `NodeExpandVolume` capacity-lag retries.
+
+### Migration notes
+
+See the [virtio-scsi VM preparation and migration guide](docs/virtio-scsi-vm-preparation.md) for full details:
+
+1. **Apply CRD updates**: Install the updated [opennebulaNodes CRD](helm/opennebula-csi/crds/opennebulaNodes.storageprovider.opennebula.sparkaiur.io.yaml) so `OpenNebulaNode` exposes `SCSIREADY` and `virtioSCSIReady`.
+2. **Prepare OpenNebula VMs**: New `q35` templates need `OS = [ ARCH = "x86_64", MACHINE = "q35", SD_DISK_BUS = "scsi" ]` and `FEATURES = [ GUEST_AGENT = "YES", VIRTIO_SCSI_QUEUES = "auto" ]`. Existing VMs require cordon/drain, `onevm poweroff`, `onevm updateconf` (preserving `CPU_MODEL`, `GRAPHICS`, `OS` including `UUID`, and `FEATURES` together), and `onevm resume`.
+3. **Roll out guard modes safely**: Upgrade with `driver.diskBus.q35SCSIGuardMode: "warn"`, convert worker VMs until `kubectl get opennebulanodes -o wide` shows `SCSIREADY=true`, then switch to `"strict"`.
+4. **Existing `vd` PVs**: Immutable `vd` PVs continue working alongside `sd` PVs. To migrate existing `vd` PVs in place after workers have `SD_DISK_BUS="scsi"`, set `driver.diskBus.virtioSCSIMigrationOverride: true` and restart workload pods; to recreate existing StorageClasses with `devPrefix: "sd"`, coordinate `storageClassReconcile.enabled: true` or add a new StorageClass.
+5. **Guest UNMAP / TRIM**: `parameters.discard: "unmap"` configures hypervisor pass-through; reclaiming freed blocks in Ceph RBD also requires `mountOptions: ["discard"]` on the `StorageClass` or periodic guest `fstrim`.
+
 ## v0.6.0-rc.1.one.7.4.2, unreleased
 
 First candidate for OpenNebula 7.4.2, built on the published RC4 source. Native qualification remains open. See the [7.4.2 candidate notes](docs/opennebula-742-candidate.md) for provider evidence, activation requirements and open gates.

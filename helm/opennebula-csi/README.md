@@ -860,7 +860,7 @@ Without `OS/SD_DISK_BUS = "scsi"` (including VMs with omitted `OS/MACHINE`, whic
 
 `parameters.discard: "unmap"` configures hypervisor `DISCARD="unmap"` pass-through during `vm.diskattach`. To reclaim freed space inside Ceph RBD from the guest filesystem as well, also set `mountOptions: ["discard"]` on the `StorageClass` or run periodic guest `fstrim`.
 
-Controller behavior is controlled via `driver.diskBus.*` (`values.yaml`) and surfaced on `OpenNebulaNode.status.opennebula` (`machine`, `sdDiskBus`, `virtioSCSIQueues`, `virtioSCSIReady`) and `VirtioSCSIReady` conditions, as well as the `vm_virtio_scsi_readiness` preflight check:
+Controller behavior is controlled via `driver.diskBus.*` (`values.yaml`) and surfaced on `OpenNebulaNode.status.opennebula` (`machine`, `sdDiskBus`, `virtioSCSIQueues`, `virtioSCSIReady`) and `VirtioSCSIReady` conditions, as well as the `vm_virtio_scsi_readiness` preflight check. See the [virtio-scsi VM preparation and migration guide](../../docs/virtio-scsi-vm-preparation.md) for the rolling VM update procedure and migration notes:
 
 | Parameter | Description | Default |
 | --- | --- | --- |
