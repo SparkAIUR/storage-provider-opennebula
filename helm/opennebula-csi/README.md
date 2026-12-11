@@ -847,14 +847,18 @@ Common `storageClasses[].parameters` used by this driver:
 
 New block volumes default to `devPrefix: "sd"` (`virtio-scsi`) so all attached CSI disks share a single SCSI controller (up to 256 targets/LUNs) instead of consuming one `pcie-root-port` per disk on QEMU/KVM `q35` VMs.
 
-On `MACHINE = "q35"` OpenNebula VMs, `DEV_PREFIX = "sd"` requires the VM template to declare a `virtio-scsi` controller:
+On `MACHINE = "q35"` OpenNebula VMs, `DEV_PREFIX = "sd"` requires the VM template to declare `OS/SD_DISK_BUS = "scsi"`:
 
 ```ini
-OS = [ SD_DISK_BUS = "scsi" ]
-FEATURES = [ VIRTIO_SCSI_QUEUES = "auto" ]
+CPU_MODEL = [ MODEL = "host-passthrough" ]
+GRAPHICS = [ LISTEN = "0.0.0.0", PORT = "<vm-vnc-port>", TYPE = "VNC" ]
+OS = [ ARCH = "x86_64", MACHINE = "q35", SD_DISK_BUS = "scsi", UUID = "<vm-uuid>" ]
+FEATURES = [ GUEST_AGENT = "YES", VIRTIO_SCSI_QUEUES = "auto" ]
 ```
 
-Without `OS/SD_DISK_BUS = "scsi"`, OpenNebula/libvirt falls back to the 6-port `q35` SATA/AHCI controller. Existing VMs must be powered off (`onevm poweroff`), updated via `onevm updateconf`, and resumed (`onevm resume`) so libvirt materializes the `virtio-scsi` controller before scheduling `sd*` volumes.
+Without `OS/SD_DISK_BUS = "scsi"` (including VMs with omitted `OS/MACHINE`, which OpenNebula 7.4.2 cold-boots as `q35`), OpenNebula/libvirt falls back to the 6-port `q35` SATA/AHCI controller even if a `<controller type='scsi' model='virtio-scsi'/>` is injected in `RAW`. Existing VMs must be powered off (`onevm poweroff`), updated via `onevm updateconf` (preserving `CPU_MODEL`, `GRAPHICS`, `OS`, and `FEATURES` together because `one.vm.updateconf` replaces the updatable template subset), and resumed (`onevm resume`) so libvirt materializes the `virtio-scsi` controller before scheduling `sd*` volumes.
+
+`parameters.discard: "unmap"` configures hypervisor `DISCARD="unmap"` pass-through during `vm.diskattach`. To reclaim freed space inside Ceph RBD from the guest filesystem as well, also set `mountOptions: ["discard"]` on the `StorageClass` or run periodic guest `fstrim`.
 
 Controller behavior is controlled via `driver.diskBus.*` (`values.yaml`) and surfaced on `OpenNebulaNode.status.opennebula` (`machine`, `sdDiskBus`, `virtioSCSIQueues`, `virtioSCSIReady`) and `VirtioSCSIReady` conditions, as well as the `vm_virtio_scsi_readiness` preflight check:
 

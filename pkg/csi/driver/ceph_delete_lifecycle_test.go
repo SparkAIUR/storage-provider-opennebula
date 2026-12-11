@@ -1039,7 +1039,9 @@ func TestControllerExpandAndCloneHonorValidationImagePin(t *testing.T) {
 						body, bodyType = "8", "int"
 					case "one.image.update":
 						require.Equal(t, 8, call.Params[1].Int+call.Params[1].I4)
-						normalized.Add(1)
+						if strings.Contains(call.Params[2].String, "CSI_IMAGE_ID") {
+							normalized.Add(1)
+						}
 						body, bodyType = "8", "int"
 					default:
 						t.Errorf("unexpected provider method %s", call.Method)

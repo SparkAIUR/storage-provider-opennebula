@@ -1200,4 +1200,15 @@ func TestNodeSyncPopulatesVirtioSCSIStatusAndCondition(t *testing.T) {
 	conds = conditionsByType(current.Status.Conditions)
 	require.Equal(t, metav1.ConditionFalse, conds["VirtioSCSIReady"].Status)
 	require.Equal(t, "Q35SATAFallbackRisk", conds["VirtioSCSIReady"].Reason)
+
+	provider.mu.Lock()
+	provider.vmTemplate = `<OS><ARCH>x86_64</ARCH></OS><CONTEXT><TARGET>hda</TARGET></CONTEXT><RAW><TYPE>kvm</TYPE><DATA>&lt;devices&gt;&lt;controller type='scsi' model='virtio-scsi'/&gt;&lt;/devices&gt;</DATA></RAW>`
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncNodes(ctx))
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, ptr.To(false), current.Status.OpenNebula.VirtioSCSIReady)
+	conds = conditionsByType(current.Status.Conditions)
+	require.Equal(t, metav1.ConditionFalse, conds["VirtioSCSIReady"].Status)
+	require.Equal(t, "Q35SATAFallbackRisk", conds["VirtioSCSIReady"].Reason)
+	require.Contains(t, conds["VirtioSCSIReady"].Message, "cold-boots as q35")
 }

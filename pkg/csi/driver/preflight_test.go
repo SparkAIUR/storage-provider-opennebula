@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,9 +22,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	testingexec "k8s.io/utils/exec/testing"
 )
 
@@ -550,4 +553,176 @@ func TestPreflightVMVirtioSCSIReadinessAndDiscardValidation(t *testing.T) {
 			require.Equal(t, tc.expectOutcome, checks["vm_virtio_scsi_readiness"].Outcome)
 		})
 	}
+}
+
+func TestPreflightVMVirtioSCSIReadinessFollowupCases(t *testing.T) {
+	esc := func(s string) string {
+		return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+	}
+	serveVM := func(t *testing.T, vmPoolXML string) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			text := string(body)
+			w.Header().Set("Content-Type", "text/xml")
+			switch {
+			case strings.Contains(text, "one.system.version"):
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>7.4.2</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+			case strings.Contains(text, "one.datastorepool.info"):
+				dsPool := `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>local-ds</NAME><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TYPE>0</TYPE><STATE>0</STATE><FREE_MB>8192</FREE_MB><TEMPLATE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><TYPE>IMAGE_DS</TYPE></TEMPLATE></DATASTORE></DATASTORE_POOL>`
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>` + esc(dsPool) + `</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+			case strings.Contains(text, "one.vmpool.infoextended"):
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>` + esc(vmPoolXML) + `</string></value><value><int>0</int></value></data></array></value></param></params></methodResponse>`))
+			default:
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><methodResponse><params><param><value><array><data><value><boolean>0</boolean></value><value><string>unsupported</string></value><value><int>1</int></value></data></array></value></param></params></methodResponse>`))
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	withKube := func(t *testing.T, kubeClient kubernetes.Interface) {
+		t.Helper()
+		orig := preflightKubeClients
+		preflightKubeClients = func() (kubernetes.Interface, discovery.DiscoveryInterface, error) {
+			return kubeClient, kubeClient.Discovery(), nil
+		}
+		t.Cleanup(func() { preflightKubeClients = orig })
+	}
+	wffc := storagev1.VolumeBindingWaitForFirstConsumer
+	scSD := &storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "ceph-sd"},
+		Provisioner:       DefaultDriverName,
+		VolumeBindingMode: &wffc,
+		Parameters:        map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "sd"},
+	}
+	scVD := &storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "ceph-vd"},
+		Provisioner:       DefaultDriverName,
+		VolumeBindingMode: &wffc,
+		Parameters:        map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "vd"},
+	}
+	checkMap := func(report PreflightReport) map[string]PreflightCheckResult {
+		out := map[string]PreflightCheckResult{}
+		for _, r := range report.Results {
+			out[r.Check] = r
+		}
+		return out
+	}
+
+	t.Run("unset OS/MACHINE on x86_64 fails strict and RAW alone fails strict", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL><VM><ID>101</ID><NAME>worker-1</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><ARCH>x86_64</ARCH></OS><RAW><DATA>&lt;devices&gt;&lt;controller type='scsi' model='virtio-scsi'/&gt;&lt;/devices&gt;</DATA></RAW></TEMPLATE></VM></VM_POOL>`)
+		withKube(t, fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}, scSD))
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		cfg.OverrideVal(config.Q35SCSIGuardModeVar, "strict")
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{Datastores: []string{"100"}}).Run(context.Background())
+		checks := checkMap(report)
+		require.False(t, report.Passed)
+		require.Equal(t, "fail", checks["vm_virtio_scsi_readiness"].Outcome)
+		require.Contains(t, checks["vm_virtio_scsi_readiness"].Message, "machineUnset=true")
+	})
+
+	t.Run("control-plane NoSchedule and cordoned nodes warn instead of failing strict when workers pass", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL>`+
+			`<VM><ID>1</ID><NAME>cp-1</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE></OS></TEMPLATE></VM>`+
+			`<VM><ID>2</ID><NAME>w-cordoned</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE></OS></TEMPLATE></VM>`+
+			`<VM><ID>3</ID><NAME>w-ready</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE><SD_DISK_BUS>scsi</SD_DISK_BUS></OS><FEATURES><VIRTIO_SCSI_QUEUES>auto</VIRTIO_SCSI_QUEUES></FEATURES></TEMPLATE></VM>`+
+			`</VM_POOL>`)
+		cpNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-1"},
+			Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule}}},
+		}
+		cordonedNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "w-cordoned"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		readyNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w-ready"}}
+		withKube(t, fake.NewSimpleClientset(cpNode, cordonedNode, readyNode, scSD))
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		cfg.OverrideVal(config.Q35SCSIGuardModeVar, "strict")
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{Datastores: []string{"100"}}).Run(context.Background())
+		checks := checkMap(report)
+		require.True(t, report.Passed)
+		require.Equal(t, "warn", checks["vm_virtio_scsi_readiness"].Outcome)
+		require.Contains(t, checks["vm_virtio_scsi_readiness"].Message, "control-plane/cordoned node(s)")
+	})
+
+	t.Run("non-q35 nodes without SD_DISK_BUS=scsi never claim verified virtio-scsi", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL><VM><ID>1</ID><NAME>w-i440</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>pc-i440fx-8.2</MACHINE></OS></TEMPLATE></VM></VM_POOL>`)
+		withKube(t, fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w-i440"}}, scSD))
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		cfg.OverrideVal(config.Q35SCSIGuardModeVar, "strict")
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{Datastores: []string{"100"}}).Run(context.Background())
+		checks := checkMap(report)
+		require.Equal(t, "pass", checks["vm_virtio_scsi_readiness"].Outcome)
+		require.NotContains(t, checks["vm_virtio_scsi_readiness"].Message, "verified virtio-scsi controller and queues")
+		require.Contains(t, checks["vm_virtio_scsi_readiness"].Message, "non-q35 node(s)")
+	})
+
+	t.Run("virtioSCSIMigrationOverride with devPrefix=vd classes fails strict on non-compliant worker", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL><VM><ID>1</ID><NAME>worker-1</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE><OS><MACHINE>q35</MACHINE></OS></TEMPLATE></VM></VM_POOL>`)
+		withKube(t, fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}, scVD))
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		cfg.OverrideVal(config.Q35SCSIGuardModeVar, "strict")
+		cfg.OverrideVal(config.VirtioSCSIMigrationOverrideVar, true)
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{Datastores: []string{"100"}}).Run(context.Background())
+		checks := checkMap(report)
+		require.False(t, report.Passed)
+		require.Equal(t, "fail", checks["vm_virtio_scsi_readiness"].Outcome)
+	})
+
+	t.Run("invalid guardMode and invalid StorageClass devPrefix fail preflight", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL></VM_POOL>`)
+		badSC := &storagev1.StorageClass{
+			ObjectMeta:        metav1.ObjectMeta{Name: "bad-prefix"},
+			Provisioner:       DefaultDriverName,
+			VolumeBindingMode: &wffc,
+			Parameters:        map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "nvme"},
+		}
+		withKube(t, fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}, badSC))
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		cfg.OverrideVal(config.Q35SCSIGuardModeVar, "enforce")
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{Datastores: []string{"100"}}).Run(context.Background())
+		checks := checkMap(report)
+		require.False(t, report.Passed)
+		require.Equal(t, "fail", checks["storageclass_dev_prefix_param"].Outcome)
+		require.Equal(t, "fail", checks["vm_virtio_scsi_readiness"].Outcome)
+	})
+
+	t.Run("Nodes().List error fails mandatory preflight", func(t *testing.T) {
+		srv := serveVM(t, `<VM_POOL></VM_POOL>`)
+		kubeClient := fake.NewSimpleClientset(scSD)
+		kubeClient.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("nodes list forbidden")
+		})
+		withKube(t, kubeClient)
+		cfg := config.LoadConfiguration()
+		cfg.OverrideVal(config.OpenNebulaRPCEndpointVar, srv.URL)
+		cfg.OverrideVal(config.OpenNebulaCredentialsVar, "oneadmin:password")
+		cfg.OverrideVal(config.DefaultDatastoresVar, "100")
+		report := NewPreflightRunner(cfg, &testingexec.FakeExec{LookPathFunc: func(p string) (string, error) { return p, nil }}, PreflightOptions{
+			Datastores:                      []string{"100"},
+			PendingStorageClassesConfigured: true,
+			RequirePendingStorageClasses:    true,
+			PendingStorageClasses:           []storagev1.StorageClass{*scSD},
+		}).Run(context.Background())
+		checks := checkMap(report)
+		require.False(t, report.Passed)
+		require.Equal(t, "fail", checks["vm_virtio_scsi_readiness"].Outcome)
+		require.Contains(t, checks["vm_virtio_scsi_readiness"].Message, "failed to list Kubernetes nodes")
+	})
 }

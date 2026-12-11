@@ -371,12 +371,22 @@ func loadHotplugQueueAgeBoost(cfg config.CSIPluginConfig) time.Duration {
 }
 
 func loadDiskBusPolicy(cfg config.CSIPluginConfig) opennebula.DiskBusPolicy {
-	defaultDevPrefix, _ := cfg.GetString(config.DefaultDevPrefixVar)
-	guardMode, _ := cfg.GetString(config.Q35SCSIGuardModeVar)
+	rawDefaultDevPrefix, _ := cfg.GetString(config.DefaultDevPrefixVar)
+	defaultDevPrefix, devErr := opennebula.ValidateDevPrefix(rawDefaultDevPrefix)
+	if devErr != nil {
+		klog.Warningf("Ignoring invalid %s=%q (%v); keeping unset default", config.DefaultDevPrefixVar, rawDefaultDevPrefix, devErr)
+		defaultDevPrefix = ""
+	}
+	rawGuardMode, _ := cfg.GetString(config.Q35SCSIGuardModeVar)
+	guardMode, guardErr := opennebula.ValidateQ35SCSIGuardMode(rawGuardMode)
+	if guardErr != nil {
+		klog.Warningf("Invalid %s=%q (%v); defaulting to %q", config.Q35SCSIGuardModeVar, rawGuardMode, guardErr, opennebula.Q35SCSIGuardModeWarn)
+		guardMode = opennebula.Q35SCSIGuardModeWarn
+	}
 	migrationOverride, _ := cfg.GetBool(config.VirtioSCSIMigrationOverrideVar)
 	return opennebula.DiskBusPolicy{
-		DefaultDevPrefix:            strings.TrimSpace(defaultDevPrefix),
-		Q35SCSIGuardMode:            opennebula.NormalizeQ35SCSIGuardMode(guardMode),
+		DefaultDevPrefix:            defaultDevPrefix,
+		Q35SCSIGuardMode:            guardMode,
 		VirtioSCSIMigrationOverride: migrationOverride,
 	}
 }

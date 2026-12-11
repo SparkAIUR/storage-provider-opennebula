@@ -56,7 +56,7 @@ func hookFailureLifecycleFixture(t *testing.T, objects map[string][]byte, store 
 	// and RoleBinding.
 	require.Len(t, hooks, 11)
 	var cleanupKeys []string
-	for _, hook := range hooks {
+	for i, hook := range hooks {
 		// Helm adds before-hook-creation when no explicit policy is present.
 		if len(hook.DeletePolicies) == 0 {
 			hook.DeletePolicies = []release.HookDeletePolicy{release.HookBeforeHookCreation}
@@ -82,7 +82,7 @@ func hookFailureLifecycleFixture(t *testing.T, objects map[string][]byte, store 
 			for _, earlier := range cleanupKeys {
 				delete(store, earlier)
 			}
-			return hooks
+			return hooks[:i+1]
 		}
 		if hasPolicy(hook, release.HookSucceeded) {
 			cleanupKeys = append(cleanupKeys, key)
@@ -124,6 +124,10 @@ func TestHookLifecycleFixturePreservesRC1FailureAndLaterInputs(t *testing.T) {
 			failComponent = "storageclass-reconcile"
 		}
 		hooks := hookFailureLifecycleFixture(t, objects, store, failComponent)
+		if failComponent == "preflight" {
+			require.NotContains(t, store, fmt.Sprintf("ConfigMap/fixture-csi/fixture-opennebula-csi-storageclass-reconcile-r%d", revision),
+				"storageclass-reconcile ConfigMap must not be applied before mandatory preflight passes")
+		}
 		for key, old := range initial {
 			require.Equal(t, old, store[key], "existing resource/input changed: %s", key)
 		}

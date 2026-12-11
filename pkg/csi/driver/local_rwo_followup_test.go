@@ -3,6 +3,8 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -253,5 +255,85 @@ func TestLocalRWOProtectionDecisionUsesAutomaticMaintenanceSource(t *testing.T) 
 	}
 	if decision.AutomaticTrigger != protectionTriggerNodeUnschedulable {
 		t.Fatalf("unexpected automatic trigger: %#v", decision)
+	}
+}
+
+func TestLocalDiskIdentityMatchesVirtioSCSIBusMigration(t *testing.T) {
+	baseFS := &LocalDiskObservedFilesystemIdentity{FilesystemUUID: "fs-uuid-42", FilesystemType: "ext4"}
+	expected := &LocalDiskIdentity{
+		Version: stateObjectVersion,
+		ObservedFromDevice: &LocalDiskObservedIdentity{
+			Block: &LocalDiskObservedBlockIdentity{
+				DeviceSerial: "onecsi-42",
+				ByIDPath:     "/dev/disk/by-id/virtio-onecsi-42",
+			},
+			Filesystem: baseFS,
+		},
+	}
+	scsiMatch := &LocalDiskIdentity{
+		Version: stateObjectVersion,
+		ObservedFromDevice: &LocalDiskObservedIdentity{
+			Block: &LocalDiskObservedBlockIdentity{
+				DeviceSerial: "onecsi-42",
+				ByIDPath:     "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_onecsi-42",
+			},
+			Filesystem: baseFS,
+		},
+	}
+	if ok, reason := localDiskIdentityMatches(expected, scsiMatch); !ok {
+		t.Fatalf("expected virtio->scsi migration with matching serial and FS UUID to pass, got %q", reason)
+	}
+
+	scsiWrongSerial := &LocalDiskIdentity{
+		Version: stateObjectVersion,
+		ObservedFromDevice: &LocalDiskObservedIdentity{
+			Block: &LocalDiskObservedBlockIdentity{
+				DeviceSerial: "onecsi-99",
+				ByIDPath:     "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_onecsi-99",
+			},
+			Filesystem: baseFS,
+		},
+	}
+	if ok, _ := localDiskIdentityMatches(expected, scsiWrongSerial); ok {
+		t.Fatalf("expected mismatched serial to fail even during bus migration")
+	}
+
+	scsiWrongFS := &LocalDiskIdentity{
+		Version: stateObjectVersion,
+		ObservedFromDevice: &LocalDiskObservedIdentity{
+			Block: &LocalDiskObservedBlockIdentity{
+				DeviceSerial: "onecsi-42",
+				ByIDPath:     "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_onecsi-42",
+			},
+			Filesystem: &LocalDiskObservedFilesystemIdentity{FilesystemUUID: "other-uuid", FilesystemType: "ext4"},
+		},
+	}
+	if ok, _ := localDiskIdentityMatches(expected, scsiWrongFS); ok {
+		t.Fatalf("expected mismatched filesystem UUID to fail")
+	}
+
+	tmp := t.TempDir()
+	byIDDir := filepath.Join(tmp, "disk", "by-id")
+	if err := os.MkdirAll(byIDDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	devNode := filepath.Join(tmp, "sdb")
+	if err := os.WriteFile(devNode, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wwn := filepath.Join(byIDDir, "scsi-35000000000000001")
+	qemuSerial := filepath.Join(byIDDir, "scsi-0QEMU_QEMU_HARDDISK_onecsi-42")
+	_ = os.Symlink(devNode, wwn)
+	_ = os.Symlink(devNode, qemuSerial)
+	origDiskPath, origGlob, origEval := defaultDiskPath, nodeByIDGlob, nodeEvalSymlinks
+	t.Cleanup(func() {
+		defaultDiskPath, nodeByIDGlob, nodeEvalSymlinks = origDiskPath, origGlob, origEval
+	})
+	defaultDiskPath = tmp
+	nodeByIDGlob = func(pattern string) ([]string, error) { return []string{wwn, qemuSerial}, nil }
+	nodeEvalSymlinks = filepath.EvalSymlinks
+	got, ok := observedByIDPathForSerial(devNode, "onecsi-42")
+	if !ok || got != qemuSerial {
+		t.Fatalf("expected serial-matching by-id symlink %q, got %q (ok=%t)", qemuSerial, got, ok)
 	}
 }

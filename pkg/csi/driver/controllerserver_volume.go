@@ -495,11 +495,20 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			delete(volumeContext, "discard")
 		}
 	}
-	effectiveDevPrefix := strings.TrimSpace(params["devPrefix"])
+	effectiveDevPrefix, devPrefixErr := opennebula.ValidateDevPrefix(params["devPrefix"])
+	if devPrefixErr != nil {
+		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
+		return nil, status.Error(codes.InvalidArgument, devPrefixErr.Error())
+	}
 	if effectiveDevPrefix == "" {
 		if configured, ok := s.driver.PluginConfig.GetString(config.DefaultDevPrefixVar); ok && strings.TrimSpace(configured) != "" {
-			effectiveDevPrefix = strings.TrimSpace(configured)
-		} else {
+			effectiveDevPrefix, devPrefixErr = opennebula.ValidateDevPrefix(configured)
+			if devPrefixErr != nil {
+				s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
+				return nil, status.Error(codes.InvalidArgument, devPrefixErr.Error())
+			}
+		}
+		if effectiveDevPrefix == "" {
 			effectiveDevPrefix = "sd"
 		}
 	}
@@ -512,6 +521,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		switch source := contentSource.Type.(type) {
 		case *csi.VolumeContentSource_Volume:
 			selection.RequiredBytes = requiredBytes
+			selection.DevPrefix = effectiveDevPrefix
 			sourceID := source.Volume.GetVolumeId()
 			release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(sourceID))
 			defer release()

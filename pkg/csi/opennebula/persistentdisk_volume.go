@@ -90,12 +90,20 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		tpl.Add(fsTypeTag, fsType)
 	}
 
-	devPrefix := ""
+	rawDevPrefix := ""
 	if params != nil {
-		devPrefix = strings.TrimSpace(params["devPrefix"])
+		rawDevPrefix = params["devPrefix"]
+	}
+	devPrefix, err := ValidateDevPrefix(rawDevPrefix)
+	if err != nil {
+		return nil, err
 	}
 	if devPrefix == "" {
-		devPrefix = strings.TrimSpace(p.diskBusPolicy.DefaultDevPrefix)
+		defaultPrefix, err := ValidateDevPrefix(p.DiskBusPolicy().DefaultDevPrefix)
+		if err != nil {
+			return nil, err
+		}
+		devPrefix = defaultPrefix
 	}
 	if devPrefix == "" {
 		devPrefix = "sd"
@@ -405,6 +413,10 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	if selection.RequiredBytes < 0 || selection.LimitBytes < 0 {
 		return nil, status.Error(codes.InvalidArgument, "invalid disk capacity range")
 	}
+	targetDevPrefix, err := ValidateDevPrefix(selection.DevPrefix)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("clone name cannot be empty")
 	}
@@ -602,6 +614,11 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection)); e != nil {
 			return nil, e
+		}
+		if targetDevPrefix != "" {
+			if e := p.reconcileImageDevPrefix(ctx, target, cloneID, targetDevPrefix); e != nil {
+				return nil, fmt.Errorf("failed to set clone %d DEV_PREFIX to %q: %w", cloneID, targetDevPrefix, e)
+			}
 		}
 		p.selectionRuntime.recordResult(datastore.ID, true)
 		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)

@@ -39,7 +39,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-weight": "-15"
     "helm.sh/hook-delete-policy": before-hook-creation
     storage-provider.opennebula.sparkaiur.io/release-name: {{ .Release.Name | quote }}
     storage-provider.opennebula.sparkaiur.io/release-namespace: {{ (include "opennebula-csi.namespace" .) | quote }}

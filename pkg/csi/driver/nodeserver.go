@@ -18,6 +18,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -73,7 +74,18 @@ var (
 			return nil
 		}
 	}
+	nodeExpandSysDevBlockRoot = "/sys/dev/block"
+	nodeExpandRescanDevice    = defaultNodeExpandRescanDevice
+	nodeExpandBackingIdentity = defaultNodeExpandBackingIdentity
 )
+
+func defaultNodeExpandRescanDevice(rdev uint64) error {
+	rescanPath := filepath.Join(nodeExpandSysDevBlockRoot, fmt.Sprintf("%d:%d", unix.Major(rdev), unix.Minor(rdev)), "device", "rescan")
+	if err := os.WriteFile(rescanPath, []byte("1\n"), 0o200); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 const (
 	defaultFSType               = "ext4" // Default filesystem type for volumes
@@ -948,6 +960,15 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 				"targetMinBytes", targetMinBytes,
 				"deviceBytes", lastDeviceBytes,
 				"attempt", attempts)
+			if deviceID.backing.kind == unix.S_IFBLK {
+				if rescanErr := nodeExpandRescanDevice(deviceID.backing.device); rescanErr != nil {
+					klog.V(2).InfoS("NodeExpandVolume block device rescan failed",
+						"method", "NodeExpandVolume",
+						"volumeID", volumeID,
+						"devicePath", devicePath,
+						"error", rescanErr)
+				}
+			}
 			if err := nodeExpandSleep(ctx, policy.retryInterval); err != nil {
 				return nil, status.FromContextError(err).Err()
 			}
@@ -1037,7 +1058,7 @@ type nodeExpandDeviceID struct {
 	inode  uint64
 }
 
-func nodeExpandBackingIdentity(devicePath string) (nodeExpandDeviceID, error) {
+func defaultNodeExpandBackingIdentity(devicePath string) (nodeExpandDeviceID, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(devicePath, &st); err != nil {
 		return nodeExpandDeviceID{}, err

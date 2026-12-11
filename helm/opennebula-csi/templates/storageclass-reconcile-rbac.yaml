@@ -29,7 +29,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-weight": "-15"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -42,7 +42,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-weight": "-15"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   # Read, adopt and replace only the chart-configured StorageClasses.
@@ -66,7 +66,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-weight": "-12"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
 subjects:
@@ -85,7 +85,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-20"
+    "helm.sh/hook-weight": "-15"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   # The revision's own input ConfigMap only.
@@ -105,7 +105,7 @@ metadata:
     app.kubernetes.io/component: storageclass-reconcile
   annotations:
     "helm.sh/hook": pre-upgrade
-    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-weight": "-12"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:

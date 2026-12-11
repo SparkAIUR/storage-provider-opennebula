@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -598,7 +599,11 @@ func localDiskIdentityMatches(expected, observed *LocalDiskIdentity) (bool, stri
 		return false, fmt.Sprintf("device serial mismatch expected=%s observed=%s", expectedSerial, observedSerial)
 	}
 	if expectedByID != "" && observedByID != "" && !sameObservedByIDPath(expectedByID, observedByID) {
-		return false, fmt.Sprintf("by-id path mismatch expected=%s observed=%s", expectedByID, observedByID)
+		if expectedSerial != "" && observedSerial != "" && strings.EqualFold(expectedSerial, observedSerial) && isVirtioSCSIBusMigrationByID(expectedByID, observedByID) {
+			blockMatched = true
+		} else {
+			return false, fmt.Sprintf("by-id path mismatch expected=%s observed=%s", expectedByID, observedByID)
+		}
 	}
 	if expectedSerial != "" && observedSerial != "" && strings.EqualFold(expectedSerial, observedSerial) {
 		blockMatched = true
@@ -637,11 +642,11 @@ func (ns *NodeServer) observeLocalDiskBlockIdentity(devicePath string) *LocalDis
 		DevicePath:          devicePath,
 		MountSourceIdentity: devicePath,
 	}
-	if byIDPath, ok := observedByIDPath(devicePath); ok {
-		block.ByIDPath = byIDPath
-	}
 	if serial := observedDeviceSerial(ns, devicePath); serial != "" {
 		block.DeviceSerial = serial
+	}
+	if byIDPath, ok := observedByIDPathForSerial(devicePath, block.DeviceSerial); ok {
+		block.ByIDPath = byIDPath
 	}
 	if block.DevicePath == "" && block.ByIDPath == "" && block.DeviceSerial == "" && block.MountSourceIdentity == "" {
 		return nil
@@ -680,7 +685,7 @@ func (ns *NodeServer) observeLocalDiskFilesystemIdentity(devicePath, fsType stri
 	return identity
 }
 
-func observedByIDPath(devicePath string) (string, bool) {
+func observedByIDPathForSerial(devicePath, serial string) (string, bool) {
 	devicePath = strings.TrimSpace(devicePath)
 	if devicePath == "" {
 		return "", false
@@ -693,14 +698,25 @@ func observedByIDPath(devicePath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	sort.Strings(candidates)
+	serial = strings.ToLower(strings.TrimSpace(serial))
+	firstMatch := ""
 	for _, candidate := range candidates {
 		resolvedCandidate, err := nodeEvalSymlinks(candidate)
 		if err != nil {
 			continue
 		}
 		if resolvedCandidate == resolvedDevice {
-			return candidate, true
+			if firstMatch == "" {
+				firstMatch = candidate
+			}
+			if serial != "" && strings.Contains(strings.ToLower(filepath.Base(candidate)), serial) {
+				return candidate, true
+			}
 		}
+	}
+	if firstMatch != "" {
+		return firstMatch, true
 	}
 	return "", false
 }
@@ -711,6 +727,13 @@ func observedDeviceSerial(ns *NodeServer, devicePath string) string {
 		return ""
 	}
 	return serial
+}
+
+func isVirtioSCSIBusMigrationByID(expected, observed string) bool {
+	expBase := strings.ToLower(filepath.Base(strings.TrimSpace(expected)))
+	obsBase := strings.ToLower(filepath.Base(strings.TrimSpace(observed)))
+	return (strings.HasPrefix(expBase, "virtio-") && strings.HasPrefix(obsBase, "scsi-")) ||
+		(strings.HasPrefix(expBase, "scsi-") && strings.HasPrefix(obsBase, "virtio-"))
 }
 
 func sameObservedByIDPath(expected, observed string) bool {

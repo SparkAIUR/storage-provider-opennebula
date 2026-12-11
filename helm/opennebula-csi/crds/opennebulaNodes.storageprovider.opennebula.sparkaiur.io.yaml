@@ -39,6 +39,10 @@ spec:
         - name: Handles
           type: string
           jsonPath: .status.attachedVolumeHandlesDisplay
+        - name: SCSIReady
+          type: boolean
+          priority: 1
+          jsonPath: .status.opennebula.virtioSCSIReady
       schema:
         openAPIV3Schema:
           type: object

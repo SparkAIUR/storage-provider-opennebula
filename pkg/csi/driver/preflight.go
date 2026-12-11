@@ -765,20 +765,94 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 	}
 	outcome, message := r.checkLocalImmediateBinding(census)
 	appendResult("local_immediate_binding", outcome, message)
-	var invalidDiscard []string
-	for _, entry := range census {
+	var invalidDiscard, invalidDevPrefix []string
+	effectiveClasses := effectivePreflightStorageClasses(census, pending, r.Options.RequirePendingStorageClasses, driverName)
+	for _, entry := range effectiveClasses {
+		className := preflightStorageClassName(entry.class.Name, entry.pending)
 		if rawDiscard, present := entry.class.Parameters["discard"]; present {
 			if _, discardErr := opennebula.ValidateDiscardParam(rawDiscard); discardErr != nil {
-				invalidDiscard = append(invalidDiscard, fmt.Sprintf("%s (%v)", preflightStorageClassName(entry.class.Name, entry.pending), discardErr))
+				invalidDiscard = append(invalidDiscard, fmt.Sprintf("%s (%v)", className, discardErr))
+			}
+		}
+		if rawDevPrefix, present := entry.class.Parameters["devPrefix"]; present {
+			if _, devPrefixErr := opennebula.ValidateDevPrefix(rawDevPrefix); devPrefixErr != nil {
+				invalidDevPrefix = append(invalidDevPrefix, fmt.Sprintf("%s (%v)", className, devPrefixErr))
 			}
 		}
 	}
 	if len(invalidDiscard) > 0 {
 		appendResult("storageclass_discard_param", "fail", strings.Join(invalidDiscard, "; "))
 	}
-	r.auditVMVirtioSCSIReadiness(ctx, client, ctrl, census, appendResult)
+	if len(invalidDevPrefix) > 0 {
+		appendResult("storageclass_dev_prefix_param", "fail", strings.Join(invalidDevPrefix, "; "))
+	}
+	r.auditVMVirtioSCSIReadiness(ctx, client, ctrl, effectiveClasses, appendResult)
 	appendResult("storageclass_audit", "pass", fmt.Sprintf("inspected %d CSI StorageClasses", len(summaries)))
 	return summaries
+}
+
+func effectivePreflightStorageClasses(liveCensus []preflightStorageClass, pending []storagev1.StorageClass, requirePending bool, driverName string) []preflightStorageClass {
+	if !requirePending || len(pending) == 0 {
+		return liveCensus
+	}
+	pendingByName := make(map[string]storagev1.StorageClass, len(pending))
+	for _, class := range pending {
+		if class.Provisioner == driverName {
+			pendingByName[class.Name] = class
+		}
+	}
+	out := make([]preflightStorageClass, 0, len(liveCensus)+len(pendingByName))
+	seen := make(map[string]struct{}, len(liveCensus)+len(pendingByName))
+	for _, entry := range liveCensus {
+		if pendingClass, shadowed := pendingByName[entry.class.Name]; shadowed {
+			updated := entry
+			updated.class = pendingClass
+			updated.pending = true
+			out = append(out, updated)
+		} else {
+			out = append(out, entry)
+		}
+		seen[entry.class.Name] = struct{}{}
+	}
+	for _, class := range pending {
+		if class.Provisioner != driverName {
+			continue
+		}
+		if _, alreadyIncluded := seen[class.Name]; !alreadyIncluded {
+			out = append(out, preflightStorageClass{class: class, pending: true})
+		}
+	}
+	return out
+}
+
+func isSchedulableWorkerNode(node corev1.Node) bool {
+	if node.Spec.Unschedulable {
+		return false
+	}
+	for _, taint := range node.Spec.Taints {
+		if (taint.Key == "node-role.kubernetes.io/control-plane" || taint.Key == "node-role.kubernetes.io/master") &&
+			(taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute) {
+			return false
+		}
+	}
+	return true
+}
+
+func formatPreflightVMNodeDetail(nodeName string, vmID int, scsi opennebula.VMVirtioSCSIStatus) string {
+	var flags []string
+	flags = append(flags, fmt.Sprintf("vm=%d", vmID), fmt.Sprintf("sdDiskBus=%q", scsi.SDDiskBus))
+	if scsi.ImplicitQ35 {
+		flags = append(flags, "machineUnset=true")
+	} else if scsi.Machine != "" {
+		flags = append(flags, fmt.Sprintf("machine=%q", scsi.Machine))
+	}
+	if scsi.LegacyContextHDA {
+		flags = append(flags, `context="hda"`)
+	}
+	if scsi.HasRawVirtioSCSIController {
+		flags = append(flags, "rawSCSIWithoutSDDiskBus=true")
+	}
+	return fmt.Sprintf("%s(%s)", nodeName, strings.Join(flags, ","))
 }
 
 func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client kubernetes.Interface, ctrl *goca.Controller, census []preflightStorageClass, appendResult func(check, outcome, message string)) {
@@ -786,8 +860,29 @@ func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client
 		appendResult("vm_virtio_scsi_readiness", "skip", "Kubernetes or OpenNebula client unavailable; skipping VM SCSI bus readiness check")
 		return
 	}
+	rawMode, _ := r.Config.GetString(config.Q35SCSIGuardModeVar)
+	guardMode, guardErr := opennebula.ValidateQ35SCSIGuardMode(rawMode)
+	if guardErr != nil {
+		appendResult("vm_virtio_scsi_readiness", "fail", fmt.Sprintf("invalid %s: %v", config.Q35SCSIGuardModeVar, guardErr))
+		return
+	}
+	rawDefaultDevPrefix, _ := r.Config.GetString(config.DefaultDevPrefixVar)
+	configuredDefaultDevPrefix, devPrefixErr := opennebula.ValidateDevPrefix(rawDefaultDevPrefix)
+	if devPrefixErr != nil {
+		appendResult("vm_virtio_scsi_readiness", "fail", fmt.Sprintf("invalid %s: %v", config.DefaultDevPrefixVar, devPrefixErr))
+		return
+	}
+
 	nodeList, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil || len(nodeList.Items) == 0 {
+	if err != nil {
+		outcome := "warn"
+		if r.Options.RequirePendingStorageClasses {
+			outcome = "fail"
+		}
+		appendResult("vm_virtio_scsi_readiness", outcome, fmt.Sprintf("failed to list Kubernetes nodes for OpenNebula VM SCSI readiness check: %v", err))
+		return
+	}
+	if len(nodeList.Items) == 0 {
 		appendResult("vm_virtio_scsi_readiness", "skip", "no Kubernetes nodes available for OpenNebula VM SCSI readiness check")
 		return
 	}
@@ -806,8 +901,11 @@ func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client
 	}
 
 	matched := 0
-	var nonCompliant []string
+	readyCount := 0
+	var nonCompliantWorkers []string
+	var nonCompliantNonWorkers []string
 	var missingQueues []string
+	var invalidQueues []string
 	for _, node := range nodeList.Items {
 		matches := exactVMs[node.Name]
 		if len(matches) == 0 {
@@ -822,10 +920,22 @@ func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client
 		if !scsi.Observed {
 			continue
 		}
-		if scsi.IsQ35 && !scsi.HasVirtioSCSIController {
-			nonCompliant = append(nonCompliant, fmt.Sprintf("%s(vm=%d,sdDiskBus=%q)", node.Name, vmInfo.ID, scsi.SDDiskBus))
-		} else if scsi.HasVirtioSCSIController && scsi.VirtioSCSIQueues == "" {
-			missingQueues = append(missingQueues, fmt.Sprintf("%s(vm=%d)", node.Name, vmInfo.ID))
+		if scsi.HasVirtioSCSIController {
+			readyCount++
+			if scsi.VirtioSCSIQueues == "" {
+				missingQueues = append(missingQueues, fmt.Sprintf("%s(vm=%d)", node.Name, vmInfo.ID))
+			} else if _, qErr := opennebula.ValidateVirtioSCSIQueues(scsi.VirtioSCSIQueues); qErr != nil {
+				invalidQueues = append(invalidQueues, fmt.Sprintf("%s(vm=%d,queues=%q)", node.Name, vmInfo.ID, scsi.VirtioSCSIQueues))
+			}
+			continue
+		}
+		if scsi.IsQ35Risk() {
+			detail := formatPreflightVMNodeDetail(node.Name, vmInfo.ID, scsi)
+			if isSchedulableWorkerNode(node) {
+				nonCompliantWorkers = append(nonCompliantWorkers, detail)
+			} else {
+				nonCompliantNonWorkers = append(nonCompliantNonWorkers, detail)
+			}
 		}
 	}
 	if matched == 0 {
@@ -833,26 +943,29 @@ func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client
 		return
 	}
 
-	configuredDefaultDevPrefix, _ := r.Config.GetString(config.DefaultDevPrefixVar)
-	usesSDBlock := false
-	for _, entry := range census {
-		if storageClassRequestsSharedFilesystem(entry.class.Parameters) || anyCandidateBackend(entry.datastores, "cephfs") {
-			continue
-		}
-		prefix := strings.TrimSpace(entry.class.Parameters["devPrefix"])
-		if prefix == "" {
-			prefix = strings.TrimSpace(configuredDefaultDevPrefix)
-		}
-		if prefix == "" || strings.EqualFold(prefix, "sd") {
-			usesSDBlock = true
-			break
+	migrationOverride, _ := r.Config.GetBool(config.VirtioSCSIMigrationOverrideVar)
+	usesSDBlock := migrationOverride
+	if !usesSDBlock {
+		for _, entry := range census {
+			if storageClassRequestsSharedFilesystem(entry.class.Parameters) || anyCandidateBackend(entry.datastores, "cephfs") {
+				continue
+			}
+			prefix := strings.TrimSpace(entry.class.Parameters["devPrefix"])
+			if prefix == "" {
+				prefix = configuredDefaultDevPrefix
+			}
+			if prefix == "" || strings.EqualFold(prefix, "sd") {
+				usesSDBlock = true
+				break
+			}
 		}
 	}
 
-	rawMode, _ := r.Config.GetString(config.Q35SCSIGuardModeVar)
-	guardMode := opennebula.NormalizeQ35SCSIGuardMode(rawMode)
-	if len(nonCompliant) > 0 {
-		msg := fmt.Sprintf("q35 worker VM(s) lack OS/SD_DISK_BUS=\"scsi\" and virtio-scsi controller (%s); sd* attachments fall back to 6-port SATA/AHCI unless OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] are set", strings.Join(nonCompliant, ", "))
+	if len(nonCompliantWorkers) > 0 {
+		msg := fmt.Sprintf("q35 schedulable worker VM(s) lack OS/SD_DISK_BUS=\"scsi\" (%s); sd* attachments fall back to 6-port SATA/AHCI unless OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] are set", strings.Join(nonCompliantWorkers, ", "))
+		if len(nonCompliantNonWorkers) > 0 {
+			msg += fmt.Sprintf(" (control-plane/cordoned nodes also unconfigured: %s)", strings.Join(nonCompliantNonWorkers, ", "))
+		}
 		switch {
 		case guardMode == opennebula.Q35SCSIGuardModeOff:
 			appendResult("vm_virtio_scsi_readiness", "skip", msg)
@@ -863,11 +976,28 @@ func (r *PreflightRunner) auditVMVirtioSCSIReadiness(ctx context.Context, client
 		}
 		return
 	}
-	if len(missingQueues) > 0 {
-		appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi readiness on %d node(s); consider FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] on: %s", matched, strings.Join(missingQueues, ", ")))
+	if len(nonCompliantNonWorkers) > 0 {
+		msg := fmt.Sprintf("all schedulable worker nodes satisfy virtio-scsi readiness; control-plane/cordoned node(s) still lack OS/SD_DISK_BUS=\"scsi\" (%s)", strings.Join(nonCompliantNonWorkers, ", "))
+		if guardMode == opennebula.Q35SCSIGuardModeOff {
+			appendResult("vm_virtio_scsi_readiness", "skip", msg)
+		} else {
+			appendResult("vm_virtio_scsi_readiness", "warn", msg)
+		}
 		return
 	}
-	appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi controller and queues on %d node(s)", matched))
+	if readyCount == 0 {
+		appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("inspected %d non-q35 node(s); none declare OS/SD_DISK_BUS=\"scsi\"", matched))
+		return
+	}
+	if len(invalidQueues) > 0 {
+		appendResult("vm_virtio_scsi_readiness", "warn", fmt.Sprintf("virtio-scsi controller ready on %d node(s), but invalid FEATURES/VIRTIO_SCSI_QUEUES configured on: %s", readyCount, strings.Join(invalidQueues, ", ")))
+		return
+	}
+	if len(missingQueues) > 0 {
+		appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi readiness on %d node(s); consider FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] on: %s", readyCount, strings.Join(missingQueues, ", ")))
+		return
+	}
+	appendResult("vm_virtio_scsi_readiness", "pass", fmt.Sprintf("verified virtio-scsi controller and queues on %d node(s)", readyCount))
 }
 
 func (r *PreflightRunner) checkLocalImmediateBinding(census []preflightStorageClass) (string, string) {

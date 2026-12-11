@@ -782,3 +782,63 @@ func TestChartRendersSentryEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestChartRendersDiskBusPolicyControllerOnly(t *testing.T) {
+	chart, err := loader.Load("../../../helm/opennebula-csi")
+	require.NoError(t, err)
+	values, err := chartutil.ToRenderValues(chart, map[string]interface{}{
+		"credentials": map[string]interface{}{"existingSecret": map[string]interface{}{
+			"name": "fixture", "userKey": "user", "passwordKey": "password",
+		}},
+		"driver": map[string]interface{}{
+			"diskBus": map[string]interface{}{
+				"defaultDevPrefix":            "sd",
+				"q35SCSIGuardMode":            "strict",
+				"virtioSCSIMigrationOverride": true,
+			},
+		},
+		"preflight": map[string]interface{}{"enabled": true, "failReleaseOnError": true},
+	}, chartutil.ReleaseOptions{Name: "test", Namespace: "kube-system", Revision: 1, IsUpgrade: true}, chartutil.DefaultCapabilities)
+	require.NoError(t, err)
+	rendered, err := engine.Render(chart, values)
+	require.NoError(t, err)
+
+	envMap := func(envs []corev1.EnvVar) map[string]string {
+		out := make(map[string]string, len(envs))
+		for _, e := range envs {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+
+	var ctrl appsv1.StatefulSet
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[chart.Metadata.Name+"/templates/csi-controller-server.yaml"]), &ctrl))
+	var ctrlEnvs map[string]string
+	for _, c := range ctrl.Spec.Template.Spec.Containers {
+		if c.Name == "opennebula-csi" {
+			ctrlEnvs = envMap(c.Env)
+		}
+	}
+	require.Equal(t, "sd", ctrlEnvs["ONE_CSI_DEFAULT_DEV_PREFIX"])
+	require.Equal(t, "strict", ctrlEnvs["ONE_CSI_Q35_SCSI_GUARD_MODE"])
+	require.Equal(t, "true", ctrlEnvs["ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE"])
+
+	var pfJob batchv1.Job
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[chart.Metadata.Name+"/templates/preflight-job.yaml"]), &pfJob))
+	pfEnvs := envMap(pfJob.Spec.Template.Spec.Containers[0].Env)
+	require.Equal(t, "sd", pfEnvs["ONE_CSI_DEFAULT_DEV_PREFIX"])
+	require.Equal(t, "strict", pfEnvs["ONE_CSI_Q35_SCSI_GUARD_MODE"])
+	require.Equal(t, "true", pfEnvs["ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE"])
+
+	var nodeDS appsv1.DaemonSet
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered[chart.Metadata.Name+"/templates/csi-node-server.yaml"]), &nodeDS))
+	var nodeEnvs map[string]string
+	for _, c := range nodeDS.Spec.Template.Spec.Containers {
+		if c.Name == "opennebula-csi" {
+			nodeEnvs = envMap(c.Env)
+		}
+	}
+	require.NotContains(t, nodeEnvs, "ONE_CSI_DEFAULT_DEV_PREFIX")
+	require.NotContains(t, nodeEnvs, "ONE_CSI_Q35_SCSI_GUARD_MODE")
+	require.NotContains(t, nodeEnvs, "ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE")
+}

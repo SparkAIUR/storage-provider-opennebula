@@ -2146,6 +2146,7 @@ func TestCreateVolumeClonesFromSourceVolume(t *testing.T) {
 		Identifiers:  []string{"100"},
 		Policy:       opennebula.DatastoreSelectionPolicyLeastUsed,
 		AllowedTypes: []string{"local"},
+		DevPrefix:    "sd",
 	}).Return(&opennebula.VolumeCreateResult{
 		ImageID:            ptr.To(7),
 		CloneSourceImageID: ptr.To(6),

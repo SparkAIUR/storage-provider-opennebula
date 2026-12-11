@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/releaseutil"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -281,7 +283,7 @@ func TestPreflightSecretReadsAreScopedToConfiguredNamespaces(t *testing.T) {
 func assertMandatoryPreflightHookLifecycle(t *testing.T, hooks []*release.Hook, account string, namespaces []string) {
 	t.Helper()
 	require.Len(t, hooks, 4+2*len(namespaces))
-	weights := map[string]int{"ServiceAccount": -20, "ClusterRole": -20, "Role": -20, "ClusterRoleBinding": -10, "RoleBinding": -10, "Job": 0}
+	weights := map[string]int{"ServiceAccount": -30, "ClusterRole": -30, "Role": -30, "ClusterRoleBinding": -25, "RoleBinding": -25, "Job": -20}
 	sort.SliceStable(hooks, func(i, j int) bool {
 		if hooks[i].Weight == hooks[j].Weight {
 			return hooks[i].Name < hooks[j].Name
@@ -458,4 +460,32 @@ func TestPreflightNamespacedGrantsKeepRevisionNames(t *testing.T) {
 			assertPreflightSecretGrants(t, rendered, account, map[string][]string{"ceph-csi": {"cephfs"}}, false)
 		}
 	}
+}
+
+func TestPreflightHookRunsBeforeStorageClassReconcile(t *testing.T) {
+	rendered, err := renderUpgradeChart(t, map[string]any{
+		"preflight":             map[string]any{"enabled": true, "failReleaseOnError": true},
+		"storageClassReconcile": map[string]any{"enabled": true},
+		"storageClasses": []any{map[string]any{
+			"name":              "ceph-scsi",
+			"volumeBindingMode": "WaitForFirstConsumer",
+			"parameters":        map[string]any{"datastoreIDs": "100", "devPrefix": "sd"},
+		}},
+	})
+	require.NoError(t, err)
+
+	var preflightJob, reconcileJob batchv1.Job
+	var reconcileCM corev1.ConfigMap
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/preflight-job.yaml"]), &preflightJob))
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/storageclass-reconcile-configmap.yaml"]), &reconcileCM))
+	require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/storageclass-reconcile-job.yaml"]), &reconcileJob))
+
+	pfWeight, err := strconv.Atoi(preflightJob.Annotations["helm.sh/hook-weight"])
+	require.NoError(t, err)
+	cmWeight, err := strconv.Atoi(reconcileCM.Annotations["helm.sh/hook-weight"])
+	require.NoError(t, err)
+	recWeight, err := strconv.Atoi(reconcileJob.Annotations["helm.sh/hook-weight"])
+	require.NoError(t, err)
+	require.Less(t, pfWeight, cmWeight)
+	require.Less(t, cmWeight, recWeight)
 }

@@ -168,6 +168,9 @@ func TestNodeCRDIncludesHotplugDiagnosisStatus(t *testing.T) {
 			}
 			require.Equal(t, ".status.hotplug.diagnosis.classification", columns["Hotplug"].JSONPath)
 			require.Equal(t, "string", columns["Hotplug"].Type)
+			require.Equal(t, ".status.opennebula.virtioSCSIReady", columns["SCSIReady"].JSONPath)
+			require.Equal(t, "boolean", columns["SCSIReady"].Type)
+			require.Equal(t, int32(1), columns["SCSIReady"].Priority)
 			require.NotNil(t, version.Subresources)
 			require.NotNil(t, version.Subresources.Status)
 		})

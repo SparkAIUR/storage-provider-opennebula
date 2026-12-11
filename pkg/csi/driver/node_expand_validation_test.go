@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -99,4 +100,73 @@ func TestNodeExpandVolumeRejectsIncompleteGrowth(t *testing.T) {
 			t.Logf("CSI NodeExpandVolume fixture: required_bytes=%d device_bytes=%d statfs_bytes=%d configured_tolerance_bytes=1073741824 full_statfs=%t resize_calls=%d response=%v error=%v", requiredBytes, tc.deviceSize, filesystemBytes, tc.fullStatfs, resizeCalls, response, err)
 		})
 	}
+}
+
+func TestNodeExpandVolumeRescansSCSIBlockDeviceOnCapacityLag(t *testing.T) {
+	const requiredBytes int64 = 2 * 1024 * 1024 * 1024
+	const shortBytes int64 = 1 * 1024 * 1024 * 1024
+	oldStatfs, oldSleep, oldNow := nodeVolumePathFS, nodeExpandSleep, nodeNow
+	oldResize, oldGOOS, oldRescan := nodeResizeFS, nodeRuntimeGOOS, nodeExpandRescanDevice
+	oldBacking, oldSysRoot := nodeExpandBackingIdentity, nodeExpandSysDevBlockRoot
+	t.Cleanup(func() {
+		nodeVolumePathFS, nodeExpandSleep, nodeNow = oldStatfs, oldSleep, oldNow
+		nodeResizeFS, nodeRuntimeGOOS, nodeExpandRescanDevice = oldResize, oldGOOS, oldRescan
+		nodeExpandBackingIdentity, nodeExpandSysDevBlockRoot = oldBacking, oldSysRoot
+	})
+
+	sysRoot := t.TempDir()
+	device := filepath.Join(t.TempDir(), "device")
+	require.NoError(t, os.WriteFile(device, nil, 0600))
+	require.NoError(t, os.Truncate(device, shortBytes))
+	volumePath := t.TempDir()
+	ns := getTestNodeServerWithMountPoints([]mount.MountPoint{{Path: volumePath, Device: device}})
+	ns.Driver.PluginConfig.OverrideVal(config.NodeExpandVerifyTimeoutSecondsVar, 10)
+	nodeRuntimeGOOS = "linux"
+	now := time.Unix(0, 0)
+	nodeNow = func() time.Time { return now }
+
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat(volumePath, &st))
+	rdev := uint64(st.Dev)
+	rescanFile := filepath.Join(sysRoot, fmt.Sprintf("%d:%d", unix.Major(rdev), unix.Minor(rdev)), "device", "rescan")
+	require.NoError(t, os.MkdirAll(filepath.Dir(rescanFile), 0755))
+	require.NoError(t, os.WriteFile(rescanFile, nil, 0600))
+
+	rescanCalls := 0
+	nodeExpandSysDevBlockRoot = sysRoot
+	nodeExpandBackingIdentity = func(path string) (nodeExpandDeviceID, error) {
+		return nodeExpandDeviceID{kind: unix.S_IFBLK, device: rdev}, nil
+	}
+	nodeExpandRescanDevice = func(gotRdev uint64) error {
+		rescanCalls++
+		require.NoError(t, defaultNodeExpandRescanDevice(gotRdev))
+		require.NoError(t, os.Truncate(device, requiredBytes))
+		return nil
+	}
+	nodeExpandSleep = func(_ context.Context, d time.Duration) error {
+		now = now.Add(d)
+		return nil
+	}
+	nodeVolumePathFS = func(_ string, buf *unix.Statfs_t) error {
+		buf.Bsize, buf.Blocks = 4096, uint64(requiredBytes/4096)
+		return nil
+	}
+	nodeResizeFS = func(_ exec.Interface, _, _ string) (bool, error) {
+		return true, nil
+	}
+
+	// Non-existent sysfs entry (e.g. virtio-blk) must be ignored cleanly.
+	require.NoError(t, defaultNodeExpandRescanDevice(unix.Mkdev(253, 0)))
+
+	resp, err := ns.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+		VolumeId: "test-vol", VolumePath: volumePath, StagingTargetPath: volumePath,
+		CapacityRange:    &csi.CapacityRange{RequiredBytes: requiredBytes},
+		VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, requiredBytes, resp.CapacityBytes)
+	require.Equal(t, 1, rescanCalls)
+	data, err := os.ReadFile(rescanFile)
+	require.NoError(t, err)
+	require.Equal(t, "1\n", string(data))
 }

@@ -66,6 +66,7 @@ type DatastoreSelectionConfig struct {
 	RequiredSystemDatastores  []int
 	PreferredSystemDatastores []int
 	ValidationClaimUID        string
+	DevPrefix                 string
 }
 
 func (s DatastoreSelectionConfig) CheckProvisioningClaim(ctx context.Context) error {

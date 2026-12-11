@@ -467,12 +467,30 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 		switch {
 		case scsi.HasVirtioSCSIController:
 			msg := fmt.Sprintf("VM machine=%q exposes virtio-scsi controller (SD_DISK_BUS=%q, VIRTIO_SCSI_QUEUES=%q)", scsi.Machine, scsi.SDDiskBus, scsi.VirtioSCSIQueues)
+			if _, qErr := opennebula.ValidateVirtioSCSIQueues(scsi.VirtioSCSIQueues); qErr != nil {
+				msg += fmt.Sprintf(" [warning: %v]", qErr)
+			}
 			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionTrue, "VirtioSCSIConfigured", msg)
-		case scsi.IsQ35:
-			msg := fmt.Sprintf("q35 VM has SD_DISK_BUS=%q without virtio-scsi controller; sd* disks fall back to 6-port SATA/AHCI; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]", scsi.SDDiskBus)
+		case scsi.IsQ35Risk():
+			extra := ""
+			if scsi.HasRawVirtioSCSIController {
+				extra += "; RAW virtio-scsi controller alone does not switch OpenNebula sd* attachments away from SATA"
+			}
+			if scsi.LegacyContextHDA {
+				extra += "; CONTEXT/TARGET=\"hda\" indicates legacy i440fx config until cold reboot"
+			}
+			var msg string
+			if scsi.ImplicitQ35 {
+				msg = fmt.Sprintf("VM omits OS/MACHINE (arch=%q; cold-boots as q35 on OpenNebula 7.4.2) with SD_DISK_BUS=%q%s; sd* disks fall back to 6-port SATA/AHCI; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]", scsi.Arch, scsi.SDDiskBus, extra)
+			} else {
+				msg = fmt.Sprintf("q35 VM has SD_DISK_BUS=%q without virtio-scsi controller%s; sd* disks fall back to 6-port SATA/AHCI; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]", scsi.SDDiskBus, extra)
+			}
 			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionFalse, "Q35SATAFallbackRisk", msg)
 		default:
 			msg := fmt.Sprintf("VM machine=%q has SD_DISK_BUS=%q without virtio-scsi controller", scsi.Machine, scsi.SDDiskBus)
+			if scsi.HasRawVirtioSCSIController {
+				msg += " (RAW virtio-scsi controller alone does not enable OS/SD_DISK_BUS=\"scsi\")"
+			}
 			scsiCond = newCondition("VirtioSCSIReady", metav1.ConditionFalse, "SDDiskBusNotSCSI", msg)
 		}
 	}

@@ -423,12 +423,14 @@ seccompProfile:
   value: {{ $inventoryValidationEnabled | quote }}
 - name: ONE_CSI_INVENTORY_VALIDATION_DEFAULT_IMAGE
   value: {{ $inventoryValidationDefaultImage | quote }}
+{{- if ne $componentKey "node" }}
 - name: ONE_CSI_DEFAULT_DEV_PREFIX
   value: {{ $diskBusDefaultDevPrefix | quote }}
 - name: ONE_CSI_Q35_SCSI_GUARD_MODE
   value: {{ $diskBusQ35GuardMode | quote }}
 - name: ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE
   value: {{ $diskBusVirtioSCSIMigrationOverride | quote }}
+{{- end }}
 - name: ONE_CSI_FEATURE_GATES
   value: "compatibilityAwareSelection={{ $root.Values.featureGates.compatibilityAwareSelection }},detachedDiskExpansion={{ $root.Values.featureGates.detachedDiskExpansion }},cephfsExpansion={{ $root.Values.featureGates.cephfsExpansion }},cephfsSnapshots={{ $root.Values.featureGates.cephfsSnapshots }},cephfsClones={{ $root.Values.featureGates.cephfsClones }},cephfsSelfHealing={{ $root.Values.featureGates.cephfsSelfHealing }},cephfsPersistentRecovery={{ $root.Values.featureGates.cephfsPersistentRecovery }},cephfsKernelMounts={{ $root.Values.featureGates.cephfsKernelMounts }},localRWOStaleMountRecovery={{ $root.Values.featureGates.localRWOStaleMountRecovery }},localRWOAutoProtection={{ $root.Values.featureGates.localRWOAutoProtection }},topologyAccessibility={{ $root.Values.featureGates.topologyAccessibility }}"
 {{- with $root.Values.driver.env }}

@@ -1546,3 +1546,34 @@ func TestPreflightPendingStorageClassesProjectDevPrefixAndDiscard(t *testing.T) 
 	require.Equal(t, "sd", classes[0].Parameters["devPrefix"])
 	require.Equal(t, "unmap", classes[0].Parameters["discard"])
 }
+
+func TestPreflightPendingStorageClassesAuditUpdatesToExistingLiveClasses(t *testing.T) {
+	wffc := storagev1.VolumeBindingWaitForFirstConsumer
+	liveClass := storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "ceph-shared"},
+		Provisioner:       DefaultDriverName,
+		VolumeBindingMode: &wffc,
+		Parameters:        map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "vd", "discard": "unmap"},
+	}
+	pendingClass := storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "ceph-shared"},
+		Provisioner:       DefaultDriverName,
+		VolumeBindingMode: &wffc,
+		Parameters:        map[string]string{storageClassParamDatastoreIDs: "100", "devPrefix": "sd", "discard": "bogus"},
+	}
+	pool := []datastoreSchema.Datastore{
+		newPreflightDatastore(100, "local-ds", "fs", "local", "IMAGE", map[string]string{"COMPATIBLE_SYS_DS": "0"}),
+		newPreflightDatastore(0, "system", "ssh", "ssh", "SYSTEM", nil),
+	}
+	cfg := config.LoadConfiguration()
+	runner := NewPreflightRunner(cfg, &testingexec.FakeExec{
+		LookPathFunc: func(p string) (string, error) { return p, nil },
+	}, PreflightOptions{
+		PendingStorageClasses:           []storagev1.StorageClass{pendingClass},
+		PendingStorageClassesConfigured: true,
+		RequirePendingStorageClasses:    true,
+	})
+	_, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(&liveClass), pool)
+	require.Equal(t, "fail", checks["storageclass_discard_param"].Outcome)
+	require.Contains(t, checks["storageclass_discard_param"].Message, "ceph-shared (pending chart class)")
+}

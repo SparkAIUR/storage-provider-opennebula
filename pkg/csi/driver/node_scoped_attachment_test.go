@@ -475,6 +475,10 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 						require.NoError(t, err)
 						fields[strings.TrimSpace(key)] = value
 					}
+					if len(fields) == 1 && fields["DEV_PREFIX"] != "" {
+						body = "8"
+						break
+					}
 					require.Equal(t, map[string]string{
 						"CSI_IMAGE_ID": "8", "CSI_CLONE_SOURCE_IMAGE_ID": "7", "CSI_REQUESTED_SIZE_BYTES": "134217728",
 					}, fields)

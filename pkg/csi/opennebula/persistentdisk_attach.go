@@ -80,7 +80,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			klog.Warningf("volume %s attach validation warning: %s", volume, warning)
 		}
 	}
-	effectiveParams, err := p.prepareAttachDiskParams(ctx, volume, volumeImage, volumeID, nodeID, vmName, params, report)
+	effectiveParams, migrateImageDevPrefix, err := p.prepareAttachDiskParams(volume, volumeImage, nodeID, vmName, params, report)
 	if err != nil {
 		return err
 	}
@@ -126,6 +126,11 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if migrateImageDevPrefix != "" {
+			if err := p.reconcileImageDevPrefix(ctx, volumeImage, volumeID, migrateImageDevPrefix); err != nil {
+				return status.Errorf(codes.Unavailable, "failed to migrate image %d DEV_PREFIX to %q for volume %s: %v", volumeID, migrateImageDevPrefix, volume, err)
+			}
 		}
 		if dispatch != nil {
 			dispatch.definitelyIdle = false
@@ -217,7 +222,25 @@ func (p *PersistentDiskVolumeProvider) InspectHostArtifactAttachmentTarget(ctx c
 	if err != nil {
 		return nil, err
 	}
-	return p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, params, report)
+	effectiveParams := make(map[string]string, len(params)+1)
+	for k, v := range params {
+		effectiveParams[k] = v
+	}
+	policy := p.DiskBusPolicy()
+	devPrefix, err := ValidateDevPrefix(effectiveParams["devPrefix"])
+	if err == nil && devPrefix != "" {
+		effectiveParams["devPrefix"] = devPrefix
+	} else if err == nil {
+		if defPrefix, defErr := ValidateDevPrefix(policy.DefaultDevPrefix); defErr == nil && defPrefix != "" {
+			devPrefix = defPrefix
+			effectiveParams["devPrefix"] = devPrefix
+		}
+	}
+	if policy.VirtioSCSIMigrationOverride && report != nil && report.VMVirtioSCSI.Observed && report.VMVirtioSCSI.HasVirtioSCSIController && (devPrefix == "" || devPrefix == "vd") {
+		effectiveParams["devPrefix"] = "sd"
+		delete(effectiveParams, "virtioBLKQueues")
+	}
+	return p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, effectiveParams, report)
 }
 
 func (p *PersistentDiskVolumeProvider) hostArtifactAttachmentTargetForResolved(ctx context.Context, volume, node string, volumeID, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (*HostArtifactAttachmentTarget, error) {
@@ -352,6 +375,8 @@ func nextAvailableDiskTarget(vmInfo *vm.VM, params map[string]string) string {
 }
 
 func linuxDiskTargetIndex(target, prefix string) (int, bool) {
+	target = strings.ToLower(strings.TrimSpace(target))
+	prefix = strings.ToLower(strings.TrimSpace(prefix))
 	if prefix == "" || !strings.HasPrefix(target, prefix) {
 		return 0, false
 	}
@@ -529,7 +554,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx 
 		DeploymentMode: DeploymentModeUnknown,
 	}
 
-	vmInfo, err := p.readVMInfo(ctx, nodeID, vmHistory)
+	vmInfo, err := p.readVMInfo(ctx, nodeID, vmDisks|vmHistory)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect node %d before attach: %w", nodeID, err)
 	}
@@ -567,7 +592,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx 
 	return report, nil
 }
 
-func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Context, volume string, volumeImage *img.Image, volumeID, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (map[string]string, error) {
+func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(volume string, volumeImage *img.Image, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (map[string]string, string, error) {
 	effective := make(map[string]string, len(params)+1)
 	for k, v := range params {
 		effective[k] = v
@@ -575,7 +600,7 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Conte
 	if discardRaw, present := effective["discard"]; present {
 		discard, err := ValidateDiscardParam(discardRaw)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if discard != "" {
 			effective["discard"] = discard
@@ -585,10 +610,34 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Conte
 	}
 
 	policy := p.DiskBusPolicy()
-	devPrefix := strings.TrimSpace(effective["devPrefix"])
-	if devPrefix == "" && policy.DefaultDevPrefix != "" {
-		devPrefix = policy.DefaultDevPrefix
+	devPrefix, err := ValidateDevPrefix(effective["devPrefix"])
+	if err != nil {
+		return nil, "", err
+	}
+	if devPrefix != "" {
 		effective["devPrefix"] = devPrefix
+	} else {
+		defaultPrefix, err := ValidateDevPrefix(policy.DefaultDevPrefix)
+		if err != nil {
+			return nil, "", err
+		}
+		if defaultPrefix != "" {
+			devPrefix = defaultPrefix
+			effective["devPrefix"] = devPrefix
+		}
+	}
+
+	imageDevPrefix := ""
+	if volumeImage != nil {
+		if rawImgPrefix, err := volumeImage.Template.Get(imk.DevPrefix); err == nil {
+			if normImgPrefix, normErr := ValidateDevPrefix(rawImgPrefix); normErr == nil {
+				imageDevPrefix = normImgPrefix
+			}
+		}
+	}
+	guardDevPrefix := devPrefix
+	if guardDevPrefix == "" {
+		guardDevPrefix = imageDevPrefix
 	}
 
 	scsiStatus := VMVirtioSCSIStatus{}
@@ -596,46 +645,81 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Conte
 		scsiStatus = report.VMVirtioSCSI
 	}
 
-	if policy.VirtioSCSIMigrationOverride && (devPrefix == "" || strings.EqualFold(devPrefix, "vd")) {
+	migrateImageDevPrefix := ""
+	if policy.VirtioSCSIMigrationOverride && (guardDevPrefix == "" || guardDevPrefix == "vd") {
 		switch {
 		case !scsiStatus.Observed:
+			if policy.Q35SCSIGuardMode == Q35SCSIGuardModeStrict {
+				return nil, "", status.Errorf(codes.FailedPrecondition,
+					"cannot evaluate virtio-scsi migration override for volume %s onto VM %s (ID %d) in strict mode: VM template was not observed",
+					volume, vmName, nodeID)
+			}
 			klog.Warningf("Skipping virtio-scsi migration override for volume %s onto VM %s (ID %d): VM template was not observed", volume, vmName, nodeID)
 		case scsiStatus.HasVirtioSCSIController:
-			if err := p.reconcileImageDevPrefix(ctx, volumeImage, volumeID, "sd"); err != nil {
-				return nil, status.Errorf(codes.Unavailable, "failed to migrate image %d DEV_PREFIX to \"sd\" for volume %s: %v", volumeID, volume, err)
-			}
-			devPrefix = "sd"
+			migrateImageDevPrefix = "sd"
+			guardDevPrefix = "sd"
 			effective["devPrefix"] = "sd"
 			delete(effective, "virtioBLKQueues")
-		case scsiStatus.IsQ35 && policy.Q35SCSIGuardMode == Q35SCSIGuardModeStrict:
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"cannot migrate volume %s to devPrefix=sd on q35 VM %s (ID %d): OS/SD_DISK_BUS is %q (expected \"scsi\") and no virtio-scsi controller is present",
-				volume, vmName, nodeID, scsiStatus.SDDiskBus)
+		case scsiStatus.IsQ35Risk() && policy.Q35SCSIGuardMode == Q35SCSIGuardModeStrict:
+			return nil, "", status.Errorf(codes.FailedPrecondition, "%s", formatQ35SCSIGuardMessage("migrate", volume, vmName, nodeID, scsiStatus))
 		default:
 			klog.Warningf("Skipping virtio-scsi migration override for volume %s on VM %s (ID %d): configure OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"] to avoid SATA fallback", volume, vmName, nodeID)
 		}
 	}
 
-	if strings.EqualFold(devPrefix, "sd") && scsiStatus.Observed {
-		if scsiStatus.IsQ35 && !scsiStatus.HasVirtioSCSIController {
-			msg := fmt.Sprintf("attaching devPrefix=sd volume %s to q35 VM %s (ID %d) without OS/SD_DISK_BUS=\"scsi\" (observed %q) or virtio-scsi controller: libvirt will attach sd* to the 6-port SATA/AHCI controller; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]",
-				volume, vmName, nodeID, scsiStatus.SDDiskBus)
+	if guardDevPrefix == "sd" {
+		if !scsiStatus.Observed {
+			if policy.Q35SCSIGuardMode == Q35SCSIGuardModeStrict {
+				return nil, "", status.Errorf(codes.FailedPrecondition,
+					"cannot attach devPrefix=sd volume %s to VM %s (ID %d) in strict mode: VM template was not observed",
+					volume, vmName, nodeID)
+			}
+		} else if scsiStatus.IsQ35Risk() && !scsiStatus.HasVirtioSCSIController {
+			msg := formatQ35SCSIGuardMessage("attach", volume, vmName, nodeID, scsiStatus)
 			switch policy.Q35SCSIGuardMode {
 			case Q35SCSIGuardModeStrict:
-				return nil, status.Error(codes.FailedPrecondition, msg)
+				return nil, "", status.Error(codes.FailedPrecondition, msg)
 			case Q35SCSIGuardModeWarn:
 				if report != nil {
 					report.Warnings = append(report.Warnings, msg)
 				}
 				klog.Warningf("volume %s attach validation warning: %s", volume, msg)
 			}
-		} else if scsiStatus.HasVirtioSCSIController && scsiStatus.VirtioSCSIQueues == "" {
-			klog.V(1).InfoS("VM exposes virtio-scsi without explicit FEATURES/VIRTIO_SCSI_QUEUES; consider setting VIRTIO_SCSI_QUEUES=\"auto\" for multi-queue SCSI performance",
-				"volume", volume, "node", vmName, "vmID", nodeID)
+		} else if scsiStatus.HasVirtioSCSIController {
+			if scsiStatus.VirtioSCSIQueues == "" {
+				klog.V(1).InfoS("VM exposes virtio-scsi without explicit FEATURES/VIRTIO_SCSI_QUEUES; consider setting VIRTIO_SCSI_QUEUES=\"auto\" for multi-queue SCSI performance",
+					"volume", volume, "node", vmName, "vmID", nodeID)
+			} else if _, qErr := ValidateVirtioSCSIQueues(scsiStatus.VirtioSCSIQueues); qErr != nil {
+				msg := fmt.Sprintf("VM %s (ID %d) has invalid FEATURES/VIRTIO_SCSI_QUEUES=%q (%v)", vmName, nodeID, scsiStatus.VirtioSCSIQueues, qErr)
+				if report != nil {
+					report.Warnings = append(report.Warnings, msg)
+				}
+				klog.Warningf("volume %s attach validation warning: %s", volume, msg)
+			}
 		}
 	}
 
-	return effective, nil
+	return effective, migrateImageDevPrefix, nil
+}
+
+func formatQ35SCSIGuardMessage(action, volume, vmName string, nodeID int, scsi VMVirtioSCSIStatus) string {
+	machineDesc := fmt.Sprintf("q35 VM %s (ID %d)", vmName, nodeID)
+	if scsi.ImplicitQ35 {
+		machineDesc = fmt.Sprintf("VM %s (ID %d) with unset OS/MACHINE (arch=%q; cold-boots as q35 on OpenNebula 7.4.2)", vmName, nodeID, scsi.Arch)
+	}
+	notes := ""
+	if scsi.HasRawVirtioSCSIController {
+		notes += "; RAW virtio-scsi controller alone does not switch OpenNebula sd* attachments away from SATA"
+	}
+	if scsi.LegacyContextHDA {
+		notes += "; CONTEXT/TARGET=\"hda\" indicates legacy i440fx config until cold reboot"
+	}
+	if action == "migrate" {
+		return fmt.Sprintf("cannot migrate volume %s to devPrefix=sd on %s: OS/SD_DISK_BUS is %q (expected \"scsi\")%s; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]",
+			volume, machineDesc, scsi.SDDiskBus, notes)
+	}
+	return fmt.Sprintf("attaching devPrefix=sd volume %s to %s without OS/SD_DISK_BUS=\"scsi\" (observed %q)%s: libvirt will attach sd* to the 6-port SATA/AHCI controller; set OS=[SD_DISK_BUS=\"scsi\"] and FEATURES=[VIRTIO_SCSI_QUEUES=\"auto\"]",
+		volume, machineDesc, scsi.SDDiskBus, notes)
 }
 
 func (p *PersistentDiskVolumeProvider) reconcileImageDevPrefix(ctx context.Context, volumeImage *img.Image, volumeID int, targetPrefix string) error {
