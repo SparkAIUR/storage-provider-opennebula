@@ -129,8 +129,14 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 			candidateErrors = append(candidateErrors, err)
 			continue
 		}
-		if _, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores); err != nil {
+		current, err := ReadProvisionedDiskDatastore(ctx, datastore, selection, p.resolveDiskProvisioningDatastores)
+		if err != nil {
 			return nil, err
+		}
+		if current.FreeBytes < size {
+			p.selectionRuntime.recordResult(datastore.ID, false)
+			insufficientCapacity = append(insufficientCapacity, strconv.Itoa(datastore.ID))
+			continue
 		}
 		if selection.Authorize != nil {
 			if err := selection.Authorize(ctx, datastore.ID); err != nil {
@@ -417,6 +423,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 	if err != nil {
 		return nil, err
 	}
+	selection.DevPrefix = targetDevPrefix
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("clone name cannot be empty")
 	}
@@ -473,6 +480,9 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if e := cloneTargetBoundTo(target, existing, name, candidate.ID); e != nil {
 					return nil, e
 				}
+				if targetDevPrefix != "" && usedImageState(img.State(target.StateRaw)) {
+					return nil, status.Error(codes.Unavailable, "cannot reconcile DEV_PREFIX on an in-use clone")
+				}
 				if err := p.waitForResourceStatusContext(ctx, existing, p.hotplugPolicy.BaseTimeout, p.volumeReadyContext); err != nil {
 					return nil, err
 				}
@@ -484,7 +494,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 				if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(candidate, selection)); e != nil {
 					return nil, e
 				}
-				targetSize, e := p.readReadyCloneCapacity(ctx, existing, name, candidate.ID, sourceVolumeID, selection)
+				targetSize, e := p.finishClone(ctx, existing, name, candidate, sourceVolumeID, selection)
 				if e != nil {
 					return nil, e
 				}
@@ -615,16 +625,11 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		if e := p.verifyCloneTarget(ctx, target, sourceVolumeID, p.diskMutationAuthorizer(datastore, selection)); e != nil {
 			return nil, e
 		}
-		if targetDevPrefix != "" {
-			if e := p.reconcileImageDevPrefix(ctx, target, cloneID, targetDevPrefix); e != nil {
-				return nil, fmt.Errorf("failed to set clone %d DEV_PREFIX to %q: %w", cloneID, targetDevPrefix, e)
-			}
-		}
-		p.selectionRuntime.recordResult(datastore.ID, true)
-		targetSize, e := p.readReadyCloneCapacity(ctx, cloneID, name, datastore.ID, sourceVolumeID, selection)
+		targetSize, e := p.finishClone(ctx, cloneID, name, datastore, sourceVolumeID, selection)
 		if e != nil {
 			return nil, e
 		}
+		p.selectionRuntime.recordResult(datastore.ID, true)
 		datastore, e = p.readyDiskDatastore(ctx, datastore, selection)
 		if e != nil {
 			return nil, e
@@ -650,14 +655,14 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 
 func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner string, maxEntries int32, startingToken string) ([]string, error) {
 	if maxEntries < 0 {
-		return nil, fmt.Errorf("maxEntries must be non-negative")
+		return nil, status.Error(codes.Aborted, "maxEntries must be non-negative")
 	}
 
 	start := 0
-	if strings.TrimSpace(startingToken) != "" {
+	if startingToken != "" {
 		startIndex, err := strconv.Atoi(startingToken)
 		if err != nil || startIndex < 0 {
-			return nil, fmt.Errorf("invalid starting token: %w", err)
+			return nil, status.Error(codes.Aborted, "invalid starting token")
 		}
 		start = startIndex
 	}
@@ -670,8 +675,8 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 	// Filter images by the owner tag in deterministic ID order before slicing.
 	owned := make([]img.Image, 0, len(images.Images))
 	for _, image := range images.Images {
-		imageOwner, err := image.Template.Get(ownerTag)
-		if err == nil && imageOwner == owner {
+		owners := image.Template.GetStrs(ownerTag)
+		if len(owners) == 1 && owners[0] == owner && len(image.Template.GetVectors(ownerTag)) == 0 {
 			owned = append(owned, image)
 		}
 	}
@@ -682,11 +687,11 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 		return owned[i].Name < owned[j].Name
 	})
 	if start > len(owned) {
-		return nil, fmt.Errorf("starting token %q is out of range", startingToken)
+		return nil, status.Error(codes.Aborted, "starting token is out of range")
 	}
 
 	end := len(owned)
-	if maxEntries > 0 && start+int(maxEntries) < end {
+	if maxEntries > 0 && int(maxEntries) < end-start {
 		end = start + int(maxEntries)
 	}
 
@@ -803,22 +808,55 @@ func cloneTargetBoundTo(target *img.Image, imageID int, name string, datastoreID
 	return nil
 }
 
-func (p *PersistentDiskVolumeProvider) readReadyCloneCapacity(ctx context.Context, imageID int, name string, datastoreID, sourceID int, selection DatastoreSelectionConfig) (int64, error) {
-	target, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE", "SIZE")
-	if (selection.VerifyProvisionedTopology || len(selection.RequiredSystemDatastores) > 0) &&
-		(err != nil || cloneTargetBoundTo(target, imageID, name, datastoreID) != nil || target.StateRaw != int(img.Ready)) {
-		return 0, status.Error(codes.Unavailable, "cloned disk identity or readiness is unverified")
+// Fresh and recovered clones must prove the same lineage, capacity and
+// requested bus. Never use the image observed before provenance writes.
+func (p *PersistentDiskVolumeProvider) finishClone(ctx context.Context, imageID int, name string, datastore Datastore, sourceID int, selection DatastoreSelectionConfig) (int64, error) {
+	read := func() (*img.Image, int64, error) {
+		target, err := p.readScopedImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "STATE", "SIZE")
+		if err != nil || cloneTargetBoundTo(target, imageID, name, datastore.ID) != nil || target.StateRaw != int(img.Ready) {
+			return nil, 0, status.Error(codes.Unavailable, "cloned disk identity or readiness is unverified")
+		}
+		size, err := validatedCloneCapacity(target, sourceID, selection)
+		return target, size, err
 	}
+	target, size, err := read()
+	if err != nil || selection.DevPrefix == "" {
+		return size, err
+	}
+	if clonePrefixMatches(target, selection.DevPrefix) {
+		return size, nil
+	}
+
+	// A prefix update changes future device names. Require explicit idle
+	// evidence and reauthorize the exact destination before writing.
+	current, err := p.readAttachmentImageInfo(ctx, imageID, "ID", "NAME", "DATASTORE_ID", "SIZE", ownerTag, imageSelfTag, cloneParentTag)
+	if err != nil || cloneTargetBoundTo(current, imageID, name, datastore.ID) != nil || current.StateRaw != int(img.Ready) ||
+		len(current.Template.GetStrs(string(imk.DevPrefix))) > 1 || len(current.Template.GetVectors(string(imk.DevPrefix))) != 0 {
+		return 0, status.Error(codes.Unavailable, "cannot verify idle clone for DEV_PREFIX update")
+	}
+	if _, err := validatedCloneCapacity(current, sourceID, selection); err != nil {
+		return 0, err
+	}
+	if err := p.diskMutationAuthorizer(datastore, selection)(ctx, datastore.ID); err != nil {
+		return 0, err
+	}
+	if err := p.reconcileImageDevPrefix(ctx, current, imageID, selection.DevPrefix); err != nil {
+		return 0, status.Error(codes.Unavailable, "failed to reconcile clone DEV_PREFIX")
+	}
+	target, size, err = read()
 	if err != nil {
 		return 0, err
 	}
-	if err := cloneTargetBoundTo(target, imageID, name, datastoreID); err != nil {
-		return 0, err
+	if !clonePrefixMatches(target, selection.DevPrefix) {
+		return 0, status.Error(codes.Unavailable, "clone DEV_PREFIX readback differs from request")
 	}
-	if target.StateRaw != int(img.Ready) {
-		return 0, fmt.Errorf("clone target %d is not ready on the final observation", imageID)
-	}
-	return validatedCloneCapacity(target, sourceID, selection)
+	return size, nil
+}
+
+func clonePrefixMatches(image *img.Image, requested string) bool {
+	values := image.Template.GetStrs(string(imk.DevPrefix))
+	return len(values) == 1 && len(image.Template.GetVectors(string(imk.DevPrefix))) == 0 &&
+		strings.EqualFold(strings.TrimSpace(values[0]), requested)
 }
 
 func validatedCloneCapacity(target *img.Image, sourceID int, selection DatastoreSelectionConfig) (int64, error) {

@@ -2150,6 +2150,10 @@ func TestCephFSExpandUsesExistingDisabledBacking(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("backing-changed=%t", changed), func(t *testing.T) {
 			model := newCephModel()
+			model.hook("fs subvolume resize cephfs-prod src 2097152 --group_name csi --no_shrink", func(context.Context) ([]byte, error, bool) {
+				model.subvolumes["src"] = 2 << 20
+				return nil, nil, true
+			})
 			model.poolReply = func(read int, rows string) string {
 				rows = strings.ReplaceAll(rows, "<STATE>0</STATE>", "<STATE>1</STATE>")
 				if changed && read == 2 {
