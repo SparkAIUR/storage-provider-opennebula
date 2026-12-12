@@ -877,6 +877,9 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 			continue
 		}
 		func() {
+			// Replay can leave an unmount child running after cancellation.
+			// Keep the fence local to this iteration and its volume lock.
+			ctx, release := fenceSharedFilesystemOperation(ctx, release, func() { m.enqueue(volumeID, "process_reaped") })
 			defer release()
 			session, exists, err := m.store.Load(volumeID)
 			if err != nil {

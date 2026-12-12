@@ -63,10 +63,11 @@ func TestLocalDiskSessionStoreAtomicSaveAndCleanupOrder(t *testing.T) {
 	session := localDiskSession{
 		VolumeID:          "vol-atomic",
 		VolumeName:        "sdd",
-		StagingTargetPath: t.TempDir(),
-		DevicePath:        "/dev/sdd",
+		StagingTargetPath: phase1StagePath(t, "vol-atomic"),
+		DevicePath:        filepath.Join(t.TempDir(), "sdd"),
 		FSType:            "ext4",
 	}
+	require.NoError(t, os.WriteFile(session.DevicePath, nil, 0600))
 	require.NoError(t, store.Save(session))
 
 	entries, err := os.ReadDir(store.root)
@@ -81,11 +82,11 @@ func TestLocalDiskSessionStoreAtomicSaveAndCleanupOrder(t *testing.T) {
 
 	stagePath := session.StagingTargetPath
 	failing := &failingCleanupMounter{
-		FakeMounter: mount.NewFakeMounter([]mount.MountPoint{{Path: stagePath, Device: "/dev/sdd", Type: "ext4"}}),
+		FakeMounter: mount.NewFakeMounter([]mount.MountPoint{{Path: stagePath, Device: session.DevicePath, Type: "ext4", Opts: []string{"rw"}}}),
 		unmountErr:  errors.New("device is busy"),
 	}
 	err = cleanupLocalDiskStagePath("vol-atomic", stagePath, failing, store)
-	require.Error(t, err)
+	require.ErrorIs(t, err, failing.unmountErr)
 	_, stillExists, loadErr := store.Load("vol-atomic")
 	require.NoError(t, loadErr)
 	require.True(t, stillExists, "session file must remain when mount cleanup fails")

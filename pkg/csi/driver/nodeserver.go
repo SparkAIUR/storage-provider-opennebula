@@ -56,9 +56,9 @@ var (
 			return nil
 		}
 	}
-	nodeNow            = time.Now
-	nodeRuntimeGOOS    = runtime.GOOS
-	nodeResizeFS       = func(exec utilexec.Interface, devicePath, deviceMountPath string) (bool, error) {
+	nodeNow         = time.Now
+	nodeRuntimeGOOS = runtime.GOOS
+	nodeResizeFS    = func(exec utilexec.Interface, devicePath, deviceMountPath string) (bool, error) {
 		return mount.NewResizeFs(exec).Resize(devicePath, deviceMountPath)
 	}
 	nodeExpandBtrfsIdentity = func(context.Context, string) (nodeExpandBtrfsID, error) {
@@ -114,6 +114,7 @@ type NodeServer struct {
 	sharedFilesystemRecovery *sharedFilesystemRecoveryManager
 	sharedFS                 *sharedFilesystemRuntime
 	localDiskSessions        *localDiskSessionStore
+	localMountInfo           func() ([]mount.MountInfo, error)
 	csi.UnimplementedNodeServer
 }
 
@@ -128,6 +129,7 @@ func NewNodeServer(d *Driver, mounter *mount.SafeFormatAndMount) *NodeServer {
 	}
 	ns.deviceResolver.deviceCandidatesFn = ns.deviceCandidates
 	ns.sharedFS = newSharedFilesystemRuntime(ns)
+	ns.localMountInfo = localDiskMountReader(mounter.Interface)
 	ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
 	ns.localDiskSessions = newLocalDiskSessionStore(localDiskSessionRootPath)
 	return ns
@@ -165,7 +167,7 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	klog.V(1).InfoS("NodeStageVolume called", "req", protosanitizer.StripSecrets(req).String())
 
 	volumeID := req.GetVolumeId()
-	if len(volumeID) == 0 {
+	if strings.TrimSpace(volumeID) == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
 	}
 
@@ -198,8 +200,16 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 
 	volumeContext := req.GetPublishContext()
 	volName := volumeContext["volumeName"]
-	if len(volName) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "[volumeName] entry is required in volume context")
+	if volName == "" {
+		// The resolver treats the name as a device basename. Never turn an
+		// arbitrary path into a candidate by discarding its parent directories.
+		if volumeID != strings.TrimSpace(volumeID) || !filepath.IsLocal(volumeID) || filepath.Base(volumeID) != volumeID || volumeID == "." || strings.ContainsRune(volumeID, 0) {
+			return nil, status.Error(codes.InvalidArgument, "invalid disk volume handle")
+		}
+		volName = volumeID
+	}
+	if volumeCapability.GetMount() == nil || volumeCapability.GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_UNKNOWN {
+		return nil, status.Error(codes.InvalidArgument, "mount capability and access mode are required")
 	}
 	reportRef, repairRef, reportErr := ns.readLocalDeviceRecoveryAuthority(ctx, volumeID)
 	if reportErr != nil {
@@ -230,20 +240,8 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		"resolvedBy", resolution.ResolvedBy, "resolutionLatency", resolution.Latency)
 
 	volMount := volumeCapability.GetMount()
-	mountFlags := volMount.GetMountFlags()
-	fsType := volMount.GetFsType()
-	if fsType == "" {
-		fsType = defaultFSType
-	}
-
-	accessMode := volumeCapability.GetAccessMode()
-	if accessMode == nil || accessMode.Mode == csi.VolumeCapability_AccessMode_UNKNOWN {
-		return nil, status.Error(codes.InvalidArgument, "access mode is required")
-	}
-
-	if accessMode.Mode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY {
-		mountFlags = append(mountFlags, "ro")
-	}
+	mountFlags := localDiskOptions(volMount.GetMountFlags(), localDiskReaderOnly(volumeCapability), false)
+	fsType := firstNonEmpty(volMount.GetFsType(), defaultFSType)
 	if repairRef != nil {
 		if err := ns.verifyStageRepairObservation(repairRef, ns.observeLocalDiskIdentity(devicePath, fsType, volumeContext)); err != nil {
 			return nil, err
@@ -254,7 +252,11 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 			return nil, err
 		}
 	}
-	if session, exists, loadErr := ns.loadLocalDiskSession(volumeID); loadErr == nil && exists && session.Identity != nil {
+	session, exists, loadErr := ns.loadLocalDiskSession(volumeID)
+	if loadErr != nil || (exists && (session.VolumeID != volumeID || session.StagingTargetPath != stagingTargetPath)) {
+		return nil, status.Error(codes.FailedPrecondition, "cannot verify local disk stage session")
+	}
+	if exists && session.Identity != nil {
 		observedIdentity := ns.observeLocalDiskIdentity(devicePath, fsType, volumeContext)
 		if ok, _ := localDiskIdentityMatches(session.Identity, observedIdentity); !ok {
 			ns.recordWrongDeviceIdentityRepairState(ctx, session, observedIdentity)
@@ -265,111 +267,68 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		}
 	}
 
-	mountCheck, err := ns.checkMountPoint(devicePath, stagingTargetPath, volumeCapability)
+	if err := checkLocalDiskDirectory(stagingTargetPath); err != nil && !os.IsNotExist(err) {
+		return nil, status.Errorf(codes.FailedPrecondition, "unsafe staging path: %v", err)
+	}
+	expected, err := localDiskBackingDevice(ns.mounter.Interface, devicePath)
 	if err != nil {
-		klog.V(0).ErrorS(err, "Failed to check mount point",
-			"method", "NodeStageVolume", "devicePath", devicePath, "stagingTargetPath", stagingTargetPath)
-		return nil, status.Error(codes.Internal, "failed to check mount point")
+		return nil, status.Errorf(codes.FailedPrecondition, "invalid staging device: %v", err)
 	}
-	if mountCheck.targetIsMountPoint {
-		health, healthErr := ns.evaluateLocalDiskPath(volumeID, stagingTargetPath)
-		if healthErr != nil {
-			klog.V(0).ErrorS(healthErr, "Failed to evaluate local disk stage mount health",
-				"method", "NodeStageVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath)
-			return nil, status.Error(codes.Internal, "failed to evaluate local disk stage mount health")
-		}
-		if health.Stale || !mountCheck.deviceIsMounted {
-			message := health.Message
-			if message == "" {
-				message = fmt.Sprintf("stage is mounted from unexpected source %q", health.MountSource)
+	if exists {
+		if session.Identity == nil && session.DevicePath != "" {
+			recorded, err := localDiskBackingDevice(ns.mounter.Interface, session.DevicePath)
+			if err != nil || recorded != expected {
+				return nil, status.Error(codes.FailedPrecondition, "device differs from staged disk")
 			}
-			ns.recordPVCWarningFromPublishContext(context.Background(), volumeContext, eventReasonLocalVolumeStaleMount, message)
-			ns.recordLocalVolumeHealth("stage_stale_mount_detected", "observed")
-			if !ns.localRWOStaleMountRecoveryEnabled() {
-				return nil, status.Errorf(codes.FailedPrecondition, "stale local disk stage detected at %s: %s", stagingTargetPath, message)
-			}
-			if err := mount.CleanupMountPoint(stagingTargetPath, ns.mounter.Interface, true); err != nil {
-				ns.recordLocalVolumeHealth("stage_cleanup", "failed")
-				return nil, status.Errorf(codes.FailedPrecondition, "failed to cleanup stale local disk stage %s: %v", stagingTargetPath, err)
-			}
-			ns.recordLocalVolumeHealth("stage_cleanup", "succeeded")
-			mountCheck.targetIsMountPoint = false
-			mountCheck.deviceIsMounted = false
+		}
+		if slices.Contains(localDiskOptions(session.StageMountOptions, false, false), "ro") {
+			mountFlags = localDiskOptions(mountFlags, true, false)
 		}
 	}
-
-	//If the volume capability are not supported by the volume
-	// return 9 FAILED_PRECONDITION error
-	if !mountCheck.volumeCapabilitySupported {
-		klog.V(0).ErrorS(err, "Volume capability is not supported by the volume",
-			"method", "NodeStageVolume", "volumeName", volName, "stagingTargetPath", stagingTargetPath,
-			"volumeCapability", protosanitizer.StripSecrets(volumeCapability))
-		return nil, status.Error(codes.FailedPrecondition, "volume capability is not supported by the volume")
-	}
-
-	if mountCheck.targetIsMountPoint && mountCheck.deviceIsMounted {
-		if !mountCheck.fsTypeMatches {
-			klog.V(0).InfoS(
-				"Warning! Already existing filesystem does not match the expected type",
-				"method", "NodeStageVolume", "volumeID", volumeID, "devicePath", devicePath,
-				"stagingTargetPath", stagingTargetPath, "fsType", fsType)
-		}
-
-		//Check if the volume with volumeID is already staged at stagingTargetPath
-		// but is incompatible with the volumeCapability provided in the request,
-		// then return 6 ALREADY_EXISTS error
-		if !mountCheck.compatibleWithVolumeCapability {
-			klog.V(0).ErrorS(nil, "Volume capability is not compatible with the volume",
-				"method", "NodeStageVolume", "devicePath", devicePath, "stagingTargetPath", stagingTargetPath,
-				"fsType", fsType, "mountFlags", mountFlags)
-			return nil, status.Error(codes.AlreadyExists, "volume capability is not compatible with the volume")
-		}
-
-		//Check if volume_id is already staged in stagingTargetPath and is identical
-		// to the volumeCapability provided in the request, then return 0 OK response
-		observedIdentity := ns.observeLocalDiskIdentity(devicePath, fsType, volumeContext)
-		ns.recordLocalDiskStageSession(ctx, req, devicePath, fsType, mountFlags, observedIdentity, reportRef)
-		if err := ns.confirmLocalDeviceRecovery(ctx, reportRef, volumeID, devicePath, observedIdentity, volumeContext); err != nil {
-			return nil, err
-		}
-		if err := ns.clearObservedStageRepair(ctx, volumeID, repairRef, observedIdentity); err != nil {
-			return nil, err
-		}
-		return &csi.NodeStageVolumeResponse{}, nil
-	}
-
-	klog.V(3).InfoS("Formatting and mounting volume",
-		"method", "NodeStageVolume", "volumeID", volumeID, "devicePath", devicePath,
-		"stagingTargetPath", stagingTargetPath, "fsType", fsType)
-
-	if _, err := os.Stat(stagingTargetPath); os.IsNotExist(err) {
-		if err := os.MkdirAll(stagingTargetPath, 0775); err != nil {
-			klog.V(0).ErrorS(err, "Failed to create staging target path",
-				"method", "NodeStageVolume", "stagingTargetPath", stagingTargetPath)
-			return nil, status.Errorf(codes.Internal,
-				"failed to create staging target path %s: %v", stagingTargetPath, err)
-		}
-	}
-
-	err = ns.mounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags)
+	mounted, err := ns.verifyLocalDiskMounts(ctx, volumeID, stagingTargetPath, "", fsType, expected, mountFlags, nil)
 	if err != nil {
-		if ns.deviceResolver != nil {
-			ns.deviceResolver.Invalidate(volumeID)
-		}
-		ns.recordLocalDeviceMountFailure(ctx, volumeID, volName, devicePath, stagingTargetPath, fsType, resolution, volumeContext, err)
-		klog.V(0).ErrorS(err, "Failed to format and mount volume",
-			"method", "NodeStageVolume", "devicePath", devicePath,
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify existing local disk stage: %v", err)
+	}
+	if !mounted {
+		klog.V(3).InfoS("Formatting and mounting volume",
+			"method", "NodeStageVolume", "volumeID", volumeID, "devicePath", devicePath,
 			"stagingTargetPath", stagingTargetPath, "fsType", fsType)
-		return nil, status.Errorf(codes.Internal, "failed to format and mount volume: %s", err)
-	}
 
+		if _, err := os.Stat(stagingTargetPath); os.IsNotExist(err) {
+			if err := os.MkdirAll(stagingTargetPath, 0775); err != nil {
+				klog.V(0).ErrorS(err, "Failed to create staging target path",
+					"method", "NodeStageVolume", "stagingTargetPath", stagingTargetPath)
+				return nil, status.Errorf(codes.Internal,
+					"failed to create staging target path %s: %v", stagingTargetPath, err)
+			}
+		}
+
+		err = ns.mounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags)
+		if err != nil {
+			if ns.deviceResolver != nil {
+				ns.deviceResolver.Invalidate(volumeID)
+			}
+			ns.recordLocalDeviceMountFailure(ctx, volumeID, volName, devicePath, stagingTargetPath, fsType, resolution, volumeContext, err)
+			klog.V(0).ErrorS(err, "Failed to format and mount volume",
+				"method", "NodeStageVolume", "devicePath", devicePath,
+				"stagingTargetPath", stagingTargetPath, "fsType", fsType)
+			return nil, status.Errorf(codes.Internal, "failed to format and mount volume: %s", err)
+		}
+
+		mounted, err = ns.verifyLocalDiskMounts(ctx, volumeID, stagingTargetPath, "", fsType, expected, mountFlags, nil)
+		if err != nil || !mounted {
+			return nil, status.Errorf(codes.FailedPrecondition, "unable to verify new local disk stage (mounted=%t): %v", mounted, err)
+		}
+	}
 	ns.Driver.metrics.RecordNodeStageDuration("disk", "success", time.Since(started))
 	klog.V(1).InfoS("Volume staged successfully",
 		"method", "NodeStageVolume", "volumeID", volumeID, "devicePath", devicePath,
 		"stagingTargetPath", stagingTargetPath, "fsType", fsType)
 
 	observedIdentity := ns.observeLocalDiskIdentity(devicePath, fsType, volumeContext)
-	ns.recordLocalDiskStageSession(ctx, req, devicePath, fsType, mountFlags, observedIdentity, reportRef)
+	if err := ns.recordLocalDiskStageSession(ctx, req, devicePath, fsType, mountFlags, observedIdentity, reportRef); err != nil {
+		return nil, status.Errorf(codes.Internal, "cannot persist local disk stage: %v", err)
+	}
 	if err := ns.confirmLocalDeviceRecovery(ctx, reportRef, volumeID, devicePath, observedIdentity, volumeContext); err != nil {
 		return nil, err
 	}
@@ -405,11 +364,14 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	klog.V(3).InfoS("Cleaning staging target path volume mount point",
 		"method", "NodeUnstageVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath)
 
-	err := cleanupLocalDiskStagePath(volumeID, stagingTargetPath, ns.mounter.Interface, ns.localDiskSessions)
+	if !validLocalDiskStagePath(volumeID, stagingTargetPath, ns.configuredDriverName()) {
+		return nil, status.Error(codes.InvalidArgument, "invalid kubelet CSI staging path")
+	}
+	err := ns.cleanupLocalDiskStage(ctx, volumeID, stagingTargetPath)
 	if err != nil {
 		klog.V(0).ErrorS(err, "Failed to clean mount point of staging target path",
 			"method", "NodeUnstageVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath)
-		return nil, status.Error(codes.Internal, "failed to cleanup mount point of staging target path")
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot clean local disk stage: %v", err)
 	}
 	if ns.deviceResolver != nil {
 		ns.deviceResolver.Forget(volumeID)
@@ -459,7 +421,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	volumeContext := req.GetPublishContext()
 	volName := volumeContext["volumeName"]
 	if len(volName) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "volueName is required in volume context")
+		return nil, status.Error(codes.InvalidArgument, "volumeName is required in volume context")
 	}
 
 	//TODO: Check if the volume with volumeID exists
@@ -475,6 +437,9 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		targetDir = filepath.Dir(targetPath)
 	}
 
+	if err := checkLocalDiskDirectory(targetDir); err != nil && !os.IsNotExist(err) {
+		return nil, status.Errorf(codes.FailedPrecondition, "unsafe publish path: %v", err)
+	}
 	if _, err := os.Stat(targetDir); os.IsNotExist(err) {
 		//TODO: Review permissions
 		if err := os.MkdirAll(targetDir, 0750); err != nil {
@@ -486,10 +451,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		}
 	}
 
-	options := []string{"bind"}
-	if req.Readonly {
-		options = append(options, "ro")
-	}
+	options := localDiskOptions(volumeCapability.GetMount().GetMountFlags(), req.GetReadonly() || localDiskReaderOnly(volumeCapability), true)
 
 	var err error
 	var resp *csi.NodePublishVolumeResponse
@@ -531,7 +493,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		}
 		resp, err = ns.handleBlockVolumePublish(devicePath, targetPath, volumeCapability, options)
 	case *csi.VolumeCapability_Mount:
-		resp, err = ns.handleMountVolumePublish(stagingTargetPath, targetPath, volumeCapability, options)
+		resp, err = ns.handleMountVolumePublish(ctx, req, options)
 	default:
 		klog.V(0).ErrorS(nil, "Unsupported access type for volume capability",
 			"method", "NodePublishVolume", "volumeID", volumeID, "accessType", accessType)
@@ -551,52 +513,67 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	klog.V(1).InfoS("Volume published successfully",
 		"method", "NodePublishVolume", "volumeID", volumeID, "stagingTargetPath", stagingTargetPath, "targetPath", targetPath)
 
-	if _, ok := accessType.(*csi.VolumeCapability_Mount); ok {
-		ns.updateLocalDiskPublishedTarget(volumeID, targetPath, options)
-	}
 	return resp, nil
 }
 
 func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, volumeCapability *csi.VolumeCapability, options []string) (*csi.NodePublishVolumeResponse, error) {
 
-	checkMountPoint, err := ns.checkMountPoint(devicePath, targetPath, volumeCapability)
-	if err != nil {
-		klog.V(0).ErrorS(err, "Failed to check mount point",
-			"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
-		return nil, fmt.Errorf("failed to check mount point: %w", err)
+	options = localDiskOptions(options, localDiskReaderOnly(volumeCapability), true)
+	var device unix.Stat_t
+	if err := nodeDeviceStat(devicePath, &device); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot stat block device: %v", err)
 	}
-
-	// Verify already-mounted block targets by device major/minor (Rdev) so retries
-	// do not stack bind mounts when mountinfo reports udev/devtmpfs, while failing closed
-	// if targetPath is backed by a different block device.
-	if checkMountPoint.targetIsMountPoint {
-		var targetStat, deviceStat unix.Stat_t
-		if err := nodeDeviceStat(targetPath, &targetStat); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "failed to stat mounted block target %s: %v", targetPath, err)
+	_, fake := ns.mounter.Interface.(*mount.FakeMounter)
+	if device.Mode&unix.S_IFMT != unix.S_IFBLK && !fake {
+		return nil, status.Error(codes.FailedPrecondition, "publish source is not a block device")
+	}
+	verify := func() (bool, error) {
+		infos, err := ns.localMountInfo()
+		if err != nil {
+			return false, err
 		}
-		if err := nodeDeviceStat(devicePath, &deviceStat); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "failed to stat block device %s: %v", devicePath, err)
+		mp, err := localDiskMountAt(infos, targetPath)
+		if err != nil || mp == nil {
+			return false, err
 		}
-		targetIsBlk := targetStat.Mode&unix.S_IFMT == unix.S_IFBLK
-		deviceIsBlk := deviceStat.Mode&unix.S_IFMT == unix.S_IFBLK
-		if targetIsBlk && deviceIsBlk {
-			if targetStat.Rdev == deviceStat.Rdev {
-				return &csi.NodePublishVolumeResponse{}, nil
-			}
-			return nil, status.Errorf(codes.FailedPrecondition, "target path %s is already mounted from a different block device", targetPath)
+		if err := verifyLocalDiskAccess(*mp, options); err != nil {
+			return false, err
 		}
-		if _, isFake := ns.mounter.Interface.(*mount.FakeMounter); isFake && checkMountPoint.deviceIsMounted && !targetIsBlk && !deviceIsBlk {
-			return &csi.NodePublishVolumeResponse{}, nil
+		// devtmpfs/udev mount sources do not identify the bound block node.
+		var target, current unix.Stat_t
+		if err := nodeDeviceStat(targetPath, &target); err != nil {
+			return false, err
 		}
-		return nil, status.Errorf(codes.FailedPrecondition, "target path %s is already mounted and does not match block device %s", targetPath, devicePath)
+		if err := nodeDeviceStat(devicePath, &current); err != nil {
+			return false, err
+		}
+		if device.Mode&unix.S_IFMT == unix.S_IFBLK && target.Mode&unix.S_IFMT == unix.S_IFBLK && current.Mode&unix.S_IFMT == unix.S_IFBLK && target.Rdev == device.Rdev && current.Rdev == device.Rdev {
+			return true, nil
+		}
+		if fake && mp.Source == devicePath && device.Mode&unix.S_IFMT == unix.S_IFREG && target.Mode&unix.S_IFMT == unix.S_IFREG {
+			return true, nil
+		}
+		return false, fmt.Errorf("target %s does not match block device %s", targetPath, devicePath)
+	}
+	if mounted, err := verify(); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify block mount: %v", err)
+	} else if mounted {
+		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
 	klog.V(0).InfoS("Mounting block volume at target path",
 		"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
 
-	// Create an empty file at the target path
-	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-		targetFile, err := os.Create(targetPath)
+	// Create an empty file at the target path. Never follow a symlink or
+	// obscure a non-empty file with a new bind mount.
+	if info, err := os.Lstat(targetPath); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return nil, status.Error(codes.FailedPrecondition, "unsafe block target")
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	} else {
+		targetFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			klog.V(0).ErrorS(err, "Failed to create target path file",
 				"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
@@ -609,63 +586,60 @@ func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, vol
 
 	// mount the device at the target path
 	fsType := "" // Block volumes do not require a filesystem type
-	err = ns.mounter.Mount(devicePath, targetPath, fsType, options)
+	err := ns.mounter.Mount(devicePath, targetPath, fsType, options)
 	if err != nil {
 		klog.V(0).ErrorS(err, "Failed to mount device at target path",
 			"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
 		return nil, fmt.Errorf("failed to mount device at target path: %w", err)
 	}
 
+	if mounted, err := verify(); err != nil || !mounted {
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify new block mount (mounted=%t): %v", mounted, err)
+	}
 	klog.V(0).InfoS("Block volume successfully mounted at target path",
 		"method", "handleBlockVolumePublish", "stagingPath", devicePath, "targetPath", targetPath)
 
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
-func (ns NodeServer) handleMountVolumePublish(stagingPath, targetPath string, volumeCapability *csi.VolumeCapability, options []string) (*csi.NodePublishVolumeResponse, error) {
-
-	checkMountPoint, err := ns.checkMountPoint(stagingPath, targetPath, volumeCapability)
-	if err != nil {
-		klog.V(0).ErrorS(err, "Failed to check mount point",
-			"method", "handleMountVolumePublish", "stagingPath", stagingPath, "targetPath", targetPath)
-		return nil, fmt.Errorf("failed to check mount point: %w", err)
+func (ns *NodeServer) handleMountVolumePublish(ctx context.Context, req *csi.NodePublishVolumeRequest, options []string) (*csi.NodePublishVolumeResponse, error) {
+	volumeID, stage, target := req.GetVolumeId(), req.GetStagingTargetPath(), req.GetTargetPath()
+	session, ok, err := ns.loadLocalDiskSession(volumeID)
+	if err != nil || !ok || session.VolumeID != volumeID || session.StagingTargetPath != stage || stage == target {
+		return nil, status.Error(codes.FailedPrecondition, "cannot verify staged local disk session")
 	}
-
-	//volume is already mounted at targetPath
-	if checkMountPoint.targetIsMountPoint {
-		if health, healthErr := ns.evaluateLocalDiskPath("", targetPath); healthErr == nil && health.Stale {
-			return nil, status.Errorf(codes.FailedPrecondition, "stale local disk target detected at %s: %s", targetPath, health.Message)
+	fsType := firstNonEmpty(req.GetVolumeCapability().GetMount().GetFsType(), defaultFSType)
+	if session.FSType != "" && session.FSType != fsType {
+		return nil, status.Error(codes.FailedPrecondition, "filesystem differs from staged volume")
+	}
+	expected, err := localDiskBackingDevice(ns.mounter.Interface, session.DevicePath)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "invalid staged device: %v", err)
+	}
+	if err := checkLocalDiskDirectory(stage); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "unsafe stage: %v", err)
+	}
+	if serial := req.GetPublishContext()[publishContextDeviceSerial]; serial != "" && !deviceMatchesSerial(session.DevicePath, serial) {
+		return nil, status.Error(codes.FailedPrecondition, "publish serial differs from staged device")
+	}
+	stageOptions := localDiskOptions(session.StageMountOptions, false, false)
+	options = localDiskOptions(options, slices.Contains(stageOptions, "ro"), true)
+	mounted, err := ns.verifyLocalDiskMounts(ctx, volumeID, stage, target, fsType, expected, stageOptions, options)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify local disk mounts: %v", err)
+	}
+	if !mounted {
+		if err := ns.mounter.Mount(stage, target, fsType, options); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to bind local disk stage: %v", err)
 		}
-		klog.V(3).InfoS("Volume is already mounted at target path",
-			"method", "handleMountVolumePublish", "stagingPath", stagingPath, "targetPath", targetPath)
-		return &csi.NodePublishVolumeResponse{}, nil
+		mounted, err = ns.verifyLocalDiskMounts(ctx, volumeID, stage, target, fsType, expected, stageOptions, options)
+		if err != nil || !mounted {
+			return nil, status.Errorf(codes.FailedPrecondition, "cannot verify new bind mount (mounted=%t): %v", mounted, err)
+		}
 	}
-
-	mount := volumeCapability.GetMount()
-	options = append(options, mount.GetMountFlags()...)
-
-	fsType := mount.GetFsType()
-	if fsType == "" {
-		fsType = defaultFSType
+	if err := ns.updateLocalDiskPublishedTarget(session, target, options); err != nil {
+		return nil, status.Errorf(codes.Internal, "cannot persist published target: %v", err)
 	}
-
-	klog.V(3).InfoS("Mounting file system volume at target path",
-		"method", "handleMountVolumePublish", "nodeId", ns.Driver.nodeID, "stagingPath", stagingPath,
-		"targetPath", targetPath, "fsType", fsType, "mountFlags", fmt.Sprintf("%v", options))
-
-	err = ns.mounter.Mount(stagingPath, targetPath, fsType, options)
-	if err != nil {
-		klog.V(0).ErrorS(err, "Failed to mount file system volume at target path",
-			"method", "handleMountVolumePublish", "nodeId", ns.Driver.nodeID,
-			"stagingPath", stagingPath, "targetPath", targetPath, "fsType", fsType,
-			"options", fmt.Sprintf("%v", options))
-		return nil, status.Error(codes.Internal, "failed to mount file system volume at target path")
-	}
-
-	klog.V(3).InfoS("File system volume successfully mounted at target path",
-		"method", "handleMountVolumePublish", "nodeId", ns.Driver.nodeID, "stagingPath", stagingPath,
-		"targetPath", targetPath, "fsType", fsType, "mountFlags", fmt.Sprintf("%v", options))
-
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
@@ -1097,6 +1071,10 @@ func (ns *NodeServer) nodeExpandMountedDevice(ctx context.Context, volumePath, s
 	if err != nil {
 		return "", nodeExpandBindingID{}, err
 	}
+	return mountedDeviceFromPoints(ctx, volumePath, stagingPath, mountPoints)
+}
+
+func mountedDeviceFromPoints(ctx context.Context, volumePath, stagingPath string, mountPoints []mount.MountPoint) (string, nodeExpandBindingID, error) {
 	// Read both mount bindings from one observation. A supplied staging path
 	// must be observable too; failure there cannot authorize a publish fallback.
 	deviceAt := func(target string) (string, error) {

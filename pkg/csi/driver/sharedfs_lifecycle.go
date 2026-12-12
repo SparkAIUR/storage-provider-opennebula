@@ -132,6 +132,11 @@ func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, sessi
 		if err := ns.verifySharedFilesystemTarget(session.VolumeID, target.TargetPath); err != nil {
 			return false, err
 		}
+		// Replay may start an unmount process, including during startup seed.
+		// Its caller must retain the volume lock until that child exits.
+		if _, ok := ctx.Value(sharedFilesystemFenceKey{}).(*sharedFilesystemFence); !ok {
+			return false, fmt.Errorf("cannot replay CephFS unpublish without a volume fence")
+		}
 		if err := ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
 			return false, err
 		}
