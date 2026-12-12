@@ -21,6 +21,7 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -387,6 +388,8 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 				}
 				if state.attachAttempts == 1 && state.attachRefusal != "" {
 					switch state.attachRefusal {
+					case "image-in-use":
+						ok, body, code = 0, "[one.vm.attach] Cannot acquire image 7, it is persistent and already in use", 0x800
 					case "authorization-refusal":
 						ok, body, code = 0, "User is not authorized to perform MANAGE on VM 41", 0x200
 					case "authentication-refusal":
@@ -1281,7 +1284,7 @@ func TestControllerRetiresDetachedPublishMove(t *testing.T) {
 
 func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 	for _, queued := range []bool{false, true} {
-		for _, mode := range []string{"shared=true", "shared=false", "conflict", "renewed", "renewed-after-expiry", "renewed-without-demand", "renewed-write-unknown", "renewed-reply-lost", "renewed-history-fails", "renewed-receipt-mismatch", "renewed-receipt-deleted", "renewed-receipt-expired", "renewed-binding-replaced", "renewed-committed-no-demand", "renewed-grant-replaced", "renewed-other-node-readback", "renewed-stage-history-changed", "renewed-destination-changed", "replaced", "claim-replaced", "replaced-after-grant", "revoked-after-attach", "revoked-on-conflict", "malformed", "expired", "history-write-fails", "pending-write-fails", "pending-write-lost", "grant-write-fails", "lost-grant-reply", "competing-history"} {
+		for _, mode := range []string{"shared=true", "shared=false", "conflict", "placement-conflict", "renewed", "renewed-after-expiry", "renewed-without-demand", "renewed-write-unknown", "renewed-reply-lost", "renewed-history-fails", "renewed-receipt-mismatch", "renewed-receipt-deleted", "renewed-receipt-expired", "renewed-binding-replaced", "renewed-committed-no-demand", "renewed-grant-replaced", "renewed-other-node-readback", "renewed-stage-history-changed", "renewed-destination-changed", "replaced", "claim-replaced", "replaced-after-grant", "revoked-after-attach", "revoked-on-conflict", "malformed", "expired", "history-write-fails", "pending-write-fails", "pending-write-lost", "grant-write-fails", "lost-grant-reply", "competing-history"} {
 			t.Run(fmt.Sprintf("queued=%t/%s", queued, mode), func(t *testing.T) {
 				ctx := context.Background()
 				shared := mode == "shared=true"
@@ -1424,9 +1427,11 @@ func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 							cm.Data["volume-test"] = string(data)
 							require.NoError(t, kube.Tracker().Update(cmgvr, cm, cm.Namespace))
 							return true, pending, nil
-						case "conflict":
+						case "conflict", "placement-conflict":
 							current.Annotations["fixture.example/description"] = "updated"
-							current.Annotations[annotationPlacementSummary] = "externally refreshed placement summary"
+							if mode == "placement-conflict" {
+								current.Annotations[annotationPlacementSummary] = "externally refreshed placement summary"
+							}
 						case "revoked-on-conflict":
 							delete(current.Annotations, annotationAllowCrossNodeUntil)
 						case "malformed":
@@ -1501,7 +1506,7 @@ func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 				}
 				complete := completedInitially || replaySucceeds
 				switch mode {
-				case "history-write-fails", "pending-write-lost", "grant-write-fails", "lost-grant-reply", "renewed", "renewed-after-expiry":
+				case "history-write-fails", "pending-write-lost", "grant-write-fails", "lost-grant-reply", "renewed", "renewed-after-expiry", "placement-conflict":
 					complete = true
 				}
 				if !completedInitially && mode != "replaced" && mode != "replaced-after-grant" {
@@ -1510,7 +1515,7 @@ func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 					switch mode {
 					case "history-write-fails", "lost-grant-reply", "competing-history":
 						require.NotContains(t, current.Annotations, annotationAllowCrossNodeUntil)
-					case "pending-write-fails", "pending-write-lost", "grant-write-fails":
+					case "pending-write-fails", "pending-write-lost", "grant-write-fails", "placement-conflict":
 						require.Equal(t, pv.Annotations[annotationAllowCrossNodeUntil], current.Annotations[annotationAllowCrossNodeUntil])
 					}
 					if mode == "renewed" || postExpiry {
@@ -1762,8 +1767,10 @@ func TestControllerPublishRealProviderStickyMoveAndSharedReader(t *testing.T) {
 					default:
 						require.NotContains(t, current.Annotations, annotationAllowCrossNodeUntil)
 					}
-					if mode == "conflict" {
+					if mode == "conflict" || mode == "placement-conflict" {
 						require.Equal(t, "updated", current.Annotations["fixture.example/description"])
+					}
+					if mode == "placement-conflict" {
 						require.Equal(t, "externally refreshed placement summary", current.Annotations[annotationPlacementSummary])
 					}
 				}
@@ -2132,6 +2139,8 @@ func TestControllerDetachRejectsDriftInFinalProviderObservation(t *testing.T) {
 				}
 				require.Equal(t, wantCode, status.Code(err))
 				require.Equal(t, "detach disk identity or completed capacity is unverified", status.Convert(err).Message())
+				reasons := map[string]string{"size": "capacity_unverified", "resize": "size_prev", "slot": "disk_identity", "duplicate-slot": "disk_not_unique"}
+				require.Equal(t, reasons[drift], telemetry.GRPCErrorReason(err))
 				events, err := driver.kubeRuntime.client.CoreV1().Events(pvc.Namespace).List(ctx, metav1.ListOptions{})
 				require.NoError(t, err)
 				for _, event := range events.Items {

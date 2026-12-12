@@ -20,13 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"k8s.io/klog/v2"
 	"slices"
 	"strings"
 	"time"
+
+	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
 )
 
 func (p *PersistentDiskVolumeProvider) DetachVolume(ctx context.Context, volume, node string) error {
@@ -208,17 +210,42 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 	return accepted, nil
 }
 
-func detachEvidenceError(ctx context.Context, message string, cause error) error {
-	if cause != nil {
-		klog.V(2).InfoS("Provider detach evidence failed", "check", message, "err", cause)
+// Keep provider diagnostics out of the public status message. ErrorInfo survives
+// the gRPC boundary without changing the CSI code or the caller's retry policy.
+func providerStatus(code codes.Code, message, reason string) *status.Status {
+	st := status.New(code, message)
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{Domain: "csi.opennebula.io", Reason: reason})
+	if err != nil {
+		return st
 	}
+	return detailed
+}
+
+type detachObservationError struct {
+	reason string
+	cause  error
+}
+
+func (e *detachObservationError) Error() string { return e.cause.Error() }
+func (e *detachObservationError) Unwrap() error { return e.cause }
+
+func detachEvidenceError(ctx context.Context, message string, cause error) error {
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
 	}
+	code := codes.Unavailable
 	if IsDatastoreConfigError(cause) {
-		return status.Error(codes.FailedPrecondition, message)
+		code = codes.FailedPrecondition
 	}
-	return status.Error(codes.Unavailable, message)
+	var observation *detachObservationError
+	if errors.As(cause, &observation) {
+		klog.V(2).InfoS("Provider detach evidence failed", "check", message, "error_reason", observation.reason)
+		return providerStatus(code, message, observation.reason).Err()
+	}
+	if cause != nil {
+		klog.V(2).InfoS("Provider detach evidence failed", "check", message, "err", cause)
+	}
+	return status.Error(code, message)
 }
 
 func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, timeout, pollInterval time.Duration, observe func(context.Context) (bool, bool, error), retryDetach func(context.Context) error, volume, node string) error {
@@ -308,46 +335,72 @@ func (p *PersistentDiskVolumeProvider) observeDetachDisk(ctx context.Context, vo
 	}
 	image, err := p.readAttachmentImageInfo(ctx, volumeID, required...)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, &detachObservationError{"image_info_error", err}
+	}
+	if volumeID < 0 || image.ID != volumeID || image.Name != volume {
+		return 0, 0, false, &detachObservationError{"image_identity", fmt.Errorf("image %d identity is unverified", volumeID)}
 	}
 	size, err := effectiveImageSize(image)
-	if err != nil || size <= 0 || volumeID < 0 || image.ID != volumeID || image.Name != volume {
-		return 0, 0, false, fmt.Errorf("durable capacity or identity is unverified for image %d: %v", volumeID, err)
+	if err != nil || size <= 0 {
+		return 0, 0, false, &detachObservationError{"capacity_unverified", fmt.Errorf("durable capacity is unverified for image %d: %v", volumeID, err)}
 	}
 	info, err := p.readVMInfo(ctx, vmID, vmDisks|vmState)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, &detachObservationError{"vm_info_error", err}
 	}
 	if err := verifyVMName(info, vmName); err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, &detachObservationError{"vm_identity", err}
 	}
 	diskID, disk, err := volumeDiskFromVM(info, volumeID, vmID, true)
 	if err != nil {
-		return 0, 0, false, err
+		var conflict *diskImageConflict
+		reason := "disk_identity"
+		switch {
+		case errors.Is(err, ErrAttachmentNotFound):
+			return 0, 0, false, err
+		case errors.As(err, &conflict):
+			reason = "serial_mismatch"
+		case strings.Contains(err.Error(), "multiple disks"), strings.Contains(err.Error(), "claimed by multiple records"):
+			reason = "disk_not_unique"
+		}
+		return 0, 0, false, &detachObservationError{reason, err}
 	}
 	if !usedImageState(img.State(image.StateRaw)) || !slices.Contains(image.VMs.ID, vmID) {
-		return 0, 0, false, fmt.Errorf("image state or ownership does not verify the selected detach disk")
+		return 0, 0, false, &detachObservationError{"image_ownership", errors.New("image state or ownership does not verify the selected detach disk")}
 	}
 	if expectedBackend != nil {
 		if err := p.verifyObservedAttachmentBackend(ctx, image, *disk, *expectedBackend); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, &detachObservationError{"backend_unverified", err}
 		}
 	}
 	if target != "" {
 		currentTarget, err := verifiedDiskTarget(info.Template.GetDisks(), *disk)
 		if err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, &detachObservationError{"target_unverified", err}
 		}
 		if image.RunningVMs != 1 || len(image.VMs.ID) != 1 || image.VMs.ID[0] != vmID || strings.TrimSpace(currentTarget) != target {
-			return 0, 0, false, fmt.Errorf("final image %d owner or VM %d disk target differs from the census", volumeID, vmID)
+			return 0, 0, false, &detachObservationError{"census_mismatch", fmt.Errorf("final image %d owner or VM %d disk target differs from the census", volumeID, vmID)}
 		}
 	}
 	completed, hotplugBusy, err := resolveDetachVolumeSizeBytes(info, *disk)
 	if err != nil || completed <= 0 {
-		return 0, 0, false, &datastoreConfigError{message: fmt.Sprintf("completed capacity is not verified for image %d on VM %d: %v", volumeID, vmID, err)}
+		reason := "capacity_unverified"
+		prev, _ := disk.Get("SIZE_PREV")
+		_, lcm, stateErr := info.State()
+		switch {
+		case strings.TrimSpace(prev) != "":
+			reason = "size_prev"
+		case err != nil && err.Error() == "disk resize remains pending", strings.Contains(lcm.String(), "RESIZE"):
+			reason = "resize_pending"
+		case hotplugBusy:
+			reason = "hotplug_busy"
+		case stateErr != nil || (err != nil && strings.Contains(err.Error(), "eligible detach state")):
+			reason = "vm_state"
+		}
+		return 0, 0, false, &detachObservationError{reason, &datastoreConfigError{message: fmt.Sprintf("completed capacity is not verified for image %d on VM %d: %v", volumeID, vmID, err)}}
 	}
 	if completed != size {
-		return 0, 0, false, &datastoreConfigError{message: fmt.Sprintf("disk capacity %d differs from durable image capacity %d; verify expansion and persist capacity before detaching", completed, size)}
+		return 0, 0, false, &detachObservationError{"capacity_unverified", &datastoreConfigError{message: fmt.Sprintf("disk capacity %d differs from durable image capacity %d; verify expansion and persist capacity before detaching", completed, size)}}
 	}
 	return diskID, completed, hotplugBusy, nil
 }

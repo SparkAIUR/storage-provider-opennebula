@@ -25,7 +25,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
@@ -215,12 +217,40 @@ func parseGRPCServerEndpoint(endpoint string) (string, string, error) {
 func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	defer telemetry.RecoverPanic("grpc")
 
+	var driver *Driver
+	switch server := info.Server.(type) {
+	case *ControllerServer:
+		driver = server.driver
+	case *NodeServer:
+		driver = server.Driver
+	}
+	outcome := codes.Internal // a panic is recorded before RecoverPanic rethrows it
+	if driver != nil && driver.metrics != nil {
+		started := time.Now()
+		backend := "unknown"
+		if request, ok := req.(interface{ GetVolumeId() string }); ok && request.GetVolumeId() != "" {
+			backend = "disk"
+			if opennebula.IsSharedFilesystemVolumeID(request.GetVolumeId()) {
+				backend = "cephfs"
+			}
+		}
+		// Canonical method and status names distinguish terminal observations
+		// from the handlers' existing snake_case operation series.
+		method := info.FullMethod[strings.LastIndexByte(info.FullMethod, '/')+1:]
+		defer func() {
+			driver.metrics.RecordOperation(method, backend, outcome.String(), time.Since(started))
+		}()
+	}
 	klog.V(3).Infof("GRPC call: %s", info.FullMethod)
 	klog.V(5).Infof("GRPC request: %s", protosanitizer.StripSecrets(req))
 
 	resp, err := handler(ctx, req)
+	outcome = status.Code(err)
+	if outcome == codes.Unknown {
+		outcome = status.FromContextError(err).Code()
+	}
 	if err != nil {
-		klog.Errorf("GRPC error: %v", err)
+		klog.ErrorS(nil, "GRPC error", "method", info.FullMethod, "error_reason", telemetry.GRPCErrorReason(err), "error", telemetry.ScrubString(err.Error()))
 		telemetry.CaptureGRPCError(ctx, info.FullMethod, err, nil)
 	} else {
 		klog.V(5).Infof("GRPC response: %s", protosanitizer.StripSecrets(resp))

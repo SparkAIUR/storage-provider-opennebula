@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -635,12 +636,28 @@ var publishAuthorityAnnotations = []string{
 }
 
 func samePublishAnnotations(admitted, current map[string]string, ignored ...string) bool {
-	for _, key := range publishAuthorityAnnotations {
-		if !slices.Contains(ignored, key) && admitted[key] != current[key] {
-			return false
+	// The post-publish placement patch verifies the summary and its datastore
+	// fields separately in attachmentPlacementMatches. Admission ignores none.
+	placementPatch := slices.Contains(ignored, annotationDatastoreID)
+	// Compare both directions to catch additions and removals, even for
+	// empty-valued flags and controls added by newer versions of the driver.
+	matches := func(from, to map[string]string) bool {
+		for key, value := range from {
+			if other, ok := to[key]; ok && other == value {
+				continue
+			}
+			if slices.Contains(ignored, key) || (placementPatch && key == annotationPlacementSummary) {
+				continue
+			}
+			domain, _, _ := strings.Cut(key, "/")
+			domain = "." + domain + "."
+			if strings.Contains(domain, ".opennebula.") || strings.Contains(domain, ".csi.") || slices.Contains(publishAuthorityAnnotations, key) {
+				return false
+			}
 		}
+		return true
 	}
-	return true
+	return matches(admitted, current) && matches(current, admitted)
 }
 
 func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID string, imageID int, binding *VolumeRuntimeContext, history VolumeHistoryRecord, requestedPin *string) (publishPVAdmission, error) {
@@ -660,6 +677,9 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 			binding = runtime.volumeRuntimeContext(ctx, pv)
 		}
 	}
+	// VolumeRuntimeContext retains only the backend attribute. Pin the full
+	// attribute set on admission, across all subsequent dispatch/readback checks.
+	var admittedAttributes map[string]string
 	check := func(ctx context.Context, binding *VolumeRuntimeContext) error {
 		if binding == nil {
 			pv, err := s.ownedDeletionPV(ctx, volumeID)
@@ -672,6 +692,11 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 		pv, err := volumes.Get(ctx, binding.PVName, metav1.GetOptions{})
 		if err != nil || !publishPVMatches(pv, binding, s.driver.name, volumeID) {
 			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", err)
+		}
+		if admittedAttributes == nil {
+			admittedAttributes = cloneStringMap(pv.Spec.CSI.VolumeAttributes)
+		} else if !maps.Equal(admittedAttributes, pv.Spec.CSI.VolumeAttributes) {
+			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", nil)
 		}
 		pin, pinned := pv.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute]
 		if requestedPin != nil && (!pinned || pin != *requestedPin) {

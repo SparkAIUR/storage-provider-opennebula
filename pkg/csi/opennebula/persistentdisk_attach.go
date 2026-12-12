@@ -35,6 +35,29 @@ import (
 	"time"
 )
 
+// ImageInUseError reports a persistent-image conflict. Owners are observations
+// from before dispatch, never authorization to detach another VM's disk.
+type ImageInUseError struct {
+	ImageID        int
+	VMID           int
+	ObservedOwners []int
+	cause          error
+}
+
+func (e *ImageInUseError) Error() string {
+	message := fmt.Sprintf("cannot attach persistent image %d to VM %d: already in use", e.ImageID, e.VMID)
+	if len(e.ObservedOwners) != 0 {
+		message += fmt.Sprintf(" (previously observed owner VMs %v)", e.ObservedOwners)
+	}
+	return message
+}
+
+func (e *ImageInUseError) Unwrap() error { return e.cause }
+
+func (e *ImageInUseError) GRPCStatus() *status.Status {
+	return providerStatus(codes.FailedPrecondition, e.Error(), "image_already_in_use")
+}
+
 func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume string, node string, immutable bool, params map[string]string) error {
 	dispatch, _ := ctx.Value(replacementAttachKey{}).(*ReplacementAttachDispatch)
 	attempt := ""
@@ -141,6 +164,13 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			authRefused := errors.As(err, &refusal) && strings.TrimSpace(refusal.Msg) != "" &&
 				(refusal.Code == gocaerrors.OneAuthenticationError || refusal.Code == gocaerrors.OneAuthorizationError)
 			dispatch.definitelyIdle = authRefused || isDefinitiveHotplugRefusal(err)
+		}
+		var response *gocaerrors.ResponseError
+		if errors.As(err, &response) {
+			conflict := fmt.Sprintf("[one.vm.attach] Cannot acquire image %d, it is persistent and already in use", volumeID)
+			if strings.HasPrefix(strings.TrimSpace(response.Msg), conflict) {
+				return &ImageInUseError{ImageID: volumeID, VMID: nodeID, ObservedOwners: slices.Clone(volumeImage.VMs.ID), cause: err}
+			}
 		}
 		return err
 	}

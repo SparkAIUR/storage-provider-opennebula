@@ -31,6 +31,7 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/getsentry/sentry-go/attribute"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -241,11 +242,13 @@ func CaptureGRPCError(ctx context.Context, fullMethod string, err error, tags ma
 	if !st.enabled || err == nil {
 		return
 	}
-	if shouldDropGRPCError(err) {
+	method := strings.TrimSpace(fullMethod)
+	if shouldDropGRPCError(err) || expectedCSIRetry(method, status.Convert(err)) {
 		return
 	}
 
 	grpcCode := status.Convert(err).Code().String()
+	reason := GRPCErrorReason(err)
 	comp := strings.TrimSpace(tags["component"])
 	if comp == "" {
 		comp = st.component
@@ -253,7 +256,6 @@ func CaptureGRPCError(ctx context.Context, fullMethod string, err error, tags ma
 	if comp == "" {
 		comp = "grpc"
 	}
-	method := strings.TrimSpace(fullMethod)
 	if method == "" {
 		method = "unknown"
 	}
@@ -265,7 +267,8 @@ func CaptureGRPCError(ctx context.Context, fullMethod string, err error, tags ma
 		scope.SetTag("grpc_method", method)
 		scope.SetTag("grpc_code", grpcCode)
 		applyExtraTags(scope, tags)
-		scope.SetFingerprint([]string{comp, method, grpcCode})
+		scope.SetTag("error_reason", reason)
+		scope.SetFingerprint([]string{comp, method, grpcCode, reason})
 	})
 	hub.CaptureException(err)
 }
@@ -469,6 +472,51 @@ func applyExtraTags(scope *sentry.Scope, tags map[string]string) {
 	}
 }
 
+var missingPodMount = regexp.MustCompile(`^volume path /(?:[^/ ]+/)*pods/[^/ ]+/volumes/kubernetes\.io~csi/[^/ ]+/mount/? was not found$`)
+
+const podReleaseWait = "a current Pod still references the volume on the detach node"
+
+func expectedCSIRetry(method string, st *status.Status) bool {
+	switch method {
+	case "/csi.v1.Node/NodeGetVolumeStats":
+		return st.Code() == codes.NotFound && missingPodMount.MatchString(st.Message())
+	case "/csi.v1.Controller/ControllerUnpublishVolume":
+		return st.Code() == codes.Unavailable && st.Message() == podReleaseWait
+	}
+	return false
+}
+
+// GRPCErrorReason is shared by logs and Sentry. Only bounded classifications
+// may enter fingerprints, even when the status originates in another service.
+func GRPCErrorReason(err error) string {
+	st := status.Convert(err)
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == "csi.opennebula.io" {
+			switch info.Reason {
+			case "image_already_in_use", "size_prev", "resize_pending", "hotplug_busy", "vm_state",
+				"disk_not_unique", "serial_mismatch", "capacity_unverified", "vm_info_error",
+				"vm_identity", "disk_identity", "image_info_error", "image_identity", "image_ownership",
+				"backend_unverified", "target_unverified", "census_mismatch":
+				return info.Reason
+			}
+		}
+	}
+	switch st.Message() {
+	case podReleaseWait:
+		return "pod_release_wait"
+	case "Publish PV or claim identity changed", "Publish claim identity is unverified":
+		return "publish_identity_changed"
+	case "publish completion requires capacity verification; retry the request":
+		return "publish_capacity_unverified"
+	case "unpublish completion is unverified while the volume is attached; retry the request":
+		return "unpublish_completion_unverified"
+	}
+	if strings.Contains(st.Message(), "VM is busy in non-resize HOTPLUG state") {
+		return "hotplug_busy"
+	}
+	return "unknown"
+}
+
 func shouldDropGRPCError(err error) bool {
 	if err == nil {
 		return true
@@ -481,7 +529,13 @@ func shouldDropGRPCError(err error) bool {
 		return false
 	}
 	switch st.Code() {
-	case codes.Aborted, codes.Canceled:
+	case codes.Aborted:
+		message := strings.ToLower(strings.TrimSpace(st.Message()))
+		return message == "busy" || message == "operation already in progress" ||
+			message == "shared filesystem operation already in progress" ||
+			message == "old attachment node is busy; retry publish" ||
+			strings.HasPrefix(message, "local disk operation already in progress for volume ")
+	case codes.Canceled:
 		return true
 	case codes.Unavailable:
 		return strings.Contains(strings.ToLower(st.Message()), "not leader for lease")
@@ -523,13 +577,13 @@ func beforeSendEvent(event *sentry.Event, hint *sentry.EventHint) *sentry.Event 
 		return nil
 	}
 	if hint != nil && hint.OriginalException != nil {
-		if shouldDropGRPCError(hint.OriginalException) {
+		if shouldDropGRPCError(hint.OriginalException) || expectedCSIRetry(event.Tags["grpc_method"], status.Convert(hint.OriginalException)) {
 			return nil
 		}
 	}
 	if code, ok := event.Tags["grpc_code"]; ok {
 		switch code {
-		case codes.Aborted.String(), codes.Canceled.String():
+		case codes.Canceled.String():
 			return nil
 		case codes.Unavailable.String():
 			if eventContainsInsensitive(event, "not leader for lease") {

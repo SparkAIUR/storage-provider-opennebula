@@ -35,6 +35,7 @@ import (
 	"github.com/getsentry/sentry-go/attribute"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -403,7 +404,8 @@ func TestNoiseSuppressionAndFingerprinting(t *testing.T) {
 	assert.Equal(t, "Unavailable", ev1.Tags["grpc_code"])
 	assert.Equal(t, "/csi.v1.Controller/CreateVolume", ev1.Tags["operation"])
 	assert.Equal(t, "vol-1", ev1.Tags["volume_id"])
-	assert.Equal(t, []string{"controller", "/csi.v1.Controller/CreateVolume", "Unavailable"}, ev1.Fingerprint)
+	assert.Equal(t, "unknown", ev1.Tags["error_reason"])
+	assert.Equal(t, []string{"controller", "/csi.v1.Controller/CreateVolume", "Unavailable", "unknown"}, ev1.Fingerprint)
 
 	assert.Equal(t, "webhook", ev2.Tags["component"])
 	assert.Equal(t, "tls_reload_parse", ev2.Tags["operation"])
@@ -419,9 +421,49 @@ func TestNoiseSuppressionAndFingerprinting(t *testing.T) {
 		Tags:    map[string]string{"grpc_code": "Unavailable"},
 		Message: "Controller replica is not leader for lease",
 	}, nil))
-	assert.Nil(t, beforeSendEvent(&sentry.Event{
+	assert.NotNil(t, beforeSendEvent(&sentry.Event{
 		Tags: map[string]string{"grpc_code": "Aborted"},
 	}, nil))
+}
+
+func TestPhase1SentryReasons(t *testing.T) {
+	clearSentryEnv(t)
+	mock := newMockSentryServer(t)
+	t.Setenv(envSentryDSN, mock.dsn)
+	flush, err := InitFromEnv("controller", "test")
+	require.NoError(t, err)
+	const unpublish = "/csi.v1.Controller/ControllerUnpublishVolume"
+	const publish = "/csi.v1.Controller/ControllerPublishVolume"
+	const stats = "/csi.v1.Node/NodeGetVolumeStats"
+	const wait = "a current Pod still references the volume on the detach node"
+	const missing = "volume path /var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/pvc-1/mount was not found"
+	capture := func(method string, code codes.Code, message string) {
+		CaptureGRPCError(t.Context(), method, status.Error(code, message), nil)
+	}
+	capture(unpublish, codes.Unavailable, wait)
+	capture(stats, codes.NotFound, missing)
+	capture("/csi.v1.Node/NodeStageVolume", codes.Aborted, "local disk operation already in progress for volume disk-a")
+	capture(unpublish, codes.Aborted, "unpublish completion is unverified while the volume is attached; retry the request")
+	capture(publish, codes.Aborted, "publish completion requires capacity verification; retry the request")
+	capture(publish, codes.Aborted, "invariant broken during retry")
+	capture(publish, codes.Unavailable, "Publish PV or claim identity changed")
+	capture(stats, codes.NotFound, "volume path /some/other/path was not found")
+	capture(publish, codes.Unavailable, wait)
+	for _, reason := range []string{"size_prev", "serial_mismatch", "untrusted-volume-123"} {
+		st, err := status.New(codes.Unavailable, "detach disk identity or completed capacity is unverified").WithDetails(&errdetails.ErrorInfo{Domain: "csi.opennebula.io", Reason: reason})
+		require.NoError(t, err)
+		CaptureGRPCError(t.Context(), unpublish, st.Err(), map[string]string{"error_reason": "arbitrary"})
+	}
+	flush()
+	var got []string
+	for _, raw := range mock.itemsOfType("event") {
+		var ev sentry.Event
+		require.NoError(t, json.Unmarshal(raw, &ev))
+		reason := ev.Tags["error_reason"]
+		require.Equal(t, []string{"controller", ev.Tags["grpc_method"], ev.Tags["grpc_code"], reason}, ev.Fingerprint)
+		got = append(got, ev.Tags["grpc_method"]+"/"+reason)
+	}
+	require.ElementsMatch(t, []string{unpublish + "/unpublish_completion_unverified", publish + "/publish_capacity_unverified", publish + "/unknown", publish + "/publish_identity_changed", stats + "/unknown", publish + "/pod_release_wait", unpublish + "/size_prev", unpublish + "/serial_mismatch", unpublish + "/unknown"}, got)
 }
 
 func TestRecoverPanicCapturesAndRepanics(t *testing.T) {
