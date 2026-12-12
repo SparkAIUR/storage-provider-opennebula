@@ -402,7 +402,7 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 	status.Hotplug.Ready = vmLCM == vmSchema.Running
 	status.Hotplug.InCooldown = false
 	diagnosis, observation := opennebula.ClassifyHotplugObservation(
-		opennebula.BuildHotplugObservation(node.Name, vmInfo, nil),
+		opennebula.BuildHotplugObservation(node.Name, vmInfo, s.hotplugDiagnosisConfig.Now),
 		hotplugObservationPtr(hotplugObservations, node.Name),
 		s.hotplugDiagnosisConfig,
 	)
@@ -438,7 +438,13 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 	}
 
 	for _, va := range vas {
-		if va.Spec.NodeName != node.Name || va.Spec.Source.PersistentVolumeName == nil {
+		if va.Spec.NodeName != node.Name || va.Spec.Attacher != validationCSIProvisioner ||
+			va.DeletionTimestamp != nil || va.Spec.Source.PersistentVolumeName == nil {
+			continue
+		}
+		pv, ok := pvByName[*va.Spec.Source.PersistentVolumeName]
+		if !ok || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != validationCSIProvisioner ||
+			strings.TrimSpace(pv.Spec.CSI.VolumeHandle) == "" {
 			continue
 		}
 		recordNodeVolumeAttachmentStatus(&status, va, pvByName, vmInfo)

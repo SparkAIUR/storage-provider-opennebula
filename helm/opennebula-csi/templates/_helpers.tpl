@@ -176,7 +176,10 @@ seccompProfile:
 {{- $adaptiveTimeout := (get $root.Values.driver "adaptiveTimeout") | default dict -}}
 {{- $nodeDeviceCacheEnabled := dig "enabled" true $nodeDeviceCache -}}
 {{- $nodeDeviceCacheTTLSeconds := (get $nodeDeviceCache "ttlSeconds") | default 600 -}}
-{{- $nodeDeviceUdevSettleTimeoutSeconds := (get $nodeDeviceCache "udevSettleTimeoutSeconds") | default 10 -}}
+{{- $nodeDeviceUdevSettleTimeoutSeconds := index $nodeDeviceCache "udevSettleTimeoutSeconds" -}}
+{{- if kindIs "invalid" $nodeDeviceUdevSettleTimeoutSeconds -}}
+  {{- $nodeDeviceUdevSettleTimeoutSeconds = 10 -}}
+{{- end -}}
 {{- $nodeDeviceRescanOnMissEnabled := dig "rescanOnMissEnabled" true $nodeDeviceCache -}}
 {{- $nodeExpandVerifyTimeoutSeconds := (get $nodeExpand "verifyTimeoutSeconds") | default 120 -}}
 {{- $nodeExpandRetryIntervalSeconds := (get $nodeExpand "retryIntervalSeconds") | default 2 -}}

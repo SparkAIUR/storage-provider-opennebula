@@ -2,9 +2,15 @@ package driver
 
 import (
 	"context"
+	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const volumeQuarantineStateConfigMapName = "opennebula-csi-volume-quarantine-state"
@@ -98,33 +104,47 @@ func (m *VolumeQuarantineManager) MarkFailure(ctx context.Context, state VolumeQ
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
-	now := time.Now().UTC()
 	state.VolumeID = strings.TrimSpace(state.VolumeID)
 	state.Reason = strings.TrimSpace(state.Reason)
 	state.Classification = strings.TrimSpace(state.Classification)
 	state.RequestedNode = strings.TrimSpace(state.RequestedNode)
+	state.OwnerVMIDs = slices.Clone(state.OwnerVMIDs)
 	sort.Ints(state.OwnerVMIDs)
-	state.LastObservedAt = now
 
-	previous, hadPrevious := m.Get(state.VolumeID)
-	if hadPrevious && sameQuarantineSeries(previous, state) {
-		state.FirstObservedAt = previous.FirstObservedAt
-		state.FailureCount = previous.FailureCount + 1
-	} else {
-		state.FirstObservedAt = now
-		state.FailureCount = 1
-	}
-	active := state.FailureCount >= threshold
-	if active {
-		state.ExpiresAt = now.Add(ttl)
-	} else {
-		state.ExpiresAt = time.Time{}
-	}
-
-	if err := m.Set(ctx, state.VolumeID, state); err != nil {
-		return state, active, err
-	}
-	return state, active, nil
+	// Recompute the series from the latest ConfigMap on every conflict. The
+	// store holds its cache lock while computing in memory-only mode.
+	next, err := m.PatchConfigMapKeyWithRetry(ctx, state.VolumeID, func(cm *corev1.ConfigMap, missing bool) (VolumeQuarantineState, bool, error) {
+		var previous VolumeQuarantineState
+		if !m.Enabled() {
+			previous = m.entries[state.VolumeID]
+		} else if !missing {
+			if raw, ok := cm.Data[state.VolumeID]; ok {
+				if err := decodeAttachmentQuarantine(raw, &previous); err != nil {
+					return state, false, err
+				}
+				if previous.VolumeID != state.VolumeID {
+					return state, false, fmt.Errorf("quarantine volume identity mismatch for %q", state.VolumeID)
+				}
+			}
+		}
+		now := time.Now().UTC()
+		next := state
+		next.LastObservedAt = now
+		next.FirstObservedAt = now
+		next.FailureCount = 1
+		if previous.VolumeID != "" && sameQuarantineSeries(previous, next) {
+			next.FirstObservedAt = previous.FirstObservedAt
+			next.FailureCount = previous.FailureCount + 1
+		}
+		next.ExpiresAt = time.Time{}
+		if next.FailureCount >= threshold {
+			next.ExpiresAt = now.Add(ttl)
+		}
+		return next, true, nil
+	}, func(cached, next VolumeQuarantineState) bool {
+		return !cached.LastObservedAt.After(next.LastObservedAt)
+	})
+	return next, err == nil && next.FailureCount >= threshold, err
 }
 
 func sameQuarantineSeries(previous, next VolumeQuarantineState) bool {
@@ -138,6 +158,40 @@ func (m *VolumeQuarantineManager) Clear(ctx context.Context, volumeID string) er
 		return nil
 	}
 	return m.Delete(ctx, strings.TrimSpace(volumeID))
+}
+
+// clearIfCurrent is for cleanup based on a prior Snapshot. A new failure
+// invalidates the cleanup decision, even when the volume ID is unchanged.
+func (m *VolumeQuarantineManager) clearIfCurrent(ctx context.Context, volumeID string, observed VolumeQuarantineState) error {
+	volumeID = strings.TrimSpace(volumeID)
+	if m == nil || volumeID == "" || observed.VolumeID != volumeID {
+		return nil
+	}
+	if m.Enabled() {
+		cm, err := m.GetConfigMap(ctx)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil {
+			if raw, ok := cm.Data[volumeID]; ok {
+				var current VolumeQuarantineState
+				if err := decodeAttachmentQuarantine(raw, &current); err != nil {
+					return err
+				}
+				if reflect.DeepEqual(current, observed) {
+					if err := m.runtime.deleteConfigMapKeyIfCurrent(ctx, cm, volumeID, raw); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if reflect.DeepEqual(m.entries[volumeID], observed) {
+		delete(m.entries, volumeID)
+	}
+	return nil
 }
 
 func (m *VolumeQuarantineManager) Snapshot() map[string]VolumeQuarantineState {

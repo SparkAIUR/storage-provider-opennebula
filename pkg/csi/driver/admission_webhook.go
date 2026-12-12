@@ -41,6 +41,7 @@ type podNodePlacementDecision struct {
 	Required          bool
 	Reason            string
 	Source            string
+	Sources           []string
 	PlacementDecision string
 }
 
@@ -238,7 +239,7 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 			return nil, warnings, fmt.Errorf("pod %s/%s scheduling constraints exclude required node %s: %s", pod.Namespace, pod.Name, placement.TargetNode, reason)
 		}
 		annotations[annotationRequiredNodeInjected] = placement.TargetNode
-		annotations[annotationPlacementSource] = firstNonEmpty(placement.Source, protectionSourceExplicitRequiredNode)
+		annotations[annotationPlacementSource] = firstNonEmpty(strings.Join(placement.Sources, ","), protectionSourceExplicitRequiredNode)
 		annotations[annotationPlacementDecision] = placementDecisionRequired
 		affinityChanged = true
 		w.driver.metrics.RecordLastNodePreference("injected", firstNonEmpty(placement.Source, "protected_required_node"))
@@ -289,23 +290,52 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 	}
 	appendPreferredHostname(ensureAffinity(), hostname)
 	annotations[annotationPreferredNodeInjected] = placement.TargetNode
-	annotations[annotationPlacementSource] = firstNonEmpty(placement.Source, placementSourceLastAttachedNode)
+	annotations[annotationPlacementSource] = firstNonEmpty(strings.Join(placement.Sources, ","), placementSourceLastAttachedNode)
 	annotations[annotationPlacementDecision] = placementDecisionPreferred
 	affinityChanged = true
 	w.driver.metrics.RecordLastNodePreference("injected", firstNonEmpty(placement.Source, "preferred_hostname"))
 	return buildPodMutationPatch(pod, annotations, affinityChanged, ensureAffinity), warnings, nil
 }
 
+// Keep every agreeing source for the annotation, but use one policy source for
+// scheduling and metrics. Only a purely historical requirement can be relaxed,
+// and an operator preference still applies when automatic preferences are off.
+func aggregateNodePlacement(candidates []podNodePlacementDecision) podNodePlacementDecision {
+	priority := func(d podNodePlacementDecision) int {
+		switch {
+		case d.Required && d.Source != protectionSourceHistoricalOwnership:
+			return 3
+		case d.Required:
+			return 2
+		case !softPlacementRequiresFeatureGate(d.Source):
+			return 1
+		default:
+			return 0
+		}
+	}
+	chosen := candidates[0]
+	sources := make(map[string]struct{})
+	for _, candidate := range candidates {
+		sources[candidate.Source] = struct{}{}
+		if priority(candidate) > priority(chosen) ||
+			(priority(candidate) == priority(chosen) && candidate.Source < chosen.Source) {
+			chosen = candidate
+		}
+	}
+	chosen.Sources = sortedSetValues(sources)
+	return chosen
+}
+
 func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, bindings []podVolumeBinding) (podNodePlacementDecision, []string, error) {
 	decision := podNodePlacementDecision{Reason: "no_eligible_volume", PlacementDecision: placementDecisionNone}
-	requiredDecisions := map[string]podNodePlacementDecision{}
-	preferredDecisions := map[string]podNodePlacementDecision{}
+	requiredDecisions := map[string][]podNodePlacementDecision{}
+	preferredDecisions := map[string][]podNodePlacementDecision{}
 	warnings := []string{}
 	controller := &ControllerServer{driver: w.driver}
 	for _, volume := range bindings {
 		pv := volume.pv
 		binding := volumeRuntimeContextForClaim(pv, volume.pvc)
-		protection, err := controller.localRWOProtectionProjection(ctx, pv.Spec.CSI.VolumeHandle, "", binding, true, false)
+		protection, err := controller.localRWOProtectionProjection(ctx, pv.Spec.CSI.VolumeHandle, "", binding, false, false)
 		if err != nil {
 			return decision, warnings, err
 		}
@@ -325,33 +355,32 @@ func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, bi
 		if !eligibleForLastNodePreferenceForDriver(pv, w.driverName()) {
 			continue
 		}
-		if protection.Protected && strings.TrimSpace(protection.RequiredNode) != "" {
-			requiredDecisions[strings.TrimSpace(protection.RequiredNode)] = podNodePlacementDecision{
-				TargetNode:        strings.TrimSpace(protection.RequiredNode),
+		if node := strings.TrimSpace(protection.RequiredNode); protection.Protected && node != "" {
+			requiredDecisions[node] = append(requiredDecisions[node], podNodePlacementDecision{
+				TargetNode:        node,
 				Required:          true,
 				Reason:            firstNonEmpty(protection.Reason, "protected_required_node"),
 				Source:            firstNonEmpty(protection.PlacementSource, protection.Source),
 				PlacementDecision: placementDecisionRequired,
-			}
+			})
 			continue
 		}
 		preferredNode := strings.TrimSpace(protection.PreferredNode)
 		if preferredNode == "" {
 			continue
 		}
-		preferredDecisions[preferredNode] = podNodePlacementDecision{
+		preferredDecisions[preferredNode] = append(preferredDecisions[preferredNode], podNodePlacementDecision{
 			TargetNode:        preferredNode,
 			Reason:            firstNonEmpty(protection.Reason, "eligible"),
 			Source:            firstNonEmpty(protection.PlacementSource, protection.Source),
 			PlacementDecision: placementDecisionPreferred,
-		}
+		})
 	}
 	switch len(requiredDecisions) {
 	case 0:
 	case 1:
-		for _, resolved := range requiredDecisions {
-			decision = resolved
-			return decision, warnings, nil
+		for node, required := range requiredDecisions {
+			return aggregateNodePlacement(append(required, preferredDecisions[node]...)), warnings, nil
 		}
 	default:
 		warnings = append(warnings, "conflicting local RWO volumes require different manual or protected nodes")
@@ -361,9 +390,8 @@ func (w *LastNodePreferenceWebhook) resolvePlacementNode(ctx context.Context, bi
 	case 0:
 		return decision, warnings, nil
 	case 1:
-		for _, resolved := range preferredDecisions {
-			decision = resolved
-			return decision, warnings, nil
+		for _, preferred := range preferredDecisions {
+			return aggregateNodePlacement(preferred), warnings, nil
 		}
 	default:
 		warnings = append(warnings, "skipping soft last-node preference because referenced PVCs disagree on preferred node")

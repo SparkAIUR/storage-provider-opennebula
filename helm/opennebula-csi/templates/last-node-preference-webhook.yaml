@@ -92,6 +92,7 @@ webhooks:
     admissionReviewVersions:
       - v1
     sideEffects: None
+    timeoutSeconds: 10
     failurePolicy: {{ $failurePolicy }}
     matchPolicy: Equivalent
     clientConfig:
@@ -112,6 +113,8 @@ webhooks:
     matchConditions:
       - name: exclude-driver-infrastructure
         expression: '!(object.metadata.namespace == "{{ $namespace }}" && has(object.metadata.labels) && "app.kubernetes.io/instance" in object.metadata.labels && object.metadata.labels["app.kubernetes.io/instance"] == "{{ .Release.Name }}" && "app.kubernetes.io/name" in object.metadata.labels && object.metadata.labels["app.kubernetes.io/name"] == "{{ include "opennebula-csi.name" . }}")'
+      - name: unassigned-pod-with-pvc
+        expression: 'has(object.spec.volumes) && size(object.spec.volumes.filter(v, has(v.persistentVolumeClaim))) > 0 && (!has(object.spec.nodeName) || object.spec.nodeName == "")'
     rules:
       - operations: ["CREATE"]
         apiGroups: [""]

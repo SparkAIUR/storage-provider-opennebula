@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/cel-go/cel"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -610,6 +611,35 @@ func TestChartLastNodeWebhookModesAndDefaults(t *testing.T) {
 	require.True(t, sec1)
 	require.False(t, cert1)
 	require.Len(t, mwc1.Webhooks, 1)
+	require.Equal(t, admissionregistrationv1.SideEffectClassNone, *mwc1.Webhooks[0].SideEffects)
+	require.NotNil(t, mwc1.Webhooks[0].TimeoutSeconds)
+	require.EqualValues(t, 10, *mwc1.Webhooks[0].TimeoutSeconds)
+	conditions := mwc1.Webhooks[0].MatchConditions
+	require.Len(t, conditions, 2)
+	require.Equal(t, "exclude-driver-infrastructure", conditions[0].Name)
+	require.Equal(t, "unassigned-pod-with-pvc", conditions[1].Name)
+	env, err := cel.NewEnv(cel.Variable("object", cel.DynType))
+	require.NoError(t, err)
+	ast, issues := env.Compile(conditions[1].Expression)
+	require.NoError(t, issues.Err())
+	program, err := env.Program(ast)
+	require.NoError(t, err)
+	pvc := map[string]any{"persistentVolumeClaim": map[string]any{"claimName": "data"}}
+	other := map[string]any{"emptyDir": map[string]any{}}
+	for _, tc := range []struct {
+		spec  map[string]any
+		match bool
+	}{
+		{map[string]any{}, false},
+		{map[string]any{"volumes": []any{other}}, false},
+		{map[string]any{"volumes": []any{other, pvc}}, true},
+		{map[string]any{"volumes": []any{pvc}, "nodeName": ""}, true},
+		{map[string]any{"volumes": []any{pvc}, "nodeName": "node-a"}, false},
+	} {
+		result, _, err := program.Eval(map[string]any{"object": map[string]any{"spec": tc.spec}})
+		require.NoError(t, err)
+		require.Equal(t, tc.match, result.Value(), "pod spec %v", tc.spec)
+	}
 	require.NotNil(t, mwc1.Webhooks[0].FailurePolicy)
 	require.Equal(t, admissionregistrationv1.Ignore, *mwc1.Webhooks[0].FailurePolicy)
 	require.NotNil(t, mwc1.Webhooks[0].NamespaceSelector)
@@ -841,4 +871,35 @@ func TestChartRendersDiskBusPolicyControllerOnly(t *testing.T) {
 	require.NotContains(t, nodeEnvs, "ONE_CSI_DEFAULT_DEV_PREFIX")
 	require.NotContains(t, nodeEnvs, "ONE_CSI_Q35_SCSI_GUARD_MODE")
 	require.NotContains(t, nodeEnvs, "ONE_CSI_VIRTIO_SCSI_MIGRATION_OVERRIDE")
+}
+
+func TestChartRenderUdevSettleTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"unset", nil, "10"},
+		{"zero", 0, "0"},
+		{"positive", 17, "17"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderChartTemplatesWithInput(t, map[string]any{
+				"driver": map[string]any{"nodeDeviceCache": map[string]any{"udevSettleTimeoutSeconds": tc.value}},
+			})
+			var nodes appsv1.DaemonSet
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-node-server.yaml"]), &nodes))
+			var values []string
+			for _, c := range nodes.Spec.Template.Spec.Containers {
+				if c.Name == "opennebula-csi" {
+					for _, env := range c.Env {
+						if env.Name == "ONE_CSI_NODE_DEVICE_UDEV_SETTLE_TIMEOUT_SECONDS" {
+							values = append(values, env.Value)
+						}
+					}
+				}
+			}
+			require.Equal(t, []string{tc.want}, values)
+		})
+	}
 }

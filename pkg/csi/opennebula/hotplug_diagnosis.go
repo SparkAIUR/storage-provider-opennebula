@@ -36,6 +36,7 @@ type HotplugObservation struct {
 	LastPoll             int       `json:"lastPoll,omitempty"`
 	Signature            string    `json:"signature,omitempty"`
 	FirstObservedAt      time.Time `json:"firstObservedAt,omitempty"`
+	EpisodeStartedAt     time.Time `json:"episodeStartedAt,omitempty"`
 	LastObservedAt       time.Time `json:"lastObservedAt,omitempty"`
 	LastChangedAt        time.Time `json:"lastChangedAt,omitempty"`
 	Operation            string    `json:"operation,omitempty"`
@@ -61,6 +62,7 @@ type HotplugDiagnosis struct {
 	DiskTarget           string    `json:"diskTarget,omitempty"`
 	DiskAttachFlag       string    `json:"diskAttachFlag,omitempty"`
 	FirstObservedAt      time.Time `json:"firstObservedAt,omitempty"`
+	EpisodeStartedAt     time.Time `json:"episodeStartedAt,omitempty"`
 	LastObservedAt       time.Time `json:"lastObservedAt,omitempty"`
 	LastChangedAt        time.Time `json:"lastChangedAt,omitempty"`
 	AgeSeconds           int64     `json:"ageSeconds,omitempty"`
@@ -91,11 +93,12 @@ func BuildHotplugObservation(node string, vmInfo *vmSchema.VM, nowFunc func() ti
 		now = nowFunc().UTC()
 	}
 	obs := HotplugObservation{
-		Node:            strings.TrimSpace(node),
-		FirstObservedAt: now,
-		LastObservedAt:  now,
-		LastChangedAt:   now,
-		Operation:       "unknown",
+		Node:             strings.TrimSpace(node),
+		FirstObservedAt:  now,
+		EpisodeStartedAt: now,
+		LastObservedAt:   now,
+		LastChangedAt:    now,
+		Operation:        "unknown",
 	}
 	if vmInfo == nil {
 		obs.LCMState = "UNKNOWN"
@@ -144,7 +147,7 @@ func BuildHotplugObservation(node string, vmInfo *vmSchema.VM, nowFunc func() ti
 		obs.Operation = "attach"
 	}
 	sort.Strings(diskSignatures)
-	obs.Signature = strings.Join(diskSignatures, "|")
+	obs.Signature = fmt.Sprintf("%d:%q|%s", obs.VMID, obs.VMName, strings.Join(diskSignatures, "|"))
 	return obs
 }
 
@@ -162,20 +165,33 @@ func ClassifyHotplugObservation(current HotplugObservation, previous *HotplugObs
 	}
 
 	updated := current
-	if previous != nil && previous.Signature == current.Signature && previous.LCMStateRaw == current.LCMStateRaw {
+	updated.FirstObservedAt = now
+	updated.EpisodeStartedAt = now
+	updated.LastChangedAt = now
+	if previous != nil && previous.Node == current.Node && previous.VMID == current.VMID && previous.VMName == current.VMName {
 		updated.FirstObservedAt = previous.FirstObservedAt
-		updated.LastChangedAt = previous.LastChangedAt
-	} else if previous != nil && !previous.FirstObservedAt.IsZero() {
-		updated.FirstObservedAt = previous.FirstObservedAt
-		updated.LastChangedAt = now
+		if previous.LCMStateRaw == current.LCMStateRaw {
+			// Older observations only establish continuity since the last change.
+			updated.EpisodeStartedAt = previous.EpisodeStartedAt
+			if updated.EpisodeStartedAt.IsZero() {
+				updated.EpisodeStartedAt = previous.LastChangedAt
+			}
+			if previous.Signature == current.Signature {
+				updated.LastChangedAt = previous.LastChangedAt
+			}
+		}
 	}
 	if updated.FirstObservedAt.IsZero() {
 		updated.FirstObservedAt = now
+	}
+	if updated.EpisodeStartedAt.IsZero() {
+		updated.EpisodeStartedAt = now
 	}
 	if updated.LastChangedAt.IsZero() {
 		updated.LastChangedAt = now
 	}
 
+	age := now.Sub(updated.EpisodeStartedAt)
 	diagnosis := HotplugDiagnosis{
 		Node:                 updated.Node,
 		VMID:                 updated.VMID,
@@ -189,9 +205,10 @@ func ClassifyHotplugObservation(current HotplugObservation, previous *HotplugObs
 		DiskTarget:           updated.DiskTarget,
 		DiskAttachFlag:       updated.DiskAttachFlag,
 		FirstObservedAt:      updated.FirstObservedAt,
+		EpisodeStartedAt:     updated.EpisodeStartedAt,
 		LastObservedAt:       updated.LastObservedAt,
 		LastChangedAt:        updated.LastChangedAt,
-		AgeSeconds:           int64(now.Sub(updated.FirstObservedAt).Seconds()),
+		AgeSeconds:           int64(age.Seconds()),
 		StuckAfterSeconds:    int64(cfg.StuckAfter.Seconds()),
 		ObservationSignature: updated.Signature,
 	}
@@ -203,7 +220,6 @@ func ClassifyHotplugObservation(current HotplugObservation, previous *HotplugObs
 		diagnosis.Message = "OpenNebula VM is running and available for hotplug operations"
 	case updated.LCMStateRaw == int(vmSchema.Hotplug):
 		unchangedFor := now.Sub(updated.LastChangedAt)
-		age := now.Sub(updated.FirstObservedAt)
 		if age >= cfg.StuckAfter && unchangedFor >= cfg.ProgressWindow {
 			diagnosis.Classification = HotplugClassificationStuck
 			diagnosis.Reason = "hotplug_signature_unchanged"

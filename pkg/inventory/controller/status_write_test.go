@@ -1212,3 +1212,74 @@ func TestNodeSyncPopulatesVirtioSCSIStatusAndCondition(t *testing.T) {
 	require.Equal(t, "Q35SATAFallbackRisk", conds["VirtioSCSIReady"].Reason)
 	require.Contains(t, conds["VirtioSCSIReady"].Message, "cold-boots as q35")
 }
+
+func TestNodeSyncHotplugPressureCountsOnlyActiveOpenNebulaAttachments(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, _, _ := statusWriteFixture(t)
+	for _, tc := range []struct {
+		name, attacher, driver        string
+		attached, deleting, missingPV bool
+	}{
+		{"attached", validationCSIProvisioner, validationCSIProvisioner, true, false, false},
+		{"pending", validationCSIProvisioner, validationCSIProvisioner, false, false, false},
+		{"foreign", "other.csi", validationCSIProvisioner, true, false, false},
+		{"wrong-pv", validationCSIProvisioner, "other.csi", true, false, false},
+		{"deleting", validationCSIProvisioner, validationCSIProvisioner, true, true, false},
+		{"missing", validationCSIProvisioner, validationCSIProvisioner, false, false, true},
+	} {
+		if !tc.missingPV {
+			_, err := syncer.kube.CoreV1().PersistentVolumes().Create(ctx, &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name},
+				Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+					CSI: &corev1.CSIPersistentVolumeSource{Driver: tc.driver, VolumeHandle: "vol-" + tc.name},
+				}},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+		va := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name},
+			Spec: storagev1.VolumeAttachmentSpec{NodeName: "node-test", Attacher: tc.attacher,
+				Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To(tc.name)}},
+			Status: storagev1.VolumeAttachmentStatus{Attached: tc.attached},
+		}
+		if tc.deleting {
+			va.DeletionTimestamp = ptr.To(metav1.Now())
+		}
+		_, err := syncer.kube.StorageV1().VolumeAttachments().Create(ctx, va, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, syncer.syncNodes(ctx))
+	var node inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &node))
+	require.EqualValues(t, 2, node.Status.ActiveHotplugPressure)
+	require.Equal(t, []string{"vol-attached"}, node.Status.Storage.AttachedVolumeIDs)
+}
+
+func TestNodeSyncPreservesHotplugEpisodeAcrossObservations(t *testing.T) {
+	ctx := context.Background()
+	syncer, client, provider, _ := statusWriteFixture(t)
+	start := time.Date(2026, 4, 28, 12, 0, 0, 0, time.UTC)
+	now := start.Add(-time.Hour)
+	syncer.hotplugDiagnosisConfig.Now = func() time.Time { return now }
+	require.NoError(t, syncer.syncNodes(ctx))
+	provider.mu.Lock()
+	provider.vmLCMState = 17 // HOTPLUG
+	provider.mu.Unlock()
+	for _, seconds := range []int64{0, 60, 300} {
+		now = start.Add(time.Duration(seconds) * time.Second)
+		require.NoError(t, syncer.syncNodes(ctx))
+		observations, err := syncer.loadHotplugObservationMap(ctx)
+		require.NoError(t, err)
+		require.Equal(t, start, observations["node-test"].EpisodeStartedAt)
+		require.Equal(t, start.Add(-time.Hour), observations["node-test"].FirstObservedAt)
+
+		var node inventoryv1alpha1.OpenNebulaNode
+		require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &node))
+		require.EqualValues(t, seconds, node.Status.Hotplug.Diagnosis.AgeSeconds)
+		want := "HotplugProgressing"
+		if seconds == 300 {
+			want = "HotplugStuck"
+		}
+		require.Equal(t, want, node.Status.DisplayState)
+	}
+}
