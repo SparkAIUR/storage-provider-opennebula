@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -49,6 +51,38 @@ func (f *failingMountInterface) MountSensitiveWithoutSystemd(source, target, fst
 
 func (f *failingMountInterface) MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype string, options []string, sensitiveOptions []string, _ []string) error {
 	return f.MountSensitive(source, target, fstype, options, sensitiveOptions)
+}
+
+// Tests constructing a NodeServer directly also need a mountinfo view of
+// their in-memory mounts. Real mounters still use the kernel reader.
+func init() {
+	kernel := localDiskMountReader
+	localDiskMountReader = func(mounter mount.Interface) func() ([]mount.MountInfo, error) {
+		if _, fake := mounter.(interface{ GetLog() []mount.FakeAction }); !fake {
+			return kernel(mounter)
+		}
+		return func() ([]mount.MountInfo, error) {
+			points, err := mounter.List()
+			if err != nil {
+				return nil, err
+			}
+			var infos []mount.MountInfo
+			for _, mp := range points {
+				opts := mp.Opts
+				if !slices.Contains(opts, "rw") && !slices.Contains(opts, "ro") {
+					opts = append(slices.Clone(opts), "rw")
+				}
+				info := mount.MountInfo{MountPoint: mp.Path, Root: "/", Source: mp.Device, FsType: mp.Type, MountOptions: opts}
+				infos = append(infos, info)
+				// FakeMounter resolves macOS's /var alias when recording mounts.
+				if strings.HasPrefix(mp.Path, "/private/var/") {
+					info.MountPoint = strings.TrimPrefix(mp.Path, "/private")
+					infos = append(infos, info)
+				}
+			}
+			return infos, nil
+		}
+	}
 }
 
 func getTestNodeServer(mountPoints []string) *NodeServer {
@@ -414,7 +448,9 @@ func TestStageSharedFilesystemVolume(t *testing.T) {
 }
 
 func TestUnstageVolume(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir := phase1StagePath(t, "test-volume-id")
+	device := filepath.Join(t.TempDir(), "sdd")
+	assert.NoError(t, os.WriteFile(device, nil, 0600))
 	tcs := []struct {
 		name           string
 		request        *csi.NodeUnstageVolumeRequest
@@ -434,7 +470,7 @@ func TestUnstageVolume(t *testing.T) {
 			name: "[SUCCESS] Test unmounted staging target path",
 			request: &csi.NodeUnstageVolumeRequest{
 				VolumeId:          "test-volume-id",
-				StagingTargetPath: "/tmp/nonexistent",
+				StagingTargetPath: tempDir,
 			},
 			expectResponse: &csi.NodeUnstageVolumeResponse{},
 			expectError:    false,
@@ -443,7 +479,12 @@ func TestUnstageVolume(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			ns := getTestNodeServer([]string{tempDir})
+			ns := getTestNodeServer(nil)
+			ns.localDiskSessions = newLocalDiskSessionStore(t.TempDir())
+			if _, err := os.Stat(tempDir); err == nil {
+				assert.NoError(t, ns.localDiskSessions.Save(localDiskSession{VolumeID: tc.request.VolumeId, DevicePath: device, FSType: "ext4", StagingTargetPath: tempDir}))
+				assert.NoError(t, ns.mounter.Mount(device, tempDir, "ext4", []string{"rw"}))
+			}
 			response, err := ns.NodeUnstageVolume(context.Background(), tc.request)
 			if tc.expectError {
 				assert.Error(t, err)
@@ -460,7 +501,9 @@ func TestUnstageVolume(t *testing.T) {
 }
 
 func TestPublishVolume(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir := phase1StagePath(t, "test-volume-id")
+	device := filepath.Join(t.TempDir(), "zero")
+	assert.NoError(t, os.WriteFile(device, nil, 0600))
 	tcs := []struct {
 		name           string
 		request        *csi.NodePublishVolumeRequest
@@ -472,7 +515,7 @@ func TestPublishVolume(t *testing.T) {
 			request: &csi.NodePublishVolumeRequest{
 				VolumeId:          "test-volume-id",
 				StagingTargetPath: tempDir,
-				TargetPath:        targetPath,
+				TargetPath:        filepath.Join(filepath.Dir(tempDir), "target"),
 				VolumeCapability: &csi.VolumeCapability{
 					AccessType: &csi.VolumeCapability_Mount{
 						Mount: &csi.VolumeCapability_MountVolume{
@@ -492,7 +535,9 @@ func TestPublishVolume(t *testing.T) {
 
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			ns := getTestNodeServer([]string{tempDir})
+			ns := getTestNodeServerWithMountPoints([]mount.MountPoint{{Path: tempDir, Device: device, Type: "ext4", Opts: []string{"ro"}}})
+			ns.localDiskSessions = newLocalDiskSessionStore(t.TempDir())
+			assert.NoError(t, ns.localDiskSessions.Save(localDiskSession{VolumeID: tc.request.VolumeId, DevicePath: device, FSType: "ext4", StagingTargetPath: tempDir, StageMountOptions: []string{"ro"}}))
 			response, err := ns.NodePublishVolume(context.Background(), tc.request)
 			if tc.expectError {
 				assert.Error(t, err)

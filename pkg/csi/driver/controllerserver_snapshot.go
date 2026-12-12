@@ -100,7 +100,7 @@ func (s *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteSn
 
 	if err := s.volumeProvider.DeleteSnapshot(ctx, req.GetSnapshotId()); err != nil {
 		s.driver.metrics.RecordSnapshot("disk", "delete", "internal")
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, diskSnapshotError(err)
 	}
 
 	s.driver.metrics.RecordSnapshot("disk", "delete", "success")
@@ -111,7 +111,12 @@ func (s *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteSn
 func (s *ControllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
 	klog.V(1).InfoS("ListSnapshots called", "req", protosanitizer.StripSecrets(req))
 
-	if opennebula.IsSharedFilesystemSnapshotID(req.GetSnapshotId()) || opennebula.IsSharedFilesystemVolumeID(req.GetSourceVolumeId()) {
+	sharedSnapshot := opennebula.IsSharedFilesystemSnapshotID(req.GetSnapshotId())
+	sharedVolume := opennebula.IsSharedFilesystemVolumeID(req.GetSourceVolumeId())
+	if req.GetSnapshotId() != "" && req.GetSourceVolumeId() != "" && sharedSnapshot != sharedVolume {
+		return &csi.ListSnapshotsResponse{}, nil
+	}
+	if sharedSnapshot || sharedVolume {
 		if s.sharedFilesystemProvider == nil {
 			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
 		}
@@ -145,7 +150,7 @@ func (s *ControllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnaps
 
 	snapshots, nextToken, err := s.volumeProvider.ListSnapshots(ctx, req.GetSnapshotId(), req.GetSourceVolumeId(), req.GetMaxEntries(), req.GetStartingToken())
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, diskSnapshotError(err)
 	}
 
 	entries := make([]*csi.ListSnapshotsResponse_Entry, 0, len(snapshots))
@@ -165,4 +170,11 @@ func (s *ControllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnaps
 		Entries:   entries,
 		NextToken: nextToken,
 	}, nil
+}
+
+func diskSnapshotError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.Unavailable, "disk snapshot operation could not be verified")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -81,7 +82,7 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 		operationDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "opennebula_csi_operation_duration_seconds",
 			Help:    "Duration of CSI driver operations partitioned by operation, backend, and outcome.",
-			Buckets: prometheus.DefBuckets,
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300, 600, 900, 960, 1800},
 		}, []string{"operation", "backend", "outcome"}),
 		datastoreSelectionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "opennebula_csi_datastore_selection_total",
@@ -581,6 +582,7 @@ func (m *DriverMetrics) SetDatastoreCapacity(backend string, datastoreID int, fr
 
 type MetricsServer struct {
 	endpoint string
+	path     string
 	server   *http.Server
 }
 
@@ -593,16 +595,29 @@ func NewMetricsServer(cfg config.CSIPluginConfig, metrics *DriverMetrics) *Metri
 		return &MetricsServer{}
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle(driverMetricsPath, promhttp.HandlerFor(metrics.registry, promhttp.HandlerOpts{
+	path, _ := cfg.GetString("ONE_CSI_METRICS_PATH")
+	if path = strings.TrimSpace(path); path == "" {
+		path = driverMetricsPath
+	} else if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	scrape := promhttp.HandlerFor(metrics.registry, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,
-	}))
+	})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		scrape.ServeHTTP(w, r)
+	})
 
 	return &MetricsServer{
 		endpoint: endpoint,
+		path:     path,
 		server: &http.Server{
 			Addr:              endpoint,
-			Handler:           mux,
+			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      15 * time.Second,
@@ -617,7 +632,7 @@ func (s *MetricsServer) Start() {
 	}
 
 	go func() {
-		klog.InfoS("Starting driver metrics server", "endpoint", s.endpoint, "path", driverMetricsPath)
+		klog.InfoS("Starting driver metrics server", "endpoint", s.endpoint, "path", s.path)
 		if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			klog.ErrorS(err, "Driver metrics server failed", "endpoint", s.endpoint)
 		}

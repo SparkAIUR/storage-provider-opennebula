@@ -488,6 +488,7 @@ func (s *ControllerServer) checkPhysicalDetachAuthority(ctx context.Context, vol
 		}
 	}
 	waitingOnSource := (receipt || strictWaiting) && !retiredSource && !replacement && !remoteReplacement
+	ordinarySingleWriter := !replacementDetach && !replacement && !publishScope && hasSingleWriterAccessMode(pv.Spec.AccessModes)
 	checkConsumers := func() (terminalOnNode bool, remoteConsumerNode string, err error) {
 		if claim := pv.Spec.ClaimRef; claim != nil && !waitingOnSource && publishWaitingNode == nil {
 			pods, err := runtime.client.CoreV1().Pods(claim.Namespace).List(ctx, metav1.ListOptions{})
@@ -504,6 +505,11 @@ func (s *ControllerServer) checkPhysicalDetachAuthority(ctx context.Context, vol
 				}
 				if terminalPodMayBeReleased(&pod) {
 					terminalOnNode = terminalOnNode || pod.Spec.NodeName == nodeName
+					continue
+				}
+				// An unassigned successor cannot hold a mount on the source.
+				// Recheck the full list again at dispatch in case it gets scheduled.
+				if ordinarySingleWriter && pod.Spec.NodeName == "" {
 					continue
 				}
 				if pod.Spec.NodeName == "" || pod.Spec.NodeName == nodeName ||

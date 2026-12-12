@@ -548,15 +548,18 @@ func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datas
 		return 0, err
 	}
 
+	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
+	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
+		return 0, status.Error(codes.Unavailable, "CephFS backing could not be verified after resize")
+	}
 	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
-	if err != nil {
-		return sizeBytes, nil
+	if err != nil || info.BytesQuota <= 0 || info.BytesQuota < sizeBytes {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return 0, status.Error(codes.DeadlineExceeded, "CephFS quota readback timed out")
+		}
+		return 0, status.Error(codes.Unavailable, "CephFS quota has not been verified at the requested size")
 	}
-	if info.BytesQuota > 0 {
-		return info.BytesQuota, nil
-	}
-
-	return sizeBytes, nil
+	return info.BytesQuota, nil
 }
 
 func (p *CephFSVolumeProvider) resizeDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, sizeBytes int64, secrets map[string]string) error {

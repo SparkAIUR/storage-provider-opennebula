@@ -211,8 +211,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		inspection.RequiredBytes = requiredBytes
 		datastore, capacity, err := s.volumeProvider.InspectDiskForResponse(ctx, name, *imageID, expected, cloneSourceID, inspection)
 		if err != nil {
-			if status.Code(err) == codes.Unavailable {
+			switch status.Code(err) {
+			case codes.Unavailable:
 				s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
+			case codes.AlreadyExists:
+				s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
 			}
 			return datastore, 0, err
 		}
@@ -592,30 +595,32 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		return capacity >= requiredBytes && (selection.LimitBytes == 0 || capacity <= selection.LimitBytes)
 	}
 	volumeID, _, volumeExistsErr := s.volumeProvider.VolumeExists(ctx, name)
-	if volumeExistsErr != nil && !volumeLookupNotFound(volumeExistsErr) {
-		s.driver.metrics.RecordOperation("create_volume", backend, "internal", time.Since(started))
+	if volumeExistsErr != nil && !errors.Is(volumeExistsErr, opennebula.ErrVolumeNotFound) {
+		s.driver.metrics.RecordOperation("create_volume", backend, "unavailable", time.Since(started))
 		klog.V(0).ErrorS(volumeExistsErr, "Failed to verify whether volume already exists",
 			"method", "CreateVolume", "volumeName", name)
-		return nil, status.Errorf(codes.Internal, "failed to verify whether volume %q already exists: %v", name, volumeExistsErr)
+		return nil, status.Errorf(codes.Unavailable, "failed to verify whether volume %q already exists", name)
 	}
 	if volumeID != -1 {
-		ready, readyErr := s.volumeProvider.VolumeReadyWithTimeout(ctx, volumeID)
-		if readyErr != nil {
-			s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
-			klog.V(0).ErrorS(readyErr, "Volume with same name already exists but readiness check failed",
-				"method", "CreateVolume", "volumeID", volumeID, "requiredSize", requiredBytes)
-			return nil, status.Errorf(codes.AlreadyExists,
-				"volume with the same name already exists but readiness could not be confirmed: %v", readyErr)
-		}
-		if !ready {
-			s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
-			klog.V(0).InfoS("Volume with same name already exists but is not ready",
-				"method", "CreateVolume", "volumeID", volumeID, "requiredSize", requiredBytes)
-			return nil, status.Error(codes.AlreadyExists,
-				"volume with the same name already exists but is not ready")
-		}
+		// Ordinary replay inspection accepts both READY and USED_PERS. A
+		// READY-only wait would reject a compatible, already mounted volume.
 		var expected *opennebula.Datastore
 		if claimAuthority != nil {
+			ready, readyErr := s.volumeProvider.VolumeReadyWithTimeout(ctx, volumeID)
+			if readyErr != nil {
+				s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
+				klog.V(0).ErrorS(readyErr, "Volume with same name already exists but readiness check failed",
+					"method", "CreateVolume", "volumeID", volumeID, "requiredSize", requiredBytes)
+				return nil, status.Errorf(codes.AlreadyExists,
+					"volume with the same name already exists but readiness could not be confirmed: %v", readyErr)
+			}
+			if !ready {
+				s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
+				klog.V(0).InfoS("Volume with same name already exists but is not ready",
+					"method", "CreateVolume", "volumeID", volumeID, "requiredSize", requiredBytes)
+				return nil, status.Error(codes.AlreadyExists,
+					"volume with the same name already exists but is not ready")
+			}
 			expected = &candidates[0]
 		}
 		datastore, capacity, err := checkDiskResponse(expected, &volumeID, nil)

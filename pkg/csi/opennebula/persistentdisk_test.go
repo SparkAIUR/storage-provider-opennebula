@@ -535,9 +535,9 @@ func TestImageStatusFailFastOnErrorAndDisabled(t *testing.T) {
 				return true, "7", 0
 			case "one.image.info":
 				if deleted {
-					return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>5</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS><TEMPLATE><ERROR>snapshot rm error</ERROR></TEMPLATE></IMAGE>`, 0
+					return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>5</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS><TEMPLATE><OWNER>csi.opennebula.io</OWNER><ERROR>snapshot rm error</ERROR></TEMPLATE></IMAGE>`, 0
 				}
-				return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS></IMAGE>`, 0
+				return true, `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>128</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><SNAPSHOTS><SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`, 0
 			default:
 				return false, "unexpected", 0x800
 			}
@@ -1471,6 +1471,9 @@ func TestCloneVolumeReconcilesDevPrefix(t *testing.T) {
 			return true, `<IMAGE_POOL>` + sourceXML + `</IMAGE_POOL>`, 0
 		case "one.image.info":
 			if cloned.Load() && len(args) > 1 && args[1].number() == 8 {
+				if imageUpdated.Load() {
+					return true, strings.Replace(childXML, "<DEV_PREFIX>vd", "<DEV_PREFIX>sd", 1), 0
+				}
 				return true, childXML, 0
 			}
 			return true, sourceXML, 0
@@ -1478,7 +1481,8 @@ func TestCloneVolumeReconcilesDevPrefix(t *testing.T) {
 			cloned.Store(true)
 			return true, "8", 0
 		case "one.image.update":
-			imageUpdated.Store(true)
+			require.Equal(t, 8, args[1].number())
+			require.False(t, imageUpdated.Swap(true), "prefix should only be written once")
 			return true, "8", 0
 		case "one.datastorepool.info":
 			return true, `<DATASTORE_POOL><DATASTORE><ID>100</ID><NAME>images</NAME><TYPE>IMAGE</TYPE><DS_MAD>fs</DS_MAD><TM_MAD>local</TM_MAD><STATE>0</STATE><FREE_MB>4096</FREE_MB><TEMPLATE><COMPATIBLE_SYS_DS>0</COMPATIBLE_SYS_DS></TEMPLATE></DATASTORE><DATASTORE><ID>0</ID><NAME>system</NAME><TYPE>SYSTEM</TYPE><TM_MAD>ssh</TM_MAD><STATE>0</STATE></DATASTORE></DATASTORE_POOL>`, 0

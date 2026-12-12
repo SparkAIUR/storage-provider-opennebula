@@ -938,6 +938,42 @@ func (p *PersistentDiskVolumeProvider) InspectVolumeDatastore(ctx context.Contex
 	return p.attachmentDatastore(ctx, *image.DatastoreID)
 }
 
+const csiDiskOwner = "csi.opennebula.io"
+
+// Only automatic provisioning and snapshot operations require the driver
+// marker. Static PVs can still use the ordinary volume lookup paths.
+func diskOwnedByCSI(image *img.Image) (bool, error) {
+	owners := image.Template.GetStrs(ownerTag)
+	if len(owners) > 1 || len(image.Template.GetVectors(ownerTag)) != 0 {
+		return false, status.Error(codes.Unavailable, "disk ownership evidence is ambiguous")
+	}
+	return len(owners) == 1 && owners[0] == csiDiskOwner, nil
+}
+
+// GoCA drops empty template elements. Check the raw fields as well so an
+// empty duplicate cannot turn an ambiguous owner into a valid replay.
+func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volume string, imageID int, required ...string) (*img.Image, error) {
+	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "cannot verify existing disk")
+	}
+	data := []byte(response.Body())
+	var fields struct {
+		Owners []imageAuthorityField `xml:"TEMPLATE>OWNER"`
+	}
+	image, err := decodeScopedImageInfo(data, append(required, "ID", "NAME", "DATASTORE_ID")...)
+	if err != nil || image.ID != imageID || image.Name != volume || image.DatastoreID == nil {
+		return nil, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+	}
+	if xml.Unmarshal(data, &fields) != nil || len(fields.Owners) > 1 || (len(fields.Owners) == 1 && len(fields.Owners[0].Children) != 0) {
+		return nil, status.Error(codes.Unavailable, "disk ownership evidence is ambiguous")
+	}
+	if len(fields.Owners) == 0 || fields.Owners[0].Value != csiDiskOwner {
+		return nil, status.Error(codes.AlreadyExists, "same-name disk is not owned by this CSI driver")
+	}
+	return image, nil
+}
+
 func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Context, volume string, imageID int, expected *Datastore, cloneSourceID *int, selection DatastoreSelectionConfig) (Datastore, int64, error) {
 	claimUID := selection.ValidationClaimUID
 	if claimUID != "" && (expected == nil || volume != "pvc-"+claimUID) {
@@ -951,9 +987,9 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 			return Datastore{}, 0, err
 		}
 	} else {
-		initial, err := p.readBoundVolumeImage(ctx, volume, imageID)
+		initial, err := p.readReplayImage(ctx, volume, imageID)
 		if err != nil {
-			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
+			return Datastore{}, 0, err
 		}
 		candidates, err := p.resolveDiskProvisioningDatastores(ctx, selection)
 		if err != nil {
@@ -967,12 +1003,12 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 	}
 
 	var image *img.Image
-	if claimUID != "" {
+	switch {
+	case claimUID != "":
 		image, err = p.readValidationDisk(ctx, imageID, datastore.ID, claimUID, "STATE", "SIZE")
-		if err != nil {
-			return Datastore{}, 0, err
-		}
-	} else {
+	case expected == nil && cloneSourceID == nil:
+		image, err = p.readReplayImage(ctx, volume, imageID, "STATE", "SIZE")
+	default:
 		required := []string{"STATE", "SIZE"}
 		if cloneSourceID != nil {
 			required = append(required, ownerTag, imageSelfTag, cloneParentTag)
@@ -981,6 +1017,9 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 		if err != nil {
 			return Datastore{}, 0, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 		}
+	}
+	if err != nil {
+		return Datastore{}, 0, err
 	}
 	state, err := image.State()
 	if err != nil || (state != img.Ready && (expected != nil || state != img.UsedPers)) {
@@ -991,6 +1030,9 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 	}
 	var capacity int64
 	if cloneSourceID != nil {
+		if selection.DevPrefix != "" && !clonePrefixMatches(image, selection.DevPrefix) {
+			return Datastore{}, 0, status.Error(codes.Unavailable, "clone DEV_PREFIX is unverified")
+		}
 		capacity, err = validatedCloneCapacity(image, *cloneSourceID, selection)
 		if errors.Is(err, ErrCloneCapacity) {
 			return Datastore{}, 0, status.Error(codes.OutOfRange, err.Error())

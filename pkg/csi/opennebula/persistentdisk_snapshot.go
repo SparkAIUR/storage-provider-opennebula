@@ -18,9 +18,15 @@ package opennebula
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -42,98 +48,146 @@ func (p *PersistentDiskVolumeProvider) CreateSnapshot(ctx context.Context, sourc
 	return nil, fmt.Errorf("new OpenNebula disk snapshots are unavailable until the complete backend snapshot lifecycle is qualified")
 }
 
+// An explicit NO_EXISTS from image.info is authoritative. Denials, pool
+// failures and malformed responses must never establish deletion or absence.
+func (p *PersistentDiskVolumeProvider) snapshotImage(ctx context.Context, imageID int) (*img.Image, error) {
+	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
+	if IsAuthoritativeVolumeAbsence(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "cannot inspect snapshot source image")
+	}
+	info, err := decodeSnapshotImage([]byte(response.Body()))
+	if err != nil || info.ID != imageID {
+		return nil, status.Error(codes.Unavailable, "snapshot source image identity is unverified")
+	}
+	return info, nil
+}
+
+func decodeSnapshotImage(data []byte) (*img.Image, error) {
+	// GoCA decodes a missing ID as zero, which is itself a valid snapshot.
+	var inventory struct {
+		Owners    []string `xml:"TEMPLATE>OWNER"`
+		Snapshots []struct {
+			IDs []string `xml:"ID"`
+		} `xml:"SNAPSHOTS>SNAPSHOT"`
+	}
+	if err := xml.Unmarshal(data, &inventory); err != nil {
+		return nil, status.Error(codes.Unavailable, "snapshot source evidence is incomplete")
+	}
+	required := []string{"ID", "NAME"}
+	if slices.Contains(inventory.Owners, csiDiskOwner) {
+		required = append(required, ownerTag, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
+	}
+	info, err := decodeScopedImageInfo(data, required...)
+	if err != nil || len(inventory.Snapshots) != len(info.Snapshots.Snapshots) {
+		return nil, status.Error(codes.Unavailable, "snapshot inventory is unverified")
+	}
+	seen := make(map[int]bool)
+	for i, row := range inventory.Snapshots {
+		id, valid := (imageIdentityXML{IDs: row.IDs}).imageID()
+		if !valid || seen[id] || id != info.Snapshots.Snapshots[i].ID {
+			return nil, status.Error(codes.Unavailable, "snapshot identity is ambiguous")
+		}
+		seen[id] = true
+	}
+	return info, nil
+}
+
+func readySnapshotSource(info *img.Image) (bool, error) {
+	owned, err := diskOwnedByCSI(info)
+	if err != nil || !owned {
+		return false, err
+	}
+	if info.StateRaw != int(img.Ready) {
+		return false, status.Error(codes.FailedPrecondition, "snapshot source image is not ready")
+	}
+	if _, err := validateAttachmentImage(info); err != nil {
+		return false, status.Error(codes.Unavailable, "snapshot source usage is inconsistent")
+	}
+	return true, nil
+}
+
 func (p *PersistentDiskVolumeProvider) DeleteSnapshot(ctx context.Context, handle string) error {
 	imageID, snapshotID, err := DecodeVolumeSnapshotID(handle)
-	if err != nil {
+	if err != nil || imageID < 0 || snapshotID < 0 {
+		return status.Error(codes.InvalidArgument, "invalid disk snapshot ID")
+	}
+	info, err := p.snapshotImage(ctx, imageID)
+	if err != nil || info == nil {
 		return err
 	}
-	info, err := p.ctrl.Image(imageID).InfoContext(ctx, true)
-	if err != nil {
+	if owned, err := readySnapshotSource(info); err != nil {
 		return err
-	}
-	state, err := info.State()
-	if err != nil {
-		return err
-	}
-	if state != img.Ready {
-		return &datastoreConfigError{message: "source image is attached or not ready; existing snapshot deletion requires verified VM-side lifecycle and is not available in this mode"}
-	}
-	metadata, err := p.InspectVolumeAttachment(ctx, info.Name, "")
-	if err != nil {
-		return err
-	}
-	if metadata.ImageID != imageID || metadata.ImageRunningVMs != 0 || len(metadata.ImageVMIDs) != 0 || len(metadata.DiskRecords) != 0 {
-		return &datastoreConfigError{message: "snapshot source ownership is inconsistent; no deletion performed"}
+	} else if !owned {
+		return status.Error(codes.FailedPrecondition, "snapshot source is not owned by this CSI driver")
 	}
 	if _, err := imageSnapshotByID(info, snapshotID); err != nil {
 		return nil
 	}
-	if err := p.ctrl.Image(imageID).Snapshot(snapshotID).DeleteContext(ctx); err != nil {
+	metadata, err := p.InspectVolumeAttachment(ctx, info.Name, "")
+	if err != nil || metadata.ImageID != imageID || metadata.ImageStateRaw != int(img.Ready) ||
+		metadata.ImageRunningVMs != 0 || len(metadata.ImageVMIDs) != 0 || len(metadata.DiskRecords) != 0 {
+		return status.Error(codes.Unavailable, "snapshot source attachment evidence is unverified")
+	}
+	// The VM census may span multiple provider reads. Rebind the target
+	// and recheck ownership immediately before the destructive operation.
+	current, err := p.snapshotImage(ctx, imageID)
+	if err != nil || current == nil {
 		return err
 	}
+	if owned, err := readySnapshotSource(current); err != nil || !owned || current.Name != info.Name {
+		return status.Error(codes.Unavailable, "snapshot source changed before deletion")
+	}
+	if _, err := imageSnapshotByID(current, snapshotID); err != nil {
+		return nil
+	}
+	if err := p.ctrl.Image(imageID).Snapshot(snapshotID).DeleteContext(ctx); err != nil {
+		return status.Error(codes.Unavailable, "snapshot deletion could not be confirmed")
+	}
 	return p.waitForResourceStatusContext(ctx, imageID, p.hotplugPolicy.BaseTimeout, func(ctx context.Context, id int) (bool, error) {
-		current, e := p.ctrl.Image(id).InfoContext(ctx, true)
-		if e != nil {
-			return false, e
+		current, err := p.snapshotImage(ctx, id)
+		if err != nil {
+			return false, err
 		}
-		state, e := current.State()
-		if e != nil {
-			return false, e
+		if current == nil {
+			return true, nil
+		}
+		owned, err := diskOwnedByCSI(current)
+		if err != nil || !owned || current.Name != info.Name {
+			return false, status.Error(codes.Unavailable, "snapshot source changed during deletion")
+		}
+		state, err := current.State()
+		if err != nil {
+			return false, status.Error(codes.Unavailable, "cannot verify snapshot source state")
 		}
 		if state == img.Error || state == img.Disabled {
 			return false, fmt.Errorf("backend snapshot deletion failed for image %d (%s): %s", id, state, imageTemplateErrorDetail(current, state))
 		}
-		_, e = imageSnapshotByID(current, snapshotID)
-		return e != nil && state == img.Ready, nil
+		if state != img.Ready {
+			return false, nil
+		}
+		if _, err := readySnapshotSource(current); err != nil {
+			return false, err
+		}
+		_, err = imageSnapshotByID(current, snapshotID)
+		return err != nil, nil
 	})
 }
 
 func (p *PersistentDiskVolumeProvider) ListSnapshots(ctx context.Context, snapshotID string, sourceVolumeID string, maxEntries int32, startingToken string) ([]VolumeSnapshot, string, error) {
-	snapshots := make([]VolumeSnapshot, 0)
-
-	switch {
-	case strings.TrimSpace(snapshotID) != "":
-		imageID, imageSnapshotID, err := DecodeVolumeSnapshotID(snapshotID)
-		if err != nil {
-			return nil, "", err
-		}
-
-		imageInfo, err := p.ctrl.Image(imageID).InfoContext(ctx, true)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to inspect image %d while listing snapshot %q: %w", imageID, snapshotID, err)
-		}
-		snapshot, err := imageSnapshotByID(imageInfo, imageSnapshotID)
-		if err != nil {
-			return nil, "", err
-		}
-		snapshots = append(snapshots, convertImageSnapshot(imageInfo, snapshot))
-	case strings.TrimSpace(sourceVolumeID) != "":
-		imageID, _, err := p.VolumeExists(ctx, sourceVolumeID)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to resolve source volume %q: %w", sourceVolumeID, err)
-		}
-		if imageID == -1 {
-			return nil, "", fmt.Errorf("source volume %q was not found", sourceVolumeID)
-		}
-
-		imageInfo, err := p.ctrl.Image(imageID).InfoContext(ctx, true)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to inspect source volume %q: %w", sourceVolumeID, err)
-		}
-		if state, e := imageInfo.State(); e != nil || state != img.Ready {
-			return nil, "", &datastoreConfigError{message: "attached or transitional source snapshot inventory is incomplete; VM-side lifecycle inspection requires operator reconciliation"}
-		}
-		snapshots = append(snapshots, convertImageSnapshots(imageInfo)...)
-	default:
-		pool, err := p.ctrl.Images().InfoContext(ctx)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to list images while enumerating snapshots: %w", err)
-		}
-		for _, imageInfo := range pool.Images {
-			imageCopy := imageInfo
-			snapshots = append(snapshots, convertImageSnapshots(&imageCopy)...)
-		}
+	var snapshots []VolumeSnapshot
+	var err error
+	if snapshotID != "" || sourceVolumeID != "" {
+		snapshots, err = p.filteredDiskSnapshots(ctx, snapshotID, sourceVolumeID)
+	} else {
+		snapshots, err = p.allDiskSnapshots(ctx)
 	}
+	if err != nil {
+		return nil, "", err
+	}
+	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].SnapshotID < snapshots[j].SnapshotID })
 
 	start := 0
 	if strings.TrimSpace(startingToken) != "" {
@@ -149,12 +203,87 @@ func (p *PersistentDiskVolumeProvider) ListSnapshots(ctx context.Context, snapsh
 
 	end := len(snapshots)
 	nextToken := ""
-	if maxEntries > 0 && start+int(maxEntries) < len(snapshots) {
+	if maxEntries > 0 && int(maxEntries) < len(snapshots)-start {
 		end = start + int(maxEntries)
 		nextToken = strconv.Itoa(end)
 	}
 
 	return append([]VolumeSnapshot(nil), snapshots[start:end]...), nextToken, nil
+}
+
+func (p *PersistentDiskVolumeProvider) filteredDiskSnapshots(ctx context.Context, snapshotID, sourceVolumeID string) ([]VolumeSnapshot, error) {
+	var imageID, wanted int
+	var err error
+	if snapshotID != "" {
+		imageID, wanted, err = DecodeVolumeSnapshotID(snapshotID)
+		if err != nil || imageID < 0 || wanted < 0 {
+			return nil, status.Error(codes.InvalidArgument, "invalid disk snapshot ID")
+		}
+	} else {
+		imageID, err = p.lookupImageID(ctx, sourceVolumeID)
+		if errors.Is(err, ErrVolumeNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "snapshot source lookup failed")
+		}
+	}
+	info, err := p.snapshotImage(ctx, imageID)
+	if err != nil || info == nil {
+		return nil, err
+	}
+	if sourceVolumeID != "" && info.Name != sourceVolumeID {
+		if snapshotID != "" {
+			return nil, nil
+		}
+		return nil, status.Error(codes.Unavailable, "snapshot source identity changed")
+	}
+	if owned, err := readySnapshotSource(info); err != nil || !owned {
+		return nil, err
+	}
+	if snapshotID != "" {
+		if snapshot, err := imageSnapshotByID(info, wanted); err == nil {
+			return []VolumeSnapshot{convertImageSnapshot(info, snapshot)}, nil
+		}
+		return nil, nil
+	}
+	return convertImageSnapshots(info), nil
+}
+
+func (p *PersistentDiskVolumeProvider) allDiskSnapshots(ctx context.Context) ([]VolumeSnapshot, error) {
+	body, err := p.readImagePool(ctx)
+	var pool struct {
+		XMLName xml.Name `xml:"IMAGE_POOL"`
+		Images  []struct {
+			Raw       string     `xml:",innerxml"`
+			Owners    []string   `xml:"TEMPLATE>OWNER"`
+			Snapshots []struct{} `xml:"SNAPSHOTS>SNAPSHOT"`
+		} `xml:"IMAGE"`
+	}
+	if err != nil || xml.Unmarshal([]byte(body), &pool) != nil {
+		return nil, status.Error(codes.Unavailable, "cannot enumerate snapshot sources")
+	}
+	var snapshots []VolumeSnapshot
+	seen := make(map[int]bool)
+	for _, row := range pool.Images {
+		if len(row.Snapshots) == 0 || !slices.Contains(row.Owners, csiDiskOwner) {
+			continue
+		}
+		info, err := decodeSnapshotImage([]byte("<IMAGE>" + row.Raw + "</IMAGE>"))
+		if err != nil {
+			return nil, err
+		}
+		owned, err := readySnapshotSource(info)
+		if err != nil {
+			return nil, err
+		}
+		if !owned || seen[info.ID] {
+			return nil, status.Error(codes.Unavailable, "snapshot source identity is ambiguous")
+		}
+		seen[info.ID] = true
+		snapshots = append(snapshots, convertImageSnapshots(info)...)
+	}
+	return snapshots, nil
 }
 
 func imageSnapshotByID(imageInfo *img.Image, snapshotID int) (shared.Snapshot, error) {

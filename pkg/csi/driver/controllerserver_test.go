@@ -347,12 +347,13 @@ func TestCreateVolume(t *testing.T) {
 	}
 }
 
-func TestCreateVolumeReturnsAlreadyExistsWhenExistingVolumeIsNotReady(t *testing.T) {
+func TestCreateVolumeReturnsUnavailableWhenExistingVolumeIsNotReady(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	cs := getTestControllerServer(mockProvider)
 
 	mockProvider.On("VolumeExists", mock.Anything, "test-volume").Return(101, 1024*1024*1024, nil)
-	mockProvider.On("VolumeReadyWithTimeout", 101).Return(false, nil)
+	mockProvider.On("InspectDiskForResponse", mock.Anything, "test-volume", 101, (*opennebula.Datastore)(nil), (*int)(nil), mock.Anything).
+		Return(opennebula.Datastore{}, int64(0), status.Error(codes.Unavailable, "disk image identity or readiness is unverified")).Once()
 
 	_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: "test-volume",
@@ -369,12 +370,12 @@ func TestCreateVolumeReturnsAlreadyExistsWhenExistingVolumeIsNotReady(t *testing
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, codes.AlreadyExists, status.Code(err))
-	assert.Contains(t, err.Error(), "already exists but is not ready")
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Contains(t, err.Error(), "readiness is unverified")
 	mockProvider.AssertExpectations(t)
 }
 
-func TestCreateVolumeReturnsInternalWhenVolumeLookupFails(t *testing.T) {
+func TestCreateVolumeReturnsUnavailableWhenVolumeLookupFails(t *testing.T) {
 	mockProvider := &MockOpenNebulaVolumeProviderTestify{}
 	cs := getTestControllerServer(mockProvider)
 
@@ -395,7 +396,7 @@ func TestCreateVolumeReturnsInternalWhenVolumeLookupFails(t *testing.T) {
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Equal(t, codes.Unavailable, status.Code(err))
 	assert.Contains(t, err.Error(), "failed to verify whether volume")
 	mockProvider.AssertExpectations(t)
 }
@@ -1403,7 +1404,6 @@ func TestCreateVolumeKeepsDiskWithinRequisiteTopology(t *testing.T) {
 			if tc.reuse && (tc.code == codes.OK || tc.wrongBacking) {
 				cs.volumeProvider = staleAttachmentTestProvider{provider}
 				provider.On("VolumeExists", mock.Anything, volume).Return(7, volumeSize, nil).Once()
-				provider.On("VolumeReadyWithTimeout", 7).Return(true, nil).Once()
 				existing := ds
 				if tc.wrongBacking {
 					existing.CompatibleSystemDatastores = []int{104}
@@ -2785,7 +2785,7 @@ func TestListVolumes(t *testing.T) {
 				MaxEntries: 10,
 			},
 			setupMock: func(m *MockOpenNebulaVolumeProviderTestify) {
-				m.On("ListVolumes", mock.Anything, "csi.opennebula.io", int32(10), "").Return([]string{"1"}, nil)
+				m.On("ListVolumes", mock.Anything, "csi.opennebula.io", int32(11), "").Return([]string{"1"}, nil)
 			},
 			expectError: false,
 			expectResponse: &csi.ListVolumesResponse{

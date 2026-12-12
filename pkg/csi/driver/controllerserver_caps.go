@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -40,22 +41,40 @@ func (s *ControllerServer) ListVolumes(ctx context.Context, req *csi.ListVolumes
 	}
 
 	startingToken := req.GetStartingToken()
+	start := 0
 	if startingToken != "" {
-		startIndex, err := strconv.Atoi(startingToken)
-		if err != nil || startIndex < 0 {
+		var err error
+		start, err = strconv.Atoi(startingToken)
+		if err != nil || start < 0 {
 			klog.V(0).ErrorS(err, "Invalid starting token",
 				"method", "ListVolumes", "startingToken", startingToken)
 			return nil, status.Error(codes.Aborted, "invalid starting_token")
 		}
 	}
 
-	volumes, err := s.volumeProvider.ListVolumes(ctx, DefaultDriverName, maxEntries, startingToken)
+	// Read one extra owned image in the same pool observation. A full
+	// final page must not produce a spurious continuation.
+	limit := maxEntries
+	if limit == math.MaxInt32 {
+		limit = 0 // unbounded, avoiding int32 overflow
+	} else if limit > 0 {
+		limit++
+	}
+	volumes, err := s.volumeProvider.ListVolumes(ctx, DefaultDriverName, limit, startingToken)
 	if err != nil {
+		if status.Code(err) == codes.Aborted {
+			return nil, err
+		}
 		klog.V(0).ErrorS(err, "Failed to list volumes",
 			"method", "ListVolumes", "error", err.Error())
 		return nil, status.Error(codes.Internal, "failed to list volumes")
 	}
 
+	nextToken := ""
+	if maxEntries > 0 && len(volumes) > int(maxEntries) {
+		volumes = volumes[:maxEntries]
+		nextToken = strconv.Itoa(start + len(volumes))
+	}
 	entries := make([]*csi.ListVolumesResponse_Entry, 0, len(volumes))
 
 	for _, volumeId := range volumes {
@@ -74,7 +93,8 @@ func (s *ControllerServer) ListVolumes(ctx context.Context, req *csi.ListVolumes
 		"method", "ListVolumes", "volumeCount", len(entries), "startingToken", req.GetStartingToken())
 
 	return &csi.ListVolumesResponse{
-		Entries: entries,
+		Entries:   entries,
+		NextToken: nextToken,
 	}, nil
 }
 
