@@ -510,7 +510,7 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	if r.server.driver.volumeQuarantine != nil {
 		for volumeID, state := range r.server.driver.volumeQuarantine.Snapshot() {
 			if pvByHandle[volumeID] == nil || (!state.ExpiresAt.IsZero() && !state.ExpiresAt.After(now)) {
-				_ = r.server.driver.volumeQuarantine.Clear(ctx, volumeID)
+				_ = r.server.driver.volumeQuarantine.clearIfCurrent(ctx, volumeID, state)
 			}
 		}
 	}

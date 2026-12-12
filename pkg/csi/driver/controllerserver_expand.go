@@ -62,6 +62,12 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 			case opennebula.IsDatastoreCapacityError(err):
 				s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "resource_exhausted", time.Since(started))
 				return nil, status.Error(codes.ResourceExhausted, err.Error())
+			case status.Code(err) == codes.Unavailable:
+				s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "unavailable", time.Since(started))
+				return nil, err
+			case status.Code(err) == codes.DeadlineExceeded:
+				s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "deadline_exceeded", time.Since(started))
+				return nil, err
 			}
 
 			s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "internal", time.Since(started))

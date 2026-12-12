@@ -479,6 +479,8 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 						fields[strings.TrimSpace(key)] = value
 					}
 					if len(fields) == 1 && fields["DEV_PREFIX"] != "" {
+						state.extraImages = strings.Replace(state.extraImages, "</TEMPLATE>", "<DEV_PREFIX>"+fields["DEV_PREFIX"]+"</DEV_PREFIX></TEMPLATE>", 1)
+						state.imageInfoByID[id] = state.extraImages
 						body = "8"
 						break
 					}
@@ -530,7 +532,7 @@ func nodeAttachmentProvider(t *testing.T, observe ...func(string, context.Contex
 				require.Empty(t, state.extraImages)
 				require.Equal(t, 7, number(1))
 				require.Equal(t, 100, number(3))
-				state.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`, call.Params[2].Value.String)
+				state.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><TEMPLATE><OWNER>csi.opennebula.io</OWNER><CSI_IMAGE_ID>7</CSI_IMAGE_ID></TEMPLATE></IMAGE>`, call.Params[2].Value.String)
 				state.imageInfoByID = map[int]string{8: state.extraImages}
 				state.mutations = append(state.mutations, "clone:7:100")
 				body = "8"
@@ -5508,6 +5510,7 @@ func TestCreateVolumeVerifiesNativeDiskCapacity(t *testing.T) {
 			wire.missingImage = true
 			wire.disks = map[int]int{}
 			wire.imageSizeMiB = tc.nativeMiB
+			wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
 			wire.marker = 2 * mib
 			wire.mu.Unlock()
 			client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
@@ -5643,8 +5646,8 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 		{"clone readback", "clone shrinks before response verification", "", 0},
 		{"clone readback", "clone marker changes before response verification", "", 0},
 		{"clone readback", "clone expands before response verification", "", 0},
-		{"reuse", "image disabled before response", "one.image.info", 4},
-		{"reuse", "image enters persistent use before response", "one.image.info", 4},
+		{"reuse", "image disabled before response", "one.image.info", 3},
+		{"reuse", "image enters persistent use before response", "one.image.info", 3},
 	} {
 		t.Run(tc.path+"/"+tc.change, func(t *testing.T) {
 			ctx := context.Background()
@@ -5727,6 +5730,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			wire.disks = map[int]int{}
 			wire.marker = capacity
 			wire.imageName = name
+			wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
 			wire.alterImageReadback = func(body string) string {
 				if !changedProvider.Load() {
 					return body
@@ -5793,7 +5797,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 					if tc.path == "clone target metadata" {
 						lineage = "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>"
 					}
-					wire.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, name, lineage)
+					wire.extraImages = fmt.Sprintf(`<IMAGE><ID>8</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><TEMPLATE><OWNER>csi.opennebula.io</OWNER><DEV_PREFIX>sd</DEV_PREFIX>%s</TEMPLATE></IMAGE>`, name, lineage)
 					wire.imageInfoByID = map[int]string{8: wire.extraImages}
 				}
 			}
@@ -5943,6 +5947,7 @@ func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 	provider, wire := nodeAttachmentProvider(t)
 	wire.mu.Lock()
 	wire.ceph, wire.version, wire.ready = true, "7.4.0", true
+	wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
 	wire.disks = map[int]int{}
 	wire.marker = 128 * 1024 * 1024
 	switch mode {

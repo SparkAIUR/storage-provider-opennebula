@@ -275,6 +275,10 @@ seccompProfile:
 {{- if $root.Values.metrics.driver.enabled }}
 - name: ONE_CSI_METRICS_ENDPOINT
   value: {{ printf ":%v" $root.Values.metrics.driver.port | quote }}
+{{- if $root.Values.metrics.path }}
+- name: ONE_CSI_METRICS_PATH
+  value: {{ $root.Values.metrics.path | quote }}
+{{- end }}
 {{- end }}
 - name: ONE_CSI_VM_HOTPLUG_TIMEOUT_SECONDS
   value: {{ $root.Values.driver.vmHotplugTimeoutSeconds | quote }}

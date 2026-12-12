@@ -121,3 +121,22 @@ func TestPhase1SnapshotControllerPreservesProviderStatus(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	provider.AssertExpectations(t)
 }
+
+func TestPhase1CephFSExpandPreservesRetryableCodes(t *testing.T) {
+	for _, want := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded} {
+		t.Run(want.String(), func(t *testing.T) {
+			mockProvider := &MockOpenNebulaVolumeProviderTestify{}
+			sharedProvider := &MockSharedFilesystemProviderTestify{}
+			cs := getTestControllerServerWithAllowedTypes(mockProvider, sharedProvider, "local,cephfs")
+			cs.driver.featureGates.CephFSExpansion = true
+			sharedProvider.On("ExpandSharedVolume", mock.Anything, "cephfs:volume", int64(2*1024*1024*1024), mock.Anything).
+				Return(int64(0), status.Error(want, "quota readback lagging")).Once()
+			_, err := cs.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+				VolumeId:      "cephfs:volume",
+				CapacityRange: &csi.CapacityRange{RequiredBytes: int64(2 * 1024 * 1024 * 1024)},
+			})
+			require.Equal(t, want, status.Code(err), "%v", err)
+			sharedProvider.AssertExpectations(t)
+		})
+	}
+}

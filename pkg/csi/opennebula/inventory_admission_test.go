@@ -984,7 +984,7 @@ func TestDiskProvisioningRejectsCephFSAfterRouting(t *testing.T) {
 
 func TestDiskProvisioningRechecksOriginalSelector(t *testing.T) {
 	const name = "new-volume"
-	const pinned = `<IMAGE><ID>42</ID><NAME>new-volume</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE></TEMPLATE></IMAGE>`
+	const pinned = `<IMAGE><ID>42</ID><NAME>new-volume</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE></IMAGE>`
 	base := fmt.Sprintf(admissionLocalDatastoreXML, 100, "images")
 	diskDefault := fmt.Sprintf(admissionLocalDatastoreXML, 101, "default")
 	sharedDefault := strings.Replace(fmt.Sprintf(cephFSCloneDatastoreXML, 301, 301), "<NAME>cephfs-301</NAME>", "<NAME>default</NAME>", 1)

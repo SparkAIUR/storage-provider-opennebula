@@ -313,7 +313,7 @@ func TestLifecycleExistingSnapshotDeleteWaitsAndUsesSnapshotCapacity(t *testing.
 	mutations := 0
 	snapshot := `<SNAPSHOTS><SNAPSHOT><ID>3</ID><NAME>old</NAME><SIZE>64</SIZE><DATE>1</DATE></SNAPSHOT></SNAPSHOTS>`
 	image := func(snap string) string {
-		return `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>256</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS>` + snap + `</IMAGE>`
+		return `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>256</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE>` + snap + `</IMAGE>`
 	}
 	p := lifecycleFixture(t, func(method string) (bool, string, int) {
 		switch method {

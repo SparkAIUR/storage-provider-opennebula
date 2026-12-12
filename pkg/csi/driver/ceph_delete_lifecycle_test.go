@@ -303,6 +303,7 @@ func testUnpinnedDeleteRetryAfterLostReplyUsesPVIdentity(t *testing.T, imageID i
 	})
 	wire.mu.Lock()
 	wire.ceph, wire.ready, wire.allowImageDelete, wire.loseDeleteReply = true, true, true, true
+	wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
 	wire.zeroImage = imageID == 0
 	delete(wire.disks, 41)
 	wire.marker = 128 * 1024 * 1024
@@ -999,9 +1000,9 @@ func TestControllerExpandAndCloneHonorValidationImagePin(t *testing.T) {
 				}
 
 				const target = "clone-target"
-				var clonedFrom, normalized atomic.Int32
+				var clonedFrom, normalized, devPrefixUpdated atomic.Int32
 				image := func(id int, name string, tags string) string {
-					return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><PERSISTENT>1</PERSISTENT><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, id, name, tags)
+					return fmt.Sprintf(`<IMAGE><ID>%d</ID><NAME>%s</NAME><STATE>1</STATE><SIZE>128</SIZE><DATASTORE_ID>100</DATASTORE_ID><PERSISTENT>1</PERSISTENT><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><TEMPLATE><OWNER>csi.opennebula.io</OWNER>%s</TEMPLATE></IMAGE>`, id, name, tags)
 				}
 				sourceImage := image(7, volume, "<CSI_IMAGE_ID>7</CSI_IMAGE_ID>")
 				endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1031,6 +1032,9 @@ func TestControllerExpandAndCloneHonorValidationImagePin(t *testing.T) {
 							if normalized.Load() != 0 {
 								tags = "<CSI_IMAGE_ID>8</CSI_IMAGE_ID><CSI_CLONE_SOURCE_IMAGE_ID>7</CSI_CLONE_SOURCE_IMAGE_ID><CSI_REQUESTED_SIZE_BYTES>134217728</CSI_REQUESTED_SIZE_BYTES>"
 							}
+							if devPrefixUpdated.Load() != 0 {
+								tags += "<DEV_PREFIX>sd</DEV_PREFIX>"
+							}
 							body = image(8, target, tags)
 						}
 					case "one.image.clone":
@@ -1041,6 +1045,9 @@ func TestControllerExpandAndCloneHonorValidationImagePin(t *testing.T) {
 						require.Equal(t, 8, call.Params[1].Int+call.Params[1].I4)
 						if strings.Contains(call.Params[2].String, "CSI_IMAGE_ID") {
 							normalized.Add(1)
+						}
+						if strings.Contains(call.Params[2].String, "DEV_PREFIX") {
+							devPrefixUpdated.Add(1)
 						}
 						body, bodyType = "8", "int"
 					default:

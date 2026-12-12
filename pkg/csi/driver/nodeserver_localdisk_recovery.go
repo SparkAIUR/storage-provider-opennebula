@@ -251,7 +251,7 @@ func localDiskBackingDevice(mounter mount.Interface, device string) (nodeExpandD
 	}
 	// Only the in-memory mounter uses regular files as disk images.
 	_, fake := mounter.(interface{ GetLog() []mount.FakeAction })
-	if id.kind != unix.S_IFBLK && !(fake && id.kind == unix.S_IFREG) {
+	if id.kind != unix.S_IFBLK && (!fake || id.kind != unix.S_IFREG) {
 		return nodeExpandDeviceID{}, fmt.Errorf("not a block device: %s", device)
 	}
 	return id, nil
@@ -398,7 +398,7 @@ func (ns *NodeServer) cleanupLocalDiskStage(ctx context.Context, volumeID, stage
 	}
 	// Older operator-managed sessions can name a stage or stage-* directory.
 	leaf := filepath.Base(stage)
-	if !validLocalDiskStagePath(volumeID, stage, ns.configuredDriverName()) && !(exists && (leaf == "stage" || strings.HasPrefix(leaf, "stage-"))) {
+	if !validLocalDiskStagePath(volumeID, stage, ns.configuredDriverName()) && (!exists || (leaf != "stage" && !strings.HasPrefix(leaf, "stage-"))) {
 		return fmt.Errorf("invalid local disk stage %s", stage)
 	}
 	inspect := func() (*mount.MountInfo, error) {
