@@ -755,10 +755,15 @@ func (r *PreflightRunner) auditStorageClasses(ctx context.Context, client kubern
 
 	summaries := r.inspectStorageClasses(census)
 	if anyCephFSKernelMounter(summaries) {
-		if err := r.validateCephFSKernelMounterRuntime(); err != nil {
+		if detail, err := r.validateCephFSKernelMounterRuntime(ctx); err != nil {
 			appendResult("cephfs_kernel_mount_prereqs", "fail", err.Error())
+			for i := range summaries {
+				if summaries[i].Backend == "cephfs" && summaries[i].Mounter == string(sharedFilesystemMounterKernel) {
+					summaries[i].Warnings = append(summaries[i].Warnings, err.Error())
+				}
+			}
 		} else {
-			appendResult("cephfs_kernel_mount_prereqs", "pass", "kernel CephFS StorageClasses have local runtime prerequisites available")
+			appendResult("cephfs_kernel_mount_prereqs", "pass", detail)
 		}
 	} else {
 		appendResult("cephfs_kernel_mount_prereqs", "skip", "no CephFS StorageClasses request kernel mounts")
@@ -1079,13 +1084,8 @@ func (r *PreflightRunner) inspectStorageClasses(census []preflightStorageClass) 
 			if allowExpansion && !hasCompleteCSISecretRef(storageClass.Parameters, preflightControllerExpandSecretNameParameter, preflightControllerExpandSecretNSParameter) {
 				summary.Warnings = append(summary.Warnings, "cephfs controller-expand secret refs incomplete")
 			}
-			if mounter == string(sharedFilesystemMounterKernel) {
-				if !loadFeatureGates(r.Config).CephFSKernelMounts {
-					summary.Warnings = append(summary.Warnings, "cephfs kernel mounts requested but feature gate cephfsKernelMounts is disabled")
-				}
-				if err := r.validateCephFSKernelMounterRuntime(); err != nil {
-					summary.Warnings = append(summary.Warnings, err.Error())
-				}
+			if mounter == string(sharedFilesystemMounterKernel) && !loadFeatureGates(r.Config).CephFSKernelMounts {
+				summary.Warnings = append(summary.Warnings, "cephfs kernel mounts requested but feature gate cephfsKernelMounts is disabled")
 			}
 		}
 		summaries = append(summaries, summary)
@@ -1102,14 +1102,28 @@ func anyCephFSKernelMounter(summaries []PreflightStorageClassSummary) bool {
 	return false
 }
 
-func (r *PreflightRunner) validateCephFSKernelMounterRuntime() error {
-	if err := r.requireBinary("mount.ceph"); err != nil {
-		return err
+func (r *PreflightRunner) validateCephFSKernelMounterRuntime(ctx context.Context) (string, error) {
+	helperErr := r.requireBinary("mount.ceph")
+	if helperErr != nil && !loadFeatureGates(r.Config).CephFSKernelMounts {
+		return "", fmt.Errorf("%w; direct kernel mounts require cephfsKernelMounts=true", helperErr)
 	}
 	if err := sharedFilesystemKernelSupported(); err != nil {
-		return err
+		return "", err
 	}
-	return nil
+	if err := r.requireBinary("mount"); err != nil {
+		return "", err
+	}
+	if helperErr == nil {
+		return "kernel CephFS support and mount.ceph helper available", nil
+	}
+	// Probe the option parser once per audit without requiring CAP_SYS_ADMIN.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	help, err := r.Exec.CommandContext(ctx, "mount", "-i", "--help").CombinedOutput()
+	if err != nil || !strings.Contains(string(help), "--internal-only") {
+		return "", fmt.Errorf("%w; direct kernel mounts require mount -i (--internal-only)", helperErr)
+	}
+	return "kernel CephFS support and direct mount -i available (cephfsKernelMounts=true)", nil
 }
 
 func (entry preflightStorageClass) validationSupport(backend string) string {

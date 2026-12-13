@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	utilexec "k8s.io/utils/exec"
 	testingexec "k8s.io/utils/exec/testing"
 	"sigs.k8s.io/yaml"
 )
@@ -136,6 +137,7 @@ func TestPreflightAuditsPendingStorageClasses(t *testing.T) {
 
 				cfg := config.LoadConfiguration()
 				cfg.OverrideVal(config.PreflightLocalImmediateBindingPolicyVar, policy)
+				cfg.OverrideVal(config.FeatureGatesVar, "cephfsKernelMounts=false")
 				runner := NewPreflightRunner(cfg, exec, PreflightOptions{
 					PendingStorageClasses: pending, PendingStorageClassesConfigured: true, RequirePendingStorageClasses: true,
 				})
@@ -1576,4 +1578,63 @@ func TestPreflightPendingStorageClassesAuditUpdatesToExistingLiveClasses(t *test
 	_, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(&liveClass), pool)
 	require.Equal(t, "fail", checks["storageclass_discard_param"].Outcome)
 	require.Contains(t, checks["storageclass_discard_param"].Message, "ceph-shared (pending chart class)")
+}
+
+func TestPreflightKernelCephFSRuntime(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	sharedFilesystemProcFilesystemsPath = filepath.Join(t.TempDir(), "filesystems")
+	class := &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "kernel"}, Provisioner: DefaultDriverName,
+		Parameters: map[string]string{"datastoreIDs": "300", "cephfsMounter": "kernel"},
+	}
+	pool := []datastoreSchema.Datastore{newPreflightDatastore(300, "cephfs-a", "fs", "shared", "FILE", map[string]string{
+		"SPARKAI_CSI_SHARE_BACKEND": "cephfs", "SPARKAI_CSI_CEPHFS_FS_NAME": "cephfs-prod",
+		"SPARKAI_CSI_CEPHFS_ROOT_PATH": "/kubernetes", "SPARKAI_CSI_CEPHFS_SUBVOLUME_GROUP": "csi", "CEPH_HOST": "mon1",
+	})}
+	for _, tc := range []struct {
+		name, outcome, detail                           string
+		helper, disabled, noKernel, noMount, noInternal bool
+	}{
+		{name: "helper", helper: true, outcome: "pass", detail: "mount.ceph"},
+		{name: "direct", outcome: "pass", detail: "mount -i"},
+		{name: "disabled", disabled: true, outcome: "fail", detail: "cephfsKernelMounts=true"},
+		{name: "missing mount", noMount: true, outcome: "fail", detail: `required binary "mount"`},
+		{name: "missing internal mode", noInternal: true, outcome: "fail", detail: "mount -i"},
+		{name: "no kernel", noKernel: true, outcome: "fail", detail: "host kernel"},
+		{name: "helper without kernel", helper: true, noKernel: true, outcome: "fail", detail: "host kernel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := "nodev\tceph\n"
+			if tc.noKernel {
+				fs = "nodev\text4\n"
+			}
+			require.NoError(t, os.WriteFile(sharedFilesystemProcFilesystemsPath, []byte(fs), 0600))
+			cfg := config.LoadConfiguration()
+			cfg.OverrideVal(config.FeatureGatesVar, fmt.Sprintf("cephfsKernelMounts=%t", !tc.disabled))
+			exec := &testingexec.FakeExec{LookPathFunc: func(name string) (string, error) {
+				if (name == "mount.ceph" && !tc.helper) || (name == "mount" && tc.noMount) {
+					return "", os.ErrNotExist
+				}
+				return name, nil
+			}}
+			exec.CommandScript = []testingexec.FakeCommandAction{func(name string, args ...string) utilexec.Cmd {
+				require.Equal(t, "mount", name)
+				require.Equal(t, []string{"-i", "--help"}, args)
+				return &testingexec.FakeCmd{CombinedOutputScript: []testingexec.FakeAction{func() ([]byte, []byte, error) {
+					if tc.noInternal {
+						return []byte("usage: mount"), nil, nil
+					}
+					return []byte(" -i, --internal-only"), nil, nil
+				}}}
+			}}
+			runner := NewPreflightRunner(cfg, exec, PreflightOptions{})
+			summaries, checks := runPreflightStorageClassAudit(runner, fake.NewSimpleClientset(class), pool)
+			check := checks["cephfs_kernel_mount_prereqs"]
+			require.Equal(t, tc.outcome, check.Outcome)
+			require.Contains(t, check.Message, tc.detail)
+			if tc.outcome == "fail" {
+				require.Contains(t, summaries[0].Warnings, check.Message)
+			}
+		})
+	}
 }

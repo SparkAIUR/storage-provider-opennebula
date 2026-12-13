@@ -2,10 +2,13 @@ package driver
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -513,30 +516,118 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 	if err := sharedFilesystemKernelSupported(); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "CephFS kernel mount prerequisites failed: %v", err)
 	}
-	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err != nil {
-		return status.Errorf(codes.FailedPrecondition, "mount.ceph helper is not available in PATH: %v", err)
-	}
 	if strings.TrimSpace(session.SecretFilePath) == "" {
 		return status.Error(codes.FailedPrecondition, "CephFS kernel mounts require a secretfile path")
 	}
 
-	device := fmt.Sprintf("%s@.%s=%s", session.UserID, session.FSName, session.Subpath)
-	options := []string{
-		"mon_addr=" + sharedFilesystemKernelMonitorOption(session.Monitors),
-		"secretfile=" + session.SecretFilePath,
+	var args, options []string
+	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err == nil {
+		device := fmt.Sprintf("%s@.%s=%s", session.UserID, session.FSName, session.Subpath)
+		args = []string{"-t", "ceph", device, session.StagingTargetPath}
+		options = []string{
+			"mon_addr=" + sharedFilesystemKernelMonitorOption(session.Monitors),
+			"secretfile=" + session.SecretFilePath,
+		}
+	} else {
+		if _, err := ns.mounter.Exec.LookPath("mount"); err != nil {
+			return status.Error(codes.FailedPrecondition, "direct CephFS kernel mounts require mount -i")
+		}
+		monitors, err := kernelCephFSMonitors(ctx, session.Monitors)
+		if err != nil {
+			return err
+		}
+		options, err = directKernelCephFSOptions(session, monitors)
+		if err != nil {
+			return err
+		}
+		device := strings.Join(monitors, ",") + ":" + session.Subpath
+		args = []string{"-i", "-t", "ceph", device, session.StagingTargetPath}
 	}
 	options = append(options, uniqueStrings(session.StageMountOptions)...)
-	args := []string{"-t", "ceph", device, session.StagingTargetPath, "-o", strings.Join(options, ",")}
+	args = append(args, "-o", strings.Join(options, ","))
 
-	output, err := ns.sharedFS.run(ctx, "mount", args...)
-	if err != nil {
-		klog.V(0).ErrorS(err, "Failed to mount CephFS volume with kernel client",
-			"method", "mountSharedFilesystemKernel", "stagingTargetPath", session.StagingTargetPath, "output", string(output))
-		return status.Errorf(codes.Internal, "failed to mount CephFS volume with kernel client: %s", strings.TrimSpace(string(output)))
+	// Neither output nor the executor error is safe to log or forward. Both
+	// may echo options, even when using the helper.
+	if _, err := ns.sharedFS.run(ctx, "mount", args...); err != nil {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Error(codes.Internal, "failed to mount CephFS volume with kernel client")
 	}
 	ns.Driver.metrics.RecordCephFSSubvolume("mount", "success")
 	ns.recordSharedFilesystemTestStageMount(session)
 	return nil
+}
+
+// Without mount.ceph the kernel accepts the monitor-list device syntax and
+// mds_namespace, with no helper to translate fs/secretfile.
+func directKernelCephFSOptions(session sharedFilesystemSession, monitors []string) ([]string, error) {
+	// The kernel defaults to messenger v1 even on the standard v2 port.
+	// Match mount.ceph's v2 preference unless the caller chose a mode.
+	preferV2 := true
+	for _, monitor := range monitors {
+		if !strings.HasSuffix(monitor, ":3300") {
+			preferV2 = false
+		}
+	}
+	for _, option := range session.StageMountOptions {
+		name, _, _ := strings.Cut(option, "=")
+		switch name {
+		case "ms_mode":
+			preferV2 = false
+		case "key", "source":
+			// key= selects a kernel keyring entry instead of the CSI key.
+			return nil, status.Error(codes.InvalidArgument, "cannot override CephFS kernel credentials or source")
+		}
+	}
+
+	// ensureSharedFilesystemCredentials writes the raw base64 key plus a
+	// newline here. The separate client keyring is for ceph-fuse.
+	raw, err := os.ReadFile(session.SecretFilePath)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, "cannot read CephFS kernel secret file")
+	}
+	key := strings.TrimSuffix(string(raw), "\n")
+	if _, err := base64.StdEncoding.Strict().DecodeString(key); err != nil || validateSharedFilesystemUserKey(key) != nil {
+		return nil, status.Error(codes.FailedPrecondition, "invalid CephFS kernel secret file")
+	}
+	options := []string{"name=" + session.UserID, "secret=" + key, "mds_namespace=" + session.FSName}
+	if preferV2 {
+		options = append(options, "ms_mode=prefer-crc")
+	}
+	return options, nil
+}
+
+// Resolve names in the CSI pod instead of relying on a kernel DNS upcall.
+// Bracket IPv6 literals so a trailing port or subpath is unambiguous.
+func kernelCephFSMonitors(ctx context.Context, monitors []string) ([]string, error) {
+	var endpoints []string
+	for _, monitor := range uniqueStrings(monitors) {
+		host, port := monitor, "6789" // CEPH_MON_PORT for the monitor-list syntax
+		if strings.HasPrefix(monitor, "[") && strings.HasSuffix(monitor, "]") {
+			host = monitor[1 : len(monitor)-1]
+			if net.ParseIP(host) == nil {
+				return nil, status.Error(codes.InvalidArgument, "invalid bracketed CephFS monitor")
+			}
+		} else if net.ParseIP(monitor) == nil && strings.Contains(monitor, ":") {
+			var err error
+			host, port, err = net.SplitHostPort(monitor)
+			if err != nil || host == "" {
+				return nil, status.Error(codes.InvalidArgument, "invalid CephFS monitor address")
+			}
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return nil, status.Error(codes.InvalidArgument, "invalid CephFS monitor port")
+			}
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, status.Errorf(codes.Unavailable, "cannot resolve CephFS monitor %q", host)
+		}
+		for _, ip := range ips {
+			endpoints = append(endpoints, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+	}
+	return uniqueStrings(endpoints), nil
 }
 
 func (ns *NodeServer) recordSharedFilesystemTestStageMount(session sharedFilesystemSession) {
