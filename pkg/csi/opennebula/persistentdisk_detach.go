@@ -25,6 +25,7 @@ import (
 	"time"
 
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -127,6 +128,9 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 		}
 		reply, err := p.ctrl.Client.VMDiskDetach(ctx, nodeID, diskID)
 		if err != nil {
+			if transfer := hotplugTransferRefusal(err); transfer != nil {
+				return transfer
+			}
 			return err
 		}
 		if replacement {
@@ -154,6 +158,10 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 	if authorityErr != nil {
 		return false, authorityErr
 	}
+	var transfer *HotplugTransferInProgressError
+	if errors.As(detachErr, &transfer) {
+		return false, transfer
+	}
 	if detachErr != nil && !isDetachHotplugDeferral(detachErr) {
 		if vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID)); vmError != "" {
 			return false, fmt.Errorf("failed to detach volume %s from node %s: %w (latest OpenNebula VM error: %s)", volume, node, detachErr, vmError)
@@ -166,6 +174,22 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 		retryDetach = detachDisk
 	}
 	if err := p.waitForDetachState(ctx, hotplugTimeout, p.hotplugPollWait, func(ctx context.Context) (bool, bool, error) {
+		// Disk ownership can lag an epilog. Wait for a settled VM before
+		// interpreting the attachment census or accepting absence.
+		info, readyErr := p.readVMInfo(ctx, nodeID, vmState)
+		if readyErr == nil {
+			readyErr = verifyVMName(info, vmName)
+		}
+		var ready bool
+		if readyErr == nil {
+			ready, readyErr = hotplugReady(info)
+		}
+		if errors.As(readyErr, &transfer) {
+			return false, false, transfer
+		}
+		if readyErr != nil {
+			return false, false, deny(detachEvidenceError(ctx, "detach VM state is unavailable", readyErr))
+		}
 		_, infoErr := p.getVolumeInNode(ctx, volumeID, nodeID, vmName, true, accepted)
 		ownershipLag := accepted && errors.Is(infoErr, errAttachmentOwnershipLag)
 		attached := infoErr == nil
@@ -183,12 +207,11 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 		if ownershipLag {
 			return false, false, infoErr
 		}
-		ready, readyErr := p.nodeReadyContext(ctx, nodeID, vmName)
-		if readyErr != nil {
-			return attached, false, deny(detachEvidenceError(ctx, "detach VM state is unavailable", readyErr))
-		}
 		return attached, ready, nil
 	}, retryDetach, volume, node); err != nil {
+		if errors.As(err, &transfer) {
+			return false, transfer
+		}
 		if parentErr := ctx.Err(); parentErr != nil {
 			return false, parentErr
 		}
@@ -233,6 +256,10 @@ func detachEvidenceError(ctx context.Context, message string, cause error) error
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
 	}
+	var transfer *HotplugTransferInProgressError
+	if errors.As(cause, &transfer) {
+		return transfer
+	}
 	code := codes.Unavailable
 	if IsDatastoreConfigError(cause) {
 		code = codes.FailedPrecondition
@@ -256,8 +283,8 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 		pollInterval = time.Second
 	}
 
-	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	poll := newHotplugPoll(ctx, timeout)
+	defer poll.close()
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -287,10 +314,13 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 	}
 
 	for {
-		if deadlineCtx.Err() != nil {
-			return timedOut()
+		attached, ready, err := poll.observe(ctx, ticker.C, observe, "detach", volume, node)
+		deadlineCtx := poll.ctx
+		timeout = poll.timeout
+		var transfer *HotplugTransferInProgressError
+		if errors.As(err, &transfer) {
+			return transfer
 		}
-		attached, ready, err := observe(deadlineCtx)
 		if deadlineCtx.Err() != nil {
 			return timedOut()
 		}
@@ -309,6 +339,9 @@ func (p *PersistentDiskVolumeProvider) waitForDetachState(ctx context.Context, t
 
 			if retryPending && ready {
 				retryErr := retryDetach(deadlineCtx)
+				if errors.As(retryErr, &transfer) {
+					return transfer
+				}
 				if deadlineCtx.Err() != nil {
 					return timedOut()
 				}
@@ -350,6 +383,11 @@ func (p *PersistentDiskVolumeProvider) observeDetachDisk(ctx context.Context, vo
 	}
 	if err := verifyVMName(info, vmName); err != nil {
 		return 0, 0, false, &detachObservationError{"vm_identity", err}
+	}
+	// Generic HOTPLUG retains the existing guarded retry path. Explicit
+	// transfer phases must not be mistaken for a capacity or identity failure.
+	if state := vm.LCMState(info.LCMStateRaw); state != vm.Hotplug && isActiveHotplugTransferLCMState(state) {
+		return 0, 0, false, &HotplugTransferInProgressError{LCMState: state.String()}
 	}
 	diskID, disk, err := volumeDiskFromVM(info, volumeID, vmID, true)
 	if err != nil {
