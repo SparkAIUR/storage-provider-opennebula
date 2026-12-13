@@ -87,18 +87,23 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	}
 
 	vmResolver := &vmPoolResolver{ctrl: s.ctrl}
+	var pvRefs map[string]map[string]struct{}
 	pendingObservations := make(map[string]opennebula.HotplugObservation)
 	for _, item := range nodeList.Items {
 		base := item.DeepCopy()
 		status := item.DeepCopy()
 		node, ok := nodeByName[item.Name]
 		if !ok {
+			if pvRefs == nil {
+				pvRefs = indexPVNodeReferences(pvs.Items)
+			}
 			status.Status = inventoryv1alpha1.OpenNebulaNodeStatus{
 				ObservedGeneration: item.Generation,
 				Phase:              inventoryv1alpha1.NodePhaseNotFound,
 				DisplayState:       "NodeMissing",
 				Conditions: []metav1.Condition{
 					newCondition("KubernetesNodeFound", metav1.ConditionFalse, "NodeMissing", "Kubernetes node was not found"),
+					missingNodeCondition(ctx, vmResolver, item, pvRefs[item.Name], vasByNode[item.Name]),
 				},
 			}
 			carryConditionTransitions(item.Status.Conditions, status.Status.Conditions)
@@ -176,6 +181,97 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	return syncErr
 }
 
+// Include retained PVs and historical placement hints. A negative selector
+// excludes a node and is not evidence that the volume needs that node.
+func indexPVNodeReferences(pvs []corev1.PersistentVolume) map[string]map[string]struct{} {
+	refs := make(map[string]map[string]struct{})
+	add := func(node, pv string) {
+		node = strings.TrimSpace(node)
+		if node == "" {
+			return
+		}
+		if refs[node] == nil {
+			refs[node] = make(map[string]struct{})
+		}
+		refs[node][pv] = struct{}{}
+	}
+	addSelector := func(pv, key string, requirements []corev1.NodeSelectorRequirement) {
+		for _, req := range requirements {
+			if req.Key == key && req.Operator == corev1.NodeSelectorOpIn {
+				for _, value := range req.Values {
+					add(value, pv)
+				}
+			}
+		}
+	}
+	for i := range pvs {
+		pv := &pvs[i]
+		if affinity := pv.Spec.NodeAffinity; affinity != nil && affinity.Required != nil {
+			for _, term := range affinity.Required.NodeSelectorTerms {
+				addSelector(pv.Name, corev1.LabelHostname, term.MatchExpressions)
+				addSelector(pv.Name, "metadata.name", term.MatchFields)
+			}
+		}
+		for _, key := range []string{
+			"volume.kubernetes.io/selected-node", "csi.opennebula.io/last-attached-node",
+			"storage-provider.opennebula.sparkaiur.io/last-attached-node",
+			"storage-provider.opennebula.sparkaiur.io/preferred-last-node",
+			"storage-provider.opennebula.sparkaiur.io/preferred-node",
+			"storage-provider.opennebula.sparkaiur.io/required-node",
+		} {
+			add(pv.Annotations[key], pv.Name)
+		}
+		if csi := pv.Spec.CSI; csi != nil {
+			for _, key := range []string{"node", "nodeName", "nodeID", "nodeId", "node-name", "node-id", "hostname", "selectedNode", "lastAttachedNode", corev1.LabelHostname} {
+				add(csi.VolumeAttributes[key], pv.Name)
+			}
+		}
+	}
+	return refs
+}
+
+func missingNodeCondition(ctx context.Context, resolver *vmPoolResolver, item inventoryv1alpha1.OpenNebulaNode, pvs map[string]struct{}, vas []storagev1.VolumeAttachment) metav1.Condition {
+	const condition = "StaleNodeMissing"
+	if len(pvs) > 0 || len(vas) > 0 {
+		if pvs == nil {
+			pvs = make(map[string]struct{})
+		}
+		attachments := make(map[string]struct{}, len(vas))
+		for _, va := range vas {
+			attachments[va.Name] = struct{}{}
+			if name := va.Spec.Source.PersistentVolumeName; name != nil && *name != "" {
+				pvs[*name] = struct{}{}
+			}
+		}
+		var blockers []string
+		if len(pvs) > 0 {
+			blockers = append(blockers, "PVs "+strings.Join(sortedKeys(pvs), ", "))
+		}
+		if len(attachments) > 0 {
+			blockers = append(blockers, "VolumeAttachments "+strings.Join(sortedKeys(attachments), ", "))
+		}
+		return newCondition(condition, metav1.ConditionFalse, "ReferencingPVsPresent",
+			"Keep this OpenNebulaNode. References remain in "+strings.Join(blockers, " and "))
+	}
+	vmName := strings.TrimSpace(item.Spec.OpenNebulaVMName)
+	if vmName == "" {
+		vmName = item.Name
+	}
+	id, _, err := resolver.resolve(ctx, vmName)
+	var missing *opennebula.VMNotFoundError
+	switch {
+	case err == nil:
+		return newCondition(condition, metav1.ConditionFalse, "VMStillPresent",
+			fmt.Sprintf("Keep this OpenNebulaNode. OpenNebula VM %s (ID %d) still exists", vmName, id))
+	case !errors.As(err, &missing) || resolver.incompleteNames:
+		return newCondition(condition, metav1.ConditionUnknown, "VMLookupFailed",
+			"Keep this OpenNebulaNode. Could not verify absence of VM "+vmName)
+	default:
+		return newCondition(condition, metav1.ConditionTrue, "NoReferencingPVs",
+			"No matching VM, referencing PVs or VolumeAttachments found. This OpenNebulaNode is a candidate for removal")
+	}
+}
+
 func (s *Syncer) ensureNodeObject(ctx context.Context, node corev1.Node) error {
 	current := &inventoryv1alpha1.OpenNebulaNode{}
 	err := s.client.Get(ctx, types.NamespacedName{Name: node.Name}, current)
@@ -205,13 +301,14 @@ type vmPoolRow struct {
 }
 
 type vmPoolResolver struct {
-	ctrl         *goca.Controller
-	loaded       bool
-	err          error
-	byExactName  map[string][]int
-	byLowerName  map[string][]int
-	invalidNames map[string]error
-	idCounts     map[int]int
+	ctrl            *goca.Controller
+	loaded          bool
+	err             error
+	byExactName     map[string][]int
+	byLowerName     map[string][]int
+	invalidNames    map[string]error
+	incompleteNames bool
+	idCounts        map[int]int
 }
 
 func (r *vmPoolResolver) load(ctx context.Context) error {
@@ -266,6 +363,10 @@ func (r *vmPoolResolver) load(ctx context.Context) error {
 			rowErr = fmt.Errorf("%w: invalid VM NAME", opennebula.ErrConflictingAttachmentEvidence)
 		}
 		if rowErr != nil {
+			// An unnamed VM cannot be ruled out for a missing node.
+			if len(row.Names) != 1 || strings.TrimSpace(row.Names[0]) == "" {
+				r.incompleteNames = true
+			}
 			for _, name := range row.Names {
 				key := strings.ToLower(name)
 				if _, exists := r.invalidNames[key]; !exists {

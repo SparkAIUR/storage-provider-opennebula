@@ -3780,7 +3780,7 @@ func TestControllerPublishVolumeRejectsAlreadyAttachedWhenLocalDeviceUnconfirmed
 	payload, err := json.Marshal(report)
 	require.NoError(t, err)
 	driver := newStickyTestDriver(t, pv, pvc, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: localDeviceStateConfigMapName, Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: localDeviceStateConfigMapName, Namespace: namespaceFromServiceAccount()},
 		Data: map[string]string{
 			localDeviceReportKey("node-161", "vol-runtime-missing"): string(payload),
 		},

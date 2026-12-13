@@ -239,6 +239,13 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 			}
 		}
 	}
+	// A failed read-only audit must not block datastore reconciliation or
+	// replace the last complete observation with zeroes.
+	if s.orphanImages != nil {
+		if err := s.auditOrphanImages(ctx, pvs.Items, discoveredIDs); err != nil {
+			log.Error(err, "orphan image audit failed, retaining previous metrics")
+		}
+	}
 	return syncErr
 }
 

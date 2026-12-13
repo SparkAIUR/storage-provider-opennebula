@@ -9,6 +9,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
+	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -21,6 +22,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sort"
 	"strings"
@@ -79,6 +81,7 @@ type Syncer struct {
 	scheme                       *runtime.Scheme
 	kube                         kubernetes.Interface
 	ctrl                         *goca.Controller
+	orphanImages                 *prometheus.GaugeVec
 	bridgeIdentities             opennebula.CephBridgeIdentities
 	namespace                    string
 	resyncDatastores             time.Duration
@@ -137,7 +140,10 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	}
 	config.ApplyKubeAPIClientRateLimit(restConfig, cfg)
 
-	metricsAddr := "0"
+	metricsAddr, _ := cfg.GetString(config.MetricsEndpointVar)
+	if metricsAddr == "" {
+		metricsAddr = "0"
+	}
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		LeaderElection:         true,
@@ -164,8 +170,14 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	}
 
 	providerClient := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
+	orphanImages, err := registerOrphanImageGauge()
+	if err != nil {
+		return err
+	}
+	defer metrics.Registry.Unregister(orphanImages)
 	syncer := &Syncer{
 		client:                       mgr.GetClient(),
+		orphanImages:                 orphanImages,
 		bridgeIdentities:             bridgeIdentities,
 		apiReader:                    mgr.GetAPIReader(),
 		scheme:                       scheme,
