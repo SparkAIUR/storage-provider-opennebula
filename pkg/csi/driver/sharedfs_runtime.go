@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -95,7 +96,11 @@ func runSharedFilesystemCommand(ctx context.Context, name string, args ...string
 	}
 	cmd := sharedFilesystemCommand(ctx, name, args...)
 	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
+	// mount can echo credentials in diagnostics. Discard them at the child
+	// boundary before constructing any error strings, even in debug mode.
+	if name != "mount" || !slices.Contains(args, "ceph") {
+		cmd.Stdout, cmd.Stderr = &output, &output
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -193,7 +198,7 @@ func (ns *NodeServer) cleanupSharedFilesystemPath(ctx context.Context, path stri
 			if mountCount > 1 {
 				return fmt.Errorf("refusing cleanup of stacked mounts at %s", path)
 			}
-			if point.Type != "ceph" && point.Type != "fuse.ceph-fuse" {
+			if !isSharedFilesystemMountType(point.Type) {
 				return fmt.Errorf("refusing cleanup of non-CephFS mount %s", path)
 			}
 			mounted = true

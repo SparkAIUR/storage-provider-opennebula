@@ -150,7 +150,11 @@ func sameSharedFilesystemMount(a, b mount.MountInfo) bool {
 }
 
 func isCephFSMount(info mount.MountInfo) bool {
-	return info.FsType == "ceph" || info.FsType == "fuse.ceph-fuse"
+	return isSharedFilesystemMountType(info.FsType)
+}
+
+func isSharedFilesystemMountType(fsType string) bool {
+	return fsType == "ceph" || fsType == "fuse.ceph-fuse"
 }
 
 func (ns *NodeServer) verifySharedFilesystemStage(volumeID, path string) error {

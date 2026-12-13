@@ -59,6 +59,7 @@ WORKDIR /app
 
 RUN apk add --no-cache coreutils ceph-common ceph-fuse e2fsprogs e2fsprogs-extra xfsprogs xfsprogs-extra util-linux udev \
     && command -v resize2fs \
+    && mount -i --help | grep -q -- '--internal-only' \
     && addgroup -g 65532 -S nonroot \
     && adduser -u 65532 -S nonroot -G nonroot
 
