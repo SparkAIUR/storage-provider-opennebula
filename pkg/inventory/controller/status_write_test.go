@@ -18,6 +18,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	inventorycache "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/cache"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -29,10 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/klog/v2/textlogger"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	crlog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 type statusWriteProvider struct {
@@ -44,6 +48,7 @@ type statusWriteProvider struct {
 	vmTemplate          string
 	vmInfoPrefix        string
 	validationImages    map[int]string
+	imagePoolXML        string
 	datastoreIDs        []int
 	validationTopology  bool
 	datastorePoolXML    string
@@ -96,6 +101,8 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 		case "one.vmpool.info":
 			body = "<VM_POOL>" + vm + "</VM_POOL>"
+		case "one.imagepool.info":
+			body = provider.imagePoolXML
 		case "one.vm.info":
 			body = strings.Replace(vm, "<VM>", "<VM>"+provider.vmInfoPrefix, 1)
 		case "one.image.info":
@@ -1281,5 +1288,145 @@ func TestNodeSyncPreservesHotplugEpisodeAcrossObservations(t *testing.T) {
 			want = "HotplugStuck"
 		}
 		require.Equal(t, want, node.Status.DisplayState)
+	}
+}
+
+func TestDatastoreSyncOrphanImages(t *testing.T) {
+	var logs strings.Builder
+	ctx := crlog.IntoContext(context.Background(), textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&logs))))
+	syncer, _, provider, _ := statusWriteFixture(t)
+	gauge, err := registerOrphanImageGauge()
+	require.NoError(t, err)
+	t.Cleanup(func() { metrics.Registry.Unregister(gauge) })
+	syncer.orphanImages = gauge
+	scrape := func() string {
+		w := httptest.NewRecorder()
+		promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+	for _, pv := range []corev1.PersistentVolume{
+		{ObjectMeta: metav1.ObjectMeta{Name: "pvc-name"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pv-a"}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+			CSI: &corev1.CSIPersistentVolumeSource{Driver: validationCSIProvisioner, VolumeHandle: "pvc-handle"},
+		}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pv-b"}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+			CSI: &corev1.CSIPersistentVolumeSource{Driver: validationCSIProvisioner, VolumeHandle: "other", VolumeAttributes: map[string]string{"imageID": "3"}},
+		}}, Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased}},
+	} {
+		_, err := syncer.kube.CoreV1().PersistentVolumes().Create(ctx, &pv, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	image := func(id int, name, owner string, running int) string {
+		return fmt.Sprintf("<IMAGE><ID>%d</ID><NAME>%s</NAME><DATASTORE_ID>100</DATASTORE_ID><TEMPLATE><OWNER>%s</OWNER></TEMPLATE><RUNNING_VMS>%d</RUNNING_VMS></IMAGE>", id, name, owner, running)
+	}
+	provider.mu.Lock()
+	provider.datastoreIDs = []int{100, 101}
+	provider.imagePoolXML = "<IMAGE_POOL>" +
+		image(1, "pvc-name", validationCSIProvisioner, 0) +
+		image(2, "pvc-handle", validationCSIProvisioner, 0) +
+		image(3, "pvc-attr", validationCSIProvisioner, 0) +
+		image(4, "pvc-active", validationCSIProvisioner, 1) +
+		image(5, "pvc-foreign", "other", 0) +
+		image(6, "pvc-orphan", validationCSIProvisioner, 0) +
+		image(7, "pvc-orphan-two", validationCSIProvisioner, 0) + "</IMAGE_POOL>"
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	const ds100 = `opennebula_csi_inventory_orphan_images{datastore_id="100",datastore_name="ceph"}`
+	const ds101 = `opennebula_csi_inventory_orphan_images{datastore_id="101",datastore_name="ceph"}`
+	first := scrape()
+	require.Contains(t, first, ds100+" 2\n")
+	require.Contains(t, first, ds101+" 0\n")
+	require.Contains(t, logs.String(), "orphanCount=2")
+	require.Contains(t, logs.String(), "6/pvc-orphan")
+	require.Contains(t, logs.String(), "7/pvc-orphan-two")
+
+	// An invalid response must not make the previous orphans look resolved.
+	provider.mu.Lock()
+	provider.imagePoolXML = "<UNEXPECTED/>"
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	require.Contains(t, scrape(), ds100+" 2\n")
+
+	provider.mu.Lock()
+	provider.datastoreIDs = []int{100}
+	provider.imagePoolXML = "<IMAGE_POOL/>"
+	provider.mu.Unlock()
+	require.NoError(t, syncer.syncDatastores(ctx))
+	last := scrape()
+	require.Contains(t, last, ds100+" 0\n")
+	require.NotContains(t, last, ds101)
+}
+
+func TestNodeSyncMissingNodeReferences(t *testing.T) {
+	ctx := context.Background()
+	missing := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}
+	syncer, client, _, writes := statusWriteFixture(t, missing)
+	syncer.kube = fake.NewSimpleClientset(
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-legacy", Annotations: map[string]string{"csi.opennebula.io/last-attached-node": "gone"}}},
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-attr"}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+			CSI: &corev1.CSIPersistentVolumeSource{VolumeAttributes: map[string]string{"nodeName": "gone"}},
+		}}},
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-affinity"}, Spec: corev1.PersistentVolumeSpec{
+			NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"gone", "other"}}},
+			}}}},
+		}},
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-excluded"}, Spec: corev1.PersistentVolumeSpec{
+			NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"gone"}}},
+			}}}},
+		}},
+		&storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "va-stale"}, Spec: storagev1.VolumeAttachmentSpec{
+			NodeName: "gone", Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-attached")},
+		}},
+	)
+	read := func() metav1.Condition {
+		require.NoError(t, syncer.syncNodes(ctx))
+		var current inventoryv1alpha1.OpenNebulaNode
+		require.NoError(t, client.Get(ctx, types.NamespacedName{Name: missing.Name}, &current))
+		require.Equal(t, "NodeMissing", current.Status.DisplayState)
+		return conditionsByType(current.Status.Conditions)["StaleNodeMissing"]
+	}
+	blocked := read()
+	require.Equal(t, metav1.ConditionFalse, blocked.Status)
+	require.Equal(t, "ReferencingPVsPresent", blocked.Reason)
+	require.Contains(t, blocked.Message, "pv-affinity, pv-attached, pv-attr, pv-legacy")
+	require.Contains(t, blocked.Message, "va-stale")
+	require.NotContains(t, blocked.Message, "pv-excluded")
+	require.Equal(t, blocked, read())
+	require.Equal(t, 1, *writes)
+
+	for _, name := range []string{"pv-affinity", "pv-legacy", "pv-attr"} {
+		require.NoError(t, syncer.kube.CoreV1().PersistentVolumes().Delete(ctx, name, metav1.DeleteOptions{}))
+	}
+	require.Equal(t, "ReferencingPVsPresent", read().Reason, "a dangling attachment still blocks removal")
+	require.NoError(t, syncer.kube.StorageV1().VolumeAttachments().Delete(ctx, "va-stale", metav1.DeleteOptions{}))
+	clear := read()
+	require.Equal(t, metav1.ConditionTrue, clear.Status)
+	require.Equal(t, "NoReferencingPVs", clear.Reason)
+}
+
+func TestNodeSyncMissingNodeWithVM(t *testing.T) {
+	ctx := context.Background()
+	missing := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "gone"}, Spec: inventoryv1alpha1.OpenNebulaNodeSpec{OpenNebulaVMName: "node-test"}}
+	syncer, client, _, _ := statusWriteFixture(t, missing)
+	require.NoError(t, syncer.syncNodes(ctx))
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: missing.Name}, missing))
+	condition := conditionsByType(missing.Status.Conditions)["StaleNodeMissing"]
+	require.Equal(t, metav1.ConditionFalse, condition.Status)
+	require.Equal(t, "VMStillPresent", condition.Reason)
+}
+
+func TestMissingNodeConditionRequiresConfirmedVMAbsence(t *testing.T) {
+	item := inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}
+	for _, resolver := range []*vmPoolResolver{
+		{loaded: true, err: errors.New("unavailable")},
+		{loaded: true, incompleteNames: true},
+		{loaded: true, byExactName: map[string][]int{"gone": {1, 2}}},
+	} {
+		condition := missingNodeCondition(context.Background(), resolver, item, nil, nil)
+		require.Equal(t, metav1.ConditionUnknown, condition.Status)
+		require.Equal(t, "VMLookupFailed", condition.Reason)
 	}
 }

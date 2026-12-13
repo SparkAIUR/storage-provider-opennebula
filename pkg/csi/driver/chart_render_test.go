@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilversion "k8s.io/apimachinery/pkg/util/version"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
@@ -206,7 +207,13 @@ func TestStorageClassReconcileRenderContract(t *testing.T) {
 	}
 	version, err := exec.Command(helm, "version", "--template", "{{.Version}}").Output()
 	require.NoError(t, err)
-	require.Equal(t, "v3.21.4", strings.TrimSpace(string(version)))
+	actual := strings.TrimSpace(string(version))
+	parsed, err := utilversion.ParseSemantic(actual)
+	require.NoError(t, err)
+	require.True(t, parsed.AtLeast(utilversion.MustParseSemantic("v3.14.0")), "Helm >= v3.14.0 required, got %s", actual)
+	if expected := os.Getenv("STORAGECLASS_RECONCILE_EXPECTED_HELM_VERSION"); expected != "" {
+		require.Equal(t, expected, actual)
+	}
 	chartDir := os.Getenv("STORAGECLASS_RECONCILE_CHART_DIR")
 	if chartDir == "" {
 		chartDir = "../../../helm/opennebula-csi"

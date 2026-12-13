@@ -457,7 +457,9 @@ func TestAttachmentReconcilerPrunesDeletedVolumeState(t *testing.T) {
 			}
 			payload, err := json.Marshal(report)
 			require.NoError(t, err)
-			require.NoError(t, driver.kubeRuntime.UpsertConfigMapData(context.Background(), "default", localDeviceStateConfigMapName, map[string]string{
+			// ARC runners mount a service account with a non-default namespace.
+			reportNamespace := namespaceFromServiceAccount()
+			require.NoError(t, driver.kubeRuntime.UpsertConfigMapData(ctx, reportNamespace, localDeviceStateConfigMapName, map[string]string{
 				localDeviceReportKey("node-a", volume): string(payload),
 			}))
 
@@ -473,7 +475,7 @@ func TestAttachmentReconcilerPrunesDeletedVolumeState(t *testing.T) {
 			_, history := driver.volumeHistory.Get(volume)
 			_, repair := driver.volumeRepairState.Get(volume)
 			_, control := driver.volumeRecoveryControl.Get(volume)
-			cm, getErr := driver.kubeRuntime.client.CoreV1().ConfigMaps("default").Get(ctx, localDeviceStateConfigMapName, metav1.GetOptions{})
+			cm, getErr := driver.kubeRuntime.client.CoreV1().ConfigMaps(reportNamespace).Get(ctx, localDeviceStateConfigMapName, metav1.GetOptions{})
 			require.NoError(t, getErr)
 			_, reportPresent := cm.Data[localDeviceReportKey("node-a", volume)]
 			assert.Equal(t, live, sticky, "sticky hold")
@@ -531,7 +533,7 @@ func TestAttachmentReconcilerPreservesMalformedAndReplacedDeviceReports(t *testi
 				current = string(payload)
 			}
 			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: localDeviceStateConfigMapName, UID: "report-map", ResourceVersion: "1"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespaceFromServiceAccount(), Name: localDeviceStateConfigMapName, UID: "report-map", ResourceVersion: "1"},
 				Data:       map[string]string{key: raw},
 			}
 			driver := newAttachmentTestDriver(pv, pvc, node, cm)
@@ -540,7 +542,7 @@ func TestAttachmentReconcilerPreservesMalformedAndReplacedDeviceReports(t *testi
 			reportReads := 0
 			if deletable {
 				client.PrependReactor("get", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
-					if action.(ktesting.GetAction).GetName() != cm.Name {
+					if action.GetNamespace() != cm.Namespace || action.(ktesting.GetAction).GetName() != cm.Name {
 						return false, nil, nil
 					}
 					reportReads++
