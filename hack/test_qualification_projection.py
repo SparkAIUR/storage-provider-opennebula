@@ -1452,7 +1452,13 @@ class WorkflowPublicationTest(RestrictedFixture, unittest.TestCase):
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
             cwd=self.checkout,
-            env=dict(os.environ, GITHUB_SHA=self.sha, UV_OFFLINE="1", UV_PYTHON=sys.executable, **env),
+            env=dict(
+                os.environ,
+                GITHUB_SHA=self.sha,
+                UV_OFFLINE="1",
+                UV_PYTHON=getattr(sys, "_base_executable", sys.executable),
+                **env,
+            ),
             text=True,
             capture_output=True,
         )

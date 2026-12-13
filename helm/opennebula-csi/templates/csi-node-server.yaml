@@ -26,6 +26,10 @@ spec:
     spec:
       serviceAccountName: {{ include "opennebula-csi.nodeServiceAccountName" . }}
       priorityClassName: system-node-critical
+      {{- if or .Values.node.hostNetwork (and .Values.featureGates .Values.featureGates.cephfsKernelMounts) }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}

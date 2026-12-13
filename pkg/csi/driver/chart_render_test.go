@@ -910,3 +910,24 @@ func TestChartRenderUdevSettleTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestChartRenderNodeHostNetworkForKernelCephFS(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		values    map[string]any
+		wantHost  bool
+		wantDNSPol corev1.DNSPolicy
+	}{
+		{"default", nil, false, ""},
+		{"kernel cephfs gate enabled", map[string]any{"featureGates": map[string]any{"cephfsKernelMounts": true}}, true, corev1.DNSClusterFirstWithHostNet},
+		{"explicit node hostNetwork", map[string]any{"node": map[string]any{"hostNetwork": true}}, true, corev1.DNSClusterFirstWithHostNet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderChartTemplatesWithInput(t, tc.values)
+			var nodes appsv1.DaemonSet
+			require.NoError(t, yaml.UnmarshalStrict([]byte(rendered["opennebula-csi/templates/csi-node-server.yaml"]), &nodes))
+			require.Equal(t, tc.wantHost, nodes.Spec.Template.Spec.HostNetwork)
+			require.Equal(t, tc.wantDNSPol, nodes.Spec.Template.Spec.DNSPolicy)
+		})
+	}
+}
