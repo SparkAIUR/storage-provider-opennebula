@@ -103,7 +103,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			klog.Warningf("volume %s attach validation warning: %s", volume, warning)
 		}
 	}
-	effectiveParams, migrateImageDevPrefix, err := p.prepareAttachDiskParams(volume, volumeImage, nodeID, vmName, params, report)
+	effectiveParams, migrateImageDevPrefix, err := p.prepareAttachDiskParams(ctx, volume, volumeImage, nodeID, vmName, params, report)
 	if err != nil {
 		return err
 	}
@@ -164,6 +164,9 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			authRefused := errors.As(err, &refusal) && strings.TrimSpace(refusal.Msg) != "" &&
 				(refusal.Code == gocaerrors.OneAuthenticationError || refusal.Code == gocaerrors.OneAuthorizationError)
 			dispatch.definitelyIdle = authRefused || isDefinitiveHotplugRefusal(err)
+		}
+		if transfer := hotplugTransferRefusal(err); transfer != nil {
+			return transfer
 		}
 		var response *gocaerrors.ResponseError
 		if errors.As(err, &response) {
@@ -256,7 +259,7 @@ func (p *PersistentDiskVolumeProvider) InspectHostArtifactAttachmentTarget(ctx c
 	for k, v := range params {
 		effectiveParams[k] = v
 	}
-	policy := p.DiskBusPolicy()
+	policy := p.attachDiskBusPolicy(ctx, volume)
 	devPrefix, err := ValidateDevPrefix(effectiveParams["devPrefix"])
 	if err == nil && devPrefix != "" {
 		effectiveParams["devPrefix"] = devPrefix
@@ -482,11 +485,10 @@ func (p *PersistentDiskVolumeProvider) observePinnedAttachState(ctx context.Cont
 	if err := verifyVMName(vmInfo, vmName); err != nil {
 		return false, false, err
 	}
-	_, vmLCMState, err := vmInfo.State()
+	ready, err := hotplugReady(vmInfo)
 	if err != nil {
-		return false, false, fmt.Errorf("failed to get VM state: %w", err)
+		return false, false, err
 	}
-	ready := vmLCMState == vm.Running
 
 	disks := vmInfo.Template.GetDisks()
 	attachedToNode := false
@@ -622,7 +624,7 @@ func (p *PersistentDiskVolumeProvider) inspectAttachmentEnvironmentForImage(ctx 
 	return report, nil
 }
 
-func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(volume string, volumeImage *img.Image, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (map[string]string, string, error) {
+func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Context, volume string, volumeImage *img.Image, nodeID int, vmName string, params map[string]string, report *DatastoreEnvironmentReport) (map[string]string, string, error) {
 	effective := make(map[string]string, len(params)+1)
 	for k, v := range params {
 		effective[k] = v
@@ -639,7 +641,7 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(volume string, vo
 		}
 	}
 
-	policy := p.DiskBusPolicy()
+	policy := p.attachDiskBusPolicy(ctx, volume)
 	devPrefix, err := ValidateDevPrefix(effective["devPrefix"])
 	if err != nil {
 		return nil, "", err
@@ -686,6 +688,9 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(volume string, vo
 			}
 			klog.Warningf("Skipping virtio-scsi migration override for volume %s onto VM %s (ID %d): VM template was not observed", volume, vmName, nodeID)
 		case scsiStatus.HasVirtioSCSIController:
+			if DevPrefixMigrationRequested(ctx, volume) {
+				klog.InfoS("Applying per-volume virtio-scsi migration", "volume", volume, "node", vmName, "vmID", nodeID, "from", guardDevPrefix, "to", "sd", "annotation", MigrateDevPrefixAnnotation)
+			}
 			migrateImageDevPrefix = "sd"
 			guardDevPrefix = "sd"
 			effective["devPrefix"] = "sd"
@@ -897,8 +902,8 @@ func (p *PersistentDiskVolumeProvider) waitForAttachState(ctx context.Context, t
 		pollInterval = time.Second
 	}
 
-	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	poll := newHotplugPoll(ctx, timeout)
+	defer poll.close()
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -930,10 +935,13 @@ func (p *PersistentDiskVolumeProvider) waitForAttachState(ctx context.Context, t
 	}
 
 	for {
-		if deadlineCtx.Err() != nil {
-			return timedOut()
+		attached, ready, err := poll.observe(ctx, ticker.C, observe, "attach", volume, node)
+		deadlineCtx := poll.ctx
+		timeout = poll.timeout
+		var transfer *HotplugTransferInProgressError
+		if errors.As(err, &transfer) {
+			return transfer
 		}
-		attached, ready, err := observe(deadlineCtx)
 		if deadlineCtx.Err() != nil {
 			return timedOut()
 		}
@@ -952,6 +960,9 @@ func (p *PersistentDiskVolumeProvider) waitForAttachState(ctx context.Context, t
 
 		if retryPending && ready && !attached && deadlineCtx.Err() == nil {
 			retryErr := retryAttach(deadlineCtx)
+			if errors.As(retryErr, &transfer) {
+				return transfer
+			}
 			if deadlineCtx.Err() != nil {
 				return timedOut()
 			}

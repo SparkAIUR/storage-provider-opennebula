@@ -105,6 +105,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		return &csi.ControllerPublishVolumeResponse{PublishContext: publishContext}, nil
 	}
 
+	ctx = opennebula.WithHotplugTransferConfig(ctx, s.driver.PluginConfig)
 	publishNode, err := s.publishNodeIdentity(ctx, req.NodeId)
 	if err != nil {
 		return nil, err
@@ -133,6 +134,13 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		runtimeCtx = pvAdmission.binding
 		ctx = context.WithValue(ctx, publishPVImageCheckKey{}, pvAdmission)
 		ctx = withRuntimeContext(ctx, runtimeCtx)
+		if runtimeCtx != nil {
+			var claim map[string]string
+			if runtimeCtx.verifiedClaimBinding {
+				claim = runtimeCtx.PVCAnnotations
+			}
+			ctx = opennebula.WithDevPrefixMigration(ctx, req.VolumeId, runtimeCtx.PVAnnotations, claim)
+		}
 	}
 
 	nodeID, err := s.volumeProvider.NodeExists(ctx, req.NodeId)
@@ -485,6 +493,13 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 				cleanupErr = s.releaseUnsentPublishMove(queueCtx, req, originalMoveAdmission, reservation, publishNode, nodeID, volumeID)
 			}
 		}
+		var transfer *opennebula.HotplugTransferInProgressError
+		if errors.As(err, &transfer) {
+			if cleanupErr != nil {
+				return unsentCleanupFailure(transfer, cleanupErr)
+			}
+			return transfer.GRPCStatus().Err()
+		}
 		if ctxErr := queueCtx.Err(); ctxErr != nil {
 			if cleanupErr != nil {
 				klog.Warningf("Unsent Ceph attach preparation was retained because cleanup could not be proven: cause=%v cleanup=%v", ctxErr, cleanupErr)
@@ -608,6 +623,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 }
 
 func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	ctx = opennebula.WithHotplugTransferConfig(ctx, s.driver.PluginConfig)
 	klog.V(1).InfoS("ControllerUnpublishVolume called", "req", protosanitizer.StripSecrets(req))
 	if req.VolumeId == "" {
 		klog.V(0).ErrorS(nil, "method", "ControllerUnpublishVolume", "ControllerUnpublishVolume called with empty volume ID")
@@ -861,6 +877,10 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		detachStarted := time.Now()
 		accepted, err := s.detachVolumeWithAuthority(queueCtx, req.VolumeId, req.NodeId, physicalDetachIdentity{imageID: volumeID, vmID: nodeID, diskID: -1, ceph: ceph, backend: backend})
 		if err != nil {
+			var transfer *opennebula.HotplugTransferInProgressError
+			if errors.As(err, &transfer) {
+				return transfer.GRPCStatus().Err()
+			}
 			if status.Code(err) != codes.Unknown || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}

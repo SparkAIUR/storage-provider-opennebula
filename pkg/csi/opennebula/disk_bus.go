@@ -1,6 +1,7 @@
 package opennebula
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -31,6 +32,13 @@ type DiskBusPolicy struct {
 	DefaultDevPrefix            string
 	Q35SCSIGuardMode            string
 	VirtioSCSIMigrationOverride bool
+}
+
+// attachDiskBusPolicy only changes the request's copy of the cluster policy.
+func (p *PersistentDiskVolumeProvider) attachDiskBusPolicy(ctx context.Context, volume string) DiskBusPolicy {
+	policy := p.DiskBusPolicy()
+	policy.VirtioSCSIMigrationOverride = policy.VirtioSCSIMigrationOverride || DevPrefixMigrationRequested(ctx, volume)
+	return policy
 }
 
 // VMVirtioSCSIStatus summarizes whether an OpenNebula VM exposes a virtio-scsi

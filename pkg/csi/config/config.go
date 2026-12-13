@@ -45,6 +45,7 @@ const (
 	VMHotplugTimeoutBaseVar                    = "ONE_CSI_VM_HOTPLUG_TIMEOUT_BASE_SECONDS"
 	VMHotplugTimeoutPer100GiVar                = "ONE_CSI_VM_HOTPLUG_TIMEOUT_PER_100GI_SECONDS"
 	VMHotplugTimeoutMaxVar                     = "ONE_CSI_VM_HOTPLUG_TIMEOUT_MAX_SECONDS"
+	HotplugActiveTransferMaxTimeoutSecondsVar  = "ONE_CSI_HOTPLUG_ACTIVE_TRANSFER_MAX_TIMEOUT_SECONDS"
 	VMHotplugStuckCooldownSecondsVar           = "ONE_CSI_VM_HOTPLUG_STUCK_VM_COOLDOWN_SECONDS"
 	NodeDeviceDiscoveryTimeoutVar              = "ONE_CSI_NODE_DEVICE_DISCOVERY_TIMEOUT_SECONDS"
 	NodeExpandVerifyTimeoutSecondsVar          = "ONE_CSI_NODE_EXPAND_VERIFY_TIMEOUT_SECONDS"
@@ -136,6 +137,7 @@ const (
 	defaultVMHotplugTimeoutBase                    = 120
 	defaultVMHotplugTimeoutStep                    = 60
 	defaultVMHotplugTimeoutMax                     = 900
+	DefaultHotplugActiveTransferMaxTimeoutSeconds  = 3600
 	defaultVMHotplugCooldown                       = 300
 	defaultNodeDeviceDiscoveryTimeout              = 30
 	defaultNodeExpandVerifyTimeoutSeconds          = 120
@@ -270,6 +272,7 @@ func initViper() *viper.Viper {
 	viper.SetDefault(VMHotplugTimeoutBaseVar, defaultVMHotplugTimeoutBase)
 	viper.SetDefault(VMHotplugTimeoutPer100GiVar, defaultVMHotplugTimeoutStep)
 	viper.SetDefault(VMHotplugTimeoutMaxVar, defaultVMHotplugTimeoutMax)
+	viper.SetDefault(HotplugActiveTransferMaxTimeoutSecondsVar, DefaultHotplugActiveTransferMaxTimeoutSeconds)
 	viper.SetDefault(VMHotplugStuckCooldownSecondsVar, defaultVMHotplugCooldown)
 	viper.SetDefault(NodeDeviceDiscoveryTimeoutVar, defaultNodeDeviceDiscoveryTimeout)
 	viper.SetDefault(NodeExpandVerifyTimeoutSecondsVar, defaultNodeExpandVerifyTimeoutSeconds)
