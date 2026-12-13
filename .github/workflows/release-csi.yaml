@@ -10,7 +10,7 @@ jobs:
   verify:
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: spark-ci
     steps:
       - uses: actions/checkout@v4
         with:

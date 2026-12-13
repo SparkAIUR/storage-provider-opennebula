@@ -24,7 +24,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/') && inputs.qualification_artifact_id == '' && inputs.qualification_artifact_digest == ''
     environment: csi-stable-promotion
     permissions: {contents: write, packages: write, actions: read}
-    runs-on: ubuntu-latest
+    runs-on: spark
     steps:
       - uses: actions/checkout@v4
       - name: Require configured protected publication environment

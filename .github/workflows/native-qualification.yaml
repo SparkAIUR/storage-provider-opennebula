@@ -24,7 +24,7 @@ permissions:
 jobs:
   preflight:
     if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.ref == 'refs/heads/release/csi-0.6.0' && github.run_attempt == 1
-    runs-on: ubuntu-latest
+    runs-on: spark
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,7 +36,7 @@ jobs:
   record:
     needs: preflight
     environment: csi-native-qualification
-    runs-on: ubuntu-latest
+    runs-on: spark
     steps:
       - uses: actions/checkout@v4
         with:
