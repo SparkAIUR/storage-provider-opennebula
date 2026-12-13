@@ -49,7 +49,7 @@ jobs:
           go test -race -timeout 15m ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...
 
       - name: Verify release evidence tooling
-        run: uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'
+        run: env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'
 
       - name: Lint chart
         run: helm lint helm/opennebula-csi
