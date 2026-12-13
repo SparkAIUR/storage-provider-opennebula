@@ -18,7 +18,7 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const serviceAccountNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+var serviceAccountNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 type ControllerLeadership struct {
 	enabled         bool

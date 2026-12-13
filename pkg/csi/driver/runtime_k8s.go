@@ -1242,7 +1242,11 @@ func buildPVAnnotationPatch(report PlacementReport, observed *corev1.PersistentV
 }
 
 func namespaceFromServiceAccount() string {
-	data, err := os.ReadFile(filepath.Clean("/var/run/secrets/kubernetes.io/serviceaccount/namespace"))
+	path := strings.TrimSpace(serviceAccountNamespacePath)
+	if path == "" {
+		return "default"
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return "default"
 	}
