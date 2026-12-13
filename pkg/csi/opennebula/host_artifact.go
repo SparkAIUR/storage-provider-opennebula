@@ -7,6 +7,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
+	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 )
 
 const HostArtifactConflictClassification = "host_local_lv_conflict"
@@ -154,4 +158,63 @@ func HostArtifactConflictFromMessage(raw string, target HostArtifactAttachmentTa
 		RawMessage:     raw,
 		Cause:          cause,
 	}, true
+}
+
+// OpenNebula keeps USER_TEMPLATE.ERROR across successful operations. Timestamps
+// without a zone use UTC, matching the controller's attempt clock.
+var vmErrorTime = regexp.MustCompile(`\b(?:` +
+	`[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d \d{4}|` +
+	`\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?|` +
+	`[A-Za-z]{3}, \d{1,2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d (?:GMT|UTC|[+-]\d{4})` +
+	`)\b`)
+
+func currentVMError(message, before string, started time.Time) bool {
+	if message == "" || message == before {
+		return false
+	}
+	stamp := vmErrorTime.FindString(message)
+	if stamp == "" {
+		return true
+	}
+	if stamp[0] >= '0' && stamp[0] <= '9' {
+		stamp = strings.Replace(stamp, " ", "T", 1)
+	}
+	for _, layout := range []string{time.ANSIC, time.RFC3339, "2006-01-02T15:04:05-0700", "2006-01-02T15:04:05", time.RFC1123Z, time.RFC1123} {
+		if observed, err := time.Parse(layout, stamp); err == nil {
+			return !observed.Before(started.Add(-5 * time.Second))
+		}
+	}
+	return true
+}
+
+// QuarantineRecovered requires a consistent attachment census and a fresh read
+// of the expected VM. A failed lookup is never evidence of recovery.
+func (p *PersistentDiskVolumeProvider) QuarantineRecovered(ctx context.Context, target HostArtifactAttachmentTarget) bool {
+	if strings.TrimSpace(target.VolumeHandle) == "" || strings.TrimSpace(target.NodeName) == "" {
+		return false
+	}
+	metadata, err := p.InspectVolumeAttachment(ctx, target.VolumeHandle, target.NodeName)
+	if err != nil || metadata.RequestedNodeID <= 0 || (target.VMID > 0 && metadata.RequestedNodeID != target.VMID) ||
+		(target.ImageID > 0 && metadata.ImageID != target.ImageID) {
+		return false
+	}
+	info, err := p.readVMInfo(ctx, metadata.RequestedNodeID, vmState|vmDisks)
+	if err != nil || info.Name != metadata.requestedVMName {
+		return false
+	}
+	state, lcm, err := info.State()
+	if err != nil || state != vm.Active || lcm != vm.Running {
+		return false
+	}
+	slot, disk, err := volumeDiskFromVM(info, metadata.ImageID, info.ID, true)
+	if metadata.ImageRunningVMs == 0 {
+		return metadata.ImageStateRaw == int(img.Ready) && errors.Is(err, ErrAttachmentNotFound)
+	}
+	if err != nil || metadata.ImageRunningVMs != 1 || !metadata.AttachedToRequestedNode ||
+		(target.DiskID > 0 && target.DiskID != slot) {
+		return false
+	}
+	record, err := attachmentDiskRecord(info, info.Template.GetDisks(), *disk, metadata.ImageID)
+	return err == nil && !record.ReplacementMarked && record == metadata.DiskRecords[0] &&
+		(target.Target == "" || target.Target == record.Target)
 }

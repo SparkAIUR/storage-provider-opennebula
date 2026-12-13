@@ -306,3 +306,76 @@ func TestConfigMapJSONStoreWatchSync(t *testing.T) {
 		t.Fatal("WatchSync did not stop after context cancellation")
 	}
 }
+
+func TestQuarantineConfigMapGC(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	old := now.Add(-2 * time.Hour)
+	for _, name := range []string{volumeQuarantineStateConfigMapName, hostArtifactStateConfigMapName} {
+		t.Run(name, func(t *testing.T) {
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, Data: map[string]string{"state": " \n\t", "blank": "", "broken": "{", "empty": "{}", "null": "null"}}
+			for _, row := range []struct {
+				key                 string
+				first, last, expiry time.Time
+			}{
+				{"expired", old, old, old.Add(time.Hour)},
+				{"old", old, old, time.Time{}},
+				{"first", old, time.Time{}, time.Time{}},
+				{"missing", time.Time{}, time.Time{}, time.Time{}},
+				{"recent", old, now, time.Time{}},
+				{"active", old, old, now.Add(time.Hour)},
+			} {
+				var state any = VolumeQuarantineState{VolumeID: row.key, Reason: "drift", FirstObservedAt: row.first, LastObservedAt: row.last, ExpiresAt: row.expiry, FailureCount: 1}
+				if name == hostArtifactStateConfigMapName {
+					state = HostArtifactQuarantineState{Key: row.key, VolumeID: row.key, Reason: hostArtifactReason, FirstObservedAt: row.first, LastObservedAt: row.last, ExpiresAt: row.expiry, FailureCount: 1}
+				}
+				data, err := json.Marshal(state)
+				require.NoError(t, err)
+				cm.Data[row.key] = string(data)
+			}
+			client := fake.NewSimpleClientset(cm)
+			rt := &KubeRuntime{enabled: true, client: client}
+			if name == hostArtifactStateConfigMapName {
+				m := NewHostArtifactQuarantineManager(rt, "default")
+				require.NoError(t, m.LoadFromConfigMap(ctx))
+				require.Len(t, m.Snapshot(), 2)
+			} else {
+				m := NewVolumeQuarantineManager(rt, "default")
+				require.NoError(t, m.LoadFromConfigMap(ctx))
+				require.Len(t, m.Snapshot(), 2)
+			}
+			after, err := rt.GetConfigMap(ctx, "default", name)
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{"active": cm.Data["active"], "recent": cm.Data["recent"]}, after.Data)
+		})
+	}
+}
+
+func TestQuarantineGCRechecksConflictAndResetsOldFailures(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	old := now.Add(-time.Hour)
+	client := fake.NewSimpleClientset()
+	m := NewVolumeQuarantineManager(&KubeRuntime{enabled: true, client: client}, "default")
+	previous := VolumeQuarantineState{VolumeID: "vol", Reason: metadataDriftReason, FirstObservedAt: old, LastObservedAt: old, FailureCount: 1}
+	require.NoError(t, m.Set(ctx, "vol", previous))
+	renewed := previous
+	renewed.LastObservedAt = now
+	renewed.ExpiresAt = now.Add(time.Hour)
+	injectQuarantineConflict(t, client, renewed)
+	require.NoError(t, m.LoadFromConfigMap(ctx))
+	require.Equal(t, renewed, m.Snapshot()["vol"])
+
+	previous.VolumeID = "recently-reused"
+	require.NoError(t, m.Set(ctx, previous.VolumeID, previous))
+	require.NoError(t, m.runtime.UpsertConfigMapData(ctx, "default", volumeQuarantineStateConfigMapName, map[string]string{"state": " "}))
+	first, active, err := m.MarkFailure(ctx, previous, 2, time.Hour)
+	require.NoError(t, err)
+	require.False(t, active)
+	require.Equal(t, 1, first.FailureCount)
+	require.True(t, first.FirstObservedAt.After(old))
+	after, err := m.GetConfigMap(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, after.Data, "state")
+	require.Contains(t, after.Data, "vol")
+}

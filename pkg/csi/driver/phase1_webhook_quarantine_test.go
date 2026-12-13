@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -216,4 +218,92 @@ func TestPhase1WebhookHistoricalOwnerCannotRelaxExplicitRequirement(t *testing.T
 		require.Equal(t, explicit.Source, got.Source)
 		require.Equal(t, []string{historical.Source, explicit.Source, preferred.Source}, got.Sources)
 	}
+}
+
+func TestQuarantineVerification(t *testing.T) {
+	for _, healthy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("healthy=%v", healthy), func(t *testing.T) {
+			ctx := t.Context()
+			rt := &KubeRuntime{enabled: true, client: fake.NewSimpleClientset()}
+			volume := NewVolumeQuarantineManager(rt, "default")
+			host := NewHostArtifactQuarantineManager(rt, "default")
+			v, _, err := volume.MarkFailure(ctx, VolumeQuarantineState{VolumeID: "vol", RequestedNode: "node", Reason: metadataDriftReason}, 1, time.Hour)
+			require.NoError(t, err)
+			h, _, err := host.MarkFailure(ctx, HostArtifactQuarantineState{VolumeID: "vol", NodeName: "node", Key: "vm-11.disk-2", ImageID: 7, VMID: 11, DiskID: 2}, 1, time.Hour)
+			require.NoError(t, err)
+			volumeCalls, hostCalls := 0, 0
+			volume.verifier = func(_ context.Context, got VolumeQuarantineState) bool {
+				volumeCalls++
+				require.Equal(t, v, got)
+				return healthy
+			}
+			host.verifier = func(_ context.Context, got HostArtifactQuarantineState) bool {
+				hostCalls++
+				require.Equal(t, h, got)
+				return healthy
+			}
+			for range 2 {
+				require.NoError(t, volume.RefreshEntry(ctx, "vol"))
+				_, active := volume.GetActive("vol", time.Now())
+				require.Equal(t, !healthy, active)
+				require.NoError(t, host.RefreshVolume(ctx, "vol"))
+				require.Equal(t, !healthy, len(host.Snapshot()) != 0)
+				_, active = host.GetActive(h.Key, time.Now())
+				require.Equal(t, !healthy, active)
+			}
+			require.Equal(t, 1, volumeCalls)
+			require.Equal(t, 1, hostCalls)
+			for _, name := range []string{hostArtifactStateConfigMapName, volumeQuarantineStateConfigMapName} {
+				cm, err := rt.GetConfigMap(ctx, "default", name)
+				require.NoError(t, err)
+				require.Equal(t, healthy, len(cm.Data) == 0)
+			}
+		})
+	}
+}
+
+func TestQuarantineVerificationPreservesRenewal(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewSimpleClientset()
+	m := NewVolumeQuarantineManager(&KubeRuntime{enabled: true, client: client}, "default")
+	initial, _, err := m.MarkFailure(ctx, VolumeQuarantineState{VolumeID: "vol", RequestedNode: "node", Reason: metadataDriftReason}, 1, time.Hour)
+	require.NoError(t, err)
+	renewed := initial
+	renewed.FailureCount++
+	injectQuarantineConflict(t, client, renewed)
+	m.verifier = func(context.Context, VolumeQuarantineState) bool { return true }
+	_, active := m.GetActive("vol", time.Now())
+	require.True(t, active)
+	require.NoError(t, m.LoadFromConfigMap(ctx))
+	require.Equal(t, renewed, m.Snapshot()["vol"])
+}
+
+func TestQuarantineControllerRecovery(t *testing.T) {
+	ctx := t.Context()
+	provider, wire := nodeAttachmentProvider(t)
+	t.Setenv(config.OpenNebulaRPCEndpointVar, wire.endpoint)
+	t.Setenv(config.OpenNebulaCredentialsVar, "fixture:fixture")
+	driver := newStickyTestDriver(t)
+	server := NewControllerServer(driver, provider, nil)
+	const volume = "volume-test"
+	const node = "node-old"
+	_, _, err := driver.volumeQuarantine.MarkFailure(ctx, VolumeQuarantineState{VolumeID: volume, RequestedNode: node, Reason: metadataDriftReason}, 1, time.Hour)
+	require.NoError(t, err)
+	_, active, err := server.activeVolumeQuarantine(ctx, volume)
+	require.NoError(t, err)
+	require.False(t, active)
+
+	target := opennebula.HostArtifactAttachmentTarget{VolumeHandle: volume, VMID: 41, NodeName: node, ImageID: 7, DiskID: 2, Target: "vdb"}
+	state := hostArtifactStateFromConflict(volume, &opennebula.HostArtifactConflictError{Target: target})
+	_, _, err = driver.hostArtifactQuarantine.MarkFailure(ctx, state, 1, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, server.checkHostArtifactAttachTarget(ctx, newPublishReq(volume, node), &target))
+	for _, name := range []string{hostArtifactStateConfigMapName, volumeQuarantineStateConfigMapName} {
+		cm, err := driver.kubeRuntime.GetConfigMap(ctx, "default", name)
+		require.NoError(t, err)
+		require.Empty(t, cm.Data)
+	}
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	require.Empty(t, wire.mutations)
 }

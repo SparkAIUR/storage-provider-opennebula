@@ -22,6 +22,7 @@ type ConfigMapJSONStoreOptions[T any] struct {
 	DefaultNamespace bool
 	UseAuthorityJSON bool
 	StateLabel       string
+	PruneEntry       func(raw string, now time.Time) bool
 	DecodeEntry      func(key, raw string, state *T) (cacheKey string, keep bool)
 }
 
@@ -72,12 +73,41 @@ func (s *ConfigMapJSONStore[T]) stateLabel() string {
 	return "configmap state"
 }
 
+// loadAndPrune is opt-in. Admission reads still use GetConfigMap and retain
+// their strict validation. Retry from fresh data if another controller writes.
+func (s *ConfigMapJSONStore[T]) loadAndPrune(ctx context.Context) (*corev1.ConfigMap, error) {
+	if s.opts.PruneEntry == nil {
+		return s.GetConfigMap(ctx)
+	}
+	var cm *corev1.ConfigMap
+	err := retryOnConflict(retry.DefaultRetry, func() error {
+		var err error
+		cm, err = s.GetConfigMap(ctx)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		initial := len(cm.Data)
+		for key, raw := range cm.Data {
+			if strings.TrimSpace(raw) == "" || s.opts.PruneEntry(raw, now) {
+				delete(cm.Data, key)
+			}
+		}
+		if len(cm.Data) == initial {
+			return nil
+		}
+		cm, err = s.runtime.client.CoreV1().ConfigMaps(s.namespace).Update(ctx, cm, metav1.UpdateOptions{})
+		return err
+	})
+	return cm, err
+}
+
 // Load refreshes the in-memory cache from the backing ConfigMap.
 func (s *ConfigMapJSONStore[T]) Load(ctx context.Context) error {
 	if !s.Enabled() {
 		return nil
 	}
-	cm, err := s.GetConfigMap(ctx)
+	cm, err := s.loadAndPrune(ctx)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			s.mu.Lock()
@@ -89,6 +119,9 @@ func (s *ConfigMapJSONStore[T]) Load(ctx context.Context) error {
 	}
 	loaded := map[string]T{}
 	for key, raw := range cm.Data {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
 		var state T
 		var decodeErr error
 		if s.opts.UseAuthorityJSON {
@@ -330,7 +363,7 @@ func (s *ConfigMapJSONStore[T]) PatchConfigMapKeyWithRetry(
 	client := s.runtime.client.CoreV1().ConfigMaps(s.namespace)
 	var current T
 	err := retryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := client.Get(ctx, s.configMapName, metav1.GetOptions{})
+		cm, err := s.loadAndPrune(ctx)
 		missing := errors.IsNotFound(err)
 		if err != nil && !missing {
 			return err

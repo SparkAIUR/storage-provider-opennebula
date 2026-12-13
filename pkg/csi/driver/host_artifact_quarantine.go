@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -42,7 +43,7 @@ type HostArtifactQuarantineState struct {
 }
 
 type HostArtifactQuarantineManager struct {
-	ConfigMapJSONStore[HostArtifactQuarantineState]
+	quarantineStore[HostArtifactQuarantineState]
 }
 
 func NewHostArtifactQuarantineManager(runtime *KubeRuntime, namespace string) *HostArtifactQuarantineManager {
@@ -51,14 +52,21 @@ func NewHostArtifactQuarantineManager(runtime *KubeRuntime, namespace string) *H
 		DefaultNamespace: true,
 		UseAuthorityJSON: true,
 		StateLabel:       "host artifact quarantine state",
+		PruneEntry:       func(raw string, now time.Time) bool { return pruneQuarantine(raw, now, hostQuarantineExpired) },
 		DecodeEntry: func(key, _ string, state *HostArtifactQuarantineState) (string, bool) {
 			if strings.TrimSpace(state.Key) == "" {
 				state.Key = key
 			}
 			now := time.Now().UTC()
-			return state.Key, state.ExpiresAt.IsZero() || state.ExpiresAt.After(now)
+			return state.Key, !hostQuarantineExpired(*state, now)
 		},
 	})
+	if m.Enabled() {
+		verify := configuredQuarantineVerifier()
+		m.verifier = func(ctx context.Context, state HostArtifactQuarantineState) bool {
+			return verifyHostQuarantine(ctx, state, verify)
+		}
+	}
 	return m
 }
 
@@ -66,7 +74,7 @@ func (m *HostArtifactQuarantineManager) LoadFromConfigMap(ctx context.Context) e
 	if m == nil {
 		return nil
 	}
-	return m.Load(ctx)
+	return m.loadQuarantine(ctx, hostQuarantineExpired)
 }
 
 func (m *HostArtifactQuarantineManager) GetActive(key string, now time.Time) (HostArtifactQuarantineState, bool) {
@@ -78,6 +86,9 @@ func (m *HostArtifactQuarantineManager) GetActive(key string, now time.Time) (Ho
 	}
 	state, ok := m.GetTrimmed(key)
 	if !ok || state.ExpiresAt.IsZero() || !state.ExpiresAt.After(now) {
+		return HostArtifactQuarantineState{}, false
+	}
+	if m.verifyAndClear(context.Background(), strings.TrimSpace(key), state) {
 		return HostArtifactQuarantineState{}, false
 	}
 	return state, true
@@ -110,7 +121,7 @@ func (m *HostArtifactQuarantineManager) activeForTarget(target opennebula.HostAr
 			!validQuarantineObservation(state.FailureCount, state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt) {
 			return HostArtifactQuarantineState{}, false, fmt.Errorf("host artifact quarantine identity or expiry is unknown")
 		}
-		if state.ExpiresAt.IsZero() || state.ExpiresAt.After(now) {
+		if !hostQuarantineExpired(state, now) {
 			observed[key] = state
 		}
 		if active.Key == "" && state.ExpiresAt.After(now) {
@@ -129,10 +140,14 @@ func (m *HostArtifactQuarantineManager) activeForTarget(target opennebula.HostAr
 }
 
 func (m *HostArtifactQuarantineManager) RefreshVolume(ctx context.Context, volumeID string) error {
-	if m == nil || !m.Enabled() || strings.TrimSpace(volumeID) == "" {
+	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
 	}
 	volumeID = strings.TrimSpace(volumeID)
+	if !m.Enabled() {
+		m.verifyVolume(ctx, volumeID, m.Snapshot())
+		return nil
+	}
 	cm, err := m.GetConfigMap(ctx)
 	if err != nil {
 		if errors.IsNotFound(err) {
@@ -161,7 +176,16 @@ func (m *HostArtifactQuarantineManager) RefreshVolume(ctx context.Context, volum
 		m.entries[key] = state
 	}
 	m.mu.Unlock()
+	m.verifyVolume(ctx, volumeID, updated)
 	return nil
+}
+
+func (m *HostArtifactQuarantineManager) verifyVolume(ctx context.Context, volumeID string, entries map[string]HostArtifactQuarantineState) {
+	for key, state := range entries {
+		if strings.TrimSpace(state.VolumeID) == volumeID && state.ExpiresAt.After(time.Now()) {
+			m.verifyAndClear(ctx, key, state)
+		}
+	}
 }
 
 func hostArtifactVolumeEntries(persisted map[string]string, volumeID string, now time.Time) (map[string]HostArtifactQuarantineState, error) {
@@ -191,7 +215,8 @@ func hostArtifactVolumeEntries(persisted map[string]string, volumeID string, now
 				!validQuarantineObservation(state.FailureCount, state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt) {
 				return nil, fmt.Errorf("host artifact quarantine observation is invalid")
 			}
-		} else if !state.ExpiresAt.After(now) {
+		}
+		if hostQuarantineExpired(state, now) {
 			continue
 		}
 		if strings.TrimSpace(state.Key) == "" {
@@ -267,9 +292,8 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 		threshold = 1
 	}
 	if ttl <= 0 {
-		ttl = time.Hour
+		ttl = defaultHostQuarantineTTL
 	}
-	now := time.Now().UTC()
 	state.Classification = strings.TrimSpace(state.Classification)
 	if state.Classification == "" {
 		state.Classification = opennebula.HostArtifactConflictClassification
@@ -278,27 +302,39 @@ func (m *HostArtifactQuarantineManager) MarkFailure(ctx context.Context, state H
 	if state.Reason == "" {
 		state.Reason = hostArtifactReason
 	}
-	state.LastObservedAt = now
-
-	previous, hadPrevious := m.Get(state.Key)
-	if hadPrevious && sameHostArtifactSeries(previous, state) {
-		state.FirstObservedAt = previous.FirstObservedAt
-		state.FailureCount = previous.FailureCount + 1
-	} else {
-		state.FirstObservedAt = now
-		state.FailureCount = 1
-	}
-	active := state.FailureCount >= threshold
-	if active {
-		state.ExpiresAt = now.Add(ttl)
-	} else {
-		state.ExpiresAt = time.Time{}
-	}
-
-	if err := m.Set(ctx, state.Key, state); err != nil {
-		return state, active, err
-	}
-	return state, active, nil
+	next, err := m.PatchConfigMapKeyWithRetry(ctx, state.Key, func(cm *corev1.ConfigMap, missing bool) (HostArtifactQuarantineState, bool, error) {
+		var previous HostArtifactQuarantineState
+		if !m.Enabled() {
+			previous = m.entries[state.Key]
+		} else if !missing {
+			if raw, ok := cm.Data[state.Key]; ok {
+				if err := decodeAttachmentQuarantine(raw, &previous); err != nil {
+					return state, false, err
+				}
+				if previous.Key != state.Key {
+					return state, false, fmt.Errorf("host quarantine key mismatch for %q", state.Key)
+				}
+			}
+		}
+		now := time.Now().UTC()
+		next := state
+		next.LastObservedAt = now
+		next.FirstObservedAt = now
+		next.FailureCount = 1
+		if !hostQuarantineExpired(previous, now) && sameHostArtifactSeries(previous, state) {
+			next.FirstObservedAt = previous.FirstObservedAt
+			next.FailureCount = previous.FailureCount + 1
+		}
+		next.ExpiresAt = time.Time{}
+		if next.FailureCount >= threshold {
+			next.ExpiresAt = now.Add(ttl)
+		}
+		return next, true, nil
+	}, func(cached, next HostArtifactQuarantineState) bool {
+		return !cached.LastObservedAt.After(next.LastObservedAt)
+	})
+	m.pruneCache(hostQuarantineExpired)
+	return next, err == nil && next.FailureCount >= threshold, err
 }
 
 func sameHostArtifactSeries(previous, next HostArtifactQuarantineState) bool {
@@ -368,4 +404,8 @@ func hostArtifactQuarantineMessage(state HostArtifactQuarantineState) string {
 		return fmt.Sprintf("%s; host artifact quarantine active until %s after %d matching failure(s)", state.Message, state.ExpiresAt.Format(time.RFC3339), state.FailureCount)
 	}
 	return fmt.Sprintf("host artifact quarantine active for %s until %s after %d matching failure(s)", state.Key, state.ExpiresAt.Format(time.RFC3339), state.FailureCount)
+}
+
+func hostQuarantineExpired(state HostArtifactQuarantineState, now time.Time) bool {
+	return quarantineExpired(state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt, now, defaultHostQuarantineTTL)
 }

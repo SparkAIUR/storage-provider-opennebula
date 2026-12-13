@@ -126,9 +126,16 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		"timeout", hotplugTimeout)
 
 	diskTemplate := disk.String()
+	var preAttachVMError string
+	var attemptStartedAt time.Time
 	attachDisk := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Refresh the baseline on each retry, before the final mutation checks.
+		if hostArtifactCandidateDeployment(report) {
+			preAttachVMError = strings.TrimSpace(p.latestVMError(ctx, nodeID))
+			attemptStartedAt = time.Now().UTC()
 		}
 		err := p.verifyPublishMutation(ctx, nodeID, volumeID, vmName, func() error {
 			var err error
@@ -186,7 +193,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		if attempt != "" {
 			return status.Error(codes.Unavailable, "replacement attach outcome is unverified")
 		}
-		if conflict, ok := p.classifyHostArtifactConflict(ctx, nodeID, report, hostArtifactTarget, attachErr); ok {
+		if conflict, ok := p.classifyHostArtifactConflict(ctx, nodeID, report, hostArtifactTarget, attachErr, preAttachVMError, attemptStartedAt); ok {
 			return conflict
 		}
 		return fmt.Errorf("failed to attach volume %s to node %s: %w",
@@ -220,10 +227,10 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 		if status.Code(err) == codes.Unavailable || status.Code(err) == codes.FailedPrecondition || ctx.Err() != nil {
 			return err
 		}
-		if conflict, ok := p.classifyHostArtifactConflict(ctx, nodeID, report, hostArtifactTarget, err); ok {
+		if conflict, ok := p.classifyHostArtifactConflict(ctx, nodeID, report, hostArtifactTarget, err, preAttachVMError, attemptStartedAt); ok {
 			return conflict
 		}
-		if vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID)); vmError != "" {
+		if vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID)); currentVMError(vmError, preAttachVMError, attemptStartedAt) {
 			err = fmt.Errorf("%w (latest OpenNebula VM error: %s)", err, vmError)
 		}
 		if attachErr != nil {
@@ -313,7 +320,7 @@ func (p *PersistentDiskVolumeProvider) hostArtifactAttachmentTargetForResolved(c
 	return candidate, nil
 }
 
-func (p *PersistentDiskVolumeProvider) classifyHostArtifactConflict(ctx context.Context, nodeID int, report *DatastoreEnvironmentReport, target *HostArtifactAttachmentTarget, cause error) (*HostArtifactConflictError, bool) {
+func (p *PersistentDiskVolumeProvider) classifyHostArtifactConflict(ctx context.Context, nodeID int, report *DatastoreEnvironmentReport, target *HostArtifactAttachmentTarget, cause error, preAttachVMError string, attemptStartedAt time.Time) (*HostArtifactConflictError, bool) {
 	if !hostArtifactCandidateDeployment(report) {
 		return nil, false
 	}
@@ -325,7 +332,7 @@ func (p *PersistentDiskVolumeProvider) classifyHostArtifactConflict(ctx context.
 		return conflict, true
 	}
 	vmError := strings.TrimSpace(p.latestVMError(ctx, nodeID))
-	if vmError == "" {
+	if !currentVMError(vmError, preAttachVMError, attemptStartedAt) {
 		return nil, false
 	}
 	return HostArtifactConflictFromMessage(vmError, candidate, cause)

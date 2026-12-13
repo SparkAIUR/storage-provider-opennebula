@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
@@ -64,28 +65,38 @@ func (s *ControllerServer) checkHostArtifactAttachTarget(ctx context.Context, re
 		s.recordRecoveryModeExpiryWarning(ctx, runtimeCtx, recoveryControl)
 	}
 	manager := s.driver.hostArtifactQuarantine
-	var persisted map[string]string
-	now := time.Now().UTC()
-	if manager.runtime != nil && manager.runtime.enabled {
-		cm, err := manager.runtime.GetConfigMap(ctx, manager.namespace, hostArtifactStateConfigMapName)
-		switch {
-		case apierrors.IsNotFound(err):
-			persisted = map[string]string{}
-		case err != nil:
-			return attachmentEvidenceUnavailable("host artifact quarantine is unverified", err)
-		default:
-			persisted = cm.Data
-			if persisted == nil {
+	var state HostArtifactQuarantineState
+	for {
+		var active bool
+		var err error
+		var persisted map[string]string
+		now := time.Now().UTC()
+		if manager.runtime != nil && manager.runtime.enabled {
+			cm, err := manager.runtime.GetConfigMap(ctx, manager.namespace, hostArtifactStateConfigMapName)
+			switch {
+			case apierrors.IsNotFound(err):
 				persisted = map[string]string{}
+			case err != nil:
+				return attachmentEvidenceUnavailable("host artifact quarantine is unverified", err)
+			default:
+				persisted = cm.Data
+				if persisted == nil {
+					persisted = map[string]string{}
+				}
 			}
 		}
-	}
-	state, active, err := manager.activeForAttach(req.VolumeId, target, persisted, now)
-	if err != nil {
-		return attachmentEvidenceUnavailable("host artifact quarantine is malformed", err)
-	}
-	if !active {
-		return nil
+		state, active, err = manager.activeForAttach(req.VolumeId, target, persisted, now)
+		if err != nil {
+			return attachmentEvidenceUnavailable("host artifact quarantine is malformed", err)
+		}
+		if !active {
+			return nil
+		}
+		if !manager.verifyAndClear(ctx, state.Key, state) {
+			break
+		}
+		// Re-read all holds. Clearing one slot cannot authorize a different
+		// slot or a volume-wide hold observed during the provider check.
 	}
 	message := hostArtifactAttachHoldMessage(target, state.Key)
 	s.recordHostArtifactWarning(ctx, req.VolumeId, req.GetVolumeContext(), eventReasonHostArtifactQuarantined, message)
@@ -272,4 +283,38 @@ func (s *ControllerServer) hostArtifactQuarantineTTL() time.Duration {
 		seconds = 3600
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+// Quarantine managers are created before the controller provider and can be
+// queried independently by reconciliation. Lazily create a read-only inspector
+// from the controller configuration only when an active record needs checking.
+func configuredQuarantineVerifier() func(context.Context, opennebula.HostArtifactAttachmentTarget) bool {
+	provider := sync.OnceValue(func() *opennebula.PersistentDiskVolumeProvider {
+		cfg := config.LoadConfiguration()
+		endpoint, _ := cfg.GetString(config.OpenNebulaRPCEndpointVar)
+		credentials, _ := cfg.GetString(config.OpenNebulaCredentialsVar)
+		if strings.TrimSpace(endpoint) == "" || strings.TrimSpace(credentials) == "" {
+			return nil
+		}
+		client := opennebula.NewClient(opennebula.OpenNebulaConfig{Endpoint: endpoint, Credentials: credentials})
+		p, err := opennebula.NewPersistentDiskVolumeProvider(client, opennebula.HotplugTimeoutPolicy{}, opennebula.CephBridgeIdentities{})
+		if err != nil {
+			return nil
+		}
+		return p
+	})
+	return func(ctx context.Context, target opennebula.HostArtifactAttachmentTarget) bool {
+		if target.NodeName == "" || target.VolumeHandle == "" {
+			return false
+		}
+		p := provider()
+		return p != nil && p.QuarantineRecovered(ctx, target)
+	}
+}
+
+func verifyHostQuarantine(ctx context.Context, state HostArtifactQuarantineState, verify func(context.Context, opennebula.HostArtifactAttachmentTarget) bool) bool {
+	target := opennebula.HostArtifactAttachmentTarget{VolumeHandle: state.VolumeID, ImageID: state.ImageID, VMID: state.VMID, NodeName: state.NodeName, DiskID: state.DiskID, Target: state.Target}
+	return state.Key == target.Key() && state.Classification == opennebula.HostArtifactConflictClassification &&
+		validQuarantineObservation(state.FailureCount, state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt) &&
+		verify(ctx, target)
 }
