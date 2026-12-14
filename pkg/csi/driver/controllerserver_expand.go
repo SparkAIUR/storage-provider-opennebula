@@ -43,6 +43,45 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 		return nil, status.Error(codes.InvalidArgument, "missing required capacity range")
 	}
 	requestedBytes := capacityRange.GetRequiredBytes()
+	limit := capacityRange.GetLimitBytes()
+	if limit < 0 {
+		return nil, status.Error(codes.InvalidArgument, "negative expansion limit")
+	}
+	if limit > 0 && requestedBytes > limit {
+		return nil, status.Error(codes.OutOfRange, "requested capacity exceeds expansion limit")
+	}
+	ctx = opennebula.WithExpansionLimit(ctx, limit)
+	checkResult := func(backend string, size int64, err error) (failure error) {
+		defer func() {
+			if failure != nil {
+				outcome := "out_of_range"
+				switch status.Code(failure) {
+				case codes.Canceled:
+					outcome = "canceled"
+				case codes.DeadlineExceeded:
+					outcome = "deadline_exceeded"
+				}
+				s.driver.metrics.RecordOperation("controller_expand_volume", backend, outcome, time.Since(started))
+			}
+		}()
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if errors.Is(err, context.Canceled) {
+			return status.FromContextError(context.Canceled).Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return status.FromContextError(context.DeadlineExceeded).Err()
+		}
+		switch status.Code(err) {
+		case codes.OutOfRange, codes.Canceled, codes.DeadlineExceeded:
+			return err
+		}
+		if err == nil && limit > 0 && size > limit {
+			return status.Error(codes.OutOfRange, "expanded capacity exceeds requested limit")
+		}
+		return nil
+	}
 
 	if opennebula.IsSharedFilesystemVolumeID(req.GetVolumeId()) {
 		if s.sharedFilesystemProvider == nil {
@@ -54,6 +93,9 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 		}
 
 		newSize, err := s.sharedFilesystemProvider.ExpandSharedVolume(ctx, req.GetVolumeId(), requestedBytes, req.GetSecrets())
+		if failure := checkResult("cephfs", newSize, err); failure != nil {
+			return nil, failure
+		}
 		if err != nil {
 			switch {
 			case opennebula.IsDatastoreConfigError(err):
@@ -64,9 +106,6 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 				return nil, status.Error(codes.ResourceExhausted, err.Error())
 			case status.Code(err) == codes.Unavailable:
 				s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "unavailable", time.Since(started))
-				return nil, err
-			case status.Code(err) == codes.DeadlineExceeded:
-				s.driver.metrics.RecordOperation("controller_expand_volume", "cephfs", "deadline_exceeded", time.Since(started))
 				return nil, err
 			}
 
@@ -103,6 +142,9 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 		ctx = opennebula.WithExpectedImageID(ctx, *pin)
 	}
 	newSize, err := s.volumeProvider.ExpandVolume(ctx, req.GetVolumeId(), requestedBytes, s.driver.featureGates.DetachedDiskExpansion)
+	if failure := checkResult("disk", newSize, err); failure != nil {
+		return nil, failure
+	}
 	if err != nil {
 		switch {
 		case pin != nil && errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):

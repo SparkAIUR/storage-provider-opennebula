@@ -185,7 +185,7 @@ func (d *Driver) nodeAccessibleTopology(ctx context.Context) (*csi.Topology, err
 			return nil, err
 		}
 		if d.featureGates.NodeRequireTopology && value == "" {
-			return nil, fmt.Errorf("node %s has no system datastore label", node.Name)
+			return nil, csiReasonError(codes.Unavailable, "node has no system datastore label", "topology_label_missing", nil)
 		}
 	} else if d.featureGates.NodeRequireTopology {
 		return nil, fmt.Errorf("live Kubernetes node topology is required")

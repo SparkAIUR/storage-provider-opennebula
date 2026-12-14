@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,7 +11,9 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -220,4 +223,43 @@ func TestPhase1MetricsPath(t *testing.T) {
 	w := httptest.NewRecorder()
 	server.server.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestPhase1DeleteReasons(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		code   codes.Code
+		reason string
+	}{
+		{status.Error(codes.FailedPrecondition, "private"), codes.FailedPrecondition, "delete_volume_precondition"},
+		{errors.New("private"), codes.Internal, "delete_volume_provider_error"},
+		{context.Canceled, codes.Canceled, "delete_volume_provider_error"},
+		{context.DeadlineExceeded, codes.DeadlineExceeded, "delete_volume_provider_error"},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			provider := &MockOpenNebulaVolumeProviderTestify{}
+			provider.On("DeleteVolume", mock.Anything, "disk").Return(tc.err).Once()
+			cs := getTestControllerServer(provider)
+			_, err := cs.DeleteVolume(t.Context(), &csi.DeleteVolumeRequest{VolumeId: "disk"})
+			require.Equal(t, tc.code, status.Code(err))
+			require.NotContains(t, err.Error(), "private")
+			require.Equal(t, tc.reason, telemetry.GRPCErrorReason(err))
+			details := status.Convert(err).Details()
+			require.Len(t, details, 1)
+			require.Equal(t, map[string]string{"backend": "disk", "phase": "delete"}, details[0].(*errdetails.ErrorInfo).Metadata)
+			provider.AssertExpectations(t)
+		})
+	}
+}
+
+func TestPhase1StrictTopologyReason(t *testing.T) {
+	node := newReadyNode("worker", true)
+	node.Labels = nil
+	driver := newStickyTestDriver(t, node)
+	driver.nodeID = node.Name
+	driver.featureGates.TopologyAccessibility = true
+	driver.featureGates.NodeRequireTopology = true
+	_, err := driver.nodeAccessibleTopology(t.Context())
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Equal(t, "topology_label_missing", telemetry.GRPCErrorReason(err))
 }

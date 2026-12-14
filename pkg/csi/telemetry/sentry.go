@@ -34,6 +34,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 )
 
@@ -309,6 +310,7 @@ func CaptureError(ctx context.Context, component, operation string, err error, t
 			scope.SetTag("grpc_code", grpcSt.Code().String())
 		}
 		applyExtraTags(scope, tags)
+		scope.SetTag("error_reason", GRPCErrorReason(err))
 		scope.SetFingerprint([]string{comp, op, errType})
 	})
 	hub.CaptureException(err)
@@ -496,10 +498,25 @@ func GRPCErrorReason(err error) string {
 			case "image_already_in_use", "size_prev", "resize_pending", "hotplug_busy", "vm_state",
 				"disk_not_unique", "serial_mismatch", "capacity_unverified", "vm_info_error",
 				"vm_identity", "disk_identity", "image_info_error", "image_identity", "image_ownership",
-				"backend_unverified", "target_unverified", "census_mismatch":
+				"backend_unverified", "target_unverified", "census_mismatch",
+				"hotplug_transfer_in_progress",
+				"topology_label_missing",
+				"cephfs_mount_stale",
+				"cephfs_mount_io_error",
+				"local_disk_stale",
+				"sharedfs_unpublish_deadline",
+				"sharedfs_cleanup_deadline",
+				"publish_placement_race",
+				"publish_pv_read_error",
+				"delete_volume_precondition",
+				"delete_volume_provider_error",
+				"etcd_request_timeout":
 				return info.Reason
 			}
 		}
+	}
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || strings.Contains(strings.ToLower(st.Message()), "etcdserver: request timed out") {
+		return "etcd_request_timeout"
 	}
 	switch st.Message() {
 	case podReleaseWait:

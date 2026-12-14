@@ -24,6 +24,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -623,6 +624,8 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			}
 			expected = &candidates[0]
 		}
+		ctx = opennebula.WithDiskReplayRequirements(ctx, fsType, immutableVolume)
+		selection.DevPrefix = effectiveDevPrefix
 		datastore, capacity, err := checkDiskResponse(expected, &volumeID, nil)
 		if err != nil {
 			return nil, err
@@ -775,6 +778,51 @@ func ensureVolumeContextUUID(volume *csi.Volume, requestedUUID string) {
 	}
 }
 
+func csiReasonError(code codes.Code, message, reason string, metadata map[string]string) error {
+	st := status.New(code, message)
+	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Domain: "csi.opennebula.io", Reason: reason, Metadata: metadata})
+	if err != nil {
+		return st.Err()
+	}
+	return withReason.Err()
+}
+
+func (s *ControllerServer) deletionFailure(ctx context.Context, started time.Time, backend, phase string, err error) error {
+	code := status.Code(err)
+	reason, message := "delete_volume_provider_error", "volume deletion failed at the provider"
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+		code = codes.Canceled
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		code = codes.DeadlineExceeded
+	case code == codes.Canceled || code == codes.DeadlineExceeded:
+	// Preserve provider context statuses even inside a failed admission check.
+	case code == codes.FailedPrecondition || errors.Is(err, opennebula.ErrDeletionPrecondition) || opennebula.IsDatastoreConfigError(err) || errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
+		code = codes.FailedPrecondition
+		reason, message = "delete_volume_precondition", "volume deletion preconditions are not satisfied"
+	case opennebula.IsDatastoreCapacityError(err):
+		code = codes.ResourceExhausted
+	case code == codes.Unknown:
+		code = codes.Internal
+	}
+	// Keep the controller's actionable admission messages. Provider errors
+	// can include command output, so only expose the bounded message above.
+	if phase == "prepare" && (code == codes.Unavailable || code == codes.FailedPrecondition) {
+		message = status.Convert(err).Message()
+	}
+	outcome := strings.ToLower(code.String())
+	switch code {
+	case codes.FailedPrecondition:
+		outcome = "failed_precondition"
+	case codes.ResourceExhausted:
+		outcome = "resource_exhausted"
+	case codes.DeadlineExceeded:
+		outcome = "deadline_exceeded"
+	}
+	s.driver.metrics.RecordOperation("delete_volume", backend, outcome, time.Since(started))
+	return csiReasonError(code, message, reason, map[string]string{"backend": backend, "phase": phase})
+}
+
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	started := time.Now()
 	klog.V(1).InfoS("DeleteVolume called", "req", protosanitizer.StripSecrets(req))
@@ -789,27 +837,14 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 
 	if opennebula.IsSharedFilesystemVolumeID(req.VolumeId) {
 		if s.sharedFilesystemProvider == nil {
-			return nil, status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured")
+			return nil, s.deletionFailure(ctx, started, "cephfs", "prepare", status.Error(codes.FailedPrecondition, "shared filesystem provider is not configured"))
 		}
-
 		if err := s.checkSharedValidationClaim(ctx, req.VolumeId); err != nil {
-			return nil, err
+			return nil, s.deletionFailure(ctx, started, "cephfs", "prepare", err)
 		}
-		err := s.sharedFilesystemProvider.DeleteSharedVolume(ctx, req.VolumeId, req.GetSecrets())
-		if err != nil {
-			switch {
-			case opennebula.IsDatastoreConfigError(err):
-				s.driver.metrics.RecordOperation("delete_volume", "cephfs", "failed_precondition", time.Since(started))
-				return nil, status.Error(codes.FailedPrecondition, err.Error())
-			case opennebula.IsDatastoreCapacityError(err):
-				s.driver.metrics.RecordOperation("delete_volume", "cephfs", "resource_exhausted", time.Since(started))
-				return nil, status.Error(codes.ResourceExhausted, err.Error())
-			}
-			s.driver.metrics.RecordOperation("delete_volume", "cephfs", "failed_precondition", time.Since(started))
-			klog.V(0).ErrorS(err, "Failed to delete shared filesystem volume", "method", "DeleteVolume", "volumeID", req.VolumeId)
-			return nil, status.Error(codes.FailedPrecondition, "failed to delete volume")
+		if err := s.sharedFilesystemProvider.DeleteSharedVolume(ctx, req.VolumeId, req.GetSecrets()); err != nil {
+			return nil, s.deletionFailure(ctx, started, "cephfs", "delete", err)
 		}
-
 		s.cleanupDeletedVolumeState(ctx, req.VolumeId)
 		s.driver.metrics.RecordOperation("delete_volume", "cephfs", "success", time.Since(started))
 		klog.V(1).InfoS("Shared filesystem volume deleted successfully", "method", "DeleteVolume", "volumeID", req.VolumeId)
@@ -820,16 +855,16 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	defer release()
 	ctx, err := s.prepareVolumeDeletion(ctx, req.VolumeId)
 	if err != nil {
-		return nil, err
+		return nil, s.deletionFailure(ctx, started, "disk", "prepare", err)
 	}
 	err = s.volumeProvider.DeleteVolume(ctx, req.VolumeId)
 	if err == opennebula.ErrVolumeNotFound {
-		err = s.verifyUnpinnedVolumeAbsence(ctx, req.VolumeId)
+		if err = s.verifyUnpinnedVolumeAbsence(ctx, req.VolumeId); err != nil {
+			return nil, s.deletionFailure(ctx, started, "disk", "verify", fmt.Errorf("%w: %w", opennebula.ErrDeletionPrecondition, err))
+		}
 	}
 	if err != nil {
-		s.driver.metrics.RecordOperation("delete_volume", "disk", "failed_precondition", time.Since(started))
-		klog.V(0).ErrorS(err, "Failed to delete volume", "method", "DeleteVolume", "volumeID", req.VolumeId)
-		return nil, status.Error(codes.FailedPrecondition, "failed to delete volume")
+		return nil, s.deletionFailure(ctx, started, "disk", "delete", err)
 	}
 
 	s.cleanupDeletedVolumeState(ctx, req.VolumeId)
