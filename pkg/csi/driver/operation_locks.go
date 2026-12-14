@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"sort"
 	"sync"
 )
@@ -11,7 +12,7 @@ type OperationLocks struct {
 }
 
 type operationLockRef struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
@@ -22,9 +23,18 @@ func NewOperationLocks() *OperationLocks {
 }
 
 func (o *OperationLocks) Acquire(keys ...string) func() {
+	unlock, _ := o.AcquireContext(context.Background(), keys...)
+	return unlock
+}
+
+// AcquireContext releases partial acquisitions and all references on cancellation.
+func (o *OperationLocks) AcquireContext(ctx context.Context, keys ...string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	normalized := normalizeLockKeys(keys)
 	if len(normalized) == 0 {
-		return func() {}
+		return func() {}, nil
 	}
 
 	refs := make([]*operationLockRef, 0, len(normalized))
@@ -32,7 +42,7 @@ func (o *OperationLocks) Acquire(keys ...string) func() {
 	for _, key := range normalized {
 		ref := o.locks[key]
 		if ref == nil {
-			ref = &operationLockRef{}
+			ref = &operationLockRef{held: make(chan struct{}, 1)}
 			o.locks[key] = ref
 		}
 		ref.refs++
@@ -40,13 +50,10 @@ func (o *OperationLocks) Acquire(keys ...string) func() {
 	}
 	o.mu.Unlock()
 
-	for _, ref := range refs {
-		ref.mu.Lock()
-	}
-
-	return func() {
-		for i := len(refs) - 1; i >= 0; i-- {
-			refs[i].mu.Unlock()
+	acquired := 0
+	release := func() {
+		for i := acquired - 1; i >= 0; i-- {
+			<-refs[i].held
 		}
 
 		o.mu.Lock()
@@ -59,6 +66,20 @@ func (o *OperationLocks) Acquire(keys ...string) func() {
 			}
 		}
 	}
+	for _, ref := range refs {
+		select {
+		case ref.held <- struct{}{}:
+			acquired++
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 func (o *OperationLocks) TryAcquire(key string) (func(), bool) {
@@ -70,13 +91,15 @@ func (o *OperationLocks) TryAcquire(key string) (func(), bool) {
 	o.mu.Lock()
 	ref := o.locks[normalized[0]]
 	if ref == nil {
-		ref = &operationLockRef{}
+		ref = &operationLockRef{held: make(chan struct{}, 1)}
 		o.locks[normalized[0]] = ref
 	}
 	ref.refs++
 	o.mu.Unlock()
 
-	if !ref.mu.TryLock() {
+	select {
+	case ref.held <- struct{}{}:
+	default:
 		o.mu.Lock()
 		ref.refs--
 		if ref.refs == 0 {
@@ -87,7 +110,7 @@ func (o *OperationLocks) TryAcquire(key string) (func(), bool) {
 	}
 
 	return func() {
-		ref.mu.Unlock()
+		<-ref.held
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		ref.refs--

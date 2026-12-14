@@ -2,8 +2,10 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -12,6 +14,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestPublishDevPrefixMigrationAndTransferQuarantine(t *testing.T) {
@@ -84,4 +90,116 @@ func TestUnpublishActiveTransferSkipsDriftQuarantine(t *testing.T) {
 	require.Empty(t, driver.hostArtifactQuarantine.Snapshot())
 	require.Empty(t, driver.hotplugGuard.Snapshot())
 	provider.AssertExpectations(t)
+}
+
+func TestQuarantinePhysicalHoldSurvivesVolumeDeletion(t *testing.T) {
+	ctx := t.Context()
+	d := newStickyTestDriver(t)
+	server := NewControllerServer(d, nil, nil)
+	m := d.hostArtifactQuarantine
+	state, _, err := m.MarkFailure(ctx, HostArtifactQuarantineState{Key: "vm-11.disk-2", VolumeID: "a", VMID: 11, DiskID: 2, NodeName: "node", LVName: "lv-one-11-2"}, 1, time.Hour)
+	require.NoError(t, err)
+	server.cleanupDeletedVolumeState(ctx, "a")
+	r := &AttachmentReconciler{server: server}
+	r.cleanupStaleDriverState(ctx, nil, nil, nil)
+	require.NoError(t, m.LoadFromConfigMap(ctx))
+	require.Equal(t, state, m.Snapshot()[state.Key])
+	renewed := state
+	renewed.VolumeID = "b"
+	require.NoError(t, m.Set(ctx, state.Key, renewed))
+	removed, err := m.removeObserved(ctx, state.Key, state)
+	require.NoError(t, err)
+	require.False(t, removed)
+	require.NoError(t, m.ClearByVolume(ctx, "a"))
+	require.NoError(t, m.LoadFromConfigMap(ctx))
+	require.Equal(t, renewed, m.Snapshot()[state.Key])
+}
+
+func TestHotplugQueueExecutionBudget(t *testing.T) {
+	for _, mode := range []string{"validator", "lock", "cancel", "readback"} {
+		t.Run(mode, func(t *testing.T) {
+			m := NewHotplugQueueManager(nil, "", NewDriverMetrics("test", "test"), time.Second, time.Second)
+			locks := NewOperationLocks()
+			release := locks.Acquire("b")
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			limit := 30 * time.Millisecond
+			if mode == "readback" {
+				limit = 0
+			}
+			m.Configure(false, 0, 0, limit, func(run context.Context, _, _, _ string) HotplugQueueValidation {
+				if mode == "validator" {
+					<-run.Done()
+				}
+				return HotplugQueueValidation{}
+			})
+			done := make(chan struct{})
+			err := m.Run(ctx, "node", "attach", "vol", hotplugQueuePriorityNormal, func(run context.Context) error {
+				defer close(done)
+				if mode == "readback" {
+					end, ok := run.Deadline()
+					if !ok || !end.Before(deadline) {
+						return fmt.Errorf("no readback budget")
+					}
+					return nil
+				}
+				if mode == "cancel" {
+					cancel()
+				}
+				unlock, err := locks.AcquireContext(run, "a", "b")
+				if err == nil {
+					unlock()
+					return fmt.Errorf("unexpected acquisition")
+				}
+				return err
+			})
+			switch mode {
+			case "readback":
+				require.NoError(t, err)
+			case "cancel":
+				require.ErrorIs(t, err, context.Canceled)
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("owner still blocked")
+				}
+			default:
+				require.ErrorAs(t, err, new(*HotplugQueueActiveTimeoutError))
+			}
+			unlock, ok := locks.TryAcquire("a")
+			require.True(t, ok)
+			unlock()
+		})
+	}
+}
+
+func TestQuarantineClearByVolumePreservesReusedSlot(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewSimpleClientset()
+	m := NewHostArtifactQuarantineManager(&KubeRuntime{enabled: true, client: client}, "default")
+	old := HostArtifactQuarantineState{Key: "vm-11.disk-2", VMID: 11, DiskID: 2, VolumeID: "a", ExpiresAt: time.Now().UTC().Add(-time.Minute)}
+	require.NoError(t, m.Set(ctx, old.Key, old))
+	replacement := old
+	replacement.VolumeID = "b"
+	replacement.Classification = opennebula.HostArtifactConflictClassification
+	replacement.ExpiresAt = time.Now().UTC().Add(time.Hour)
+	payload, err := json.Marshal(replacement)
+	require.NoError(t, err)
+	injected := false
+	client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if injected {
+			return false, nil, nil
+		}
+		injected = true
+		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		cm.Data[old.Key] = string(payload)
+		require.NoError(t, client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), cm, "default"))
+		return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, fmt.Errorf("slot changed"))
+	})
+	require.NoError(t, m.ClearByVolume(ctx, old.VolumeID))
+	require.True(t, injected)
+	require.NoError(t, m.LoadFromConfigMap(ctx))
+	require.Equal(t, replacement, m.Snapshot()[old.Key])
 }

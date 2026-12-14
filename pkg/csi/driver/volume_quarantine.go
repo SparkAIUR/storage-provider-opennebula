@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
+
 	"slices"
 	"sort"
 	"strings"
@@ -14,8 +14,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
+
 	"k8s.io/klog/v2"
 )
 
@@ -179,6 +178,14 @@ func sameQuarantineSeries(previous, next VolumeQuarantineState) bool {
 		strings.TrimSpace(previous.RequestedNode) == strings.TrimSpace(next.RequestedNode)
 }
 
+func (m *VolumeQuarantineManager) observed(volumeID string) VolumeQuarantineState {
+	if m == nil {
+		return VolumeQuarantineState{}
+	}
+	state, _ := m.Get(volumeID)
+	return state
+}
+
 func (m *VolumeQuarantineManager) Clear(ctx context.Context, volumeID string) error {
 	if m == nil || strings.TrimSpace(volumeID) == "" {
 		return nil
@@ -311,52 +318,4 @@ func (s *quarantineStore[T]) verifyAndClear(ctx context.Context, key string, obs
 		klog.V(2).InfoS("Failed to clear verified quarantine", "configMap", s.configMapName, "key", key, "err", err)
 	}
 	return cleared
-}
-
-// A successful provider read authorizes removal of only the observation it
-// checked. A renewed entry or a failed write must continue blocking admission.
-func (s *quarantineStore[T]) removeObserved(ctx context.Context, key string, observed T) (bool, error) {
-	if s.Enabled() {
-		changed := false
-		var initial *corev1.ConfigMap
-		err := retryOnConflict(retry.DefaultRetry, func() error {
-			cm, err := s.GetConfigMap(ctx)
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if initial != nil && cm.UID != initial.UID {
-				changed = true
-				return nil
-			}
-			initial = cm
-			raw, ok := cm.Data[key]
-			if !ok {
-				return nil
-			}
-			var current T
-			if err := decodeAttachmentQuarantine(raw, &current); err != nil {
-				return err
-			}
-			if !reflect.DeepEqual(current, observed) {
-				changed = true
-				return nil
-			}
-			delete(cm.Data, key)
-			_, err = s.runtime.client.CoreV1().ConfigMaps(s.namespace).Update(ctx, cm, metav1.UpdateOptions{})
-			return err
-		})
-		if err != nil || changed {
-			return false, err
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if current, ok := s.entries[key]; ok && !reflect.DeepEqual(current, observed) {
-		return false, nil
-	}
-	delete(s.entries, key)
-	return true, nil
 }

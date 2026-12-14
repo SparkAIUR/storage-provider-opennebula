@@ -174,6 +174,7 @@ type hotplugQueueRequest struct {
 	priority         HotplugQueuePriority
 	enqueuedAt       time.Time
 	startedAt        time.Time
+	deadline         time.Time
 	waitLimit        time.Duration
 	coalesced        int
 	waiters          int
@@ -286,6 +287,7 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 		done:             make(chan struct{}),
 	}
 
+	req.deadline, _ = ctx.Deadline()
 	req, coalesced := m.enqueue(req)
 	waitLimit := req.waitLimit
 	waitCtx := ctx
@@ -411,6 +413,11 @@ func (m *HotplugQueueManager) enqueue(req *hotplugQueueRequest) (*hotplugQueueRe
 	}
 	if m.dedupe {
 		if existing := findDuplicateRequest(nodeQueue, req); existing != nil {
+			// Pending work can outlive its first waiter. Freeze the shared
+			// deadline at dispatch so active callbacks never race a join.
+			if existing.startedAt.IsZero() && (req.deadline.IsZero() || req.deadline.After(existing.deadline) && !existing.deadline.IsZero()) {
+				existing.deadline = req.deadline
+			}
 			existing.coalesced++
 			existing.waiters++
 			snapshot := m.snapshotLocked(req.node)
@@ -514,10 +521,43 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 	if err := req.ctx.Err(); err != nil {
 		return err
 	}
+	limit := m.maxActive
+	if !req.deadline.IsZero() {
+		// Reserve up to ten seconds for readback and returning the RPC.
+		remaining := time.Until(req.deadline)
+		budget := remaining - min(remaining/10, 10*time.Second)
+		if budget <= 0 {
+			return context.DeadlineExceeded
+		}
+		if limit <= 0 || budget < limit {
+			limit = budget
+		}
+	}
 	runCtx := req.ctx
+	if limit > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeoutCause(runCtx, limit, errHotplugQueueActiveLimit)
+		defer cancel()
+	}
+	err := m.validateAndRun(runCtx, req)
+	if callerErr := req.ctx.Err(); callerErr != nil {
+		return callerErr
+	}
+	if context.Cause(runCtx) == errHotplugQueueActiveLimit {
+		return &HotplugQueueActiveTimeoutError{
+			Node:      req.node,
+			Operation: req.operation,
+			Volume:    req.volume,
+			Timeout:   limit,
+		}
+	}
+	return err
+}
+
+func (m *HotplugQueueManager) validateAndRun(runCtx context.Context, req *hotplugQueueRequest) error {
 	if m.validator != nil {
-		validation := m.validator(req.ctx, req.node, req.operation, req.volume)
-		if err := req.ctx.Err(); err != nil {
+		validation := m.validator(runCtx, req.node, req.operation, req.volume)
+		if err := runCtx.Err(); err != nil {
 			return err
 		}
 		if validation.ReconcileDecision != nil {
@@ -553,24 +593,10 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 		}
 	}
 
-	var cancel context.CancelFunc
-	if m.maxActive > 0 {
-		runCtx, cancel = context.WithTimeoutCause(runCtx, m.maxActive, errHotplugQueueActiveLimit)
-		defer cancel()
+	if err := runCtx.Err(); err != nil {
+		return err
 	}
-	err := req.fn(runCtx)
-	if callerErr := req.ctx.Err(); callerErr != nil {
-		return callerErr
-	}
-	if context.Cause(runCtx) == errHotplugQueueActiveLimit {
-		return &HotplugQueueActiveTimeoutError{
-			Node:      req.node,
-			Operation: req.operation,
-			Volume:    req.volume,
-			Timeout:   m.maxActive,
-		}
-	}
-	return err
+	return req.fn(runCtx)
 }
 
 func (m *HotplugQueueManager) next(node string) *hotplugQueueRequest {

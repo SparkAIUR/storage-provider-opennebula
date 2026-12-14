@@ -24,6 +24,7 @@ import (
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -10845,6 +10846,98 @@ func TestPublishMoveSurfacesFailedCleanupOfUnsentReservation(t *testing.T) {
 			wire.mu.Lock()
 			defer wire.mu.Unlock()
 			require.Equal(t, 1, wire.attachAttempts)
+		})
+	}
+}
+
+func TestControllerPublishPlacementReadmission(t *testing.T) {
+	for _, mode := range []string{"initial", "queued", "post-resize", "persistent", "read error", "grant", "migration", "pin"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			const volume = "volume-test"
+			pv, pvc := newLocalPVAndPVC(volume, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, map[string]string{annotationBackend: "ceph"})
+			pv.ResourceVersion = "1"
+			pv.Spec.CSI.VolumeAttributes = cloneStringMap(pv.Annotations)
+			pv.Annotations = map[string]string{}
+			node := newReadyNode("node-old", true)
+			driver := newStickyTestDriver(t, pv, pvc, node)
+			client := driver.kubeRuntime.client.(*fake.Clientset)
+			fill := func() {
+				fresh := pv.DeepCopy()
+				fresh.Annotations = cloneStringMap(pv.Spec.CSI.VolumeAttributes)
+				if mode != "persistent" {
+					fresh.Annotations[annotationPlacementSummary] = `{"backend":"ceph","selectionPolicy":"least-used","datastoreID":1,"datastoreName":"default"}`
+				}
+				switch mode {
+				case "grant":
+					fresh.Annotations[annotationAllowCrossNodeUntil] = "2099-01-01T00:00:00Z"
+				case "migration":
+					fresh.Annotations[opennebula.MigrateDevPrefixAnnotation] = "sd"
+				case "pin":
+					fresh.Spec.CSI.VolumeAttributes[opennebula.ValidationImageIDAttribute] = "7"
+				}
+				require.NoError(t, client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumes"), fresh, ""))
+			}
+			var reads atomic.Int32
+			client.PrependReactor("get", "persistentvolumes", func(ktesting.Action) (bool, kruntime.Object, error) {
+				n := reads.Add(1)
+				if mode == "read error" {
+					return true, nil, fmt.Errorf("read failed")
+				}
+				if mode != "queued" && mode != "post-resize" && n == 1 {
+					fill()
+				}
+				if mode == "persistent" && n == 2 {
+					fresh := pv.DeepCopy()
+					fresh.Annotations = cloneStringMap(pv.Spec.CSI.VolumeAttributes)
+					fresh.Annotations[annotationLastAttachedNode] = node.Name
+					require.NoError(t, client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumes"), fresh, ""))
+				}
+				return false, nil, nil
+			})
+			var changed atomic.Bool
+			provider, wire := nodeAttachmentProvider(t, func(method string, _ context.Context) {
+				if ((mode == "queued" && method == "one.system.version") || (mode == "post-resize" && method == "one.vm.diskresize")) && changed.CompareAndSwap(false, true) {
+					fill()
+				}
+			})
+			wire.mu.Lock()
+			wire.ceph, wire.version, wire.disks[41] = true, "7.4.0", 128
+			wire.mu.Unlock()
+			server := NewControllerServer(driver, provider, nil)
+			driver.hotplugQueue = NewHotplugQueueManager(nil, "default", driver.metrics, 5*time.Second, time.Second)
+			driver.hotplugQueue.Configure(true, 0, 0, 0, server.validateHotplugQueueRequest)
+			req := newPublishReq(volume, node.Name)
+			_, err := server.ControllerPublishVolume(ctx, req)
+			if mode == "initial" || mode == "queued" {
+				require.NoError(t, err)
+				if mode == "queued" {
+					require.True(t, changed.Load())
+				}
+				_, err = server.ControllerPublishVolume(ctx, req)
+				require.NoError(t, err)
+				return
+			}
+			require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+			if mode == "read error" || mode == "persistent" {
+				reason := "publish_placement_race"
+				if mode == "read error" {
+					reason = "publish_pv_read_error"
+				}
+				details := status.Convert(err).Details()
+				require.Len(t, details, 1)
+				info := details[0].(*errdetails.ErrorInfo)
+				require.Equal(t, "csi.opennebula.io", info.Domain)
+				require.Equal(t, reason, info.Reason)
+			}
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			if mode == "post-resize" {
+				require.True(t, changed.Load())
+				require.Len(t, wire.mutations, 1)
+				return
+			}
+			require.Empty(t, wire.mutations)
 		})
 	}
 }

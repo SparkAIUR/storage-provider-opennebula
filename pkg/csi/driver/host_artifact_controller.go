@@ -313,8 +313,8 @@ func configuredQuarantineVerifier() func(context.Context, opennebula.HostArtifac
 }
 
 func verifyHostQuarantine(ctx context.Context, state HostArtifactQuarantineState, verify func(context.Context, opennebula.HostArtifactAttachmentTarget) bool) bool {
-	target := opennebula.HostArtifactAttachmentTarget{VolumeHandle: state.VolumeID, ImageID: state.ImageID, VMID: state.VMID, NodeName: state.NodeName, DiskID: state.DiskID, Target: state.Target}
-	return state.Key == target.Key() && state.Classification == opennebula.HostArtifactConflictClassification &&
+	target := opennebula.HostArtifactAttachmentTarget{VolumeHandle: state.VolumeID, ImageID: state.ImageID, VMID: state.VMID, NodeName: state.NodeName, DiskID: state.DiskID, Target: state.Target, HostID: state.HostID, HostName: state.HostName, LVName: state.LVName, SystemDatastoreID: state.SystemDatastoreID}
+	return state.VMID > 0 && state.DiskID > 0 && state.Key == target.Key() && state.Classification == opennebula.HostArtifactConflictClassification &&
 		validQuarantineObservation(state.FailureCount, state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt) &&
 		verify(ctx, target)
 }

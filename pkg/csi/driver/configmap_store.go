@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -220,14 +221,13 @@ func (s *ConfigMapJSONStore[T]) Delete(ctx context.Context, key string) error {
 	if s == nil {
 		return nil
 	}
-	if s.Enabled() {
-		if err := s.runtime.DeleteConfigMapKey(ctx, s.namespace, s.configMapName, key); err != nil {
-			return err
-		}
+	if observed, ok := s.Get(key); ok {
+		_, err := s.removeObserved(ctx, key, observed)
+		return err
 	}
-	s.mu.Lock()
-	delete(s.entries, key)
-	s.mu.Unlock()
+	if s.Enabled() {
+		return s.runtime.DeleteConfigMapKey(ctx, s.namespace, s.configMapName, key)
+	}
 	return nil
 }
 
@@ -455,4 +455,71 @@ func (s *ConfigMapJSONStore[T]) watchOnce(ctx context.Context, watchTimeout, res
 			_ = s.Load(ctx)
 		}
 	}
+}
+
+// A successful provider read authorizes removal of only the observation it
+// checked. A renewed entry or a failed write must continue blocking admission.
+func (s *ConfigMapJSONStore[T]) removeObserved(ctx context.Context, key string, observed T) (bool, error) {
+	if s.Enabled() {
+		changed := false
+		var initial *corev1.ConfigMap
+		err := retryOnConflict(retry.DefaultRetry, func() error {
+			cm, err := s.GetConfigMap(ctx)
+			if errors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if initial != nil && cm.UID != initial.UID {
+				changed = true
+				return nil
+			}
+			initial = cm
+			raw, ok := cm.Data[key]
+			if !ok {
+				return nil
+			}
+			var current T
+			var decodeErr error
+			if s.configMapName == volumeQuarantineStateConfigMapName || s.configMapName == hostArtifactStateConfigMapName {
+				decodeErr = decodeAttachmentQuarantine(raw, &current)
+			} else if s.opts.UseAuthorityJSON {
+				decodeErr = unmarshalAuthorityJSON(raw, &current)
+			} else {
+				decodeErr = json.Unmarshal([]byte(raw), &current)
+			}
+			if decodeErr != nil {
+				return decodeErr
+			}
+
+			// Persisted timestamps have no monotonic clock component. Compare
+			// their wire representations while preserving strict quarantine decoding.
+			encoded, encodeErr := json.Marshal(observed)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			var normalized T
+			if err := json.Unmarshal(encoded, &normalized); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(current, normalized) {
+				changed = true
+				return nil
+			}
+			delete(cm.Data, key)
+			_, err = s.runtime.client.CoreV1().ConfigMaps(s.namespace).Update(ctx, cm, metav1.UpdateOptions{})
+			return err
+		})
+		if err != nil || changed {
+			return false, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.entries[key]; ok && !reflect.DeepEqual(current, observed) {
+		return false, nil
+	}
+	delete(s.entries, key)
+	return true, nil
 }
