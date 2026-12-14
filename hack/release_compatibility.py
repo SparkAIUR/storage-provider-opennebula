@@ -99,14 +99,21 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     evidence_url = run_url(evidence) if stable else publication_url
     if stable:
         require(qualification is not None, "stable requires protected native evidence")
-        from release_attestation import FILE as ATTESTATION_FILE, KIND as ATTESTATION_KIND, load as load_attestation
+        from release_attestation import FILE as ATTESTATION_FILE, KIND as ATTESTATION_KIND, REF as ATTESTATION_REF, load as load_attestation
 
         evidence_kind = evidence.get("kind", PROJECTION_KIND)
         require(evidence_kind in (PROJECTION_KIND, ATTESTATION_KIND), "unknown stable evidence kind")
         compact = evidence_kind == ATTESTATION_KIND
         if compact:
             evidence_bytes = (qualification / ATTESTATION_FILE).read_bytes()
-            receipt = load_attestation(evidence_bytes)
+            raw_doc = strict_json_loads(evidence_bytes)
+            dispatch_ref = raw_doc.get("dispatchRef") if isinstance(raw_doc, dict) else None
+            target_ref = (
+                f"refs/tags/{dispatch_ref}"
+                if isinstance(dispatch_ref, str) and dispatch_ref.startswith("v")
+                else ATTESTATION_REF
+            )
+            receipt = load_attestation(evidence_bytes, target_ref=target_ref)
             candidate = receipt["candidate"]
         else:
             candidate = strict_json_loads((qualification / "candidate.json").read_bytes())
