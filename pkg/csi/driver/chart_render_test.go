@@ -913,9 +913,9 @@ func TestChartRenderUdevSettleTimeout(t *testing.T) {
 
 func TestChartRenderNodeHostNetworkForKernelCephFS(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		values    map[string]any
-		wantHost  bool
+		name       string
+		values     map[string]any
+		wantHost   bool
 		wantDNSPol corev1.DNSPolicy
 	}{
 		{"default", nil, false, ""},
@@ -929,5 +929,21 @@ func TestChartRenderNodeHostNetworkForKernelCephFS(t *testing.T) {
 			require.Equal(t, tc.wantHost, nodes.Spec.Template.Spec.HostNetwork)
 			require.Equal(t, tc.wantDNSPol, nodes.Spec.Template.Spec.DNSPolicy)
 		})
+	}
+}
+
+func TestChartNodeHealthAndMetrics(t *testing.T) {
+	for _, port := range []string{"9808", "19808"} {
+		values := map[string]interface{}{"metrics": map[string]interface{}{"enabled": false, "driver": map[string]interface{}{"enabled": false}}}
+		if port != "9808" {
+			values["node"] = map[string]interface{}{"healthzPort": 19808}
+		}
+		node := renderChartTemplatesWithInput(t, values)["opennebula-csi/templates/csi-node-server.yaml"]
+		require.Equal(t, 3, strings.Count(node, "path: /healthz, port: "+port))
+		require.Contains(t, node, "--health-port="+port)
+		require.Contains(t, node, "name: healthz")
+		require.Contains(t, node, "containerPort: "+port)
+		require.NotContains(t, node, ":9810")
+		require.Regexp(t, `ONE_CSI_METRICS_ENDPOINT\s+value: ""`, node)
 	}
 }

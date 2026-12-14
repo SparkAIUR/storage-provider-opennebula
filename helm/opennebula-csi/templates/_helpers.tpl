@@ -279,6 +279,9 @@ seccompProfile:
 - name: ONE_CSI_METRICS_PATH
   value: {{ $root.Values.metrics.path | quote }}
 {{- end }}
+{{- else }}
+- name: ONE_CSI_METRICS_ENDPOINT
+  value: ""
 {{- end }}
 - name: ONE_CSI_VM_HOTPLUG_TIMEOUT_SECONDS
   value: {{ $root.Values.driver.vmHotplugTimeoutSeconds | quote }}

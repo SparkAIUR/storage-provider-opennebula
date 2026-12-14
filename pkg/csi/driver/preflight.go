@@ -1103,27 +1103,19 @@ func anyCephFSKernelMounter(summaries []PreflightStorageClassSummary) bool {
 }
 
 func (r *PreflightRunner) validateCephFSKernelMounterRuntime(ctx context.Context) (string, error) {
-	helperErr := r.requireBinary("mount.ceph")
-	if helperErr != nil && !loadFeatureGates(r.Config).CephFSKernelMounts {
-		return "", fmt.Errorf("%w; direct kernel mounts require cephfsKernelMounts=true", helperErr)
+	if !loadFeatureGates(r.Config).CephFSKernelMounts {
+		return "", fmt.Errorf("kernel mounts require cephfsKernelMounts=true")
 	}
 	if err := sharedFilesystemKernelSupported(); err != nil {
 		return "", err
 	}
-	if err := r.requireBinary("mount"); err != nil {
-		return "", err
-	}
-	if helperErr == nil {
+	if r.requireBinary("mount.ceph") == nil {
+		if err := r.requireBinary("mount"); err != nil {
+			return "", err
+		}
 		return "kernel CephFS support and mount.ceph helper available", nil
 	}
-	// Probe the option parser once per audit without requiring CAP_SYS_ADMIN.
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	help, err := r.Exec.CommandContext(ctx, "mount", "-i", "--help").CombinedOutput()
-	if err != nil || !strings.Contains(string(help), "--internal-only") {
-		return "", fmt.Errorf("%w; direct kernel mounts require mount -i (--internal-only)", helperErr)
-	}
-	return "kernel CephFS support and direct mount -i available (cephfsKernelMounts=true)", nil
+	return "kernel CephFS support and internal direct kernel mounter available", nil
 }
 
 func (entry preflightStorageClass) validationSupport(backend string) string {

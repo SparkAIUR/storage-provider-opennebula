@@ -3,7 +3,9 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +40,7 @@ func kernelStageFixture(t *testing.T, helper bool) (*NodeServer, *csi.NodeStageV
 	req.PublishContext[sharedPublishContextCephFSMonitors] = "192.0.2.1:6789,[2001:db8::1]:6789"
 	req.PublishContext[sharedPublishContextCephFSMounts] = "noatime,noatime"
 	req.Secrets[sharedNodeStageSecretUserKeyKey] = kernelFixtureKey
+	ns.sharedFS.direct = func(_ context.Context, r cephFSMountRequest) error { _, err := r.readKey(); return err }
 	return ns, req, target
 }
 
@@ -48,13 +51,27 @@ func TestKernelCephFSMount(t *testing.T) {
 			req.PublishContext[sharedPublishContextCephFSReadonly] = "true"
 			stage := req.StagingTargetPath
 			subpath := req.PublishContext[sharedPublishContextCephFSSubpath]
-			want := []string{"-i", "-t", "ceph", "192.0.2.1:6789,[2001:db8::1]:6789:" + subpath, stage, "-o",
-				"name=csi-node,secret=" + kernelFixtureKey + ",mds_namespace=cephfs-prod,noatime,ro"}
+			calls := 0
+			var want []string
+			ns.sharedFS.direct = func(ctx context.Context, r cephFSMountRequest) error {
+				require.Equal(t, "direct", mode)
+				cmd, err := directCephFSCommand(ctx, r)
+				require.NoError(t, err)
+				require.Equal(t, []string{"/proc/self/exe", InternalCephFSKernelMountArg}, cmd.Args)
+				require.Empty(t, cmd.Environ())
+				payload, err := io.ReadAll(cmd.Stdin)
+				require.NoError(t, err)
+				require.NotContains(t, string(payload), kernelFixtureKey)
+				var got cephFSMountRequest
+				require.NoError(t, json.Unmarshal(payload, &got))
+				require.Equal(t, cephFSMountRequest{"192.0.2.1:6789,[2001:db8::1]:6789:" + subpath, stage, sharedCephFSSecretPath(stage), []string{"name=csi-node", "mds_namespace=cephfs-prod", "noatime", "ro"}}, got)
+				calls++
+				return nil
+			}
 			if mode == "helper" {
 				want = []string{"-t", "ceph", "csi-node@.cephfs-prod=" + subpath, stage, "-o",
 					"mon_addr=192.0.2.1:6789/[2001:db8::1]:6789,secretfile=" + sharedCephFSSecretPath(stage) + ",noatime,ro"}
 			}
-			calls := 0
 			ns.sharedFS.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
 				calls++
 				require.Equal(t, "mount", name)
@@ -84,6 +101,7 @@ func TestKernelCephFSMountRedactsFailures(t *testing.T) {
 			diagnostic := name + " " + strings.Join(args, " ") + " rejected key " + kernelFixtureKey
 			return []byte(diagnostic), errors.New(diagnostic)
 		}
+		ns.sharedFS.direct = func(context.Context, cephFSMountRequest) error { calls++; return errors.New(kernelFixtureKey) }
 		_, err := ns.NodeStageVolume(t.Context(), req)
 		klog.Flush()
 		state.Restore()
@@ -172,22 +190,22 @@ func TestKernelCephFSRejectsInvalidSecrets(t *testing.T) {
 		t.Fatal("invalid credential reached mount")
 		return nil, nil
 	}
-	err = ns.mountSharedFilesystemKernel(t.Context(), session)
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	_, err = (cephFSMountRequest{Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath}).readKey()
+	require.Error(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Dir(session.SecretFilePath), 0700))
 	for _, raw := range []string{"", "!", "[client.csi-node]\nkey = " + kernelFixtureKey, kernelFixtureKey + ",rw", kernelFixtureKey + "\n\n"} {
 		require.NoError(t, os.WriteFile(session.SecretFilePath, []byte(raw), 0600))
-		err := ns.mountSharedFilesystemKernel(t.Context(), session)
-		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		_, err := (cephFSMountRequest{Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath}).readKey()
+		require.Error(t, err)
 		require.NotContains(t, err.Error(), kernelFixtureKey)
 	}
 }
 
 func TestKernelCephFSCommandDiscardsDiagnostics(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "mount"), []byte("#!/bin/sh\necho \"$@\"\necho \"$@\" >&2\nexit 1\n"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mount"), []byte("#!/bin/sh\necho \"$@\"\necho "+kernelFixtureKey+" >&2\nexit 1\n"), 0700))
 	t.Setenv("PATH", dir)
-	out, err := runSharedFilesystemCommand(t.Context(), "mount", "-i", "-t", "ceph", "-o", "secret="+kernelFixtureKey)
+	out, err := runSharedFilesystemCommand(t.Context(), "mount", "-t", "ceph", "-o", "secretfile=/credential")
 	require.Error(t, err)
 	require.Empty(t, out)
 	require.NotContains(t, err.Error(), kernelFixtureKey)
@@ -220,11 +238,11 @@ func TestKernelCephFSDirectOptions(t *testing.T) {
 		if mode == "ms_mode=secure" {
 			session.StageMountOptions = []string{mode}
 		}
-		ns.sharedFS.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			options := args[len(args)-1]
+		ns.sharedFS.direct = func(_ context.Context, r cephFSMountRequest) error {
+			options := strings.Join(r.Options, ",")
 			require.Contains(t, options, mode)
 			require.Equal(t, 1, strings.Count(options, "ms_mode="))
-			return nil, nil
+			return nil
 		}
 		require.NoError(t, ns.mountSharedFilesystemKernel(t.Context(), session))
 	}
@@ -236,4 +254,47 @@ func TestKernelCephFSDirectOptions(t *testing.T) {
 		session.StageMountOptions = []string{opt}
 		require.Equal(t, codes.InvalidArgument, status.Code(ns.mountSharedFilesystemKernel(t.Context(), session)))
 	}
+}
+
+func TestKernelCephFSPrivateFilesAndOptions(t *testing.T) {
+	ns, req, _ := kernelStageFixture(t, false)
+	stage := req.StagingTargetPath
+	_, secret, err := ensureSharedFilesystemCredentials(stage, "user", kernelFixtureKey)
+	require.NoError(t, err)
+	r := cephFSMountRequest{Target: stage, SecretFilePath: secret}
+	_, err = r.readKey()
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(secret, 0644))
+	_, err = r.readKey()
+	require.Error(t, err)
+	require.NoError(t, os.Remove(secret))
+	require.NoError(t, os.Symlink(sharedCephFSKeyringPath(stage), secret))
+	_, err = r.readKey()
+	require.Error(t, err)
+	require.NoError(t, os.Remove(secret))
+	require.NoError(t, os.WriteFile(secret+".tmp-crash", nil, 0600))
+	require.NoError(t, ns.cleanupSharedFilesystemCredentials(t.Context(), stage))
+	require.NoDirExists(t, sharedCephFSKeyringDir(stage))
+	for _, flag := range []string{"secret=", "secretfile=", "key=", "bad option="} {
+		err := validateSharedFilesystemMountOptions([]string{flag + kernelFixtureKey})
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), kernelFixtureKey)
+	}
+	req.PublishContext[sharedPublishContextCephFSReadonly] = "true"
+	req.PublishContext[sharedPublishContextCephFSMounts] = "ro,rw"
+	require.Equal(t, []string{"ro"}, sharedFilesystemStageMountOptions(req))
+	require.Equal(t, []string{"ro"}, sharedFilesystemStageMountOptionsFromPublishRequest(&csi.NodePublishVolumeRequest{PublishContext: req.PublishContext}))
+}
+
+func TestKernelCephFSStageRejectsForeignSource(t *testing.T) {
+	ns, req, _ := kernelStageFixture(t, false)
+	_, err := ns.NodeStageVolume(t.Context(), req)
+	require.NoError(t, err)
+	fake := ns.mounter.Interface.(*mount.FakeMounter)
+	fake.MountPoints[0].Device = "192.0.2.1:6789:/foreign"
+	_, err = ns.NodeStageVolume(t.Context(), req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	fake.MountPoints[0].Type = "fuse.ceph-fuse"
+	_, err = ns.NodeStageVolume(t.Context(), req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }

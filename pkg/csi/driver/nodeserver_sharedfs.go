@@ -2,7 +2,7 @@ package driver
 
 import (
 	"context"
-	"encoding/base64"
+
 	"errors"
 	"fmt"
 	"net"
@@ -167,7 +167,7 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 			}
 			return &csi.NodeStageVolumeResponse{}, nil
 		} else if !isDisconnectedSharedFilesystemError(err) || !ns.Driver.featureGates.CephFSSelfHealing {
-			return nil, status.Errorf(codes.FailedPrecondition, "stale CephFS mount detected at %s: %v", stagingTargetPath, err)
+			return nil, sharedProbeError(err, status.Errorf(codes.FailedPrecondition, "stale CephFS mount detected at %s: %v", stagingTargetPath, err))
 		}
 		// Recovery treats an absent record as a completed unstage. Persist this
 		// validated stage intent first, including any reconstructed bind targets.
@@ -211,49 +211,51 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 }
 
 func (ns *NodeServer) handleSharedFilesystemUnstage(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, sharedFilesystemAttemptTimeout)
-	defer cancel()
-	ctx, release, lockErr := ns.lockSharedFilesystemOperation(ctx, req.GetVolumeId())
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer release()
+	err := ns.sharedTeardown(ctx, req.GetVolumeId(), "sharedfs_cleanup_deadline", func(ctx context.Context) error {
+		stagingTargetPath := req.GetStagingTargetPath()
+		if stagingTargetPath == "" {
+			return status.Error(codes.InvalidArgument, "staging target path is required")
+		}
 
-	stagingTargetPath := req.GetStagingTargetPath()
-	if stagingTargetPath == "" {
-		return nil, status.Error(codes.InvalidArgument, "staging target path is required")
-	}
-
-	session, exists, err := ns.sharedFilesystemRecovery.store.Load(req.GetVolumeId())
+		session, exists, err := ns.sharedFilesystemRecovery.store.Load(req.GetVolumeId())
+		if err != nil {
+			return err
+		}
+		if exists && session.StagingTargetPath != stagingTargetPath {
+			return status.Error(codes.FailedPrecondition, "staging path differs from persisted session")
+		}
+		if !exists {
+			if _, mounted, err := ns.mountPointForPath(stagingTargetPath); err == nil && !mounted {
+				if _, err := os.Lstat(stagingTargetPath); os.IsNotExist(err) {
+					return nil
+				}
+			}
+			session = sharedFilesystemSession{VolumeID: req.GetVolumeId(), StagingTargetPath: stagingTargetPath}
+		}
+		if err := ns.verifySharedFilesystemStage(session.VolumeID, stagingTargetPath); err != nil {
+			return cleanupStatus(codes.FailedPrecondition, err)
+		}
+		if err := ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
+			return err
+		}
+		if len(session.PublishedTargets) != 0 {
+			return status.Error(codes.FailedPrecondition, "volume still has published targets")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		setTeardownPhase(ctx, "persist")
+		session.Unstaging = true
+		if err := ns.recordSharedFilesystemSession(session); err != nil {
+			return err
+		}
+		if err := ns.finishSharedFilesystemUnstage(ctx, session); err != nil {
+			return cleanupStatus(codes.FailedPrecondition, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	if exists && session.StagingTargetPath != stagingTargetPath {
-		return nil, status.Error(codes.FailedPrecondition, "staging path differs from persisted session")
-	}
-	if !exists {
-		if _, mounted, err := ns.mountPointForPath(stagingTargetPath); err == nil && !mounted {
-			if _, err := os.Lstat(stagingTargetPath); os.IsNotExist(err) {
-				return &csi.NodeUnstageVolumeResponse{}, nil
-			}
-		}
-		session = sharedFilesystemSession{VolumeID: req.GetVolumeId(), StagingTargetPath: stagingTargetPath}
-	}
-	if err := ns.verifySharedFilesystemStage(session.VolumeID, stagingTargetPath); err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
-	if err := ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
-		return nil, err
-	}
-	if len(session.PublishedTargets) != 0 {
-		return nil, status.Error(codes.FailedPrecondition, "volume still has published targets")
-	}
-	session.Unstaging = true
-	if err := ns.recordSharedFilesystemSession(session); err != nil {
-		return nil, err
-	}
-	if err := ns.finishSharedFilesystemUnstage(ctx, session); err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
@@ -347,6 +349,9 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 	if err := ns.sharedFS.probe(ctx, stagingTargetPath); err == nil {
 		return nil
 	} else if !isDisconnectedSharedFilesystemError(err) {
+		if isSharedMountIOError(err) {
+			return nodeErrorReason(status.Error(codes.FailedPrecondition, "CephFS mount I/O error"), "cephfs_mount_io_error")
+		}
 		return status.Errorf(codes.Internal, "failed to validate shared filesystem staging target %s: %v", stagingTargetPath, err)
 	} else {
 		if ns.Driver != nil && ns.Driver.metrics != nil {
@@ -359,7 +364,7 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 			}
 			if recoverErr := ns.sharedFilesystemRecovery.recoverVolumeLocked(ctx, volumeID, targetPath); recoverErr != nil {
 				ns.sharedFilesystemRecovery.enqueue(volumeID, "publish_stage_stale")
-				return status.Errorf(codes.Unavailable, "stale shared filesystem staging target %s detected and recovery failed: %v", stagingTargetPath, recoverErr)
+				return nodeErrorReason(status.Errorf(codes.Unavailable, "stale shared filesystem staging target %s detected and recovery failed: %v", stagingTargetPath, recoverErr), "cephfs_mount_stale")
 			}
 			stageCheck, checkErr := ns.checkMountPoint("", stagingTargetPath, nil)
 			if checkErr != nil {
@@ -374,7 +379,7 @@ func (ns *NodeServer) ensureSharedFilesystemStageReady(ctx context.Context, req 
 		if ns.sharedFilesystemRecovery != nil {
 			ns.sharedFilesystemRecovery.enqueue(volumeID, "publish_stage_stale")
 		}
-		return status.Errorf(codes.Unavailable, "stale shared filesystem staging target %s detected; recovery queued and publish should be retried", stagingTargetPath)
+		return nodeErrorReason(status.Errorf(codes.Unavailable, "stale shared filesystem staging target %s detected; recovery queued and publish should be retried", stagingTargetPath), "cephfs_mount_stale")
 	}
 }
 
@@ -411,7 +416,7 @@ func (ns *NodeServer) publishSharedFilesystemTarget(ctx context.Context, staging
 			if ns.Driver != nil && ns.Driver.metrics != nil {
 				ns.Driver.metrics.RecordCephFSSubvolume("stale_mount_detected", "failure")
 			}
-			return status.Errorf(codes.FailedPrecondition, "stale CephFS target detected at %s: %v", targetPath, err)
+			return sharedProbeError(err, status.Errorf(codes.FailedPrecondition, "stale CephFS target detected at %s: %v", targetPath, err))
 		}
 		if err := ns.verifySharedFilesystemBind(stagingTargetPath, targetPath); err != nil {
 			return err
@@ -521,6 +526,7 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 	}
 
 	var args, options []string
+	var mountErr error
 	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err == nil {
 		device := fmt.Sprintf("%s@.%s=%s", session.UserID, session.FSName, session.Subpath)
 		args = []string{"-t", "ceph", device, session.StagingTargetPath}
@@ -528,10 +534,10 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 			"mon_addr=" + sharedFilesystemKernelMonitorOption(session.Monitors),
 			"secretfile=" + session.SecretFilePath,
 		}
+		options = append(options, uniqueStrings(session.StageMountOptions)...)
+		args = append(args, "-o", strings.Join(options, ","))
+		_, mountErr = ns.sharedFS.run(ctx, "mount", args...)
 	} else {
-		if _, err := ns.mounter.Exec.LookPath("mount"); err != nil {
-			return status.Error(codes.FailedPrecondition, "direct CephFS kernel mounts require mount -i")
-		}
 		monitors, err := kernelCephFSMonitors(ctx, session.Monitors)
 		if err != nil {
 			return err
@@ -541,14 +547,10 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 			return err
 		}
 		device := strings.Join(monitors, ",") + ":" + session.Subpath
-		args = []string{"-i", "-t", "ceph", device, session.StagingTargetPath}
+		mountErr = ns.sharedFS.direct(ctx, cephFSMountRequest{Device: device, Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath, Options: append(options, uniqueStrings(session.StageMountOptions)...)})
 	}
-	options = append(options, uniqueStrings(session.StageMountOptions)...)
-	args = append(args, "-o", strings.Join(options, ","))
-
-	// Neither output nor the executor error is safe to log or forward. Both
-	// may echo options, even when using the helper.
-	if _, err := ns.sharedFS.run(ctx, "mount", args...); err != nil {
+	// Never forward a mount diagnostic.
+	if mountErr != nil {
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
 		}
@@ -581,17 +583,7 @@ func directKernelCephFSOptions(session sharedFilesystemSession, monitors []strin
 		}
 	}
 
-	// ensureSharedFilesystemCredentials writes the raw base64 key plus a
-	// newline here. The separate client keyring is for ceph-fuse.
-	raw, err := os.ReadFile(session.SecretFilePath)
-	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, "cannot read CephFS kernel secret file")
-	}
-	key := strings.TrimSuffix(string(raw), "\n")
-	if _, err := base64.StdEncoding.Strict().DecodeString(key); err != nil || validateSharedFilesystemUserKey(key) != nil {
-		return nil, status.Error(codes.FailedPrecondition, "invalid CephFS kernel secret file")
-	}
-	options := []string{"name=" + session.UserID, "secret=" + key, "mds_namespace=" + session.FSName}
+	options := []string{"name=" + session.UserID, "mds_namespace=" + session.FSName}
 	if preferV2 {
 		options = append(options, "ms_mode=prefer-crc")
 	}
@@ -640,12 +632,14 @@ func (ns *NodeServer) recordSharedFilesystemTestStageMount(session sharedFilesys
 			return
 		}
 	}
+	source := session.StagingTargetPath
 	fsType := "fuse.ceph-fuse"
 	if session.Mounter == sharedFilesystemMounterKernel {
 		fsType = "ceph"
+		source = strings.Join(session.Monitors, ",") + ":" + session.Subpath
 	}
 	fake.MountPoints = append(fake.MountPoints, mount.MountPoint{
-		Device: session.StagingTargetPath,
+		Device: source,
 		Path:   session.StagingTargetPath,
 		Type:   fsType,
 		Opts:   uniqueStrings(session.StageMountOptions),
@@ -671,4 +665,30 @@ var detectSharedFilesystemMount = detectStaleSharedFilesystemMount
 
 func isDisconnectedSharedFilesystemError(err error) bool {
 	return errors.Is(err, syscall.ENOTCONN)
+}
+
+func sharedProbeError(cause, result error) error {
+	if isDisconnectedSharedFilesystemError(cause) {
+		return nodeErrorReason(result, "cephfs_mount_stale")
+	}
+	if isSharedMountIOError(cause) {
+		return nodeErrorReason(result, "cephfs_mount_io_error")
+	}
+	return result
+}
+
+func isSharedMountIOError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENODEV) || errors.Is(err, syscall.ENXIO) {
+		return true
+	}
+	// Keep the original stat command error available to recovery callers.
+	for _, suffix := range []string{": Stale file handle", ": Input/output error", ": I/O error", ": No such device", ": No such device or address"} {
+		if strings.HasSuffix(strings.TrimSpace(err.Error()), suffix) {
+			return true
+		}
+	}
+	return false
 }

@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	mount "k8s.io/mount-utils"
@@ -88,6 +90,12 @@ func (ns *NodeServer) verifySharedFilesystemTarget(volumeID, path string) error 
 }
 
 func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, allowAbsent bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ns.verifyTargetContext(ctx, volumeID, path, allowAbsent)
+}
+
+func (ns *NodeServer) verifyTargetContext(ctx context.Context, volumeID, path string, allowAbsent bool) error {
 	driverName := ns.configuredDriverName()
 	data, err := sharedFilesystemMetadataForDriver(path, driverName)
 	if allowAbsent && os.IsNotExist(err) {
@@ -122,7 +130,20 @@ func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, al
 		if count > 1 || !isCephFSMount(target) {
 			return fmt.Errorf("ambiguous target mount at %s", path)
 		}
+		matched := false
 		for _, other := range infos {
+			if filepath.Base(other.MountPoint) == "globalmount" && isCephFSMount(other) {
+				owner, err := sharedFilesystemStageVolumeIDForDriver(other.MountPoint, driverName)
+				if err == nil && owner == volumeID {
+					if matched {
+						return fmt.Errorf("ambiguous staging mount")
+					}
+					matched = true
+					if !sameSharedFilesystemMount(target, other) && !isDisconnectedSharedFilesystemError(ns.sharedFS.probe(ctx, path)) {
+						return fmt.Errorf("target mount identity mismatch at %s", path)
+					}
+				}
+			}
 			if other.MountPoint == path || !sameSharedFilesystemMount(target, other) {
 				continue
 			}
@@ -137,6 +158,9 @@ func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, al
 					return fmt.Errorf("target mount identity has conflicting sibling ownership")
 				}
 			}
+		}
+		if !matched && !isDisconnectedSharedFilesystemError(ns.sharedFS.probe(ctx, path)) {
+			return fmt.Errorf("target mount identity mismatch: missing stage")
 		}
 	}
 	if count == 0 {
@@ -226,13 +250,16 @@ func (ns *NodeServer) verifySharedFilesystemSessionMode(ctx context.Context, ses
 				return fmt.Errorf("ambiguous staging mount")
 			}
 			stage = &infos[i]
+			if err := verifyStageSource(ctx, session, *stage); err != nil {
+				return err
+			}
 		}
 	}
 	for _, target := range session.PublishedTargets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := ns.verifySharedFilesystemTargetMode(session.VolumeID, target.TargetPath, allowAbsent); err != nil {
+		if err := ns.verifyTargetContext(ctx, session.VolumeID, target.TargetPath, allowAbsent); err != nil {
 			return err
 		}
 		for _, info := range infos {
@@ -394,6 +421,45 @@ func (ns *NodeServer) verifySharedFilesystemTargetFlags(target sharedFilesystemP
 		if present[flag] != want {
 			return fmt.Errorf("%w: %s at %s", errSharedFilesystemTargetFlags, flag, target.TargetPath)
 		}
+	}
+	return nil
+}
+
+func verifyStageSource(ctx context.Context, session sharedFilesystemSession, stage mount.MountInfo) error {
+	if sharedFilesystemMounterFromMountType(stage.FsType) != session.Mounter {
+		return fmt.Errorf("CephFS stage mounter mismatch")
+	}
+	if stage.FsType != "ceph" {
+		return nil
+	}
+	mismatch := errors.New("kernel CephFS stage source mismatch")
+	for _, o := range stage.SuperOptions {
+		k, v, _ := strings.Cut(o, "=")
+		if (k == "mds_namespace" && v != session.FSName) || (k == "name" && v != session.UserID) {
+			return mismatch
+		}
+	}
+	if prefix, subpath, ok := strings.Cut(stage.Source, "=/"); ok {
+		user, fs, ok := strings.Cut(prefix, "@")
+		if !ok || user != session.UserID || !strings.HasSuffix(fs, "."+session.FSName) || "/"+subpath != session.Subpath {
+			return mismatch
+		}
+		return nil
+	}
+	_, subpath, ok := strings.Cut(stage.Source, ":/")
+	if !ok || "/"+subpath != session.Subpath {
+		return mismatch
+	}
+	observed := parseMonitorsFromKernelMountDevice(stage.Source)
+	if len(observed) == 0 {
+		return mismatch
+	}
+	if slices.Equal(observed, session.Monitors) {
+		return nil
+	}
+	expected, err := kernelCephFSMonitors(ctx, session.Monitors)
+	if err != nil || !slices.Equal(expected, observed) {
+		return mismatch
 	}
 	return nil
 }

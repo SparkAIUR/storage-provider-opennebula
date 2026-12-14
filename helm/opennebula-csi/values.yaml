@@ -231,6 +231,7 @@ inventoryController:
     burst: 40
 
 node:
+  healthzPort: 9808
   # Automatically enabled on the node DaemonSet when featureGates.cephfsKernelMounts=true so kernel TCP sockets survive CSI pod restarts.
   hostNetwork: false
   requireTopology: false

@@ -2,12 +2,14 @@ package driver
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func syncSharedFilesystemDirectory(path string) error {
@@ -22,8 +24,32 @@ func syncSharedFilesystemDirectory(path string) error {
 	return dir.Sync()
 }
 
+func ensurePrivateSessionDirectory(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	// Upgrade existing session stores created as 0755.
+	return dir.Chmod(0700)
+}
+
 func durableSharedFilesystemWrite(tmp, target string, payload []byte) error {
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	dir := filepath.Dir(target)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode() != os.ModeDir|0700 || filepath.Dir(tmp) != dir {
+		return fmt.Errorf("invalid private directory")
+	}
+	if strings.HasSuffix(dir, sharedCephFSTempDirSuffix) {
+		tmp += "-" + rand.Text()
+	}
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
@@ -64,7 +90,7 @@ func (s *sharedFilesystemSessionStore) setUnpublishIntent(volumeID, target strin
 		}
 		return syncSharedFilesystemDirectory(s.root)
 	}
-	if err := os.MkdirAll(s.root, 0755); err != nil {
+	if err := ensurePrivateSessionDirectory(s.root); err != nil {
 		return err
 	}
 	return durableSharedFilesystemWrite(path+".tmp", path, []byte("unpublish\n"))
@@ -129,7 +155,7 @@ func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, sessi
 			active = append(active, target)
 			continue
 		}
-		if err := ns.verifySharedFilesystemTarget(session.VolumeID, target.TargetPath); err != nil {
+		if err := ns.verifyTargetContext(ctx, session.VolumeID, target.TargetPath, true); err != nil {
 			return false, err
 		}
 		// Replay may start an unmount process, including during startup seed.
@@ -198,9 +224,14 @@ func (ns *NodeServer) finishSharedFilesystemUnstage(ctx context.Context, session
 	if err := ns.cleanupSharedFilesystemPath(ctx, session.StagingTargetPath); err != nil {
 		return err
 	}
+	setTeardownPhase(ctx, "credentials")
 	if err := ns.cleanupSharedFilesystemCredentials(ctx, session.StagingTargetPath); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	setTeardownPhase(ctx, "delete")
 	return ns.deleteSharedFilesystemSession(session.VolumeID)
 }
 
@@ -213,7 +244,7 @@ func (ns *NodeServer) cleanupSharedFilesystemCredentials(ctx context.Context, st
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if info.Mode() != os.ModeDir|0700 {
 		return fmt.Errorf("invalid credentials directory")
 	}
 	infos, err := ns.sharedFS.mountInfo()
@@ -225,7 +256,22 @@ func (ns *NodeServer) cleanupSharedFilesystemCredentials(ctx context.Context, st
 			return fmt.Errorf("credentials directory contains a mount")
 		}
 	}
-	for _, name := range []string{sharedCephFSKeyringFile, sharedCephFSSecretFile, sharedCephFSConfFile} {
+	names := []string{sharedCephFSKeyringFile, sharedCephFSSecretFile, sharedCephFSConfFile}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		for _, base := range names[:3] {
+			if strings.HasPrefix(entry.Name(), base+".tmp-") || entry.Name() == base+".tmp" {
+				names = append(names, entry.Name())
+			}
+		}
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		path := filepath.Join(dir, name)
 		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {

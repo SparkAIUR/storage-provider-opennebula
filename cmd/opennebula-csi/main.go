@@ -64,14 +64,24 @@ var preflightRequirePendingStorageClasses = flag.Bool("preflight-require-pending
 var mode, storageClassReconcileOptions = driver.BindStorageClassReconcileCLI(flag.CommandLine)
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == driver.InternalCephFSKernelMountArg {
+		if driver.InternalCephFSKernelMount(os.Stdin) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	klog.InitFlags(nil)
 	_ = flag.Set("logtostderr", "true")
 	ctrl.SetLogger(klog.Background())
 	flag.Parse()
 
-	config := config.LoadConfiguration()
+	cfg := config.LoadConfiguration()
+	// Viper otherwise substitutes the wildcard default for an empty environment value.
+	if value, ok := os.LookupEnv(config.MetricsEndpointVar); ok && value == "" {
+		cfg.OverrideVal(config.MetricsEndpointVar, "")
+	}
 
-	exitCode := handle(config)
+	exitCode := handle(cfg)
 	os.Exit(exitCode)
 }
 
