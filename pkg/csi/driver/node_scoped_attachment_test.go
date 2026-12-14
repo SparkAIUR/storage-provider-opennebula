@@ -10854,7 +10854,7 @@ func TestPublishMoveSurfacesFailedCleanupOfUnsentReservation(t *testing.T) {
 }
 
 func TestControllerPublishPlacementReadmission(t *testing.T) {
-	for _, mode := range []string{"initial", "queued", "post-resize", "persistent", "read error", "grant", "migration", "pin"} {
+	for _, mode := range []string{"initial", "queued", "post-resize", "persistent", "read error", "grant", "migration", "pin", "legacy preferred"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			const volume = "volume-test"
@@ -10872,6 +10872,8 @@ func TestControllerPublishPlacementReadmission(t *testing.T) {
 					fresh.Annotations[annotationPlacementSummary] = `{"backend":"ceph","selectionPolicy":"least-used","datastoreID":1,"datastoreName":"default"}`
 				}
 				switch mode {
+				case "legacy preferred":
+					fresh.Annotations[annotationPreferredLastNode] = node.Name
 				case "grant":
 					fresh.Annotations[annotationAllowCrossNodeUntil] = "2099-01-01T00:00:00Z"
 				case "migration":

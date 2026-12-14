@@ -66,60 +66,98 @@ func (p *PersistentDiskVolumeProvider) snapshotImage(ctx context.Context, imageI
 }
 
 // Unknown rows must never be interpreted as proof that no snapshots exist.
-func validateSnapshotContainers(containers []imageAuthorityField) error {
+// Keep the raw IDs because GoCA decodes a missing ID as zero, a valid snapshot.
+type snapshotInventory struct {
+	Containers []imageAuthorityField `xml:"SNAPSHOTS"`
+	Owners     []string              `xml:"TEMPLATE>OWNER"`
+}
+
+func validateSnapshotContainers(containers []imageAuthorityField) ([]int, error) {
+	invalid := fmt.Errorf("%w: invalid snapshot inventory", ErrConflictingAttachmentEvidence)
 	if len(containers) > 1 {
-		return fmt.Errorf("%w: duplicate snapshot container", ErrConflictingAttachmentEvidence)
+		return nil, invalid
 	}
+	var ids []int
+	seen := map[int]bool{}
+	metadata := map[string]bool{}
 	for _, container := range containers {
-		if strings.TrimSpace(container.Value) != "" {
-			return fmt.Errorf("%w: unexpected snapshot text", ErrConflictingAttachmentEvidence)
+		if container.XMLName.Space != "" || strings.TrimSpace(container.Value) != "" {
+			return nil, invalid
 		}
 		for _, row := range container.Children {
-			if row.XMLName.Local != "SNAPSHOT" || row.XMLName.Space != "" {
-				return fmt.Errorf("%w: unknown snapshot row", ErrConflictingAttachmentEvidence)
+			key := row.XMLName.Local
+			if row.XMLName.Space != "" {
+				return nil, invalid
+			}
+			if key == "SNAPSHOT" {
+				var identity imageIdentityXML
+				for _, field := range row.Children {
+					if field.XMLName.Local == "ID" {
+						if field.XMLName.Space != "" || len(field.Children) != 0 {
+							return nil, invalid
+						}
+						identity.IDs = append(identity.IDs, field.Value)
+					}
+				}
+				id, ok := identity.imageID()
+				if !ok || seen[id] || strings.TrimSpace(row.Value) != "" {
+					return nil, invalid
+				}
+				seen[id] = true
+				ids = append(ids, id)
+				continue
+			}
+			if metadata[key] || len(row.Children) != 0 {
+				return nil, invalid
+			}
+			metadata[key] = true
+			value := strings.TrimSpace(row.Value)
+			switch key {
+			case "ALLOW_ORPHANS":
+				if value != "YES" && value != "NO" {
+					return nil, invalid
+				}
+			case "CURRENT_BASE", "NEXT_SNAPSHOT":
+				n, err := strconv.Atoi(value)
+				if err != nil || (n < 0 && (key != "CURRENT_BASE" || n != -1)) {
+					return nil, invalid
+				}
+			default:
+				return nil, invalid
 			}
 		}
 	}
-	return nil
+	return ids, nil
 }
 
 func decodeSnapshotImage(data []byte) (*img.Image, error) {
-	// GoCA decodes a missing ID as zero, which is itself a valid snapshot.
-	var inventory struct {
-		Containers []imageAuthorityField `xml:"SNAPSHOTS"`
-		Owners     []string              `xml:"TEMPLATE>OWNER"`
-	}
-	if err := xml.Unmarshal(data, &inventory); err != nil || validateSnapshotContainers(inventory.Containers) != nil {
+	var inventory snapshotInventory
+	if xml.Unmarshal(data, &inventory) != nil {
 		return nil, status.Error(codes.Unavailable, "snapshot source evidence is incomplete")
+	}
+	return inventory.decode(data, false)
+}
+
+func (inventory snapshotInventory) decode(data []byte, skipEmpty bool) (*img.Image, error) {
+	ids, err := validateSnapshotContainers(inventory.Containers)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "snapshot inventory is unverified")
+	}
+	if skipEmpty && len(ids) == 0 {
+		return nil, nil
 	}
 	required := []string{"ID", "NAME"}
 	if slices.Contains(inventory.Owners, csiDiskOwner) {
 		required = append(required, ownerTag, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
 	}
 	info, err := decodeScopedImageInfo(data, required...)
-	var rows []imageAuthorityField
-	if len(inventory.Containers) == 1 {
-		rows = inventory.Containers[0].Children
-	}
-	if err != nil || len(rows) != len(info.Snapshots.Snapshots) {
+	if err != nil || len(ids) != len(info.Snapshots.Snapshots) {
 		return nil, status.Error(codes.Unavailable, "snapshot inventory is unverified")
 	}
-	seen := make(map[int]bool)
-	for i, row := range rows {
-		var identity imageIdentityXML
-		for _, field := range row.Children {
-			if field.XMLName.Local == "ID" {
-				if len(field.Children) != 0 {
-					return nil, status.Error(codes.Unavailable, "snapshot identity is malformed")
-				}
-				identity.IDs = append(identity.IDs, field.Value)
-			}
-		}
-		id, valid := identity.imageID()
-		if !valid || seen[id] || id != info.Snapshots.Snapshots[i].ID {
+	for i, id := range ids {
+		if info.Snapshots.Snapshots[i].ID != id {
 			return nil, status.Error(codes.Unavailable, "snapshot identity is ambiguous")
 		}
-		seen[id] = true
 	}
 	return info, nil
 }
@@ -284,9 +322,8 @@ func (p *PersistentDiskVolumeProvider) allDiskSnapshots(ctx context.Context) ([]
 	var pool struct {
 		XMLName xml.Name `xml:"IMAGE_POOL"`
 		Images  []struct {
-			Raw        string                `xml:",innerxml"`
-			Owners     []string              `xml:"TEMPLATE>OWNER"`
-			Containers []imageAuthorityField `xml:"SNAPSHOTS"`
+			Raw string `xml:",innerxml"`
+			snapshotInventory
 		} `xml:"IMAGE"`
 	}
 	if err != nil || xml.Unmarshal([]byte(body), &pool) != nil {
@@ -298,15 +335,12 @@ func (p *PersistentDiskVolumeProvider) allDiskSnapshots(ctx context.Context) ([]
 		if !slices.Contains(row.Owners, csiDiskOwner) {
 			continue
 		}
-		if validateSnapshotContainers(row.Containers) != nil {
-			return nil, status.Error(codes.Unavailable, "snapshot inventory is unverified")
-		}
-		if len(row.Containers) == 0 || len(row.Containers[0].Children) == 0 {
-			continue
-		}
-		info, err := decodeSnapshotImage([]byte("<IMAGE>" + row.Raw + "</IMAGE>"))
+		info, err := row.decode([]byte("<IMAGE>"+row.Raw+"</IMAGE>"), true)
 		if err != nil {
 			return nil, err
+		}
+		if info == nil {
+			continue
 		}
 		owned, err := readySnapshotSource(info)
 		if err != nil {

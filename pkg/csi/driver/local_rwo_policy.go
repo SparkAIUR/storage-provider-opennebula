@@ -706,9 +706,8 @@ func (s *ControllerServer) verifiedPublishFill(binding *VolumeRuntimeContext, pv
 	}
 	before, after := binding.PVAnnotations, pv.Annotations
 	expected := map[string]string{
-		annotationLastAttachedNode: node, annotationLegacyLastAttachedNode: node, annotationPreferredLastNode: node,
-		annotationRestartOpt: binding.RestartMode, annotationDetachGrace: strconv.Itoa(s.effectiveDetachGraceSeconds(binding)),
-		annotationLastNodePref: binding.PVCAnnotations[annotationLastNodePref],
+		annotationLastAttachedNode: node,
+		annotationRestartOpt:       binding.RestartMode, annotationDetachGrace: strconv.Itoa(s.effectiveDetachGraceSeconds(binding)),
 	}
 	for _, key := range []string{annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy} {
 		expected[key] = pv.Spec.CSI.VolumeAttributes[key]
@@ -726,6 +725,14 @@ func (s *ControllerServer) verifiedPublishFill(binding *VolumeRuntimeContext, pv
 		ignored = append(ignored, key)
 	}
 	if !samePublishAnnotations(before, after, ignored...) {
+		return false
+	}
+	// A publish fill cannot displace a previously established maintenance owner.
+	updated := *binding
+	updated.PVAnnotations = after
+	oldOwner, _ := bootstrappedLastAttachedNode(binding)
+	newOwner, _ := bootstrappedLastAttachedNode(&updated)
+	if oldOwner != newOwner && (oldOwner != "" || newOwner != node || (s.driver.maintenanceMode != nil && s.driver.maintenanceMode.Active())) {
 		return false
 	}
 	if before[annotationPlacementSummary] == after[annotationPlacementSummary] {
@@ -748,9 +755,20 @@ func (s *ControllerServer) verifiedPublishFill(binding *VolumeRuntimeContext, pv
 		next[annotationDetachGrace] = strconv.Itoa(fresh.DetachGraceSeconds)
 	}
 	for key, value := range expected {
+		// placementAnnotations may carry a datastore ID from CSI attributes.
+		inferredID := key == annotationDatastoreID && after[key] == "" && next[key] == value
+		if next[key] != "" && next[key] != after[key] && !inferredID {
+			return false
+		}
+		if after[key] != before[key] && next[key] != after[key] {
+			return false
+		}
 		if prior[key] != next[key] && (prior[key] != "" || next[key] == "" || next[key] != value) {
 			return false
 		}
+	}
+	if fresh.Backend == "" && fresh.DatastoreID == nil && fresh.LastAttachedNode == "" {
+		return false
 	}
 	return (old.FallbackUsed == nil || reflect.DeepEqual(old.FallbackUsed, fresh.FallbackUsed)) &&
 		(old.CompatibilityAwareSelection == nil || reflect.DeepEqual(old.CompatibilityAwareSelection, fresh.CompatibilityAwareSelection))

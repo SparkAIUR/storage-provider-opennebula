@@ -42,6 +42,7 @@ func NewVolumeQuarantineManager(runtime *KubeRuntime, namespace string) *VolumeQ
 	m.init(runtime, namespace, volumeQuarantineStateConfigMapName, ConfigMapJSONStoreOptions[VolumeQuarantineState]{
 		DefaultNamespace: true,
 		UseAuthorityJSON: true,
+		Quarantine:       true,
 		StateLabel:       "volume quarantine state",
 		PruneEntry:       func(raw string, now time.Time) bool { return pruneQuarantine(raw, now, volumeQuarantineExpired) },
 		DecodeEntry: func(key, _ string, state *VolumeQuarantineState) (string, bool) {

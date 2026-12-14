@@ -953,17 +953,26 @@ func diskOwnedByCSI(image *img.Image) (bool, error) {
 // GoCA drops empty template elements. Check the raw fields as well so an
 // empty duplicate cannot turn an ambiguous owner into a valid replay.
 type diskReplayRequirements struct {
-	fs        string
-	shareable bool
+	fs             string
+	shareable      bool
+	verifiedPrefix *string
 }
 
 // WithDiskReplayRequirements scopes ordinary create retries to the requested
 // disk format and access mode without affecting static volume lookups.
 func WithDiskReplayRequirements(ctx context.Context, fs string, shareable bool) context.Context {
-	return context.WithValue(ctx, diskReplayRequirements{}, diskReplayRequirements{fs, shareable})
+	return context.WithValue(ctx, diskReplayRequirements{}, diskReplayRequirements{fs: fs, shareable: shareable})
 }
 
-func verifyReplayTemplate(fields []imageAuthorityField, id int, request diskReplayRequirements, selection DatastoreSelectionConfig) error {
+// WithDiskReplayPrefix captures the final verified prefix during synchronous
+// response inspection. Legacy images without a prefix leave it empty.
+func WithDiskReplayPrefix(ctx context.Context, prefix *string) context.Context {
+	request, _ := ctx.Value(diskReplayRequirements{}).(diskReplayRequirements)
+	request.verifiedPrefix = prefix
+	return context.WithValue(ctx, diskReplayRequirements{}, request)
+}
+
+func verifyReplayTemplate(rootFS string, fields []imageAuthorityField, id int, request diskReplayRequirements, selection DatastoreSelectionConfig) error {
 	values := map[string]string{}
 	ambiguous := status.Error(codes.Unavailable, "disk replay metadata is ambiguous")
 	conflict := status.Error(codes.AlreadyExists, "existing disk metadata differs from the requested volume")
@@ -975,7 +984,7 @@ func verifyReplayTemplate(fields []imageAuthorityField, id int, request diskRepl
 			continue
 		}
 		value := strings.TrimSpace(field.Value)
-		if _, duplicate := values[key]; duplicate || value == "" || len(field.Children) != 0 {
+		if _, duplicate := values[key]; duplicate || field.XMLName.Space != "" || value == "" || len(field.Children) != 0 {
 			return ambiguous
 		}
 		values[key] = value
@@ -997,11 +1006,19 @@ func verifyReplayTemplate(fields []imageAuthorityField, id int, request diskRepl
 	if kind != "" && kind != "SHAREABLE" && kind != "IMMUTABLE" && kind != "PERSISTENT" {
 		return ambiguous
 	}
+	prefix, err := ValidateDevPrefix(values["DEV_PREFIX"])
+	if err != nil {
+		return ambiguous
+	}
 	if values[validationClaimTag] != selection.ValidationClaimUID ||
+		(rootFS != "" && !strings.EqualFold(rootFS, request.fs)) ||
 		(kind == "SHAREABLE") != request.shareable || kind == "IMMUTABLE" ||
 		(values[fsTypeTag] != "" && !strings.EqualFold(values[fsTypeTag], request.fs)) ||
-		(values["DEV_PREFIX"] != "" && selection.DevPrefix != "" && values["DEV_PREFIX"] != selection.DevPrefix) {
+		(prefix != "" && selection.DevPrefix != "" && !strings.EqualFold(prefix, selection.DevPrefix)) {
 		return conflict
+	}
+	if request.verifiedPrefix != nil {
+		*request.verifiedPrefix = prefix
 	}
 	return nil
 }
@@ -1013,6 +1030,7 @@ func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volu
 	}
 	data := []byte(response.Body())
 	var fields struct {
+		FS       string `xml:"FS"`
 		Template struct {
 			Owners []imageAuthorityField `xml:"OWNER"`
 			Fields []imageAuthorityField `xml:",any"`
@@ -1037,7 +1055,11 @@ func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volu
 	if image.Persistent != nil && *image.Persistent == 0 {
 		return nil, status.Error(codes.AlreadyExists, "existing disk is not persistent")
 	}
-	if err := verifyReplayTemplate(fields.Template.Fields, imageID, request, selection); err != nil {
+	// The initial datastore lookup is provisional. Only capture the final read.
+	if !slices.Contains(required, "SIZE") {
+		request.verifiedPrefix = nil
+	}
+	if err := verifyReplayTemplate(strings.TrimSpace(fields.FS), fields.Template.Fields, imageID, request, selection); err != nil {
 		return nil, err
 	}
 	return image, nil

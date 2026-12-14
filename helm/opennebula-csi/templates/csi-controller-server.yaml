@@ -253,7 +253,7 @@ spec:
           volumeMounts:
             - name: csi-socket-dir
               mountPath: /csi
-        {{- if .Values.snapshotter.enabled }}
+        {{- if and .Values.snapshotter.enabled .Values.featureGates.cephfsSnapshots (has "cephfs" .Values.driver.allowedDatastoreTypes) }}
         - name: csi-snapshotter
           image: {{ default (include "opennebula-csi.image" .Values.sidecarImages.snapshotter) .Values.snapshotter.image | quote }}
           imagePullPolicy: IfNotPresent

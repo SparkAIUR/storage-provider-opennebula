@@ -59,7 +59,7 @@ func (s *ControllerServer) rejectIfOpenNebulaMetadataDrift(ctx context.Context, 
 	if !attachmentMetadataDriftDetected(metadata) {
 		if quarantined {
 			if cleared, err := s.driver.volumeQuarantine.removeObserved(ctx, req.VolumeId, activeState); err != nil {
-				klog.V(2).InfoS("Failed to clear volume quarantine after healthy metadata observation", "volumeID", req.VolumeId, "err", err)
+				return status.Error(codes.Unavailable, "volume quarantine cleanup could not be verified")
 			} else if !cleared {
 				return status.Error(codes.Unavailable, "volume quarantine changed during inspection")
 			} else {

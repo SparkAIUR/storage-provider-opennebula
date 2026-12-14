@@ -504,6 +504,7 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		s.driver.metrics.RecordOperation("create_volume", backend, "invalid_argument", time.Since(started))
 		return nil, status.Error(codes.InvalidArgument, devPrefixErr.Error())
 	}
+	requestedDevPrefix := effectiveDevPrefix
 	if effectiveDevPrefix == "" {
 		if configured, ok := s.driver.PluginConfig.GetString(config.DefaultDevPrefixVar); ok && strings.TrimSpace(configured) != "" {
 			effectiveDevPrefix, devPrefixErr = opennebula.ValidateDevPrefix(configured)
@@ -625,7 +626,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			expected = &candidates[0]
 		}
 		ctx = opennebula.WithDiskReplayRequirements(ctx, fsType, immutableVolume)
-		selection.DevPrefix = effectiveDevPrefix
+		selection.DevPrefix = requestedDevPrefix
+		var storedPrefix string
+		ctx = opennebula.WithDiskReplayPrefix(ctx, &storedPrefix)
 		datastore, capacity, err := checkDiskResponse(expected, &volumeID, nil)
 		if err != nil {
 			return nil, err
@@ -633,6 +636,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 		if !capacityFits(capacity) {
 			s.driver.metrics.RecordOperation("create_volume", backend, "already_exists", time.Since(started))
 			return nil, status.Errorf(codes.AlreadyExists, "volume with the same name already exists with capacity %d outside the requested range", capacity)
+		}
+		if storedPrefix != "" {
+			volumeContext["devPrefix"] = storedPrefix
 		}
 		response.Volume.CapacityBytes = capacity
 		if s.driver.featureGates.TopologyAccessibility {
@@ -795,6 +801,8 @@ func (s *ControllerServer) deletionFailure(ctx context.Context, started time.Tim
 		code = codes.Canceled
 	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 		code = codes.DeadlineExceeded
+	case phase == "cleanup":
+		reason, message = "delete_volume_cleanup_error", "volume quarantine cleanup could not be verified"
 	case code == codes.Canceled || code == codes.DeadlineExceeded:
 	// Preserve provider context statuses even inside a failed admission check.
 	case code == codes.FailedPrecondition || errors.Is(err, opennebula.ErrDeletionPrecondition) || opennebula.IsDatastoreConfigError(err) || errors.Is(err, opennebula.ErrConflictingAttachmentEvidence):
@@ -845,7 +853,9 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		if err := s.sharedFilesystemProvider.DeleteSharedVolume(ctx, req.VolumeId, req.GetSecrets()); err != nil {
 			return nil, s.deletionFailure(ctx, started, "cephfs", "delete", err)
 		}
-		s.cleanupDeletedVolumeState(ctx, req.VolumeId)
+		if err := s.cleanupDeletedVolumeState(ctx, req.VolumeId); err != nil {
+			return nil, s.deletionFailure(ctx, started, "cephfs", "cleanup", err)
+		}
 		s.driver.metrics.RecordOperation("delete_volume", "cephfs", "success", time.Since(started))
 		klog.V(1).InfoS("Shared filesystem volume deleted successfully", "method", "DeleteVolume", "volumeID", req.VolumeId)
 		return &csi.DeleteVolumeResponse{}, nil
@@ -867,16 +877,18 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		return nil, s.deletionFailure(ctx, started, "disk", "delete", err)
 	}
 
-	s.cleanupDeletedVolumeState(ctx, req.VolumeId)
+	if err := s.cleanupDeletedVolumeState(ctx, req.VolumeId); err != nil {
+		return nil, s.deletionFailure(ctx, started, "disk", "cleanup", err)
+	}
 	s.driver.metrics.RecordOperation("delete_volume", "disk", "success", time.Since(started))
 	klog.V(1).InfoS("Volume deleted successfully", "method", "DeleteVolume", "volumeID", req.VolumeId)
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-func (s *ControllerServer) cleanupDeletedVolumeState(ctx context.Context, volumeID string) {
+func (s *ControllerServer) cleanupDeletedVolumeState(ctx context.Context, volumeID string) error {
 	volumeID = strings.TrimSpace(volumeID)
 	if s == nil || s.driver == nil || volumeID == "" {
-		return
+		return nil
 	}
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -905,14 +917,15 @@ func (s *ControllerServer) cleanupDeletedVolumeState(ctx context.Context, volume
 			klog.V(2).InfoS("Failed to clear volume recovery control state on DeleteVolume", "volumeID", volumeID, "err", err)
 		}
 	}
+	var cleanupErr error
 	if s.driver.volumeQuarantine != nil {
-		if err := s.driver.volumeQuarantine.Clear(cleanCtx, volumeID); err != nil {
-			klog.V(2).InfoS("Failed to clear volume quarantine state on DeleteVolume", "volumeID", volumeID, "err", err)
-		}
+		cleanupErr = s.driver.volumeQuarantine.Clear(cleanCtx, volumeID)
 	}
 	if s.driver.hostArtifactQuarantine != nil {
-		if err := s.driver.hostArtifactQuarantine.ClearByVolume(cleanCtx, volumeID); err != nil {
-			klog.V(2).InfoS("Failed to clear host artifact quarantine state on DeleteVolume", "volumeID", volumeID, "err", err)
-		}
+		cleanupErr = errors.Join(cleanupErr, s.driver.hostArtifactQuarantine.ClearByVolume(cleanCtx, volumeID))
 	}
+	if cleanupErr != nil {
+		return status.Error(codes.Unavailable, "volume quarantine cleanup could not be verified")
+	}
+	return nil
 }

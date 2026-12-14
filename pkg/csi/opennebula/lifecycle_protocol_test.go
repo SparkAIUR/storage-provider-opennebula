@@ -162,7 +162,7 @@ func TestLifecycleDeleteUsesPinnedIDAndNonforce(t *testing.T) {
 					return false, "not present", 0x400
 				}
 			}
-			return true, `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>1</STATE><SIZE>128</SIZE><SOURCE>/fixture/disk</SOURCE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS></IMAGE>`, 0
+			return true, `<IMAGE><ID>7</ID><NAME>volume-test</NAME><STATE>1</STATE><SIZE>128</SIZE><SOURCE>/fixture/disk</SOURCE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><SNAPSHOTS>` + snapshotMetadata74 + `</SNAPSHOTS></IMAGE>`, 0
 		case "one.image.delete":
 			deleted = true
 			return true, "7", 0
@@ -311,7 +311,7 @@ func TestLifecycleExistingSnapshotDeleteWaitsAndUsesSnapshotCapacity(t *testing.
 	deleted := false
 	polls := 0
 	mutations := 0
-	snapshot := `<SNAPSHOTS><SNAPSHOT><ID>3</ID><NAME>old</NAME><SIZE>64</SIZE><DATE>1</DATE></SNAPSHOT></SNAPSHOTS>`
+	snapshot := `<SNAPSHOTS>` + snapshotMetadata74 + `<SNAPSHOT><ID>3</ID><NAME>old</NAME><SIZE>64</SIZE><DATE>1</DATE></SNAPSHOT></SNAPSHOTS>`
 	image := func(snap string) string {
 		return `<IMAGE><ID>7</ID><NAME>source</NAME><STATE>1</STATE><SIZE>256</SIZE><RUNNING_VMS>0</RUNNING_VMS><VMS/><CLONING_OPS>0</CLONING_OPS><TEMPLATE><OWNER>csi.opennebula.io</OWNER></TEMPLATE>` + snap + `</IMAGE>`
 	}
@@ -321,7 +321,7 @@ func TestLifecycleExistingSnapshotDeleteWaitsAndUsesSnapshotCapacity(t *testing.
 			if deleted {
 				polls++
 				if polls > 1 {
-					return true, image(""), 0
+					return true, image("<SNAPSHOTS>" + snapshotMetadata74 + "</SNAPSHOTS>"), 0
 				}
 			}
 			return true, image(snapshot), 0
@@ -346,4 +346,25 @@ func TestLifecycleExistingSnapshotDeleteWaitsAndUsesSnapshotCapacity(t *testing.
 	require.NoError(t, p.DeleteSnapshot(context.Background(), handle))
 	require.GreaterOrEqual(t, polls, 2)
 	require.Equal(t, 1, mutations)
+}
+
+func TestLifecycleSnapshotMetadataListing(t *testing.T) {
+	populated := strings.Replace(phase1Image(phase1Owner), "<SNAPSHOTS>", "<SNAPSHOTS>"+snapshotMetadata74, 1)
+	empty := strings.Replace(populated, "<SNAPSHOT><ID>3</ID><SIZE>64</SIZE><DATE>1</DATE></SNAPSHOT>", "", 1)
+	busy := strings.NewReplacer("<STATE>1", "<STATE>8", "<ID>7", "<ID>9").Replace(empty)
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		switch method {
+		case "one.imagepool.info":
+			return true, "<IMAGE_POOL>" + busy + populated + "</IMAGE_POOL>", 0
+		case "one.image.info":
+			return true, populated, 0
+		default:
+			return false, "unexpected", 0x800
+		}
+	})
+	rows, _, err := p.ListSnapshots(t.Context(), "", "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, EncodeVolumeSnapshotID(7, 3), rows[0].SnapshotID)
+	require.ErrorContains(t, p.checkVolumeDeletion(t.Context(), "source", 7, 0), "dependent snapshots")
 }

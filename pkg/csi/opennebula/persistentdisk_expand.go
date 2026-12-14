@@ -60,15 +60,12 @@ func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume 
 	if err := checkExpansionLimit(ctx, int64(current)); err != nil {
 		return 0, err
 	}
-	if size < int64(current) {
-		return 0, &datastoreConfigError{message: "shrinking volumes is unsupported"}
-	}
 	vmID, diskID, attached, _, err := p.findAttachedVolumeDisk(ctx, id)
 	if err != nil {
 		return 0, err
 	}
 	if !attached {
-		if size == int64(current) {
+		if size <= int64(current) {
 			return int64(current), nil
 		}
 		return 0, &datastoreConfigError{message: "detached disk growth is unsupported; attach the volume and retry"}

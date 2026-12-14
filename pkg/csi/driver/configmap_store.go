@@ -22,6 +22,7 @@ import (
 type ConfigMapJSONStoreOptions[T any] struct {
 	DefaultNamespace bool
 	UseAuthorityJSON bool
+	Quarantine       bool // Require strict decoding and an observed value before removal.
 	StateLabel       string
 	PruneEntry       func(raw string, now time.Time) bool
 	DecodeEntry      func(key, raw string, state *T) (cacheKey string, keep bool)
@@ -226,6 +227,23 @@ func (s *ConfigMapJSONStore[T]) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if s.Enabled() {
+		// A cold replica has no observation authorizing quarantine removal.
+		// Read through to surface API failures without adopting a peer's hold
+		// as the basis for this or a repeated clear.
+		if s.opts.Quarantine {
+			cm, err := s.GetConfigMap(ctx)
+			if errors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if raw, present := cm.Data[key]; present {
+				var state T
+				return decodeAttachmentQuarantine(raw, &state)
+			}
+			return nil
+		}
 		return s.runtime.DeleteConfigMapKey(ctx, s.namespace, s.configMapName, key)
 	}
 	return nil
@@ -482,7 +500,7 @@ func (s *ConfigMapJSONStore[T]) removeObserved(ctx context.Context, key string, 
 			}
 			var current T
 			var decodeErr error
-			if s.configMapName == volumeQuarantineStateConfigMapName || s.configMapName == hostArtifactStateConfigMapName {
+			if s.opts.Quarantine {
 				decodeErr = decodeAttachmentQuarantine(raw, &current)
 			} else if s.opts.UseAuthorityJSON {
 				decodeErr = unmarshalAuthorityJSON(raw, &current)

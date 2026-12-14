@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -230,6 +231,9 @@ const hotplugSnapshotTimeout = 2 * time.Second
 const hotplugSnapshotMaxRetries = 5
 
 func NewHotplugQueueManager(runtime *KubeRuntime, namespace string, metrics *DriverMetrics, maxWait, ageBoost time.Duration) *HotplugQueueManager {
+	if strings.TrimSpace(namespace) == "" {
+		namespace = namespaceFromServiceAccount()
+	}
 	return &HotplugQueueManager{
 		runtime:   runtime,
 		namespace: namespace,
