@@ -281,7 +281,7 @@ func (req cephFSMountRequest) readKey() (string, error) {
 	if err != nil {
 		return "", invalid
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	if info, err := dir.Stat(); err != nil || info.Mode() != os.ModeDir|0700 {
 		return "", invalid
 	}
@@ -290,7 +290,7 @@ func (req cephFSMountRequest) readKey() (string, error) {
 		return "", invalid
 	}
 	f := os.NewFile(uintptr(fd), "credential")
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || info.Mode() != 0600 || info.Size() > 4096 {
 		return "", invalid

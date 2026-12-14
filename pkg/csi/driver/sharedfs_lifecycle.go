@@ -32,7 +32,7 @@ func ensurePrivateSessionDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	// Upgrade existing session stores created as 0755.
 	return dir.Chmod(0700)
 }
