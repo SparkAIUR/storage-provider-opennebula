@@ -179,6 +179,11 @@ inventoryController:
   logLevel: 3
   authorityMode: "strict"
   leaderElectionID: "opennebula-csi-inventory-controller"
+  leaderElection:
+    # All durations are in seconds.
+    leaseDuration: 45
+    renewDeadline: 30
+    retryPeriod: 10
   resyncSeconds:
     datastores: 60
     nodes: 30

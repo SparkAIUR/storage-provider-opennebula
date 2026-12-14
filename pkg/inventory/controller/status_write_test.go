@@ -47,6 +47,8 @@ type statusWriteProvider struct {
 	vmHistory           string
 	vmTemplate          string
 	vmInfoPrefix        string
+	failMethod          string
+	failures            int
 	validationImages    map[int]string
 	imagePoolXML        string
 	datastoreIDs        []int
@@ -122,6 +124,10 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 		default:
 			t.Errorf("unexpected XML-RPC method %s", call.Method)
 			ok, body, code = 0, "unexpected", 0x800
+		}
+		if call.Method == provider.failMethod && provider.failures > 0 {
+			provider.failures--
+			ok, body, code = 0, "provider unavailable", 0x800
 		}
 		var escaped strings.Builder
 		require.NoError(t, xml.EscapeText(&escaped, []byte(body)))
@@ -939,8 +945,7 @@ func TestNodeSyncPreservesConditionTransitionsAndSkipsUnchangedStatus(t *testing
 
 	*statusWrites = 0
 	require.NoError(t, syncer.syncNodes(ctx))
-	// A found node still carries the hotplug diagnosis observation time, so its
-	// status legitimately changes every sync; the missing node has no such field.
+	// The backdated healthy observation is due for a heartbeat.
 	require.Equal(t, 1, *statusWrites, "only the observed node is refreshed")
 	require.Equal(t, recordedGone.ResourceVersion, read(gone.Name).ResourceVersion, "an unchanged missing node is not rewritten")
 	ready := read("node-test")
@@ -1429,4 +1434,103 @@ func TestMissingNodeConditionRequiresConfirmedVMAbsence(t *testing.T) {
 		require.Equal(t, metav1.ConditionUnknown, condition.Status)
 		require.Equal(t, "VMLookupFailed", condition.Reason)
 	}
+}
+
+func TestNodeSyncHealthyWriteBudget(t *testing.T) {
+	s, _, provider, writes := statusWriteFixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	s.hotplugDiagnosisConfig.Now = func() time.Time { return now }
+	kube := s.kube.(*fake.Clientset)
+	updates := 0
+	kube.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates == 1 {
+			return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), hotplugDiagnosticsConfigMapName, errors.New("stale"))
+		}
+		return false, nil, nil
+	})
+	require.NoError(t, s.syncNodes(ctx))
+	for poll := range 9 {
+		provider.mu.Lock()
+		provider.vmInfoPrefix = fmt.Sprintf("<LAST_POLL>%d</LAST_POLL>", poll+1)
+		provider.mu.Unlock()
+		now = now.Add(30 * time.Second)
+		require.NoError(t, s.syncNodes(ctx))
+	}
+	require.Equal(t, 1, *writes)
+	require.Zero(t, updates)
+	now = now.Add(30 * time.Second)
+	require.NoError(t, s.syncNodes(ctx))
+	require.Equal(t, 2, *writes)
+	require.Equal(t, 2, updates)
+	provider.mu.Lock()
+	provider.vmLCMState = 17
+	provider.mu.Unlock()
+	for range 2 {
+		now = now.Add(30 * time.Second)
+		require.NoError(t, s.syncNodes(ctx))
+	}
+	require.Equal(t, 4, *writes)
+	require.Equal(t, 4, updates)
+}
+
+func TestNodeSyncTransientProviderOutage(t *testing.T) {
+	for _, method := range []string{"one.datastorepool.info", "one.vmpool.info", "one.vm.info"} {
+		t.Run(method, func(t *testing.T) {
+			s, _, p, _ := statusWriteFixture(t)
+			ctx := context.Background()
+			p.validationTopology = true
+			p.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>104</DS_ID></HISTORY></HISTORY_RECORDS>"
+			require.NoError(t, s.syncNodes(ctx))
+			p.mu.Lock()
+			p.failMethod, p.failures = method, 10
+			p.mu.Unlock()
+			err := s.syncNodes(ctx)
+			node, getErr := s.kube.CoreV1().Nodes().Get(ctx, "node-test", metav1.GetOptions{})
+			require.NoError(t, getErr)
+			require.Equal(t, "104", node.Labels[topologySystemDSLabel])
+			require.Equal(t, "104", node.Annotations[nodeTopologyOwnerAnnotation])
+			require.Error(t, err)
+			p.mu.Lock()
+			remaining := p.failures
+			p.failures = 1
+			p.mu.Unlock()
+			require.Equal(t, 7, remaining, "three bounded attempts")
+			require.NoError(t, s.syncNodes(ctx))
+		})
+	}
+}
+
+func TestNodeSyncTopologyPatchFailure(t *testing.T) {
+	s, _, p, _ := statusWriteFixture(t)
+	p.validationTopology = true
+	p.vmHistory = "<HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>104</DS_ID></HISTORY></HISTORY_RECORDS>"
+	failure := errors.New("patch failed")
+	s.kube.(*fake.Clientset).PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, failure
+	})
+	require.ErrorIs(t, s.syncNodes(context.Background()), failure)
+}
+
+func TestNodeSyncPrunesOnlyVerifiedRetiredDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	gone := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}
+	present := &inventoryv1alpha1.OpenNebulaNode{ObjectMeta: metav1.ObjectMeta{Name: "present"}, Spec: inventoryv1alpha1.OpenNebulaNodeSpec{OpenNebulaVMName: "node-test"}}
+	s, _, p, _ := statusWriteFixture(t, gone, present)
+	s.kube = fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: hotplugDiagnosticsConfigMapName, Namespace: s.namespace},
+		Data:       map[string]string{"gone": `{"node":"gone"}`, "present": `{"node":"present"}`, "unknown": `{"node":"unknown"}`},
+	})
+	p.failMethod, p.failures = "one.vmpool.info", 3
+	require.Error(t, s.syncNodes(ctx))
+	observed, err := s.loadHotplugObservationMap(ctx)
+	require.NoError(t, err)
+	require.Len(t, observed, 3)
+	require.NoError(t, s.syncNodes(ctx))
+	observed, err = s.loadHotplugObservationMap(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, observed, "gone")
+	require.Contains(t, observed, "present")
+	require.Contains(t, observed, "unknown")
 }
