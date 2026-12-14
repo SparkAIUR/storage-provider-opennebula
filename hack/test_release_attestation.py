@@ -193,5 +193,64 @@ class PublicationContinuationTest(unittest.TestCase):
         readback.assert_called_once()
 
 
+class CandidateTagQualificationTest(unittest.TestCase):
+    def test_candidate_tag_dispatch_records_742_revision_qualification(self):
+        fixture = fixtures.ProjectionTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        tag = "v0.6.0-rc.6.one.7.4.2"
+        commit = "b" * 40
+        tree = "c" * 40
+        cb = strict_json_loads((fixture.restricted / "candidate.json").read_bytes())
+        rb = strict_json_loads((fixture.restricted / "native.json").read_bytes())
+        cb.update(chartVersion=tag.removeprefix("v"), sourceCommit=commit, sourceTree=tree)
+        rb.update(sourceCommit=commit, sourceTree=tree, providerVersion="7.4.2-1")
+        for row in rb["clusters"].values():
+            row["readback"]["helmRelease"]["status"]["lastAttemptedRevision"] = cb["chartVersion"]
+        fixture.write_restricted(cb, rb)
+        pc, pr = att.qp.project((fixture.restricted / "native.json").read_bytes(), cb)
+        cb_bytes = canonical_json(pc).encode()
+        pr_bytes = canonical_json(pr).encode()
+        event_path = fixture.root / "dispatch.json"
+        event_path.write_text(canonical_json({
+            "inputs": {
+                "candidate_json": cb_bytes.decode(),
+                "qualification_json": pr_bytes.decode(),
+                "restricted_evidence_sha256": pr["restrictedEvidenceSHA256"],
+                "projection_sha256": att.sha(pr_bytes),
+            }
+        }))
+        out = fixture.root / "recorded-qualification"
+        run = {
+            "id": 99, "head_sha": commit, "run_attempt": 1, "head_branch": tag,
+            "event": "workflow_dispatch", "path": ".github/workflows/native-qualification.yaml",
+            "repository": {"full_name": att.REPO}, "head_repository": {"full_name": att.REPO},
+            "status": "in_progress", "conclusion": None,
+            "actor": {"id": 30}, "triggering_actor": {"id": 30},
+        }
+        env_cfg = {
+            "id": 7,
+            "can_admins_bypass": False,
+            "protection_rules": [{"type": "required_reviewers", "reviewers": [{"id": 31}], "prevent_self_review": True}],
+            "deployment_branch_policy": {"custom_branch_policies": True},
+        }
+        policies = {"branch_policies": [{"type": "tag", "name": "v0.6.0-rc.*.one.7.4.*"}]}
+        approvals = [{"state": "approved", "environments": [{"id": 7}], "user": {"id": 31, "type": "User"}}]
+        with (
+            patch.dict("os.environ", {
+                "GITHUB_REF": f"refs/tags/{tag}",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": commit,
+                "GITHUB_RUN_ID": "99",
+                "GITHUB_EVENT_PATH": str(event_path),
+            }),
+            patch.object(att, "api_json", side_effect=[run, dict(run), env_cfg, policies, approvals]),
+        ):
+            att.review_current_dispatch(out, preflight=False)
+        self.assertEqual((out / "candidate.json").read_bytes(), cb_bytes)
+        self.assertEqual((out / "native-projection.json").read_bytes(), pr_bytes)
+        self.assertEqual(strict_json_loads((fixture.root / "qualified-candidate.json").read_bytes())["chartVersion"], tag.removeprefix("v"))
+
+
 if __name__ == "__main__":
     unittest.main()

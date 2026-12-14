@@ -720,3 +720,22 @@ class ReleaseCompatibilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete stable contract") as rejected:
             self.record(self.qualification)
         self.assertEqual(str(rejected.exception.__cause__), error)
+
+    def test_numeric_package_revisions_are_accepted_and_preserved_verbatim(self):
+        candidate_tag = "v0.6.0-rc.6.one.7.4.2"
+        self.stable_assets(candidate_tag[1:], provider="7.4.2-1")
+        record = self.record(self.qualification)
+        self.assertEqual(record["openNebulaVersion"], "7.4.2-1")
+        self.assertEqual(record["discoveryRef"], "7.4.2-1-csi.0.6.0")
+        result = self.qualify("--stable")
+        self.assertEqual((result.returncode, result.stdout), (0, "true\n"), result.stderr)
+
+        for malformed in ("7.4.2-0", "7.4.2-01", "7.4.2-ee", "7.4.2-1-2", "7.4.2+1"):
+            with self.subTest(provider=malformed):
+                self.set_receipt_provider(malformed)
+                rejected = self.qualify("--stable")
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("expected exact OpenNebula 7.4 patch", rejected.stderr)
+                self.readback["openNebulaVersion"] = malformed
+                with self.assertRaisesRegex(ValueError, "expected exact OpenNebula patch"):
+                    self.record(self.qualification)

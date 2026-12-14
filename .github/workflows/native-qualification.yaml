@@ -23,7 +23,7 @@ permissions:
   actions: read
 jobs:
   preflight:
-    if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.ref == 'refs/heads/release/csi-0.6.0' && github.run_attempt == 1
+    if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.run_attempt == 1 && (github.ref == 'refs/heads/release/csi-0.6.0' || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-rc.') && contains(github.ref, '.one.7.4.')))
     runs-on: spark
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +52,7 @@ jobs:
           uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --allow-published-rc1 --evidence qualified-candidate.json --source-commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
-          name: native-qualification-1
+          name: ${{ github.ref == 'refs/heads/release/csi-0.6.0' && 'native-qualification-1' || 'native-qualification' }}
           path: qualification/
           if-no-files-found: error
           retention-days: 90

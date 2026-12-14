@@ -27,6 +27,8 @@ jobs:
     runs-on: spark
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Require configured protected publication environment
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

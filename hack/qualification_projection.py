@@ -27,7 +27,7 @@ import re
 
 import upgrade_evidence as ue
 from evidence_input import canonical_json
-from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
+from release_version import OPENNEBULA_74_PROVIDER_VERSION, parse_candidate_chart_version
 
 PROJECTION_KIND = "OpenNebulaNativeQualificationProjection/v1"
 SUMMARY_KIND = "OpenNebulaNativeQualificationSummary/v1"
@@ -366,7 +366,7 @@ STRATEGY = Leaf("update strategy", lambda v: v in ("OnDelete", "RollingUpdate"))
 READY = Leaf("Ready condition", lambda v: v == "Ready")
 CONDITION = Leaf("condition status", lambda v: v in ("True", "False", "Unknown"))
 KUBE = Leaf("Kubernetes version", _str(ue.KUBERNETES_MINOR))
-PROVIDER_VERSION = Leaf("OpenNebula patch", _str(OPENNEBULA_74_PATCH))
+PROVIDER_VERSION = Leaf("OpenNebula patch", _str(OPENNEBULA_74_PROVIDER_VERSION))
 CHART_VERSION = Leaf("release candidate version", _candidate_version)
 REVISION_NAME = Leaf("revision name", _str(re.compile(r"name-[1-9][0-9]*-revision-[1-9][0-9]*")))
 

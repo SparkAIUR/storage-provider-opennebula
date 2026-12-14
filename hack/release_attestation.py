@@ -2,6 +2,7 @@
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import io
 import os
@@ -15,6 +16,7 @@ import qualification_projection as qp
 import upgrade_evidence as ue
 from check_committed_chart import RC1_IMAGE_REFS, RC1_PLATFORM_DIGESTS, RC1_TREE
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
+from release_version import parse_release_tag
 
 REPO = "SparkAIUR/storage-provider-opennebula"
 REF = "refs/heads/release/csi-0.6.0"
@@ -124,7 +126,7 @@ def api_json(path):
     return strict_json_loads(api(path))
 
 
-def require_environment(name):
+def require_environment(name, target_ref=REF):
     config = api_json(f"environments/{name}")
     rules = [rule for rule in config["protection_rules"] if rule["type"] == "required_reviewers"]
     policy = config["deployment_branch_policy"]
@@ -132,8 +134,14 @@ def require_environment(name):
             and config["can_admins_bypass"] is False and policy["custom_branch_policies"] is True,
             "release environment protections differ")
     branches = api_json(f"environments/{name}/deployment-branch-policies")["branch_policies"]
-    require(len(branches) == 1 and branches[0]["name"] == BRANCH and branches[0].get("type") == "branch",
-            "release environment branch policy differs")
+    if target_ref == REF:
+        require(len(branches) == 1 and branches[0]["name"] == BRANCH and branches[0].get("type") == "branch",
+                "release environment branch policy differs")
+    else:
+        tag_name = target_ref.removeprefix("refs/tags/")
+        require(any(entry.get("type") == "tag" and fnmatch.fnmatchcase(tag_name, entry.get("name", ""))
+                    for entry in branches),
+                "release environment tag policy differs")
     return config["id"]
 
 
@@ -142,16 +150,23 @@ def positive_id(value):
     return int(value)
 
 
-def require_run(run_id, *, successful):
+def require_run(run_id, *, successful, ref=REF):
     run = api_json(f"actions/runs/{run_id}")
     attempt = api_json(f"actions/runs/{run_id}/attempts/1")
     workflow_path = ".github/workflows/native-qualification.yaml"
     require(run["id"] == attempt["id"] == run_id and run["run_attempt"] == attempt["run_attempt"] == 1,
             "qualification requires a fresh first-attempt dispatch")
+    if ref == REF:
+        allowed_suffixes = ("", BRANCH, REF)
+        allowed_branches = (BRANCH,)
+    else:
+        tag_name = ref.removeprefix("refs/tags/")
+        allowed_suffixes = ("", tag_name, ref)
+        allowed_branches = (tag_name, None, "")
     for item in (run, attempt):
         path, _, suffix = item["path"].partition("@")
-        require(path == workflow_path and suffix in ("", BRANCH, REF)
-                and item["head_branch"] == BRANCH and item["head_sha"] == os.environ["GITHUB_SHA"]
+        require(path == workflow_path and suffix in allowed_suffixes
+                and item["head_branch"] in allowed_branches and item["head_sha"] == os.environ["GITHUB_SHA"]
                 and item["event"] == "workflow_dispatch"
                 and item["repository"]["full_name"] == item["head_repository"]["full_name"] == REPO,
                 "qualification run differs from the protected workflow")
@@ -174,19 +189,20 @@ def require_review(run, environment_id, digest=None):
                 "qualification approval does not bind the attestation")
 
 
-def read_dispatch(path):
+def read_dispatch(path, *, target_ref=REF):
     inputs = strict_json_loads(path.read_bytes())["inputs"]
     require(isinstance(inputs, dict) and set(inputs) <= INLINE | {"attestation_json"}
             and all(isinstance(value, str) for value in inputs.values()), "invalid dispatch input fields")
     active = {key: value for key, value in inputs.items() if value}
-    if set(active) == {"attestation_json"}:
+    if target_ref == REF and set(active) == {"attestation_json"}:
         data = active["attestation_json"].encode()
         return {FILE: data}, load(data)["candidate"], sha(data)
     require(set(active) == INLINE, "supply exactly one complete qualification evidence form")
     cb, pb = (active[key].encode() for key in ("candidate_json", "qualification_json"))
     approval = {key: active[key] for key in ("restricted_evidence_sha256", "projection_sha256")}
     _, candidate = qp.load_public(pb, cb, approval_bytes=canonical_json(approval).encode())
-    qp.checked_dispatch_inputs(BRANCH, cb, pb, active["restricted_evidence_sha256"])
+    checked_ref = BRANCH if target_ref == REF else target_ref.removeprefix("refs/tags/")
+    qp.checked_dispatch_inputs(checked_ref, cb, pb, active["restricted_evidence_sha256"])
     return dict(zip(INLINE_FILES, (cb, pb))), candidate, None
 
 
@@ -212,18 +228,44 @@ def read_artifact(run, artifact_id, digest):
         return {entry.filename: archive.read(entry) for entry in entries}
 
 
+def parse_candidate_tag_ref(ref):
+    if not isinstance(ref, str) or not ref.startswith("refs/tags/"):
+        return None
+    try:
+        release = parse_release_tag(ref.removeprefix("refs/tags/"))
+    except ValueError:
+        return None
+    if release.stable or release.target is None:
+        return None
+    return release
+
+
 def review_current_dispatch(output, *, preflight):
-    require(os.environ["GITHUB_REF"] == REF and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
-            "qualification requires first dispatch on the protected branch")
-    files, candidate, digest = read_dispatch(Path(os.environ["GITHUB_EVENT_PATH"]))
-    require(candidate["sourceCommit"] == ue.RC1_SOURCE_COMMIT, "qualification requires the approved RC1")
+    ref = os.environ["GITHUB_REF"]
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    release = parse_candidate_tag_ref(ref)
+    if ref == REF:
+        require(attempt == "1", "qualification requires first dispatch on the protected branch")
+        files, candidate, digest = read_dispatch(Path(os.environ["GITHUB_EVENT_PATH"]))
+        require(candidate["sourceCommit"] == ue.RC1_SOURCE_COMMIT, "qualification requires the approved RC1")
+    elif release is not None:
+        require(attempt == "1", "qualification requires first dispatch on the protected candidate tag")
+        files, candidate, digest = read_dispatch(Path(os.environ["GITHUB_EVENT_PATH"]), target_ref=ref)
+        require(
+            candidate["chartVersion"] == release.tag.removeprefix("v")
+            and candidate["chartVersion"] != ue.RC1_CHART_VERSION
+            and candidate["sourceCommit"] == os.environ["GITHUB_SHA"],
+            "candidate qualification tag does not match source commit and chart version",
+        )
+    else:
+        raise EvidenceError("qualification requires first dispatch on the protected branch")
     if preflight:
         if digest:
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                 summary.write(f"Required reviewer comment\n\n`attempt=1 qualification-attestation-sha256={digest}`\n")
         return
-    run = require_run(positive_id(os.environ["GITHUB_RUN_ID"]), successful=False)
-    require_review(run, require_environment(QUALIFY_ENV), digest)
+    run = require_run(positive_id(os.environ["GITHUB_RUN_ID"]), successful=False, ref=ref)
+    require_review(run, require_environment(QUALIFY_ENV, target_ref=ref), digest)
     output.mkdir()
     for name, data in files.items():
         (output / name).write_bytes(data)

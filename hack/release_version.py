@@ -6,6 +6,9 @@ from typing import NamedTuple, Optional
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
 OPENNEBULA_74_PATCH = re.compile(rf"7\.4\.{NUMBER}")
+OPENNEBULA_74_PROVIDER_VERSION = re.compile(
+    rf"(?P<patch>{OPENNEBULA_74_PATCH.pattern})(?:-(?P<revision>[1-9][0-9]*))?"
+)
 PATCH = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 # Stable: v0.6.0. Legacy candidate: v0.6.0-rc.4. Canonical candidate: v0.6.0-rc.1.one.7.4.2,
 # whose trailing identifiers name the exact OpenNebula patch the candidate targets.
@@ -14,6 +17,14 @@ TAG = re.compile(
     rf"v(?P<stable>{PATCH})"
     rf"(?:-rc\.(?P<rc>[1-9][0-9]*)(?:\.one\.(?P<target>{OPENNEBULA_74_PATCH.pattern}))?)?"
 )
+
+
+def opennebula_74_provider_patch(version):
+    """Return the normalized base 7.4.N patch for canonical versions or numeric package revisions."""
+    if not isinstance(version, str):
+        return None
+    match = OPENNEBULA_74_PROVIDER_VERSION.fullmatch(version)
+    return match["patch"] if match else None
 
 
 class ReleaseTag(NamedTuple):
@@ -27,12 +38,15 @@ class ReleaseTag(NamedTuple):
         return self.rc is None
 
     def matches_provider(self, version):
+        patch = opennebula_74_provider_patch(version)
+        if patch is None:
+            return False
         if self.tag == "v0.6.0-rc.4.one.7.4.0":
             return False
-        if self.tag == "v0.6.0-rc.1" and version == "7.4.2":
+        if self.tag == "v0.6.0-rc.1" and patch == "7.4.2":
             return False
         target = "7.4.0" if self.tag == "v0.6.0-rc.4" else self.target
-        return target in (None, version)
+        return target in (None, patch)
 
     @property
     def base_version(self):

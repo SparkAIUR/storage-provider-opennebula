@@ -13,7 +13,12 @@ from pathlib import Path
 import yaml
 
 from evidence_input import EvidenceError, require, strict_json_loads
-from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version, parse_release_tag
+from release_version import (
+    OPENNEBULA_74_PROVIDER_VERSION,
+    opennebula_74_provider_patch,
+    parse_candidate_chart_version,
+    parse_release_tag,
+)
 from upgrade_evidence import OCI_DIGEST, SHA
 from qualification_projection import PROJECTION_KIND, validate_public
 
@@ -55,7 +60,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
     version = tag[1:]
     provider = readback["openNebulaVersion"]
     require(
-        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        isinstance(provider, str) and OPENNEBULA_74_PROVIDER_VERSION.fullmatch(provider),
         "expected exact OpenNebula patch",
     )
     require(
@@ -63,7 +68,7 @@ def build_record(readback_bytes, readback_sha256, assets, qualification=None):
         "CSI tag targets a different OpenNebula patch",
     )
     exclusions = ["detached-disk-growth", "disk-snapshots"]
-    if not stable and provider == "7.4.0":
+    if not stable and opennebula_74_provider_patch(provider) == "7.4.0":
         exclusions.append("affected-persistent-system-self-growth-reattach")
     require(
         readback["profile"] == PROFILE and readback["exclusions"] == exclusions,

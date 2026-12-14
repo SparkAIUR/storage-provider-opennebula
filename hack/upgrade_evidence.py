@@ -16,7 +16,7 @@ from pathlib import Path
 from posixpath import normpath
 
 from evidence_input import EvidenceError, canonical_json, require, strict_json_loads
-from release_version import OPENNEBULA_74_PATCH, parse_candidate_chart_version
+from release_version import OPENNEBULA_74_PROVIDER_VERSION, parse_candidate_chart_version
 
 TARGETS = {"hpldb": (3, "1.36"), "hplsvc": (10, "1.35"), "bravo": (13, "1.35")}
 RC1_ROLLOUT_CONTEXT = "hpldb"
@@ -1656,7 +1656,7 @@ def validate_receipt(receipt, candidate, stable=False, public=False):
     )
     provider = receipt["providerVersion"]
     require(
-        isinstance(provider, str) and OPENNEBULA_74_PATCH.fullmatch(provider),
+        isinstance(provider, str) and OPENNEBULA_74_PROVIDER_VERSION.fullmatch(provider),
         "unsupported provider: expected exact OpenNebula 7.4 patch",
     )
     require_candidate_target(candidate, provider)
