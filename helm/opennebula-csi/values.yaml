@@ -15,7 +15,7 @@ credentials:
 image:
   digest: ""
   repository: "nudevco/opennebula-csi"
-  tag: "v0.6.0-rc.5.one.7.4.2"
+  tag: "v0.6.0-rc.6.one.7.4.2"
   pullPolicy: "IfNotPresent"
 
 imagePullSecrets: []
