@@ -676,9 +676,11 @@ class EvidenceTest(unittest.TestCase):
                         candidate["images"][name] = "nudevco/opennebula-csi@sha256:" + "a" * 64
                 elif scenario == "snapshotter defaults to enabled":
                     del values["snapshotter"]
+                    values.setdefault("featureGates", {})["cephfsSnapshots"] = True
                 elif scenario == "snapshotter explicitly enabled with direct pin":
                     del values["sidecarImages"]["snapshotter"]
                     values["snapshotter"] = {"enabled": True, "image": snapshotter_pin}
+                    values.setdefault("featureGates", {})["cephfsSnapshots"] = True
                 rendered = subprocess.run(
                     ["helm", "template", "opennebula-csi", "helm/opennebula-csi", "-n", "kube-system", "-f", "-"],
                     input=json.dumps(values), text=True, capture_output=True, check=True,
@@ -3105,9 +3107,16 @@ class PromoteCLITest(unittest.TestCase):
                     )
                 )
                 self.assertEqual(values["snapshotter"]["image"], "")
-            rendered = subprocess.check_output(
+            default_rendered = subprocess.check_output(
                 ["helm", "template", "fixture", str(root / "out/opennebula-csi-0.6.0.tgz"),
                  "--set", "credentials.existingSecret.name=fixture"], text=True
+            )
+            default_ctrl = next(o for o in yaml.safe_load_all(default_rendered) if o and o.get("kind") == "StatefulSet")
+            self.assertNotIn("csi-snapshotter", {c["name"] for c in default_ctrl["spec"]["template"]["spec"]["containers"]})
+            rendered = subprocess.check_output(
+                ["helm", "template", "fixture", str(root / "out/opennebula-csi-0.6.0.tgz"),
+                 "--set", "credentials.existingSecret.name=fixture",
+                 "--set", "featureGates.cephfsSnapshots=true"], text=True
             )
             controller = next(o for o in yaml.safe_load_all(rendered) if o and o.get("kind") == "StatefulSet")
             containers = controller["spec"]["template"]["spec"]["containers"]

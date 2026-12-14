@@ -16,13 +16,25 @@ class SnapshotterRenderTest(unittest.TestCase):
     def test_snapshotter_selection_and_supervised_rollout(self):
         chart = Path(__file__).resolve().parents[1] / "helm/opennebula-csi"
         digest = "sha256:" + "b" * 64
+        default_rendered = subprocess.check_output(
+            ["helm", "template", "fixture", str(chart), "--set", "credentials.existingSecret.name=fixture"],
+            text=True,
+        )
+        default_objects = [o for o in yaml.safe_load_all(default_rendered) if o]
+        default_controller = next(o for o in default_objects if o["kind"] == "StatefulSet")
+        default_images = {c["name"]: c["image"] for c in default_controller["spec"]["template"]["spec"]["containers"]}
+        self.assertNotIn("csi-snapshotter", default_images)
         for overrides, expected in [
             ({}, "registry.k8s.io/sig-storage/csi-snapshotter:v8.7.0"),
             ({"sidecarImages.snapshotter.digest": digest}, "registry.k8s.io/sig-storage/csi-snapshotter@" + digest),
             ({"snapshotter.image": "registry.example/snapshotter:legacy", "sidecarImages.snapshotter.digest": digest}, "registry.example/snapshotter:legacy"),
         ]:
             with self.subTest(overrides=overrides):
-                command = ["helm", "template", "fixture", str(chart), "--set", "credentials.existingSecret.name=fixture"]
+                command = [
+                    "helm", "template", "fixture", str(chart),
+                    "--set", "credentials.existingSecret.name=fixture",
+                    "--set", "featureGates.cephfsSnapshots=true",
+                ]
                 for key, value in overrides.items():
                     command += ["--set-string", key + "=" + value]
                 rendered = subprocess.check_output(command, text=True)
