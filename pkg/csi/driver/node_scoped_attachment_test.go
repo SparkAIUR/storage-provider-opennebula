@@ -5512,6 +5512,7 @@ func TestCreateVolumeVerifiesNativeDiskCapacity(t *testing.T) {
 			wire.disks = map[int]int{}
 			wire.imageSizeMiB = tc.nativeMiB
 			wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
+			wire.alterDirectImage = exclusiveDiskImage
 			wire.marker = 2 * mib
 			wire.mu.Unlock()
 			client := reviewControllerClient(t, NewControllerServer(driver, provider, nil))
@@ -5732,6 +5733,7 @@ func TestCreateVolumeRechecksSelectedTopologyAfterProviderReads(t *testing.T) {
 			wire.marker = capacity
 			wire.imageName = name
 			wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
+			wire.alterDirectImage = exclusiveDiskImage
 			wire.alterImageReadback = func(body string) string {
 				if !changedProvider.Load() {
 					return body
@@ -5949,6 +5951,7 @@ func testCreateVolumeRetryReturnsObservedBackend(t *testing.T, mode string) {
 	wire.mu.Lock()
 	wire.ceph, wire.version, wire.ready = true, "7.4.0", true
 	wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
+	wire.alterDirectImage = exclusiveDiskImage
 	wire.disks = map[int]int{}
 	wire.marker = 128 * 1024 * 1024
 	switch mode {
