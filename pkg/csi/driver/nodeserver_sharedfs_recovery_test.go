@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -893,4 +894,43 @@ func TestSharedFilesystemReconstructUsesOnlyOwnStageOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, other.Monitors, session.Monitors)
 	require.Equal(t, []string{"nosuid"}, session.StageMountOptions)
+}
+
+func TestKernelCephFSExactPVPolicy(t *testing.T) {
+	ns, req, _ := kernelStageFixture(t, false)
+	data, err := csiVolumeMetadata(req.StagingTargetPath)
+	require.NoError(t, err)
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: data.SpecVolID}, Spec: corev1.PersistentVolumeSpec{MountOptions: []string{"ms_mode=secure,recover_session=clean"}, PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: DefaultDriverName, VolumeHandle: req.VolumeId}}}}
+	ns.Driver.kubeRuntime = &KubeRuntime{enabled: true, client: fake.NewSimpleClientset(pv)}
+	s := sharedFilesystemSession{VolumeID: req.VolumeId, StagingTargetPath: req.StagingTargetPath}
+	require.NoError(t, ns.restoreKernelPolicy(t.Context(), &s))
+	require.False(t, s.TransportUnknown)
+	require.Equal(t, []string{"ms_mode=secure", "recover_session=clean"}, s.StageMountOptions)
+	s.StageMountOptions = []string{"ms_mode=crc"}
+	require.Error(t, ns.restoreKernelPolicy(t.Context(), &s))
+	s.VolumeID = "other"
+	s.StageMountOptions = nil
+	require.NoError(t, ns.restoreKernelPolicy(t.Context(), &s))
+	require.True(t, s.TransportUnknown)
+	require.Empty(t, s.StageMountOptions)
+}
+
+func TestSharedFilesystemRestartReclaimsTemps(t *testing.T) {
+	root := t.TempDir()
+	store := newSharedFilesystemSessionStore(root)
+	id := "cephfs:temp"
+	sessionPath := store.pathForVolume(id)
+	intent := store.unpublishIntentPath(id, "target")
+	for _, path := range []string{sessionPath, intent} {
+		require.NoError(t, os.WriteFile(path+".tmp-old", nil, 0600))
+		require.NoError(t, os.Mkdir(path+".tmp-dir", 0700))
+	}
+	store = newSharedFilesystemSessionStore(root)
+	require.NoError(t, store.Save(sharedFilesystemSession{VolumeID: id}))
+	require.NoError(t, store.setUnpublishIntent(id, "target", true))
+	for _, path := range []string{sessionPath, intent} {
+		require.NoFileExists(t, path+".tmp-old")
+		require.DirExists(t, path+".tmp-dir")
+		require.FileExists(t, path)
+	}
 }

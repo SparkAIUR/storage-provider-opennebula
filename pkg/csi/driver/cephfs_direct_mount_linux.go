@@ -25,11 +25,27 @@ func InternalCephFSKernelMount(input io.Reader) error {
 	}
 	flags := uintptr(0)
 	data := []string{"secret=" + key}
-	for _, option := range req.Options {
+	for _, option := range canonicalStageOptions(req.Options) {
 		switch option {
 		case "ro":
 			flags |= unix.MS_RDONLY
-		case "rw", "defaults": // The default is writable. Never undo a mandatory ro.
+		case "defaults", "_netdev":
+		case "rw":
+			flags &^= unix.MS_RDONLY
+		case "exec":
+			flags &^= unix.MS_NOEXEC
+		case "dev":
+			flags &^= unix.MS_NODEV
+		case "suid":
+			flags &^= unix.MS_NOSUID
+		case "async":
+			flags &^= unix.MS_SYNCHRONOUS
+		case "diratime":
+			flags &^= unix.MS_NODIRATIME
+		case "atime":
+			flags &^= unix.MS_NOATIME | unix.MS_STRICTATIME | unix.MS_RELATIME
+		case "strictatime":
+			flags |= unix.MS_STRICTATIME
 		case "noatime":
 			flags |= unix.MS_NOATIME
 		case "nodiratime":

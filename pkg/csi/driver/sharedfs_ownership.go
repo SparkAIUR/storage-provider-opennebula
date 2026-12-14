@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
@@ -52,7 +54,16 @@ func csiVolumeMetadata(path string) (sharedFilesystemVolumeData, error) {
 			return data, fmt.Errorf("symlink in mount path %s", path)
 		}
 	}
-	payload, err := os.ReadFile(filepath.Join(parent, "vol_data.json"))
+	file, err := os.OpenFile(filepath.Join(parent, "vol_data.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return data, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return data, fmt.Errorf("invalid CSI volume metadata")
+	}
+	payload, err := io.ReadAll(io.LimitReader(file, 65537))
 	if err != nil {
 		return data, err
 	}
@@ -96,8 +107,16 @@ func (ns *NodeServer) verifySharedFilesystemTargetMode(volumeID, path string, al
 }
 
 func (ns *NodeServer) verifyTargetContext(ctx context.Context, volumeID, path string, allowAbsent bool) error {
+	return ns.checkSharedTarget(ctx, volumeID, path, allowAbsent, false)
+}
+
+func (ns *NodeServer) verifyRetiringTarget(ctx context.Context, id, path string) error {
+	return ns.checkSharedTarget(ctx, id, path, true, true)
+}
+
+func (ns *NodeServer) checkSharedTarget(ctx context.Context, volumeID, path string, allowAbsent, retiring bool) error {
 	driverName := ns.configuredDriverName()
-	data, err := sharedFilesystemMetadataForDriver(path, driverName)
+	err := ns.verifyPodTargetMetadata(volumeID, path)
 	if allowAbsent && os.IsNotExist(err) {
 		// CSI unpublish is idempotent after kubelet removed the target. Missing
 		// metadata never authorizes unmounting an existing mount or directory.
@@ -110,12 +129,6 @@ func (ns *NodeServer) verifyTargetContext(ctx context.Context, volumeID, path st
 	}
 	if err != nil {
 		return err
-	}
-	if filepath.Base(path) != "mount" || filepath.Base(filepath.Dir(filepath.Dir(path))) != "kubernetes.io~csi" || podUIDFromKubeletPath(path) == "" {
-		return fmt.Errorf("invalid CSI pod target %s", path)
-	}
-	if data.VolumeHandle != volumeID || data.SpecVolID != filepath.Base(filepath.Dir(path)) || (data.NodeName != "" && data.NodeName != ns.Driver.nodeID) {
-		return fmt.Errorf("volume ownership mismatch at %s", path)
 	}
 	infos, err := ns.sharedFS.mountInfo()
 	if err != nil {
@@ -159,7 +172,11 @@ func (ns *NodeServer) verifyTargetContext(ctx context.Context, volumeID, path st
 				}
 			}
 		}
-		if !matched && !isDisconnectedSharedFilesystemError(ns.sharedFS.probe(ctx, path)) {
+		if !matched && retiring {
+			if err := ns.verifyOrphanBind(ctx, volumeID, target, infos); err != nil {
+				return err
+			}
+		} else if !matched && !isDisconnectedSharedFilesystemError(ns.sharedFS.probe(ctx, path)) {
 			return fmt.Errorf("target mount identity mismatch: missing stage")
 		}
 	}
@@ -331,7 +348,7 @@ func (ns *NodeServer) discoverSharedFilesystemTargets(volumeID, stagePath string
 				options = append(options, option)
 			}
 		}
-		targets = append(targets, sharedFilesystemPublishedTarget{TargetPath: info.MountPoint, MountOptions: sharedFilesystemMountOptionsFromMountPoint(mount.MountPoint{Opts: options})})
+		targets = append(targets, sharedFilesystemPublishedTarget{TargetPath: info.MountPoint, MountIdentity: sharedBindIdentity(info), MountOptions: sharedFilesystemMountOptionsFromMountPoint(mount.MountPoint{Opts: options})})
 	}
 	return normalizeSharedFilesystemPublishedTargets(targets), nil
 }
@@ -454,12 +471,74 @@ func verifyStageSource(ctx context.Context, session sharedFilesystemSession, sta
 	if len(observed) == 0 {
 		return mismatch
 	}
-	if slices.Equal(observed, session.Monitors) {
+	if len(session.ResolvedMonitors) > 0 {
+		if !sameMonitorSet(observed, session.ResolvedMonitors) {
+			return mismatch
+		}
+		return nil
+	}
+	if sameMonitorSet(observed, session.Monitors) {
 		return nil
 	}
 	expected, err := kernelCephFSMonitors(ctx, session.Monitors)
-	if err != nil || !slices.Equal(expected, observed) {
+	if err != nil || !sameMonitorSet(expected, observed) {
 		return mismatch
+	}
+	return nil
+}
+
+func sameMonitorSet(a, b []string) bool {
+	canonical := func(in []string) []string {
+		values := slices.Clone(in)
+		slices.Sort(values)
+		return slices.Compact(values)
+	}
+	return slices.Equal(canonical(a), canonical(b))
+}
+
+func (ns *NodeServer) verifyPodTargetMetadata(id, path string) error {
+	data, err := sharedFilesystemMetadataForDriver(path, ns.configuredDriverName())
+	if err != nil {
+		return err
+	}
+	if filepath.Base(path) != "mount" || filepath.Base(filepath.Dir(filepath.Dir(path))) != "kubernetes.io~csi" || podUIDFromKubeletPath(path) == "" {
+		return fmt.Errorf("invalid CSI pod target %s", path)
+	}
+	if data.VolumeHandle != id || data.SpecVolID != filepath.Base(filepath.Dir(path)) || (data.NodeName != "" && data.NodeName != ns.Driver.nodeID) {
+		return fmt.Errorf("volume ownership mismatch at %s", path)
+	}
+	return nil
+}
+
+func sharedBindIdentity(mp mount.MountInfo) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%d %q %q %q", mp.Major, mp.Minor, mp.Root, mp.Source, mp.FsType))))
+}
+
+func (ns *NodeServer) verifyOrphanBind(ctx context.Context, id string, target mount.MountInfo, infos []mount.MountInfo) error {
+	mismatch := fmt.Errorf("target mount identity mismatch: missing stage")
+	s, ok, err := ns.sharedFilesystemRecovery.store.Load(id)
+	if err != nil || !ok || s.VolumeID != id {
+		return mismatch
+	}
+	meta, err := opennebula.DecodeSharedVolumeID(id)
+	if err != nil || meta.FSName != s.FSName || meta.Subpath != s.Subpath || verifyStageSource(ctx, s, target) != nil {
+		return mismatch
+	}
+	if !slices.ContainsFunc(s.PublishedTargets, func(t sharedFilesystemPublishedTarget) bool {
+		return t.TargetPath == target.MountPoint && (t.MountIdentity == sharedBindIdentity(target) || (t.MountIdentity == "" && target.FsType == "ceph" && target.Root == "/"))
+	}) {
+		return mismatch
+	}
+	for _, other := range infos {
+		if other.MountPoint == s.StagingTargetPath {
+			return mismatch
+		}
+		if other.MountPoint == target.MountPoint || other.Major != target.Major || other.Minor != target.Minor {
+			continue
+		}
+		if !sameSharedFilesystemMount(other, target) || ns.verifyPodTargetMetadata(id, other.MountPoint) != nil {
+			return mismatch
+		}
 	}
 	return nil
 }

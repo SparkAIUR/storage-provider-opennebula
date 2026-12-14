@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
+	mount "k8s.io/mount-utils"
 )
 
 func syncSharedFilesystemDirectory(path string) error {
@@ -28,32 +32,105 @@ func ensurePrivateSessionDirectory(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
 	}
+	dir, err := openPrivateDirectory(path, false)
+	if err != nil {
+		return err
+	}
+	return dir.Close()
+}
+
+// Session stores may be hostPath mounts. Credential directories must be
+// ordinary, private siblings of the stage, including before chmod.
+func openPrivateDirectory(path string, credentials bool) (*os.File, error) {
+	if credentials {
+		if err := checkLocalDiskDirectory(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+	}
 	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	valid := false
+	defer func() {
+		if !valid {
+			_ = dir.Close()
+		}
+	}()
+	info, err := dir.Stat()
+	if err != nil {
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	mode := info.Mode() &^ os.ModeSetgid
+	if !ok || int(stat.Uid) != os.Geteuid() || (mode != os.ModeDir|0700 && (credentials || mode != os.ModeDir|0755)) {
+		return nil, fmt.Errorf("unsafe private directory")
+	}
+	if credentials && runtime.GOOS == "linux" {
+		infos, err := mount.ParseMountInfo("/proc/self/mountinfo")
+		if err != nil {
+			return nil, err
+		}
+		for _, mp := range infos {
+			if mp.MountPoint == path || strings.HasPrefix(mp.MountPoint, path+"/") {
+				return nil, fmt.Errorf("mounted credential path")
+			}
+		}
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) {
+		return nil, fmt.Errorf("private directory changed")
+	}
+	if info.Mode() != os.ModeDir|0700 {
+		if err := dir.Chmod(0700); err != nil {
+			return nil, err
+		}
+	}
+	valid = true
+	return dir, nil
+}
+
+type sessionWriter func(string, []byte) error
+
+func (write sessionWriter) save(target string, payload []byte) error {
+	if write != nil {
+		return write(target, payload)
+	}
+	return durableSharedFilesystemWrite(target, payload)
+}
+
+// Callers serialize writes per store or per staging path. Only reclaim
+// regular siblings for this exact target. Never follow an abandoned link.
+func durableSharedFilesystemWrite(target string, payload []byte) error {
+	parent := filepath.Dir(target)
+	dir, err := openPrivateDirectory(parent, strings.HasSuffix(parent, sharedCephFSTempDirSuffix))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dir.Close() }()
-	// Upgrade existing session stores created as 0755.
-	return dir.Chmod(0700)
-}
-
-func durableSharedFilesystemWrite(tmp, target string, payload []byte) error {
-	dir := filepath.Dir(target)
-	info, err := os.Lstat(dir)
+	dfd := int(dir.Fd())
+	base := filepath.Base(target)
+	prefix := base + ".tmp"
+	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return err
 	}
-	if info.Mode() != os.ModeDir|0700 || filepath.Dir(tmp) != dir {
-		return fmt.Errorf("invalid private directory")
+	for _, name := range names {
+		if name != prefix && !strings.HasPrefix(name, prefix+"-") {
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Fstatat(dfd, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
+			_ = unix.Unlinkat(dfd, name, 0)
+		}
 	}
-	if strings.HasSuffix(dir, sharedCephFSTempDirSuffix) {
-		tmp += "-" + rand.Text()
-	}
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	tmp := prefix + "-" + rand.Text()
+	fd, err := unix.Openat(dfd, tmp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(tmp) }()
+	file := os.NewFile(uintptr(fd), tmp)
+	defer func() { _ = unix.Unlinkat(dfd, tmp, 0) }()
 	if _, err := file.Write(payload); err != nil {
 		_ = file.Close()
 		return err
@@ -65,10 +142,10 @@ func durableSharedFilesystemWrite(tmp, target string, payload []byte) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, target); err != nil {
+	if err := unix.Renameat(dfd, tmp, dfd, base); err != nil {
 		return err
 	}
-	return syncSharedFilesystemDirectory(filepath.Dir(target))
+	return dir.Sync()
 }
 
 // Persist the kubelet's cleanup direction before touching mounts. Tombstones
@@ -93,7 +170,7 @@ func (s *sharedFilesystemSessionStore) setUnpublishIntent(volumeID, target strin
 	if err := ensurePrivateSessionDirectory(s.root); err != nil {
 		return err
 	}
-	return durableSharedFilesystemWrite(path+".tmp", path, []byte("unpublish\n"))
+	return s.write.save(path, []byte("unpublish\n"))
 }
 
 func (s *sharedFilesystemSessionStore) isUnpublished(volumeID, target string) (bool, error) {
@@ -155,7 +232,7 @@ func (ns *NodeServer) replaySharedFilesystemUnpublish(ctx context.Context, sessi
 			active = append(active, target)
 			continue
 		}
-		if err := ns.verifyTargetContext(ctx, session.VolumeID, target.TargetPath, true); err != nil {
+		if err := ns.verifyRetiringTarget(ctx, session.VolumeID, target.TargetPath); err != nil {
 			return false, err
 		}
 		// Replay may start an unmount process, including during startup seed.
@@ -193,7 +270,21 @@ func (ns *NodeServer) confirmSharedFilesystemRecovery(ctx context.Context, sessi
 	if health.RecoverStage || len(health.TargetsToRebind) != 0 {
 		return fmt.Errorf("CephFS recovery did not establish healthy stage and targets")
 	}
-	return ns.verifySharedFilesystemSession(ctx, session)
+	if err := ns.verifySharedFilesystemSession(ctx, session); err != nil {
+		return err
+	}
+	infos, err := ns.sharedFS.mountInfo()
+	if err != nil {
+		return err
+	}
+	for i, t := range session.PublishedTargets {
+		mp, err := localDiskMountAt(infos, t.TargetPath)
+		if err != nil || mp == nil {
+			return fmt.Errorf("missing recovered target")
+		}
+		session.PublishedTargets[i].MountIdentity = sharedBindIdentity(*mp)
+	}
+	return ns.recordSharedFilesystemSession(session)
 }
 
 func (ns *NodeServer) finishSharedFilesystemUnstage(ctx context.Context, session sharedFilesystemSession) error {
@@ -237,15 +328,12 @@ func (ns *NodeServer) finishSharedFilesystemUnstage(ctx context.Context, session
 
 func (ns *NodeServer) cleanupSharedFilesystemCredentials(ctx context.Context, stage string) error {
 	dir := sharedCephFSKeyringDir(stage)
-	info, err := os.Lstat(dir)
+	_, err := os.Lstat(dir)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	if info.Mode() != os.ModeDir|0700 {
-		return fmt.Errorf("invalid credentials directory")
 	}
 	infos, err := ns.sharedFS.mountInfo()
 	if err != nil {
@@ -256,8 +344,13 @@ func (ns *NodeServer) cleanupSharedFilesystemCredentials(ctx context.Context, st
 			return fmt.Errorf("credentials directory contains a mount")
 		}
 	}
+	private, err := openPrivateDirectory(dir, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = private.Close() }()
 	names := []string{sharedCephFSKeyringFile, sharedCephFSSecretFile, sharedCephFSConfFile}
-	entries, err := os.ReadDir(dir)
+	entries, err := private.ReadDir(-1)
 	if err != nil {
 		return err
 	}
@@ -283,7 +376,7 @@ func (ns *NodeServer) cleanupSharedFilesystemCredentials(ctx context.Context, st
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing to remove nonregular credential file")
 		}
-		if err := os.Remove(path); err != nil {
+		if err := unix.Unlinkat(int(private.Fd()), name, 0); err != nil {
 			return err
 		}
 	}

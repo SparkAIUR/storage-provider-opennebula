@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -430,6 +431,8 @@ func TestPhase1NodeStatsBoundaryAndReasons(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := ns.NodeGetVolumeStats(ctx, req); done <- err }()
 	<-entered
+	_, busyErr := ns.NodeGetVolumeStats(t.Context(), req)
+	require.Equal(t, codes.ResourceExhausted, status.Code(busyErr))
 	cancel()
 	defer close(release)
 	select {
@@ -526,11 +529,171 @@ func TestPhase1NodeBlockUnpublishChecksRdevAndPersistence(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.FileExists(t, target)
 	ns.localMountInfo = func() ([]mount.MountInfo, error) { return nil, nil }
-	require.NoError(t, os.Mkdir(ns.localDiskSessions.pathForVolume(req.VolumeId)+".tmp", 0700))
+	ns.localDiskSessions.write = failSessionWrite(ns.localDiskSessions.pathForVolume(req.VolumeId))
 	_, err = ns.NodeUnpublishVolume(t.Context(), unpublish)
 	require.Equal(t, codes.Internal, status.Code(err))
 	saved, ok, err := ns.localDiskSessions.Load(req.VolumeId)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Len(t, saved.PublishedTargets, 1)
+}
+
+func TestPhase1NodeCrashTemps(t *testing.T) {
+	root := t.TempDir()
+	store := newLocalDiskSessionStore(root)
+	path := store.pathForVolume("disk")
+	for _, suffix := range []string{".tmp", ".tmp-abandoned"} {
+		require.NoError(t, os.WriteFile(path+suffix, nil, 0600))
+	}
+	require.NoError(t, os.Symlink(path, path+".tmp-link"))
+	require.NoError(t, newLocalDiskSessionStore(root).Save(localDiskSession{VolumeID: "disk"}))
+	require.NoFileExists(t, path+".tmp-abandoned")
+	_, err := os.Readlink(path + ".tmp-link")
+	require.NoError(t, err)
+}
+
+func TestPhase1NodePublishCrash(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		t.Run(fmt.Sprint(block), func(t *testing.T) {
+			ns, req, device := phase1Disk(t)
+			if block {
+				req.VolumeCapability.AccessType = &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}}
+			}
+			_, err := ns.NodeStageVolume(t.Context(), req)
+			require.NoError(t, err)
+			target := filepath.Join(filepath.Dir(req.StagingTargetPath), "pod")
+			writes := 0
+			ns.localDiskSessions.write = func(path string, payload []byte) error {
+				writes++
+				if writes == 2 {
+					return unix.EIO
+				}
+				return durableSharedFilesystemWrite(path, payload)
+			}
+			_, err = ns.NodePublishVolume(t.Context(), &csi.NodePublishVolumeRequest{VolumeId: req.VolumeId, StagingTargetPath: req.StagingTargetPath, TargetPath: target, PublishContext: req.PublishContext, VolumeCapability: req.VolumeCapability})
+			require.Error(t, err)
+			require.Equal(t, 2, writes)
+			ns.localDiskSessions = newLocalDiskSessionStore(ns.localDiskSessions.root)
+			session, ok, err := ns.localDiskSessions.Load(req.VolumeId)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Empty(t, session.PublishedTargets)
+			require.Len(t, session.PendingTargets, 1)
+			if block {
+				old := nodeDeviceStat
+				defer func() { nodeDeviceStat = old }()
+				nodeDeviceStat = func(path string, st *unix.Stat_t) error {
+					if path != device && path != target {
+						return unix.ENOENT
+					}
+					st.Mode = unix.S_IFBLK
+					st.Rdev = 42
+					return nil
+				}
+			}
+			_, err = ns.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: target})
+			require.NoError(t, err)
+			saved, _, err := ns.localDiskSessions.Load(req.VolumeId)
+			require.NoError(t, err)
+			require.Empty(t, saved.PendingTargets)
+		})
+	}
+}
+
+func TestPhase1NodeBlockUpgradeAndStatsAlias(t *testing.T) {
+	ns, req, device := phase1Disk(t)
+	root := filepath.Join(filepath.Dir(req.StagingTargetPath), "plugins/kubernetes.io/csi/volumeDevices")
+	target := filepath.Join(root, "publish/pv/uid")
+	alias := filepath.Join(root, "pv/dev/uid")
+	metadata := filepath.Join(root, "pv/data/vol_data.json")
+	for _, p := range []string{target, alias, metadata} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0750))
+	}
+	raw, err := json.Marshal(sharedFilesystemVolumeData{DriverName: DefaultDriverName, VolumeHandle: req.VolumeId, SpecVolID: "pv", NodeName: ns.Driver.nodeID})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(metadata, raw, 0600))
+	for _, p := range []string{target, alias} {
+		require.NoError(t, os.WriteFile(p, nil, 0600))
+		require.NoError(t, ns.mounter.Mount(device, p, "", []string{"bind"}))
+	}
+	old := nodeDeviceStat
+	defer func() { nodeDeviceStat = old }()
+	foreign := ""
+	nodeDeviceStat = func(path string, st *unix.Stat_t) error {
+		if path != device && path != target && path != alias {
+			return unix.ENOENT
+		}
+		st.Mode = unix.S_IFBLK
+		st.Rdev = 42
+		if path == foreign {
+			st.Rdev = 43
+		}
+		return nil
+	}
+	s := localDiskSession{VolumeID: req.VolumeId, DevicePath: device, StagingTargetPath: filepath.Join(root, "staging/pv"), PublishedTargets: []localDiskPublishedTarget{{TargetPath: target}}}
+	require.NoError(t, ns.localDiskSessions.Save(s))
+	stats := &csi.NodeGetVolumeStatsRequest{VolumeId: req.VolumeId, VolumePath: alias}
+	_, err = ns.NodeGetVolumeStats(t.Context(), stats)
+	require.NoError(t, err)
+	for _, foreign = range []string{alias, target} {
+		_, err = ns.NodeGetVolumeStats(t.Context(), stats)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	}
+	foreign = ""
+	_, err = ns.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: alias})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.NoError(t, ns.localDiskSessions.Delete(req.VolumeId))
+	unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: target}
+	read := ns.localMountInfo
+	ns.localMountInfo = func() ([]mount.MountInfo, error) {
+		infos, err := read()
+		return append(infos, mount.MountInfo{MountPoint: target, Source: device}), err
+	}
+	_, err = ns.NodeUnpublishVolume(t.Context(), unpublish)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	ns.localMountInfo = read
+	foreign = target
+	_, err = ns.NodeUnpublishVolume(t.Context(), unpublish)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	foreign = ""
+	_, err = ns.NodeUnpublishVolume(t.Context(), unpublish)
+	require.NoError(t, err)
+	require.FileExists(t, alias)
+}
+
+func TestPhase1NodeStatsGeneration(t *testing.T) {
+	ns, req, _ := phase1Disk(t)
+	_, err := ns.NodeStageVolume(t.Context(), req)
+	require.NoError(t, err)
+	observed := ns.observeLocalStats(req.VolumeId, req.StagingTargetPath)
+	require.NotNil(t, observed)
+	observed.leaf.ID++
+	ns.Driver.featureGates.LocalRWOStaleMountRecovery = true
+	for _, path := range []string{req.StagingTargetPath, t.TempDir()} {
+		err = ns.staleDiskStats(t.Context(), req.VolumeId, path, unix.EIO, observed)
+		require.ErrorContains(t, err, "without stable ownership")
+	}
+	s, _, err := ns.localDiskSessions.Load(req.VolumeId)
+	require.NoError(t, err)
+	require.Zero(t, s.RecoveryAttempts)
+}
+
+func TestPhase1NodeRecoveryCompletesAfterCancellation(t *testing.T) {
+	ns, req, _ := phase1Disk(t)
+	ns.Driver.featureGates.LocalRWOStaleMountRecovery = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := ns.NodeStageVolume(ctx, req)
+	require.NoError(t, err)
+	target := filepath.Join(filepath.Dir(req.StagingTargetPath), "target")
+	_, err = ns.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: req.VolumeId, StagingTargetPath: req.StagingTargetPath, TargetPath: target, VolumeCapability: req.VolumeCapability, PublishContext: req.PublishContext})
+	require.NoError(t, err)
+	s, _, err := ns.localDiskSessions.Load(req.VolumeId)
+	require.NoError(t, err)
+	ns.mounter.Interface.(*mount.FakeMounter).UnmountFunc = func(string) error { cancel(); return nil }
+	require.NoError(t, ns.recoverLocalDiskSession(ctx, s, "volume_stats"))
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	for _, path := range []string{target, req.StagingTargetPath} {
+		require.NoError(t, ns.verifyLocalOwnership(s, path, s.DevicePath, false))
+	}
 }
