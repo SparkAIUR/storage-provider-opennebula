@@ -190,9 +190,10 @@ func TestUpgradeChartSnapshotterImageSelection(t *testing.T) {
 		values map[string]interface{}
 		image  string
 	}{
-		{"default", map[string]interface{}{}, "registry.k8s.io/sig-storage/csi-snapshotter:v8.7.0"},
-		{"digest", map[string]interface{}{"sidecarImages": map[string]interface{}{"snapshotter": map[string]interface{}{"digest": digest}}}, "registry.k8s.io/sig-storage/csi-snapshotter@" + digest},
-		{"legacy", map[string]interface{}{"snapshotter": map[string]interface{}{"image": "registry.example/snapshotter:custom"}, "sidecarImages": map[string]interface{}{"snapshotter": map[string]interface{}{"digest": digest}}}, "registry.example/snapshotter:custom"},
+		{"disabled by default", map[string]interface{}{}, ""},
+		{"default", map[string]interface{}{"featureGates": map[string]interface{}{"cephfsSnapshots": true}}, "registry.k8s.io/sig-storage/csi-snapshotter:v8.7.0"},
+		{"digest", map[string]interface{}{"featureGates": map[string]interface{}{"cephfsSnapshots": true}, "sidecarImages": map[string]interface{}{"snapshotter": map[string]interface{}{"digest": digest}}}, "registry.k8s.io/sig-storage/csi-snapshotter@" + digest},
+		{"legacy", map[string]interface{}{"featureGates": map[string]interface{}{"cephfsSnapshots": true}, "snapshotter": map[string]interface{}{"image": "registry.example/snapshotter:custom"}, "sidecarImages": map[string]interface{}{"snapshotter": map[string]interface{}{"digest": digest}}}, "registry.example/snapshotter:custom"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output, err := renderUpgradeChart(t, tc.values)
