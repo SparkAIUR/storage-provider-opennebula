@@ -182,7 +182,10 @@ func (w *LastNodePreferenceWebhook) buildPatch(ctx context.Context, pod *corev1.
 		return &affinity
 	}
 
-	bindings, warnings := w.boundPodVolumes(ctx, pod)
+	bindings, warnings, err := w.boundPodVolumes(ctx, pod)
+	if err != nil {
+		return nil, warnings, err
+	}
 	systemDatastores, systemWarnings, err := w.resolveCompatibleSystemDatastores(ctx, pod, bindings)
 	warnings = append(warnings, systemWarnings...)
 	if err != nil {
@@ -406,6 +409,10 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 		return nil, nil, nil
 	}
 	warnings := []string{}
+	strict := w.failClosed()
+	for _, binding := range bindings {
+		strict = strict || requiresNode(binding.pv, binding.pvc)
+	}
 	var intersection map[string]struct{}
 	seenVolume := false
 
@@ -413,6 +420,9 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 		pv := volume.pv
 		values, reason, err := w.compatibleSystemDatastoresForPV(ctx, pv)
 		if err != nil {
+			if strict && !apierrors.IsNotFound(err) {
+				return nil, warnings, fmt.Errorf("cannot resolve placement for PV %s: %w", pv.Name, err)
+			}
 			warnings = append(warnings, fmt.Sprintf("skipping PV %s for system datastore affinity: %v", pv.Name, err))
 			continue
 		}
@@ -441,7 +451,19 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 	return values, warnings, nil
 }
 
-func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *corev1.Pod) ([]podVolumeBinding, []string) {
+func (w *LastNodePreferenceWebhook) failClosed() bool {
+	policy, _ := w.driver.PluginConfig.GetString(config.LastNodePreferenceWebhookFailurePolicyVar)
+	return !strings.EqualFold(strings.TrimSpace(policy), "Ignore")
+}
+
+func requiresNode(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
+	return (pv != nil && strings.TrimSpace(pv.Annotations[annotationRequiredNode]) != "") ||
+		(pvc != nil && strings.TrimSpace(pvc.Annotations[annotationRequiredNode]) != "")
+}
+
+func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *corev1.Pod) ([]podVolumeBinding, []string, error) {
+	var readErr error
+	strict := w.failClosed()
 	var bindings []podVolumeBinding
 	var warnings []string
 	seen := make(map[string]struct{}, len(pod.Spec.Volumes))
@@ -455,20 +477,29 @@ func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *co
 		}
 		seen[claimName] = struct{}{}
 		pv, pvc, err := w.boundPodVolume(ctx, pod.Namespace, claimName)
+		// A hard requirement on a later claim also covers earlier read failures.
+		strict = strict || requiresNode(pv, pvc)
 		if err != nil {
+			readErr = errors.Join(readErr, err)
 			warnings = append(warnings, err.Error())
 		} else if pv != nil {
 			bindings = append(bindings, podVolumeBinding{pv: pv, pvc: pvc})
 		}
 	}
-	return bindings, warnings
+	if strict && readErr != nil {
+		return nil, warnings, readErr
+	}
+	return bindings, warnings, nil
 }
 
 func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespace, claimName string) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, error) {
 	core := w.driver.kubeRuntime.client.CoreV1()
 	pvc, err := core.PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil, nil
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("skipping PVC %s: %w", claimName, err)
+		return nil, nil, fmt.Errorf("cannot read PVC %s: %w", claimName, err)
 	}
 	if pvc.Namespace != namespace || pvc.Name != claimName || pvc.UID == "" ||
 		pvc.Status.Phase != corev1.ClaimBound || pvc.DeletionTimestamp != nil || pvc.Spec.VolumeName == "" {
@@ -476,7 +507,7 @@ func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespac
 	}
 	pv, err := core.PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("skipping PV %s: %w", pvc.Spec.VolumeName, err)
+		return nil, pvc, fmt.Errorf("cannot read bound PV %s: %w", pvc.Spec.VolumeName, err)
 	}
 	if pv.Name != pvc.Spec.VolumeName || pv.UID == "" || pv.Status.Phase != corev1.VolumeBound ||
 		pv.DeletionTimestamp != nil || pv.Spec.CSI == nil || strings.TrimSpace(pv.Spec.CSI.Driver) != w.driverName() {
@@ -491,7 +522,7 @@ func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespac
 		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("skipping PVC %s: %w", claimName, err)
+		return pv, pvc, fmt.Errorf("cannot recheck PVC %s: %w", claimName, err)
 	}
 	if current.Status.Phase != corev1.ClaimBound || current.Spec.VolumeName != pv.Name {
 		return nil, nil, nil

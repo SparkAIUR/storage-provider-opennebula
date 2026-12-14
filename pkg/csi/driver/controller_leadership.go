@@ -21,12 +21,14 @@ import (
 var serviceAccountNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 type ControllerLeadership struct {
-	enabled         bool
-	isLeader        atomic.Bool
-	identity        string
-	leaseName       string
-	leaseNamespace  string
-	mu              sync.RWMutex
+	enabled          bool
+	isLeader         atomic.Bool
+	identity         string
+	leaseName        string
+	leaseNamespace   string
+	mu               sync.RWMutex
+	generation       uint64
+	runElection      func(context.Context)
 	onStartedLeading func(context.Context)
 }
 
@@ -37,12 +39,6 @@ func (l *ControllerLeadership) SetOnStartedLeading(fn func(context.Context)) {
 	l.mu.Lock()
 	l.onStartedLeading = fn
 	l.mu.Unlock()
-	// If leader election already completed before the hook was registered, run reload immediately.
-	if fn != nil && l.enabled && l.isLeader.Load() {
-		reloadCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		fn(reloadCtx)
-	}
 }
 
 func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) {
@@ -61,6 +57,14 @@ func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) {
 }
 
 func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*ControllerLeadership, error) {
+	leadership, err := prepareControllerLeadership(cfg)
+	if err == nil && leadership.enabled {
+		go leadership.runElection(ctx)
+	}
+	return leadership, err
+}
+
+func prepareControllerLeadership(cfg config.CSIPluginConfig) (*ControllerLeadership, error) {
 	enabled, ok := cfg.GetBool(config.ControllerLeaderElectionEnabledVar)
 	if !ok || !enabled {
 		return &ControllerLeadership{}, nil
@@ -122,21 +126,8 @@ func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*
 		ReleaseOnCancel: true,
 		Name:            DefaultDriverName + "-controller",
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(leaderCtx context.Context) {
-				leadership.runStartedLeadingHook(leaderCtx)
-				leadership.isLeader.Store(true)
-				klog.InfoS("Controller leader election acquired",
-					"leaseName", leaseName,
-					"leaseNamespace", leaseNamespace,
-					"identity", identity)
-			},
-			OnStoppedLeading: func() {
-				leadership.isLeader.Store(false)
-				klog.InfoS("Controller leader election lost",
-					"leaseName", leaseName,
-					"leaseNamespace", leaseNamespace,
-					"identity", identity)
-			},
+			OnStartedLeading: leadership.startedLeading,
+			OnStoppedLeading: leadership.stoppedLeading,
 			OnNewLeader: func(current string) {
 				klog.V(2).InfoS("Observed controller leader election holder",
 					"leaseName", leaseName,
@@ -149,9 +140,42 @@ func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*
 		return nil, fmt.Errorf("failed to initialize controller leader election: %w", err)
 	}
 
-	go runControllerLeaderElectionLoop(ctx, retryPeriod, leaderElector.Run)
+	leadership.runElection = func(ctx context.Context) {
+		runControllerLeaderElectionLoop(ctx, retryPeriod, leaderElector.Run)
+	}
 
 	return leadership, nil
+}
+
+func (l *ControllerLeadership) startedLeading(leaderCtx context.Context) {
+	l.mu.Lock()
+	// client-go starts this callback asynchronously. The term may already be over.
+	if leaderCtx.Err() != nil {
+		l.mu.Unlock()
+		return
+	}
+	l.generation++
+	term := l.generation
+	l.isLeader.Store(false)
+	l.mu.Unlock()
+
+	l.runStartedLeadingHook(leaderCtx)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.generation != term || leaderCtx.Err() != nil {
+		return
+	}
+	l.isLeader.Store(true)
+	klog.InfoS("Controller leader election acquired", "leaseName", l.leaseName, "leaseNamespace", l.leaseNamespace, "identity", l.identity)
+}
+
+func (l *ControllerLeadership) stoppedLeading() {
+	l.mu.Lock()
+	l.generation++
+	l.isLeader.Store(false)
+	l.mu.Unlock()
+	klog.InfoS("Controller leader election lost", "leaseName", l.leaseName, "leaseNamespace", l.leaseNamespace, "identity", l.identity)
 }
 
 func (l *ControllerLeadership) Enabled() bool {

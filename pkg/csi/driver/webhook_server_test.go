@@ -100,8 +100,8 @@ func TestWebhookServerReadyzBindFailureAndTimeouts(t *testing.T) {
 	defer listener.Close()
 
 	assert.Equal(t, 10*time.Second, server.ReadHeaderTimeout)
-	assert.Equal(t, 15*time.Second, server.ReadTimeout)
-	assert.Equal(t, 15*time.Second, server.WriteTimeout)
+	assert.Equal(t, 10*time.Second, server.ReadTimeout)
+	assert.Equal(t, 10*time.Second, server.WriteTimeout)
 	assert.Equal(t, 60*time.Second, server.IdleTimeout)
 
 	go func() {
