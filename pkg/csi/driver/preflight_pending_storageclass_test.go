@@ -1400,8 +1400,8 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 		{name: "local", ids: "100", backend: "local", local: "fail", kernel: "skip"},
 		{name: "rbd", ids: "200", backend: "ceph-rbd", local: "pass", kernel: "skip"},
 		{name: "fuse", ids: "300", backend: "cephfs", mounter: "fuse", local: "pass", kernel: "skip"},
-		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass"},
-		{name: "kernel-with-group", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "pass", selector: storageClassParamSharedFilesystemGroup, selection: "fixture-subvolume-group"},
+		{name: "kernel", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "fail"},
+		{name: "kernel-with-group", ids: "300", backend: "cephfs", mounter: "kernel", local: "pass", kernel: "fail", selector: storageClassParamSharedFilesystemGroup, selection: "fixture-subvolume-group"},
 		{name: "disk-with-driver", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: preflightBackendDriverParameter, selection: "cephfs"},
 		{name: "disk-with-path", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: storageClassParamSharedFilesystemPath, selection: "/fixture/nonprojected/path"},
 		{name: "disk-with-group", ids: "100", backend: "local", local: "pass", kernel: "skip", mismatch: true, selector: storageClassParamSharedFilesystemGroup, selection: "fixture-subvolume-group"},
@@ -1500,6 +1500,11 @@ func TestPendingStorageClassProjectionPreservesAuditVerdicts(t *testing.T) {
 				require.Contains(t, pending[0].Warnings, "cephfs kernel mounts requested but feature gate cephfsKernelMounts is disabled")
 				for _, checks := range []map[string]PreflightCheckResult{liveChecks, pendingChecks} {
 					for _, result := range checks {
+						if result.Check == "cephfs_kernel_mount_prereqs" {
+							require.Equal(t, "fail", result.Outcome)
+							require.Contains(t, result.Message, "cephfsKernelMounts=true")
+							continue
+						}
 						require.NotEqual(t, "fail", result.Outcome, result.Check)
 					}
 				}

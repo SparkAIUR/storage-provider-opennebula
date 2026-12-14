@@ -495,8 +495,21 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if exists && (session.VolumeID != volumeID || session.DevicePath != devicePath || session.FSType != "" || session.StagingTargetPath != stagingTargetPath) {
+		if exists && (session.VolumeID != volumeID || session.DevicePath != devicePath || session.StagingTargetPath != stagingTargetPath) {
 			return nil, status.Error(codes.FailedPrecondition, "block session mismatch")
+		}
+		// Recovery may have recorded filesystem identity before a block
+		// publish. Retain that evidence but never replace an active stage.
+		if exists && session.FSType != "" {
+			infos, err := ns.localMountInfo()
+			if err != nil {
+				return nil, err
+			}
+			if stage, err := localDiskMountAt(infos, stagingTargetPath); err != nil || stage != nil || len(session.PublishedTargets) > 0 {
+				return nil, status.Error(codes.FailedPrecondition, "filesystem session still active")
+			}
+			session.FSType = ""
+			session.StageMountOptions = nil
 		}
 		if !exists {
 			session = localDiskSession{VolumeID: volumeID, DevicePath: devicePath, StagingTargetPath: stagingTargetPath}
