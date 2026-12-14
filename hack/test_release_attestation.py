@@ -211,7 +211,7 @@ class CandidateTagQualificationTest(unittest.TestCase):
         rb.update(sourceCommit=cb["sourceCommit"], sourceTree=cb["sourceTree"], providerVersion="7.4.2-1")
         for row in rb["clusters"].values():
             bundle = row["readback"]
-            bundle["captureCompletedAt"] = bundle["capturedAt"]
+            bundle.pop("captureCompletedAt", None)
             bundle["helmRelease"]["status"]["lastAttemptedRevision"] = cb["chartVersion"]
         fixture.write_restricted(cb, rb)
         data = att.build((fixture.restricted / "native.json").read_bytes(), cb, self.tag)
@@ -224,6 +224,7 @@ class CandidateTagQualificationTest(unittest.TestCase):
         self.assertEqual(summary["evidenceSHA256"], digest)
         self.assertEqual(summary["chartArchiveSHA256"], cb["chartArchiveSHA256"])
         self.assertEqual(summary["providerVersion"], "7.4.2-1")
+        self.assertNotIn("captureCompletedAt", summary["clusters"]["hpldb"])
         promotion_root = fixture.root / "promotion"
         promotion_root.mkdir()
         with contextlib.chdir(promotion_root), patch.dict("os.environ", GITHUB_REF=self.ref,

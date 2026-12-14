@@ -71,6 +71,9 @@ def load(data, *, target_ref=REF):
     release = None if target_ref == REF else candidate_release(target_ref)
     schema = DOCUMENT if release is None else {
         **DOCUMENT, "dispatchRef": qp.Leaf("exact candidate tag", lambda value: value == release.tag),
+        # Only the RC1 native collector always emits a completion timestamp.
+        "clusters": {cluster: {**row, "captureCompletedAt": qp.Optional(qp.TIME)}
+                     for cluster, row in DOCUMENT["clusters"].items()},
     }
     qp.check(doc, schema)
     require(data == canonical_json(doc).encode(), "compact attestation must use canonical JSON")
@@ -94,10 +97,13 @@ def load(data, *, target_ref=REF):
     previous_end = None
     for cluster in qp.CLUSTER_ORDER:
         row = doc["clusters"][cluster]
-        begin, end, capture, completed = map(dt.datetime.fromisoformat, (
-            row["observationStartedAt"], row["observationEndedAt"], row["capturedAt"], row["captureCompletedAt"],
+        begin, end, capture = map(dt.datetime.fromisoformat, (
+            row["observationStartedAt"], row["observationEndedAt"], row["capturedAt"],
         ))
-        require(begin <= capture <= completed <= end <= dt.datetime.now(dt.timezone.utc) and
+        if "captureCompletedAt" in row:
+            require(capture <= dt.datetime.fromisoformat(row["captureCompletedAt"]) <= end,
+                    "invalid qualification capture completion")
+        require(begin <= capture <= end <= dt.datetime.now(dt.timezone.utc) and
                 end - begin >= dt.timedelta(hours=24) and end - capture <= dt.timedelta(minutes=5)
                 and (previous_end is None or previous_end <= begin), "invalid qualification observation window")
         previous_end = end
@@ -128,12 +134,13 @@ def build(receipt_bytes, candidate, ref):
     restricted = strict_json_loads(receipt_bytes)
     for cluster, row in projected["clusters"].items():
         readback = restricted["clusters"][cluster]["readback"]
-        require("captureCompletedAt" in readback, "missing capture completion time")
         doc["clusters"][cluster] = {
             "observationStartedAt": row["observationStartedAt"], "observationEndedAt": row["observationEndedAt"],
-            "capturedAt": row["readback"]["capturedAt"], "captureCompletedAt": readback["captureCompletedAt"],
+            "capturedAt": row["readback"]["capturedAt"],
             "gates": {name: result["result"] for name, result in row["tests"].items()},
         }
+        if "captureCompletedAt" in readback:
+            doc["clusters"][cluster]["captureCompletedAt"] = readback["captureCompletedAt"]
     data = canonical_json(doc).encode()
     load(data, target_ref=target_ref)
     return data
