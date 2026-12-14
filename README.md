@@ -21,7 +21,7 @@ This fork is focused on Omni deployments on OpenNebula and removes the old requi
 
 ## Validated Staging Matrix
 
-The staging lab validated the following matrix on earlier releases. RC4 targets OpenNebula 7.4.0. The [OpenNebula 7.4.2 RC1 notes](docs/opennebula-742-candidate.md#unresolved-paths) track the open qualification gates for the current candidate.
+The staging lab validated the following matrix on earlier releases. Legacy `v0.6.0-rc.4` targets OpenNebula `7.4.0`; active branch `v7.4.2` (`v0.6.0-rc.5.one.7.4.2` / `v0.6.0-rc.6.one.7.4.2`) targets OpenNebula `7.4.2` (including `7.4.2-1` numeric package revisions), with native qualification tracked in the [OpenNebula 7.4.2 candidate notes](docs/opennebula-742-candidate.md#unresolved-paths).
 
 - local RWO volumes on an OpenNebula image datastore
 - Ceph RBD RWO volumes on a Ceph-backed image datastore with a Ceph system datastore
@@ -84,6 +84,7 @@ All other StorageClass parameters are passed through to the existing disk/image 
 - `ONE_CSI_VM_HOTPLUG_TIMEOUT_BASE_SECONDS`: base VM hotplug timeout, default `120`
 - `ONE_CSI_VM_HOTPLUG_TIMEOUT_PER_100GI_SECONDS`: additional timeout per 100 GiB bucket, default `60`
 - `ONE_CSI_VM_HOTPLUG_TIMEOUT_MAX_SECONDS`: maximum VM hotplug timeout, default `900`
+- `ONE_CSI_HOTPLUG_ACTIVE_TRANSFER_MAX_TIMEOUT_SECONDS`: upper ceiling for active typed hotplug transfers (`HOTPLUG*` / transfer states), default `3600` (bounded by the queue active limit default `900s` and CSI sidecar RPC timeout `960s`)
 - `ONE_CSI_VM_HOTPLUG_STUCK_VM_COOLDOWN_SECONDS`: cooldown after a VM stays stuck in hotplug through the full timeout, default `300`
 - `ONE_CSI_LOCAL_RESTART_OPTIMIZATION_ENABLED`: enable best-effort same-node restart reuse for opted-in local PVCs, default `true`
 - `ONE_CSI_LOCAL_RESTART_DETACH_GRACE_SECONDS`: default delayed-detach grace for opted-in local PVCs, default `90`
@@ -207,7 +208,7 @@ When maintenance is complete, set the mode key back to `false`. The controller r
 
 For local non-CephFS `ReadWriteOnce` volumes, the controller now checks OpenNebula image and VM disk metadata before attempting a cross-node attach. If OpenNebula still reports the image owned by another VM, or a detach fails while OpenNebula still reports an owner, the driver classifies the condition as metadata drift and returns `FailedPrecondition` with the image ID, owner VM IDs, disk IDs, and target devices it could observe.
 
-This guard is intentionally read-only. It does not edit the OpenNebula database or run host-level `virsh` repair. After repeated matching failures, the controller records a temporary volume quarantine in `opennebula-csi-volume-quarantine-state` so retry loops stop issuing new physical hotplug work while operators repair OpenNebula state.
+This guard is intentionally read-only. It does not edit the OpenNebula database or run host-level `virsh` repair. After repeated matching failures, the controller records a temporary volume quarantine in `opennebula-csi-volume-quarantine-state` (filtering stale pre-attempt VM errors and running 5-minute TTL/placeholder GC sweeps with observed CAS cleanup) so retry loops stop issuing new physical hotplug work while operators repair OpenNebula state.
 
 Default controls:
 
@@ -219,7 +220,7 @@ Default controls:
 
 For local `fs_lvm_ssh` attach failures, the controller now preserves stale host-artifact details from OpenNebula instead of returning only `failed to attach volume`. If the failure references a host-local LV such as `lv-one-161-2`, or a local attach failure can be tied to the predicted VM/disk slot, the driver classifies it as `host_local_lv_conflict`, records a read-only quarantine in `opennebula-csi-host-artifact-state`, and returns `FailedPrecondition` with the VM ID, disk ID, target, LV name, and repair hint.
 
-This path is intentionally read-only. It blocks repeated hotplug attempts against the same VM/disk slot until an operator repairs the host artifact externally and clears the matching `opennebula-csi-host-artifact-state` key, or until the quarantine TTL expires.
+This path is intentionally read-only. Physical LV conflict holds are kept distinct from metadata drift so a `READY`/zero-owners disk census alone does not clear a confirmed host fault; repeated attempts stay blocked until an operator repairs the host artifact externally and clears the matching `opennebula-csi-host-artifact-state` key, or until the quarantine TTL expires.
 
 Default controls:
 
@@ -419,7 +420,8 @@ Expected CephFS secret keys:
 - CephFS expansion, snapshot, and clone flows require the corresponding feature gates to be enabled before use
 - `cephfsPersistentRecovery=true` is enabled by default and persists node-local CephFS session state for startup and periodic recovery scans
 - the default CephFS node mount path remains `ceph-fuse`; `cephfsMounter=kernel` is opt-in
-- on Omni/Talos, `cephfsMounter=kernel` requires CephFS kernel client support in the node image or system extensions on every worker that may mount the volume
+- when `mount.ceph` is present, kernel mounts use `secretfile=`; otherwise, the direct kernel fallback executes the internal non-argv `internal-cephfs-mount` helper (reading the `0600` secret file descriptor without putting keys in `argv`)
+- on Omni/Talos, `cephfsMounter=kernel` requires CephFS kernel client support in the node image or system extensions on every worker that may mount the volume, and setting `cephfsKernelMounts=true` enables `hostNetwork: true` and `ClusterFirstWithHostNet` on node DaemonSet pods (`node.healthzPort` defaults to `9808`; audit node firewall rules for host-network listeners on `:9808`, `:9810`, and `:8688`)
 
 ### CephFS alpha feature gates
 
@@ -437,10 +439,10 @@ The chart supports `allowVolumeExpansion`, and the controller deployment now inc
 
 Current behavior:
 
-- Controller expansion is supported for OpenNebula volumes that are attached to a VM.
+- Controller expansion is supported for OpenNebula volumes that are attached to a VM (with `LimitBytes` enforced against the MiB-rounded target).
 - Mounted filesystem expansion follows the [node expansion verification contract](docs/node-expansion.md#verification-contract).
 - Block volumes do not require node-side filesystem expansion.
-- CephFS shared-filesystem volumes support expansion for dynamic subvolumes by default.
+- CephFS shared-filesystem volumes support expansion for dynamic subvolumes by default and verify post-resize quota readback (respecting `LimitBytes` when set).
 - Static CephFS paths created with `sharedFilesystemPath` are not expandable.
 - Detached disk growth is rejected, including when the legacy `detachedDiskExpansion` gate is set to `true`.
 - Shrinking remains unsupported for disk and CephFS paths.
@@ -534,8 +536,8 @@ Examples of PVC object metrics you should expect from `kube-state-metrics`:
 
 Chart metrics behavior:
 
-- metrics endpoints are enabled by default
-- the chart creates scrape `Service` objects for controller and node metrics
+- metrics endpoints are enabled by default (`ONE_CSI_METRICS_PATH`, default `/metrics`, configures the driver HTTP scrape path; sidecars scrape at `/metrics` unless overridden independently)
+- the chart creates scrape `Service` objects for controller and node metrics; canonical gRPC operation totals are emitted under `opennebula_csi_operation_total` (`DeleteVolume`, `ControllerPublishVolume`, etc.)
 - optional `ServiceMonitor` objects can be enabled for Prometheus Operator environments
 - standard Prometheus annotation-based scraping can also be used through `metrics.controller.service.annotations` and `metrics.node.service.annotations`
 
@@ -843,7 +845,7 @@ These suites are disabled by default because they require real infrastructure:
 
 ## Release flow
 
-Follow the [OpenNebula 7.4 upgrade runbook](docs/opennebula-74-upgrade.md) for protected candidate publication, native qualification, and stable promotion. Use the [supervised hpldb procedure](docs/opennebula-742-candidate.md#supervised-hpldb-rollout) for 7.4.2 RC1 activation.
+Follow the [OpenNebula 7.4 upgrade runbook](docs/opennebula-74-upgrade.md) for candidate publication, native qualification (including candidate tags on `v7.4.2`), and stable promotion. Historical RC1 activation notes remain in the [supervised hpldb procedure](docs/opennebula-742-candidate.md#supervised-hpldb-rollout).
 
 The [CephFS recovery](docs/cephfs-recovery.md) and [node expansion](docs/node-expansion.md) guides retain earlier release evidence and feature-specific checks. They do not replace the current qualification gates.
 
@@ -871,7 +873,8 @@ Provider-disabled datastores report `Invalid` health and `ProviderDisabled` prov
 - `spec.maintenanceMessage` is surfaced through datastore conditions so operators can see why provisioning is blocked
 - `status.referencedByStorageClass`, `status.referenceCount`, and `status.storageClassDetails` make StorageClass risk visible directly in the CRD
 - local-backed StorageClasses using `Immediate` are flagged in inventory and preflight
-- `kubectl get opennebulanodes` now surfaces `displayState`, `systemDatastoreDisplay`, hotplug cooldown visibility, and attached-volume summaries
+- `kubectl get opennebulanodes` now surfaces `displayState`, `systemDatastoreDisplay`, `StaleNodeMissing` (advisory missing/stale node reconciliation), hotplug cooldown visibility, and attached-volume summaries
+- the inventory controller exports advisory `opennebula_csi_inventory_orphan_images` gauges for idle driver-owned images unreferenced in this cluster's PV census; because OpenNebula pools may be shared across multiple Kubernetes clusters (`hplsvc`, `bravo`, `hplzdev`), treat orphan and stale-node outputs as advisory only unless corroborated across all clusters sharing that OpenNebula instance
 
 ## CLI and Operator Commands
 

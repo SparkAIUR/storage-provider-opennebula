@@ -94,8 +94,8 @@ The startup preflight command accepts any reply beginning with `7.4.` after trim
 
 Two rules apply, and they differ on purpose:
 
-- **Growth** keeps the [provider growth prerequisite](opennebula-74-upgrade.md#provider-growth-metadata-prerequisite-2026-11-13). It depends on one upstream fix that later patches retain, so it accepts any canonical 7.4 patch from 1 upward. This candidate does not change that rule. It adds explicit 7.4.2 regressions.
-- **Ceph replacement attach** is an exact allowlist of `7.4.0` and `7.4.2` in `pkg/csi/opennebula/provider_version.go`. It was exactly `7.4.0` in RC4. The comparison is literal, so `7.4.1`, `7.4.3`, `7.4.2-ee` and a padded `7.4.2` are all denied. Adding a patch requires a new audit.
+- **Growth** keeps the [provider growth prerequisite](opennebula-74-upgrade.md#provider-growth-metadata-prerequisite-2026-11-13). It depends on one upstream fix that later patches retain, so it accepts any canonical 7.4 patch from 1 upward (including numeric `-revision` variants such as `7.4.2-1`). This candidate does not change that rule. It adds explicit 7.4.2 regressions.
+- **Ceph replacement attach** (`pkg/csi/opennebula/provider_version.go`) admits `7.4.0`, `7.4.2`, and canonical numeric package-revision variants (`7.4.2-1`). Non-matching patches (`7.4.1`, `7.4.3`), `7.4.2-0`, `7.4.2-ee`, and padded forms are denied. Adding a patch requires a new audit. Qualification evidence scripts preserve raw `7.4.2-1` observations verbatim while matching base patch `7.4.2` against `.one.7.4.2` tags.
 
 The allowlist covers [Publish after Node replacement](ceph-same-node-recovery.md#publish-after-node-replacement): the settled-absence check before a marked attach, marker readback, accepted-detach verification, retired-source verification and destination-absence verification. The existing proof checks behind the gate are unchanged. Same-node automatic retention has no version gate and is unchanged.
 

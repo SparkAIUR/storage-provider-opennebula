@@ -4,8 +4,9 @@ The current validation target is OpenNebula **7.4.2**. A compatibility record ap
 
 | Publication | Canonical CSI tag | Helm chart version | Immutable discovery reference | Record status |
 | --- | --- | --- | --- | --- |
-| RC4 on the 7.4.0 target | `v0.6.0-rc.4` | `0.6.0-rc.4` | `7.4.0-csi.0.6.0-rc.4` | `target-only` |
-| Candidate built for the 7.4.2 target | `v0.6.0-rc.1.one.7.4.2` | `0.6.0-rc.1.one.7.4.2` | `7.4.2-csi.0.6.0-rc.1` | `target-only` |
+| Historical RC4 on the 7.4.0 target | `v0.6.0-rc.4` | `0.6.0-rc.4` | `7.4.0-csi.0.6.0-rc.4` | `target-only` |
+| Historical RC1 for the 7.4.2 target | `v0.6.0-rc.1.one.7.4.2` | `0.6.0-rc.1.one.7.4.2` | `7.4.2-csi.0.6.0-rc.1` | `target-only` |
+| Latest candidate built for the 7.4.2 target | `v0.6.0-rc.<N>.one.7.4.2` | `0.6.0-rc.<N>.one.7.4.2` | `7.4.2-csi.0.6.0-rc.<N>` | `target-only` |
 | Stable after native qualification on 7.4.2 | `v0.6.0` | `0.6.0` | `7.4.2-csi.0.6.0` | `native-verified` |
 
 A candidate record identifies the intended OpenNebula patch for the published artifacts. GitOps pins the exact Helm chart version and the OCI image digests for the driver and sidecars. Before approving those pins, operators separately verify the served chart package and its index entry against the recorded SHA-256 during release readback.
@@ -23,8 +24,8 @@ Stable tags, stable chart versions, and the `qualified` chart channel never carr
 The [tag parser](../hack/release_version.py) is shared by the publication guard, native receipt validation, and the record helper:
 
 - The [candidate guard](../hack/guard_candidate_publication.py) accepts both candidate forms and rejects the unpublished alias `v0.6.0-rc.4.one.7.4.0`. With `--stable` it accepts `vX.Y.Z` only.
-- [Native receipt validation](../hack/upgrade_evidence.py) checks that the receipt's `providerVersion` is allowed for the candidate `chartVersion`. This check runs in `qualify` and applies to native qualification, stable promotion, and stable chart packaging. It enforces the same RC4 and RC1 target rules as compatibility record authoring and requires a valid candidate release version.
-- The [record helper](../hack/release_compatibility.py) rejects a readback whose `openNebulaVersion` differs from the target in the tag. For stable, it also rejects a qualified candidate whose tag names a different patch than the readback and the native receipt.
+- [Native receipt validation](../hack/upgrade_evidence.py) checks that the receipt's `providerVersion` (exact `7.4.<N>` or numeric package revision such as `7.4.2-1`) normalizes to the target allowed for the candidate `chartVersion`. Raw observed strings such as `7.4.2-1` are preserved verbatim in receipts and compatibility records while malformed variants (`7.4.2-0`, `7.4.2-ee`) are rejected.
+- The [record helper](../hack/release_compatibility.py) rejects a readback whose normalized `openNebulaVersion` base patch differs from the target in the tag. For stable, it also rejects a qualified candidate whose tag names a different patch than the readback and the native receipt.
 - The candidate trigger `v*.*.*-rc.*`, [chart alignment](../hack/validate-chart-version-alignment.sh), and [stable chart packaging](../hack/promote_chart.py) accept the longer candidate version. Stable chart packaging takes the version prefix before `-rc.`.
 
 SemVer orders `0.6.0-rc.1.one.7.4.2` above `0.6.0-rc.1` and below `0.6.0-rc.2` through `0.6.0-rc.4`. A version range or "latest candidate" lookup can therefore select an older 7.4.0 candidate. Pin the exact chart version.
@@ -202,7 +203,7 @@ python3 hack/upgrade_evidence.py project \
 - Hashes in place of commands and artifact URIs: `commandsSHA256` and `artifactURISHA256`. Before hashing, restricted validation requires absolute artifact URIs without whitespace. Operators verify artifact immutability. `backendReceiptsSHA256` is kept as is.
 - `restrictedEvidenceSHA256`, the raw-byte hash of the restricted receipt, and `restrictedCandidateSHA256`, the candidate hash that receipt approved.
 
-Use the exact files emitted by `project`. For the existing OpenNebula 7.4.2 RC1, `workflow_ref` identifies the separately reviewed, protected workflow ref. Set it only after that workflow and its environment protections are configured. Other candidates still require a workflow ref at their qualified commit. This block copies them to a private temporary directory and validates the copies. It checks the size of the combined ref and four workflow inputs before submitting the same bytes and reviewed hashes. Any failed read or validation stops the dispatch.
+Use the exact files emitted by `project`. For the historical OpenNebula 7.4.2 RC1 workflow path (`refs/heads/release/csi-0.6.0`, uploading `native-qualification-1` alongside compact attestations), `workflow_ref` identifies the protected branch ref. For successor `v7.4.2` release candidates (for example `refs/tags/v0.6.0-rc.6.one.7.4.2`), dispatch `.github/workflows/native-qualification.yaml` directly on the candidate tag (`--ref v0.6.0-rc.6.one.7.4.2`), which requires an explicit matching tag deployment policy on `csi-native-qualification` and uploads `native-qualification` for `.github/workflows/promote-csi.yaml`'s `promote` job. Before submitting, this block copies the projected files to a private temporary directory, validates combined input size, and submits the exact reviewed bytes and hashes.
 
 ```bash
 (

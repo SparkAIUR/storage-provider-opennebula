@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.6.0-rc.6.one.7.4.2, unreleased
+
+Wave 1–3 audit remediation and qualification hardening for OpenNebula `7.4.2` (including `7.4.2-1` numeric package revisions):
+
+- **Direct kernel CephFS mount security & node safety**: Replace direct `mount -i -o ...,secret=...` `argv` execution with a fenced non-argv self-exec `unix.Mount` helper (`internal-cephfs-mount`) reading `0600` non-symlink credentials via `openat`; keep `mount.ceph` `secretfile=` as primary; check `cephfsKernelMounts` gate first in preflight; harden `durableSharedFilesystemWrite` (`O_EXCL`/`O_NOFOLLOW`) and redact rejected mount option values; verify kernel source/subpath/fstype on stage reuse and keep mandatory `ro` monotonic; make `NodeGetVolumeStats` cancellable/owned and route shared I/O errors separately from local-disk recovery; preserve `DeadlineExceeded`/`Canceled` through `NodeUnpublishVolume`/`NodeUnstageVolume`; cache datastore monitors separately from per-volume stage options; reserve `node.healthzPort` (`9808`) cleanly under `hostNetwork` and gate wildcard metrics when disabled; reject invalid shared-handle block `NodeExpandVolume` requests before raw-block echo.
+- **Hotplug, `ControllerPublishVolume` race, quarantine & `devPrefix` safety**: Allow one bounded pre-mutation re-admission in `ControllerPublishVolume` when async placement annotations fill (`OPENNEBULA-CSI-H`); prevent metadata-only `READY`/zero-owners censuses from clearing unexpired physical LV host-artifact holds; convert quarantine/snapshot ConfigMap deletions to observed CAS removal while retaining `DeleteConfigMapKey` `MergePatchType` semantics; bound hotplug validation and cancellable lock acquisition inside queue active/headroom budgets (`HotplugQueueManager`); align active-transfer LCM detection across hotplug diagnosis; re-read live image `DEV_PREFIX` and VM `q35`/SCSI bus on attach retries before `DiskAttachContext`.
+- **`CreateVolume` replay, expansion, snapshots & bounded telemetry**: Reject incompatible clone lineage, validation markers, filesystem, shareability, or `DEV_PREFIX` on ordinary `CreateVolume` replay; enforce `LimitBytes` bounds (including MiB round-up and CephFS quota readback) and preserve expansion context deadlines; reject malformed non-empty `<SNAPSHOTS>` XML containers, enforce `SourceVolumeID` filtering in `ListSharedSnapshots`, and scope `CREATE_DELETE_SNAPSHOT` capability to enabled creation; add bounded `csi.opennebula.io` `ErrorInfo` reasons (including `hotplug_transfer_in_progress`, `topology_label_missing`, `cephfs_mount_stale`, `cephfs_mount_io_error`, `local_disk_stale`, `sharedfs_*_deadline`, `publish_placement_race`, `publish_pv_read_error`, `delete_volume_*`, and `etcd_request_timeout`) + `backend` tags to Sentry capture.
+- **Inventory, leadership, webhook & qualification/CI**: Preserve healthy node topology labels on transient provider pool failures; reduce idle 30s `OpenNebulaNode` / diagnostics ConfigMap write churn (`LastObservedAt`/`AgeSeconds` rate-limiting + RV retries); expose configurable `45s/30s/10s` inventory leader lease timings; close the controller leadership late-reload race with election generation binding; align admission webhook timeouts to `10s` and fail closed on unreadable managed claims; support `7.4.2-1` numeric package revisions across `hack/` qualification and compatibility validators (`release_version.py`, `upgrade_evidence.py`, `qualification_projection.py`, `release_compatibility.py`) and enable successor candidate-tag native qualification in `.github/workflows/native-qualification.yaml`; tighten CI/staging workflow credentials and `-race` package coverage.
+
+## v0.6.0-rc.5.one.7.4.2, 2026-12-13
+
+OpenNebula `7.4.2` candidate extending CephFS mounts, active hotplug transfer polling, quarantine GC, and inventory diagnostics:
+
+- Add opt-in direct kernel CephFS mount path (`cephfsKernelMounts=true`, `cephfsMounter=kernel`), enabling `hostNetwork: true` and `ClusterFirstWithHostNet` on node pods when configured.
+- Extend active hotplug transfer polling windows (`ONE_CSI_HOTPLUG_ACTIVE_TRANSFER_MAX_TIMEOUT_SECONDS`, default `3600s` capped by queue/RPC deadlines) and add per-PV/verified-PVC opt-in `storage-provider.opennebula.sparkaiur.io/migrate-dev-prefix: "sd"` migration.
+- Filter stale VM error timestamps from host-artifact quarantine decisions and run periodic quarantine state GC.
+- Add advisory `opennebula_csi_inventory_orphan_images` audit metrics and stale/missing node status reporting (`StaleNodeMissing`) in inventory controller.
+- Migrate GitHub workflows to Spark ARC runners and update chart tests for Helm v3/v4 compatibility.
+
+## v0.6.0-rc.4.one.7.4.2, 2026-12-12
+
+*(Distinct from legacy 7.4.0 `v0.6.0-rc.4` below.)*
+
+- Phase 1 correctness, safety, and telemetry hardening on `v7.4.2`: enforce `CreateVolume` replay ownership and disk snapshot ownership/dual filters; stabilize `ListVolumes` continuation pagination; preserve `DEV_PREFIX` and re-check free space on clones/creates; verify quota readback on CephFS expansion; gate webhook projection and pod-reference checks on physical detach; fence node shared-fs unpublish replay; add bounded Sentry `error_reason` classification and terminal gRPC operation metrics (`ONE_CSI_METRICS_PATH`).
+
 ## v0.6.0-rc.3.one.7.4.2, 2026-12-11
 
 OpenNebula 7.4.2 release candidate adding default `virtio-scsi` (`sd`) block volume provisioning, `q35` SATA fallback protection, SCSI identity recovery, and online SCSI expansion rescanning.
