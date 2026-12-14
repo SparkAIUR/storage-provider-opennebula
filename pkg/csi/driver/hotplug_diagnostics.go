@@ -7,7 +7,10 @@ import (
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 )
 
@@ -31,7 +34,9 @@ func (s *ControllerServer) diagnoseAndPersistHotplug(ctx context.Context, node s
 		klog.V(2).InfoS("Failed to diagnose OpenNebula hotplug state", "node", node, "err", err)
 		return opennebula.HotplugDiagnosis{}, false
 	}
-	s.persistHotplugObservation(ctx, observation)
+	if observation.Node == node {
+		s.persistHotplugObservation(ctx, observation, previous)
+	}
 	if s.driver.metrics != nil {
 		s.driver.metrics.RecordHotplugDiagnosis(diagnosis.Classification, diagnosis.Reason)
 		s.driver.metrics.SetHotplugStateAge(diagnosis.Node, diagnosis.LCMState, diagnosis.Classification, diagnosis.AgeSeconds)
@@ -62,7 +67,7 @@ func (s *ControllerServer) loadHotplugObservation(ctx context.Context, node stri
 	return &observation
 }
 
-func (s *ControllerServer) persistHotplugObservation(ctx context.Context, observation opennebula.HotplugObservation) {
+func (s *ControllerServer) persistHotplugObservation(ctx context.Context, observation opennebula.HotplugObservation, previous *opennebula.HotplugObservation) {
 	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled || strings.TrimSpace(observation.Node) == "" {
 		return
 	}
@@ -71,9 +76,47 @@ func (s *ControllerServer) persistHotplugObservation(ctx context.Context, observ
 		klog.V(4).InfoS("Failed to marshal hotplug diagnosis observation", "node", observation.Node, "err", err)
 		return
 	}
-	if err := s.driver.kubeRuntime.UpsertConfigMapData(ctx, namespaceFromServiceAccount(), hotplugDiagnosticsConfigMapName, map[string]string{
-		observation.Node: string(payload),
-	}); err != nil {
+	runtime := s.driver.kubeRuntime
+	ns := namespaceFromServiceAccount()
+	maps := runtime.client.CoreV1().ConfigMaps(ns)
+	seen := previous != nil
+	err = retry.OnError(retry.DefaultRetry, func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }, func() error {
+		cm, err := maps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+		create := apierrors.IsNotFound(err)
+		if create {
+			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hotplugDiagnosticsConfigMapName, Namespace: ns}}
+		} else if err != nil {
+			return err
+		}
+		if raw, exists := cm.Data[observation.Node]; exists {
+			seen = true
+			var latest opennebula.HotplugObservation
+			if json.Unmarshal([]byte(raw), &latest) != nil || !observation.LastObservedAt.After(latest.LastObservedAt) {
+				return nil
+			}
+		} else if seen {
+			// Inventory retired the entry during diagnosis or a conflicting update.
+			return nil
+		}
+		node, err := runtime.GetNode(ctx, observation.Node)
+		if err != nil {
+			return err
+		}
+		if node.DeletionTimestamp != nil {
+			return nil
+		}
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		cm.Data[observation.Node] = string(payload)
+		if create {
+			_, err = maps.Create(ctx, cm, metav1.CreateOptions{})
+		} else {
+			_, err = maps.Update(ctx, cm, metav1.UpdateOptions{})
+		}
+		return err
+	})
+	if err != nil {
 		klog.V(4).InfoS("Failed to persist hotplug diagnosis observation", "node", observation.Node, "err", err)
 	}
 }

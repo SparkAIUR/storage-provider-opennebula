@@ -2,14 +2,22 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestNewControllerLeadershipReturnsNoopWhenDisabled(t *testing.T) {
@@ -77,7 +85,7 @@ func TestControllerLeaderInterceptorRejectsFollowerControllerRPCs(t *testing.T) 
 
 func TestControllerLeaderInterceptorAllowsLeaderControllerRPCs(t *testing.T) {
 	leadership := &ControllerLeadership{enabled: true}
-	leadership.isLeader.Store(true)
+	leadership.startedLeading(t.Context())
 	interceptor := controllerLeaderInterceptor(leadership)
 
 	called := false
@@ -193,4 +201,74 @@ func TestControllerLeadershipLateReload(t *testing.T) {
 		}
 		l.stoppedLeading()
 	}
+}
+
+func TestControllerLeaderCancelsActiveRPC(t *testing.T) {
+	l := &ControllerLeadership{enabled: true}
+	l.startedLeading(t.Context())
+	_, err := controllerLeaderInterceptor(l)(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}, func(ctx context.Context, _ any) (any, error) {
+		l.stoppedLeading()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("RPC survived term")
+		}
+		return nil, nil
+	})
+	require.NoError(t, err)
+}
+func TestControllerLeaderReloadPreservesCooldownAndRetries(t *testing.T) {
+	d := newStickyTestDriver(t)
+	d.hotplugGuard = NewHotplugGuard(time.Hour)
+	d.hotplugGuard.MarkCooldown("node", "attach", "disk", time.Minute, false, false)
+	var failed atomic.Bool
+	d.kubeRuntime.client.(*fake.Clientset).PrependReactor("get", "configmaps", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.(ktesting.GetAction).GetName() == hotplugStateConfigMapName && !failed.Swap(true) {
+			return true, nil, errors.New("unavailable")
+		}
+		return false, nil, nil
+	})
+	l := &ControllerLeadership{enabled: true}
+	l.SetOnStartedLeading(d.reloadLeaderState)
+	done := make(chan struct{})
+	go func() { defer close(done); l.startedLeading(t.Context()) }()
+	defer l.stoppedLeading()
+	require.Eventually(t, failed.Load, time.Second, time.Millisecond)
+	require.False(t, l.IsLeader())
+	require.Contains(t, d.hotplugGuard.Snapshot(), "node")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no retry")
+	}
+	require.True(t, l.IsLeader())
+	require.Empty(t, d.hotplugGuard.Snapshot())
+}
+
+func TestHotplugDiagnosticsRejectsStaleAndRetiredObservations(t *testing.T) {
+	ctx := t.Context()
+	d := newStickyTestDriver(t, newReadyNode("worker", true))
+	server := &ControllerServer{driver: d}
+	current := opennebula.HotplugObservation{Node: "worker", LastObservedAt: time.Now().UTC()}
+	server.persistHotplugObservation(ctx, current, nil)
+	older := current
+	older.LastObservedAt = older.LastObservedAt.Add(-time.Minute)
+	server.persistHotplugObservation(ctx, older, nil)
+	require.Equal(t, &current, server.loadHotplugObservation(ctx, "worker"))
+	maps := d.kubeRuntime.client.CoreV1().ConfigMaps(namespaceFromServiceAccount())
+	cm, err := maps.Get(ctx, hotplugDiagnosticsConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(cm.Data, "worker")
+	_, err = maps.Update(ctx, cm, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	server.persistHotplugObservation(ctx, current, &older)
+	require.Nil(t, server.loadHotplugObservation(ctx, "worker"))
+}
+
+func TestPublishMoveCleanupPreservesTransferReason(t *testing.T) {
+	cause, err := status.New(codes.Aborted, "busy").WithDetails(&errdetails.ErrorInfo{Reason: "hotplug_transfer_in_progress"})
+	require.NoError(t, err)
+	got := status.Convert(unsentCleanupFailure(cause.Err(), errors.New("cleanup")))
+	require.Equal(t, codes.Unavailable, got.Code())
+	require.Equal(t, cause.Details(), got.Details())
 }

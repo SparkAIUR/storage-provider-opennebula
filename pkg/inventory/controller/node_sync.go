@@ -29,18 +29,33 @@ import (
 )
 
 // Pool callers share the result (including errors) across all nodes in a tick.
-func inventoryRead[T any](ctx context.Context, read func() (T, error)) (T, error) {
+func inventoryRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
 	var value T
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return value, ctx.Err()
+		}
 		if attempt > 0 {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 500*time.Millisecond {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return value, ctx.Err()
 			case <-time.After(50 * time.Millisecond):
 			}
 		}
-		value, err = read()
+		budget := 2 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		call, cancel := context.WithTimeout(ctx, budget)
+		value, err = read(call)
+		if call.Err() != nil {
+			err = call.Err()
+		}
+		cancel()
 		if ctx.Err() != nil {
 			return value, ctx.Err()
 		}
@@ -92,7 +107,7 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	}
 	log.Info("reconciling node inventory", "kubernetesNodeCount", len(nodes.Items), "objectCount", len(nodeList.Items))
 
-	systemDatastore, err := inventoryRead(ctx, func() (func(int) (datastoreSchema.Datastore, error), error) {
+	systemDatastore, err := inventoryRead(ctx, func(ctx context.Context) (func(int) (datastoreSchema.Datastore, error), error) {
 		return opennebula.ReadSystemDatastoreResolver(ctx, s.ctrl)
 	})
 	if err != nil {
@@ -116,7 +131,8 @@ func (s *Syncer) syncNodes(ctx context.Context) error {
 	retired := make(map[string]opennebula.HotplugObservation)
 	var pvRefs map[string]map[string]struct{}
 	pendingObservations := make(map[string]opennebula.HotplugObservation)
-	for _, item := range nodeList.Items {
+	for i, item := range nodeList.Items {
+		vmResolver.remainingNodes = len(nodeList.Items) - i
 		base := item.DeepCopy()
 		status := item.DeepCopy()
 		node, ok := nodeByName[item.Name]
@@ -336,6 +352,7 @@ type vmPoolRow struct {
 }
 
 type vmPoolResolver struct {
+	remainingNodes  int
 	ctrl            *goca.Controller
 	loaded          bool
 	err             error
@@ -359,9 +376,10 @@ func (r *vmPoolResolver) load(ctx context.Context) error {
 		XMLName xml.Name    `xml:"VM_POOL"`
 		VMs     []vmPoolRow `xml:"VM"`
 	}
-	pool, err := inventoryRead(ctx, func() (vmPool, error) {
+	pool, err := inventoryRead(ctx, func(ctx context.Context) (vmPool, error) {
 		var result vmPool
 		response, err := r.ctrl.Client.VMPoolInfo(ctx, parameters.PoolWhoAll, -1, -1, -1, "")
+		opennebula.CloseClientErrorResponse(err)
 		if err == nil {
 			err = xml.Unmarshal([]byte(response.Body()), &result)
 		}
@@ -500,8 +518,16 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 		return status, nil, nil
 	}
 	log.Info("resolved node vm", "node", node.Name, "vmName", vmName, "resolutionPath", resolutionPath, "resolvedVMID", vmID)
-	body, err := inventoryRead(ctx, func() ([]byte, error) {
+	// Reserve a fair share for subsequent nodes and status writes.
+	vmCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && vmResolver != nil {
+		var cancel context.CancelFunc
+		vmCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(vmResolver.remainingNodes+1))
+		defer cancel()
+	}
+	body, err := inventoryRead(vmCtx, func(ctx context.Context) ([]byte, error) {
 		response, err := s.ctrl.Client.VMInfo(ctx, vmID, true)
+		opennebula.CloseClientErrorResponse(err)
 		if err != nil {
 			return nil, err
 		}

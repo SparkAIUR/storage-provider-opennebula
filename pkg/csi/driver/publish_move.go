@@ -241,7 +241,10 @@ func (s *ControllerServer) releaseUnsentPublishMove(ctx context.Context, req *cs
 
 func unsentCleanupFailure(cause, cleanup error) error {
 	klog.Warningf("Unsent Ceph attach preparation was retained because cleanup could not be proven: cause=%v cleanup=%v", cause, cleanup)
-	return status.Errorf(codes.Unavailable, "%s; the unsent reservation was retained because cleanup is unverified: %v", status.Convert(cause).Message(), cleanup)
+	combined := status.Convert(cause).Proto()
+	combined.Code = int32(codes.Unavailable)
+	combined.Message = fmt.Sprintf("%s; the unsent reservation was retained because cleanup is unverified: %v", combined.Message, cleanup)
+	return status.FromProto(combined).Err()
 }
 
 func (s *ControllerServer) startPublishMove(ctx context.Context, req *csi.ControllerPublishVolumeRequest, disk successfulAttachmentObservation, binding *VolumeRuntimeContext, protection *LocalRWOProtectionDecision, verify func() error) (*pendingPublishMove, error) {

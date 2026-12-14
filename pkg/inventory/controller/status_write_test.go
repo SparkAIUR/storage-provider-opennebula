@@ -1534,3 +1534,18 @@ func TestNodeSyncPrunesOnlyVerifiedRetiredDiagnostics(t *testing.T) {
 	require.Contains(t, observed, "present")
 	require.Contains(t, observed, "unknown")
 }
+
+func TestInventoryReadReservesTickForLaterNodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	calls := 0
+	_, err := inventoryRead(ctx, func(call context.Context) (int, error) {
+		calls++
+		<-call.Done()
+		return 0, call.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, calls)
+	_, err = inventoryRead(ctx, func(call context.Context) (int, error) { return 1, call.Err() })
+	require.NoError(t, err)
+}

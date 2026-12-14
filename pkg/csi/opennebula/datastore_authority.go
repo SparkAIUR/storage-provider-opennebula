@@ -33,6 +33,7 @@ var errUnscopedDatastoreIdentity = errors.New("datastore pool contains an unscop
 
 func readDatastoreAuthorityPool(ctx context.Context, ctrl *goca.Controller) ([]datastoreAuthorityXML, error) {
 	response, err := ctrl.Client.DatastorePoolInfo(ctx)
+	CloseClientErrorResponse(err)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -381,4 +382,14 @@ func verifiedSystemDatastores(candidate datastoreSchema.Datastore, rows []datast
 	}
 	sort.Ints(effective)
 	return slices.Compact(effective), conflict
+}
+
+// CloseClientErrorResponse releases HTTP error bodies left open by GOCA.
+func CloseClientErrorResponse(err error) {
+	var clientErr *gocaerrors.ClientError
+	if errors.As(err, &clientErr) {
+		if response := clientErr.GetHTTPResponse(); response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+	}
 }

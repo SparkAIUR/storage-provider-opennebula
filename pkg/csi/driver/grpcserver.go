@@ -182,10 +182,21 @@ func controllerLeaderInterceptor(leadership *ControllerLeadership) grpc.UnarySer
 		if leadership == nil || !leadership.Enabled() || !strings.HasPrefix(info.FullMethod, "/csi.v1.Controller/") {
 			return handler(ctx, req)
 		}
-		if leadership.IsLeader() {
-			return handler(ctx, req)
+		leadership.mu.RLock()
+		term := leadership.termCtx
+		ready := leadership.IsLeader() && term != nil && term.Err() == nil
+		leadership.mu.RUnlock()
+		if !ready {
+			return nil, status.Error(codes.Unavailable, leadership.UnavailableMessage())
 		}
-		return nil, status.Error(codes.Unavailable, leadership.UnavailableMessage())
+		rpc, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(term, cancel)
+		defer stop()
+		if term.Err() != nil {
+			return nil, status.Error(codes.Unavailable, leadership.UnavailableMessage())
+		}
+		return handler(rpc, req)
 	}
 }
 

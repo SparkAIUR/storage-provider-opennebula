@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	webhookCertDir  = "/tls/webhook"
-	webhookCertFile = "tls.crt"
-	webhookKeyFile  = "tls.key"
+	webhookHandlerBudget = 8 * time.Second
+	webhookCertDir       = "/tls/webhook"
+	webhookCertFile      = "tls.crt"
+	webhookKeyFile       = "tls.key"
 )
 
 type webhookCertReloader struct {
@@ -120,6 +121,8 @@ func newWebhookHTTPServer(d *Driver, addr, certPath, keyPath string) (*http.Serv
 				http.NotFound(rw, req)
 				return
 			}
+			// Bound slow body reads as well as subsequent API calls.
+			_ = http.NewResponseController(rw).SetReadDeadline(time.Now().Add(webhookHandlerBudget))
 			NewLastNodePreferenceWebhook(d).ServeHTTP(rw, req)
 		}),
 	}

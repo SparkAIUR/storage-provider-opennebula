@@ -189,6 +189,9 @@ func (d *Driver) Run(ctx context.Context) error {
 	}
 
 	var controllerServer *ControllerServer
+	electionCtx, stopElection := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopElection()
+	var electionDone chan struct{}
 	if isController {
 		controllerLeadership, err := prepareControllerLeadership(d.PluginConfig)
 		if err != nil {
@@ -241,7 +244,8 @@ func (d *Driver) Run(ctx context.Context) error {
 		}
 		// NewControllerServer registers reloadLeaderState before election can begin.
 		if controllerLeadership.Enabled() {
-			go controllerLeadership.runElection(ctx)
+			electionDone = make(chan struct{})
+			go func() { defer close(electionDone); controllerLeadership.runElection(electionCtx) }()
 		}
 	}
 
@@ -263,16 +267,21 @@ func (d *Driver) Run(ctx context.Context) error {
 	metricsServer := NewMetricsServer(d.PluginConfig, d.metrics)
 	metricsServer.Start()
 
-	go func() {
-		<-ctx.Done()
-		klog.Info("Received shutdown signal, stopping driver...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), GracefulShutdownTimeout)
-		defer cancel()
-		metricsServer.Stop(shutdownCtx)
-		grpcServer.Stop(shutdownCtx)
-	}()
-
+	<-ctx.Done()
+	klog.Info("Received shutdown signal, stopping driver...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), GracefulShutdownTimeout)
+	defer cancel()
+	// Keep renewing the lease while admitted requests drain.
+	grpcServer.Stop(shutdownCtx)
+	stopElection()
+	metricsServer.Stop(shutdownCtx)
 	grpcServer.Wait()
+	if electionDone != nil {
+		select {
+		case <-electionDone:
+		case <-shutdownCtx.Done():
+		}
+	}
 
 	return nil
 }
@@ -284,7 +293,7 @@ func (d *Driver) loadHotplugGuardState(ctx context.Context) error {
 	cm, err := d.kubeRuntime.GetConfigMap(ctx, namespaceFromServiceAccount(), hotplugStateConfigMapName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return d.replaceCooldowns(ctx, make(map[string]opennebula.HotplugCooldownState))
 		}
 		return err
 	}
@@ -297,19 +306,18 @@ func (d *Driver) loadHotplugGuardState(ctx context.Context) error {
 		}
 		var state opennebula.HotplugCooldownState
 		if err := json.Unmarshal([]byte(raw), &state); err != nil {
-			klog.V(2).InfoS("Skipping invalid hotplug guard state", "node", node, "err", err)
-			continue
+			return fmt.Errorf("invalid cooldown for %s: %w", node, err)
 		}
 		if !state.PauseUntilReady && !state.ExpiresAt.IsZero() && now.After(state.ExpiresAt) {
 			expiredKeys = append(expiredKeys, node)
 			continue
 		}
-		if state.Node == "" {
-			state.Node = node
-		}
+		state.Node = node
 		states[node] = state
 	}
-	d.hotplugGuard.Load(states)
+	if err := d.replaceCooldowns(ctx, states); err != nil {
+		return err
+	}
 	for _, key := range expiredKeys {
 		if err := d.kubeRuntime.DeleteConfigMapKey(ctx, namespaceFromServiceAccount(), hotplugStateConfigMapName, key); err != nil {
 			klog.V(2).InfoS("Failed to garbage-collect expired hotplug guard state", "node", key, "err", err)
@@ -557,4 +565,14 @@ func (d *Driver) observeAdaptiveTimeout(ctx context.Context, operation, backend 
 	key := opennebula.NormalizeObservationKey(operation, backend, sizeBytes)
 	d.adaptiveTimeouts.Observe(key, duration)
 	d.persistAdaptiveTimeoutObservations(ctx)
+}
+
+func (d *Driver) replaceCooldowns(ctx context.Context, states map[string]opennebula.HotplugCooldownState) error {
+	d.hotplugGuard.mu.Lock()
+	defer d.hotplugGuard.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d.hotplugGuard.states = states
+	return nil
 }

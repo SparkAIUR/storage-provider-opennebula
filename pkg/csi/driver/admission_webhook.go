@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -85,6 +86,8 @@ func writeAdmissionReviewError(rw http.ResponseWriter, statusCode int, uid types
 }
 
 func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	ctx, cancel := context.WithTimeout(req.Context(), webhookHandlerBudget)
+	defer cancel()
 	if req.Method != http.MethodPost {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -132,7 +135,7 @@ func (w *LastNodePreferenceWebhook) ServeHTTP(rw http.ResponseWriter, req *http.
 		pod.Namespace = strings.TrimSpace(review.Request.Namespace)
 	}
 
-	patch, warnings, err := w.buildPatch(req.Context(), &pod)
+	patch, warnings, err := w.buildPatch(ctx, &pod)
 	if err != nil {
 		response.Allowed = false
 		response.Result = &metav1.Status{Message: err.Error()}
@@ -413,12 +416,14 @@ func (w *LastNodePreferenceWebhook) resolveCompatibleSystemDatastores(ctx contex
 	for _, binding := range bindings {
 		strict = strict || requiresNode(binding.pv, binding.pvc)
 	}
+	// Reuse one lazy snapshot (including list failures) for this admission.
+	runtime := &KubeRuntime{enabled: true, inventoryClient: &admissionInventory{Client: w.driver.kubeRuntime.inventoryClient}}
 	var intersection map[string]struct{}
 	seenVolume := false
 
 	for _, volume := range bindings {
 		pv := volume.pv
-		values, reason, err := w.compatibleSystemDatastoresForPV(ctx, pv)
+		values, reason, err := compatibleAdmissionDatastores(ctx, runtime, pv)
 		if err != nil {
 			if strict && !apierrors.IsNotFound(err) {
 				return nil, warnings, fmt.Errorf("cannot resolve placement for PV %s: %w", pv.Name, err)
@@ -457,8 +462,15 @@ func (w *LastNodePreferenceWebhook) failClosed() bool {
 }
 
 func requiresNode(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
-	return (pv != nil && strings.TrimSpace(pv.Annotations[annotationRequiredNode]) != "") ||
-		(pvc != nil && strings.TrimSpace(pvc.Annotations[annotationRequiredNode]) != "")
+	binding := &VolumeRuntimeContext{}
+	if pv != nil {
+		binding.PVAnnotations = pv.Annotations
+	}
+	if pvc != nil {
+		binding.PVCAnnotations = pvc.Annotations
+	}
+	placement := explicitNodePlacementForRuntimeContext(binding)
+	return placement.RequiredNode != "" && !placement.RequiredNodeExpired
 }
 
 func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *corev1.Pod) ([]podVolumeBinding, []string, error) {
@@ -477,6 +489,11 @@ func (w *LastNodePreferenceWebhook) boundPodVolumes(ctx context.Context, pod *co
 		}
 		seen[claimName] = struct{}{}
 		pv, pvc, err := w.boundPodVolume(ctx, pod.Namespace, claimName)
+		// Only suppress a transient first read when a fresh point read proves
+		// this claim belongs to another driver. Unknown ownership stays strict.
+		if err != nil && pv == nil && transientAdmissionRead(err) && w.confirmForeignClaim(ctx, pod.Namespace, claimName, pvc) {
+			continue
+		}
 		// A hard requirement on a later claim also covers earlier read failures.
 		strict = strict || requiresNode(pv, pvc)
 		if err != nil {
@@ -531,6 +548,30 @@ func (w *LastNodePreferenceWebhook) boundPodVolume(ctx context.Context, namespac
 }
 
 func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.Context, pv *corev1.PersistentVolume) ([]string, string, error) {
+	return compatibleAdmissionDatastores(ctx, w.driver.kubeRuntime, pv)
+}
+
+type admissionInventory struct {
+	ctrlclient.Client
+	listed   bool
+	snapshot inventoryv1alpha1.OpenNebulaDatastoreList
+	err      error
+}
+
+func (c *admissionInventory) List(ctx context.Context, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+	out, ok := list.(*inventoryv1alpha1.OpenNebulaDatastoreList)
+	if !ok || len(opts) != 0 {
+		return c.Client.List(ctx, list, opts...)
+	}
+	if !c.listed {
+		c.listed = true
+		c.err = c.Client.List(ctx, &c.snapshot)
+	}
+	*out = c.snapshot
+	return c.err
+}
+
+func compatibleAdmissionDatastores(ctx context.Context, runtime *KubeRuntime, pv *corev1.PersistentVolume) ([]string, string, error) {
 	if opennebula.IsSharedFilesystemVolumeID(pv.Spec.CSI.VolumeHandle) || strings.EqualFold(strings.TrimSpace(pv.Annotations[annotationBackend]), "cephfs") {
 		return nil, "shared filesystem volumes are node-agnostic", nil
 	}
@@ -541,7 +582,7 @@ func (w *LastNodePreferenceWebhook) compatibleSystemDatastoresForPV(ctx context.
 	if datastoreID == nil {
 		return nil, "PV datastore placement is unverified", nil
 	}
-	return w.driver.kubeRuntime.compatibleSystemDatastoresForDatastore(ctx, *datastoreID)
+	return runtime.compatibleSystemDatastoresForDatastore(ctx, *datastoreID)
 }
 
 func (w *LastNodePreferenceWebhook) lastNodePreferenceEnabled() bool {
@@ -846,4 +887,29 @@ func jsonPointerEscape(value string) string {
 	value = strings.ReplaceAll(value, "~", "~0")
 	value = strings.ReplaceAll(value, "/", "~1")
 	return value
+}
+
+func transientAdmissionRead(err error) bool {
+	var status apierrors.APIStatus
+	return errors.As(err, &status) && status.Status().Code >= 500 && status.Status().Code < 600
+}
+
+func (w *LastNodePreferenceWebhook) confirmForeignClaim(ctx context.Context, namespace, name string, previous *corev1.PersistentVolumeClaim) bool {
+	core := w.driver.kubeRuntime.client.CoreV1()
+	pvc, err := core.PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil || pvc.Namespace != namespace || pvc.Name != name || pvc.UID == "" || pvc.DeletionTimestamp != nil || pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
+		return false
+	}
+	if previous != nil && (previous.UID != pvc.UID || previous.Spec.VolumeName != pvc.Spec.VolumeName) {
+		return false
+	}
+	pv, err := core.PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+	if err != nil || pv.Name != pvc.Spec.VolumeName || pv.UID == "" || pv.DeletionTimestamp != nil || pv.Status.Phase != corev1.VolumeBound {
+		return false
+	}
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Name != name || ref.Namespace != namespace || ref.UID != pvc.UID {
+		return false
+	}
+	return pv.Spec.CSI == nil || (strings.TrimSpace(pv.Spec.CSI.Driver) != "" && strings.TrimSpace(pv.Spec.CSI.Driver) != w.driverName())
 }
