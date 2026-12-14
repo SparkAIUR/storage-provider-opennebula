@@ -380,6 +380,17 @@ func renderStorageClassReconcileContract(t *testing.T, helm, chartDir, mode, cla
 
 func renderChartTemplatesWithInput(t *testing.T, overrides map[string]interface{}) map[string]string {
 	t.Helper()
+	rendered, err := renderChartResult(t, overrides)
+	require.NoError(t, err)
+	return rendered
+}
+func TestChartHealthPort(t *testing.T) {
+	for _, port := range []int{-1, 0, 65536, 9810, 8688} {
+		_, err := renderChartResult(t, map[string]interface{}{"node": map[string]interface{}{"healthzPort": port}})
+		require.ErrorContains(t, err, "healthzPort")
+	}
+}
+func renderChartResult(t *testing.T, overrides map[string]interface{}) (map[string]string, error) {
 	chart, err := loader.Load("../../../helm/opennebula-csi")
 	require.NoError(t, err)
 	base := map[string]interface{}{
@@ -396,9 +407,7 @@ func renderChartTemplatesWithInput(t *testing.T, overrides map[string]interface{
 		Name: "rel", Namespace: "opennebula-csi", Revision: 1, IsUpgrade: true,
 	}, chartutil.DefaultCapabilities)
 	require.NoError(t, err)
-	rendered, err := engine.Render(chart, values)
-	require.NoError(t, err)
-	return rendered
+	return engine.Render(chart, values)
 }
 
 func decodeRBACDocuments(t *testing.T, manifest string) ([]rbacv1.ClusterRole, []rbacv1.Role, []rbacv1.RoleBinding) {
@@ -505,6 +514,7 @@ func TestChartNodeSecurityAndRBAC(t *testing.T) {
 func TestChartControllerSidecarLeasesSecurityAndScopedRBAC(t *testing.T) {
 	rendered := renderChartTemplatesWithInput(t, map[string]interface{}{
 		"preflight":             map[string]interface{}{"enabled": true},
+		"featureGates":          map[string]interface{}{"cephfsSnapshots": true},
 		"snapshotter":           map[string]interface{}{"enabled": true},
 		"inventoryController":   map[string]interface{}{"enabled": true},
 		"storageClassReconcile": map[string]interface{}{"enabled": true},

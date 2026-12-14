@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -128,12 +129,36 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		if old.StagingTargetPath != session.StagingTargetPath {
 			return nil, status.Error(codes.FailedPrecondition, "staging path differs from persisted session")
 		}
+		if session.Mounter == sharedFilesystemMounterKernel && old.Mounter == session.Mounter {
+			if err := mergeKernelPolicy(&session, old.StageMountOptions); err != nil {
+				return nil, status.Error(codes.FailedPrecondition, err.Error())
+			}
+			session.TransportUnknown = old.TransportUnknown && session.TransportUnknown
+		}
+		session.ResolvedMonitors = old.ResolvedMonitors
 		session.PublishedTargets = old.PublishedTargets
 		session.UnpublishedTargets = old.UnpublishedTargets
 	}
 	_, mounted, err := ns.mountPointForPath(stagingTargetPath)
 	if err != nil {
 		return nil, err
+	}
+	if mounted && !exists && session.Mounter == sharedFilesystemMounterKernel {
+		infos, err := ns.sharedFS.mountInfo()
+		if err != nil {
+			return nil, err
+		}
+		stage, err := localDiskMountAt(infos, stagingTargetPath)
+		if err != nil || stage == nil {
+			return nil, status.Error(codes.FailedPrecondition, "ambiguous kernel stage")
+		}
+		if err := mergeKernelPolicy(&session, append(stage.MountOptions, stage.SuperOptions...)); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if err := verifyStageSource(ctx, session, *stage); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		session.ResolvedMonitors = parseMonitorsFromKernelMountDevice(stage.Source)
 	}
 	if !exists {
 		// A preexisting client may have no session record. Reconstruct every
@@ -196,6 +221,9 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
+	if err := ns.prepareKernelEndpoints(ctx, &session); err != nil {
+		return nil, err
+	}
 	if err := ns.recordSharedFilesystemSession(session); err != nil {
 		return nil, err
 	}
@@ -500,7 +528,7 @@ func (ns *NodeServer) mountSharedFilesystemFuse(ctx context.Context, session sha
 		"--client_fs", session.FSName,
 	}
 	if len(session.StageMountOptions) > 0 {
-		args = append(args, "-o", strings.Join(uniqueStrings(session.StageMountOptions), ","))
+		args = append(args, "-o", strings.Join(canonicalStageOptions(session.StageMountOptions), ","))
 	}
 
 	if err := ns.sharedFS.fuse(ctx, session, args); err != nil {
@@ -508,6 +536,22 @@ func (ns *NodeServer) mountSharedFilesystemFuse(ctx context.Context, session sha
 	}
 	ns.Driver.metrics.RecordCephFSSubvolume("mount", "success")
 	ns.recordSharedFilesystemTestStageMount(session)
+	return nil
+}
+
+func (ns *NodeServer) prepareKernelEndpoints(ctx context.Context, session *sharedFilesystemSession) error {
+	if session.Mounter != sharedFilesystemMounterKernel {
+		return nil
+	}
+	session.ResolvedMonitors = nil
+	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err == nil {
+		return nil
+	}
+	endpoints, err := kernelCephFSMonitors(ctx, session.Monitors)
+	if err != nil {
+		return err
+	}
+	session.ResolvedMonitors = endpoints
 	return nil
 }
 
@@ -534,20 +578,25 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 			"mon_addr=" + sharedFilesystemKernelMonitorOption(session.Monitors),
 			"secretfile=" + session.SecretFilePath,
 		}
-		options = append(options, uniqueStrings(session.StageMountOptions)...)
+		options = append(options, canonicalStageOptions(session.StageMountOptions)...)
 		args = append(args, "-o", strings.Join(options, ","))
 		_, mountErr = ns.sharedFS.run(ctx, "mount", args...)
 	} else {
-		monitors, err := kernelCephFSMonitors(ctx, session.Monitors)
-		if err != nil {
-			return err
+		monitors := session.ResolvedMonitors
+		if len(monitors) == 0 {
+			monitors, err = kernelCephFSMonitors(ctx, session.Monitors)
+			if err != nil {
+				return err
+			}
 		}
 		options, err = directKernelCephFSOptions(session, monitors)
 		if err != nil {
 			return err
 		}
 		device := strings.Join(monitors, ",") + ":" + session.Subpath
-		mountErr = ns.sharedFS.direct(ctx, cephFSMountRequest{Device: device, Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath, Options: append(options, uniqueStrings(session.StageMountOptions)...)})
+		options = append(options, canonicalStageOptions(session.StageMountOptions)...)
+		options = slices.DeleteFunc(options, func(o string) bool { return o == "_netdev" })
+		mountErr = ns.sharedFS.direct(ctx, cephFSMountRequest{Device: device, Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath, Options: options})
 	}
 	// Never forward a mount diagnostic.
 	if mountErr != nil {
@@ -636,13 +685,17 @@ func (ns *NodeServer) recordSharedFilesystemTestStageMount(session sharedFilesys
 	fsType := "fuse.ceph-fuse"
 	if session.Mounter == sharedFilesystemMounterKernel {
 		fsType = "ceph"
-		source = strings.Join(session.Monitors, ",") + ":" + session.Subpath
+		endpoints := session.ResolvedMonitors
+		if len(endpoints) == 0 {
+			endpoints = session.Monitors
+		}
+		source = strings.Join(endpoints, ",") + ":" + session.Subpath
 	}
 	fake.MountPoints = append(fake.MountPoints, mount.MountPoint{
 		Device: source,
 		Path:   session.StagingTargetPath,
 		Type:   fsType,
-		Opts:   uniqueStrings(session.StageMountOptions),
+		Opts:   canonicalStageOptions(session.StageMountOptions),
 	})
 }
 

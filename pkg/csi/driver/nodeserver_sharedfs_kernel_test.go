@@ -261,9 +261,17 @@ func TestKernelCephFSPrivateFilesAndOptions(t *testing.T) {
 	stage := req.StagingTargetPath
 	_, secret, err := ensureSharedFilesystemCredentials(stage, "user", kernelFixtureKey)
 	require.NoError(t, err)
+	require.NoError(t, os.Chmod(filepath.Dir(secret), os.ModeSetgid|0700))
 	r := cephFSMountRequest{Target: stage, SecretFilePath: secret}
 	_, err = r.readKey()
 	require.NoError(t, err)
+	dirInfo, err := os.Stat(filepath.Dir(secret))
+	require.NoError(t, err)
+	require.Equal(t, os.ModeDir|0700, dirInfo.Mode())
+	require.NoError(t, os.Chmod(filepath.Dir(secret), 0770))
+	_, err = r.readKey()
+	require.Error(t, err)
+	require.NoError(t, os.Chmod(filepath.Dir(secret), 0700))
 	require.NoError(t, os.Chmod(secret, 0644))
 	_, err = r.readKey()
 	require.Error(t, err)
@@ -272,6 +280,10 @@ func TestKernelCephFSPrivateFilesAndOptions(t *testing.T) {
 	_, err = r.readKey()
 	require.Error(t, err)
 	require.NoError(t, os.Remove(secret))
+	require.NoError(t, os.Chmod(filepath.Dir(secret), os.ModeSetgid|0700))
+	_, _, err = ensureSharedFilesystemCredentials(stage, "user", kernelFixtureKey)
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(filepath.Dir(secret), os.ModeSetgid|0700))
 	require.NoError(t, os.WriteFile(secret+".tmp-crash", nil, 0600))
 	require.NoError(t, ns.cleanupSharedFilesystemCredentials(t.Context(), stage))
 	require.NoDirExists(t, sharedCephFSKeyringDir(stage))
@@ -297,4 +309,50 @@ func TestKernelCephFSStageRejectsForeignSource(t *testing.T) {
 	fake.MountPoints[0].Type = "fuse.ceph-fuse"
 	_, err = ns.NodeStageVolume(t.Context(), req)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func TestKernelCephFSLostSessionPolicy(t *testing.T) {
+	for _, mode := range []string{"ms_mode=secure", ""} {
+		t.Run("mode-"+mode, func(t *testing.T) {
+			ns, req, _ := kernelStageFixture(t, false)
+			req.PublishContext[sharedPublishContextCephFSMonitors] = "192.0.2.1:3300"
+			req.PublishContext[sharedPublishContextCephFSMounts] = mode + ",recover_session=clean"
+			_, err := ns.NodeStageVolume(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, ns.deleteSharedFilesystemSession(req.VolumeId))
+			recovery := ns.sharedFilesystemRecovery
+			recovery.seedSessionsFromMounts(t.Context())
+			session, ok, err := recovery.store.Load(req.VolumeId)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Contains(t, session.StageMountOptions, "recover_session=clean")
+			require.NoError(t, ns.mounter.Unmount(req.StagingTargetPath))
+			called := false
+			ns.sharedFS.direct = func(_ context.Context, r cephFSMountRequest) error {
+				called = true
+				require.Contains(t, r.Options, "ms_mode=secure")
+				require.NotContains(t, r.Options, "ms_mode=prefer-crc")
+				require.Contains(t, r.Options, "recover_session=clean")
+				return nil
+			}
+			err = recovery.recoverVolume(t.Context(), req.VolumeId)
+			if mode == "" {
+				require.Error(t, err)
+				require.False(t, called)
+			} else {
+				require.NoError(t, err)
+				require.True(t, called)
+			}
+		})
+	}
+}
+
+func TestKernelCephFSOptionFamiliesAndEndpointOrder(t *testing.T) {
+	opts := canonicalStageOptions(splitCSV("ro,rw,ro,nosuid,suid,noexec,exec,nodev,dev,strictatime,noatime,relatime,ms_mode=crc,ms_mode=secure"))
+	require.Equal(t, []string{"ro", "suid", "exec", "dev", "relatime", "ms_mode=secure"}, opts)
+	s := sharedFilesystemSession{Mounter: sharedFilesystemMounterKernel, Monitors: []string{"unavailable.invalid:3300"}, ResolvedMonitors: []string{"192.0.2.1:3300", "192.0.2.2:3300"}, Subpath: "/volume"}
+	mp := mount.MountInfo{FsType: "ceph", Source: "192.0.2.2:3300,192.0.2.1:3300:/volume"}
+	require.NoError(t, verifyStageSource(t.Context(), s, mp))
+	mp.Source = "192.0.2.2:3300:/volume"
+	require.Error(t, verifyStageSource(t.Context(), s, mp))
 }

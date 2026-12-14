@@ -1,3 +1,10 @@
+{{- $health := int .Values.node.healthzPort -}}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" (toString .Values.node.healthzPort))) (lt $health 1) (gt $health 65535) -}}
+{{- fail "node.healthzPort must be an integer between 1 and 65535" -}}
+{{- end -}}
+{{- if or (and .Values.metrics.driver.enabled (eq $health (int .Values.metrics.driver.port))) (and .Values.metrics.enabled (eq $health (int .Values.metrics.ports.registrar))) -}}
+{{- fail "node.healthzPort conflicts with an enabled metrics port" -}}
+{{- end -}}
 ---
 kind: DaemonSet
 apiVersion: apps/v1

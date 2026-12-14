@@ -291,16 +291,17 @@ func TestSharedFilesystemUnpublishIntentSurvivesFailedSessionSave(t *testing.T) 
 			_, err = ns.NodePublishVolume(ctx, publish)
 			require.NoError(t, err)
 			unmount := ns.sharedFS.unmount
-			savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id) + ".tmp"
+			savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id)
 			ns.sharedFS.unmount = func(ctx context.Context, path string) error {
 				if err := unmount(ctx, path); err != nil {
 					return err
 				}
-				return os.Mkdir(savePath, 0700)
+				ns.sharedFilesystemRecovery.store.write = failSessionWrite(savePath)
+				return nil
 			}
 			_, err = ns.NodeUnpublishVolume(ctx, unpublish)
 			require.Error(t, err)
-			require.NoError(t, os.Remove(savePath))
+			ns.sharedFilesystemRecovery.store.write = nil
 			ns.sharedFS.unmount = unmount
 
 			assertUnpublished := func() {
@@ -357,8 +358,8 @@ func TestSharedFilesystemUnpublishIntentFailureLeavesMountUntouched(t *testing.T
 	id, stage, target := stageSharedFilesystemFixture(t, ns, "intent-failure")
 	_, err := ns.NodePublishVolume(context.Background(), newSharedFilesystemPublishRequest(id, stage, target))
 	require.NoError(t, err)
-	path := ns.sharedFilesystemRecovery.store.unpublishIntentPath(id, target) + ".tmp"
-	require.NoError(t, os.Mkdir(path, 0700))
+	path := ns.sharedFilesystemRecovery.store.unpublishIntentPath(id, target)
+	ns.sharedFilesystemRecovery.store.write = failSessionWrite(path)
 	before, err := ns.mounter.List()
 	require.NoError(t, err)
 	_, err = ns.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
@@ -883,7 +884,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 					require.NoError(t, os.Remove(ns.sharedFilesystemRecovery.store.pathForVolume(id)))
 				} else {
 					unmount := ns.sharedFS.unmount
-					savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id) + ".tmp"
+					savePath := ns.sharedFilesystemRecovery.store.pathForVolume(id)
 					ns.sharedFS.unmount = func(ctx context.Context, path string) error {
 						if strings.HasSuffix(scenario, "with interrupted cleanup") {
 							return fmt.Errorf("fixture unmount interrupted")
@@ -891,7 +892,8 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 						if err := unmount(ctx, path); err != nil {
 							return err
 						}
-						return os.Mkdir(savePath, 0700)
+						ns.sharedFilesystemRecovery.store.write = failSessionWrite(savePath)
+						return nil
 					}
 					_, err = ns.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: first})
 					require.Error(t, err)
@@ -901,7 +903,7 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 						require.NoError(t, ns.verifySharedFilesystemBind(stage, first))
 						require.NoError(t, ns.verifySharedFilesystemBind(stage, second))
 					} else {
-						require.NoError(t, os.Remove(savePath))
+						ns.sharedFilesystemRecovery.store.write = nil
 					}
 					ns.sharedFS.unmount = unmount
 					stale, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
@@ -1066,15 +1068,15 @@ func TestSharedFilesystemStaticAliasesSurviveRecovery(t *testing.T) {
 
 					store := ns.sharedFilesystemRecovery.store
 					intent := store.unpublishIntentPath(id, newTarget)
-					savePath := store.pathForVolume(id) + ".tmp"
+					savePath := store.pathForVolume(id)
 					beforeRepublish, _, err := store.Load(id)
 					require.NoError(t, err)
 
 					publish := newSharedFilesystemPublishRequest(id, stage, newTarget)
-					require.NoError(t, os.Mkdir(savePath, 0700))
+					store.write = failSessionWrite(savePath)
 					_, err = ns.NodePublishVolume(ctx, publish)
 					require.Error(t, err)
-					require.NoError(t, os.Remove(savePath))
+					ns.sharedFilesystemRecovery.store.write = nil
 					require.FileExists(t, intent)
 					failedWrite, _, err := store.Load(id)
 					require.NoError(t, err)
@@ -1303,15 +1305,15 @@ func TestSharedFilesystemOrphanCleanupRetriesPartialIntentWrite(t *testing.T) {
 	ns.Driver.kubeRuntime = &KubeRuntime{client: fake.NewSimpleClientset(), enabled: true}
 	session, _, err := ns.sharedFilesystemRecovery.store.Load(id)
 	require.NoError(t, err)
-	failedPath := ns.sharedFilesystemRecovery.store.unpublishIntentPath(id, session.PublishedTargets[1].TargetPath) + ".tmp"
-	require.NoError(t, os.Mkdir(failedPath, 0700))
+	failedPath := ns.sharedFilesystemRecovery.store.unpublishIntentPath(id, session.PublishedTargets[1].TargetPath)
+	ns.sharedFilesystemRecovery.store.write = failSessionWrite(failedPath)
 	collected, err := ns.sharedFilesystemRecovery.garbageCollectOrphanedSession(context.Background(), session)
 	require.Error(t, err)
 	require.False(t, collected)
 	persisted, _, err := ns.sharedFilesystemRecovery.store.Load(id)
 	require.NoError(t, err)
 	require.False(t, persisted.Unstaging)
-	require.NoError(t, os.Remove(failedPath))
+	ns.sharedFilesystemRecovery.store.write = nil
 	ns.sharedFilesystemRecovery = newSharedFilesystemRecoveryManager(ns)
 	require.NoError(t, ns.sharedFilesystemRecovery.recoverVolume(context.Background(), id))
 	_, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
@@ -1716,4 +1718,38 @@ func TestStrictCephFSNodeBinding(t *testing.T) {
 			}
 		})
 	}
+}
+
+func failSessionWrite(path string) sessionWriter {
+	return func(target string, data []byte) error {
+		if target == path {
+			return fmt.Errorf("injected session write failure")
+		}
+		return durableSharedFilesystemWrite(target, data)
+	}
+}
+
+func TestSharedFilesystemRetireOrphan(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	ns := getTestNodeServer(nil)
+	id, stage, target := stageSharedFilesystemFixture(t, ns, "orphan")
+	_, err := ns.NodePublishVolume(t.Context(), newSharedFilesystemPublishRequest(id, stage, target))
+	require.NoError(t, err)
+	require.NoError(t, ns.sharedFS.unmount(t.Context(), stage))
+	read := ns.sharedFS.mountInfo
+	ns.sharedFS.mountInfo = func() ([]mount.MountInfo, error) {
+		infos, err := read()
+		for i := range infos {
+			infos[i].Source = "foreign"
+		}
+		return infos, err
+	}
+	req := &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target}
+	_, err = ns.NodeUnpublishVolume(t.Context(), req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	ns.sharedFS.mountInfo = read
+	ns.sharedFS.probe = func(context.Context, string) error { return syscall.EIO }
+	_, err = ns.NodeUnpublishVolume(t.Context(), req)
+	require.NoError(t, err)
+	require.NoDirExists(t, target)
 }

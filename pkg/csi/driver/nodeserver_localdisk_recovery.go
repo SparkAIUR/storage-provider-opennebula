@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 	utilexec "k8s.io/utils/exec"
@@ -39,6 +42,7 @@ type localDiskPublishedTarget struct {
 }
 
 type localDiskSession struct {
+	PendingTargets         []localDiskPublishedTarget `json:"pendingTargets,omitempty"`
 	VolumeID               string                     `json:"volumeID"`
 	VolumeName             string                     `json:"volumeName,omitempty"`
 	StagingTargetPath      string                     `json:"stagingTargetPath"`
@@ -78,8 +82,9 @@ type localDiskMountHealth struct {
 }
 
 type localDiskSessionStore struct {
-	root string
-	mu   sync.Mutex
+	write sessionWriter
+	root  string
+	mu    sync.Mutex
 }
 
 func newLocalDiskSessionStore(root string) *localDiskSessionStore {
@@ -107,7 +112,7 @@ func (s *localDiskSessionStore) Save(session localDiskSession) error {
 		return err
 	}
 	targetPath := s.pathForVolume(session.VolumeID)
-	return durableSharedFilesystemWrite(targetPath+".tmp", targetPath, payload)
+	return s.write.save(targetPath, payload)
 }
 
 func (s *localDiskSessionStore) Load(volumeID string) (localDiskSession, bool, error) {
@@ -483,6 +488,7 @@ func (ns *NodeServer) recordLocalDiskStageSession(ctx context.Context, req *csi.
 		return err
 	} else if exists {
 		session.PublishedTargets = existing.PublishedTargets
+		session.PendingTargets = existing.PendingTargets
 	}
 	if report == nil {
 		if current, ok := ns.currentLocalDeviceReport(context.Background(), session.VolumeID); ok {
@@ -513,7 +519,13 @@ func (ns *NodeServer) recordLocalDiskStageSession(ctx context.Context, req *csi.
 	return nil
 }
 
+func (ns *NodeServer) beginLocalPublish(session localDiskSession, target string, options []string) error {
+	session.PendingTargets = normalizeLocalDiskPublishedTargets(append(session.PendingTargets, localDiskPublishedTarget{TargetPath: target, MountOptions: options}))
+	return ns.localDiskSessions.Save(session)
+}
+
 func (ns *NodeServer) updateLocalDiskPublishedTarget(session localDiskSession, targetPath string, options []string) error {
+	session.PendingTargets = slices.DeleteFunc(session.PendingTargets, func(t localDiskPublishedTarget) bool { return t.TargetPath == targetPath })
 	// Save normalizes duplicates by path, retaining the latest options.
 	session.PublishedTargets = append(session.PublishedTargets, localDiskPublishedTarget{TargetPath: targetPath, MountOptions: options})
 	return ns.localDiskSessions.Save(session)
@@ -532,6 +544,7 @@ func (ns *NodeServer) removeLocalDiskPublishedTarget(volumeID, targetPath string
 		filtered = append(filtered, target)
 	}
 	session.PublishedTargets = filtered
+	session.PendingTargets = slices.DeleteFunc(session.PendingTargets, func(t localDiskPublishedTarget) bool { return t.TargetPath == targetPath })
 	return ns.localDiskSessions.Save(session)
 }
 
@@ -618,10 +631,35 @@ func (ns *NodeServer) duplicateLocalDiskMount(volumeID, devicePath string) (stri
 }
 
 func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, cause error) error {
-	return ns.staleDiskStats(context.Background(), volumeID, volumePath, cause)
+	return ns.staleDiskStats(context.Background(), volumeID, volumePath, cause, ns.observeLocalStats(volumeID, volumePath))
 }
 
-func (ns *NodeServer) staleDiskStats(ctx context.Context, volumeID, volumePath string, cause error) (result error) {
+type localStatsObservation struct {
+	session     localDiskSession
+	leaf, stage mount.MountInfo
+}
+
+func (ns *NodeServer) observeLocalStats(id, path string) *localStatsObservation {
+	s, ok, err := ns.loadLocalDiskSession(id)
+	if err != nil || !ok || s.VolumeID != id || s.FSType == "" || (path != s.StagingTargetPath && !slices.ContainsFunc(s.PublishedTargets, func(t localDiskPublishedTarget) bool { return t.TargetPath == path })) {
+		return nil
+	}
+	infos, err := ns.localMountInfo()
+	if err != nil {
+		return nil
+	}
+	leaf, err := localDiskMountAt(infos, path)
+	if err != nil || leaf == nil {
+		return nil
+	}
+	stage, err := localDiskMountAt(infos, s.StagingTargetPath)
+	if err != nil || stage == nil {
+		return nil
+	}
+	return &localStatsObservation{s, *leaf, *stage}
+}
+
+func (ns *NodeServer) staleDiskStats(ctx context.Context, volumeID, volumePath string, cause error, observed *localStatsObservation) (result error) {
 	defer func() { result = nodeErrorReason(result, "local_disk_stale") }()
 	ns.recordLocalVolumeHealth("stale_mount_detected", "observed")
 	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
@@ -636,6 +674,9 @@ func (ns *NodeServer) staleDiskStats(ctx context.Context, volumeID, volumePath s
 			klog.ErrorS(err, "Failed to load local disk session for stale path", "volumeID", volumeID)
 		}
 		return status.Errorf(codes.FailedPrecondition, "stale local disk mount detected at %s: %v; restage the volume to recover", volumePath, cause)
+	}
+	if observed == nil || !reflect.DeepEqual(observed, ns.observeLocalStats(volumeID, volumePath)) || ns.verifyLocalOwnership(session, volumePath, session.DevicePath, false) != nil {
+		return status.Error(codes.FailedPrecondition, "stale local disk mount detected without stable ownership")
 	}
 	ns.recordLocalDiskPVCWarning(session, eventReasonLocalVolumeStaleMount, fmt.Sprintf("stale local disk mount detected at %s: %v", volumePath, cause))
 	if !ns.localRWOStaleMountRecoveryEnabled() {
@@ -658,6 +699,9 @@ func (ns *NodeServer) recoverLocalDiskSession(ctx context.Context, session local
 }
 
 func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session localDiskSession, reason string) error {
+	if len(session.PendingTargets) > 0 {
+		return fmt.Errorf("local publish awaiting reconciliation")
+	}
 	if session.FSType == "" {
 		return fmt.Errorf("filesystem recovery requires a recorded filesystem type")
 	}
@@ -701,16 +745,15 @@ func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session
 			return ns.recordLocalDiskRecoveryFailure(session, err)
 		}
 	}
+	// Cancellation is safe only before the first unmount. Complete this
+	// synchronous transaction under the volume lock once teardown begins.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, target := range session.PublishedTargets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if err := mount.CleanupMountPoint(target.TargetPath, ns.mounter.Interface, true); err != nil {
 			return ns.recordLocalDiskRecoveryFailure(session, fmt.Errorf("failed to cleanup stale target %s: %w", target.TargetPath, err))
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	if err := mount.CleanupMountPoint(session.StagingTargetPath, ns.mounter.Interface, true); err != nil {
 		return ns.recordLocalDiskRecoveryFailure(session, fmt.Errorf("failed to cleanup stale stage %s: %w", session.StagingTargetPath, err))
@@ -1166,9 +1209,6 @@ func (ns *NodeServer) verifyLocalOwnership(session localDiskSession, path, devic
 	if err := checkLocalDiskDirectory(filepath.Dir(path)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("unsafe local target parent: %w", err)
 	}
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("unsafe local target symlink")
-	}
 	infos, err := ns.localMountInfo()
 	if err != nil {
 		return err
@@ -1183,6 +1223,9 @@ func (ns *NodeServer) verifyLocalOwnership(session localDiskSession, path, devic
 		return err
 	}
 	if leaf == nil {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe local target symlink")
+		}
 		if allowAbsent {
 			return nil
 		}
@@ -1217,6 +1260,127 @@ func (ns *NodeServer) verifyLocalOwnership(session localDiskSession, path, devic
 		}
 	}
 	if expected.kind == unix.S_IFBLK && stage.FsType != "btrfs" && (int(unix.Major(expected.device)) != stage.Major || int(unix.Minor(expected.device)) != stage.Minor) {
+		return mismatch
+	}
+	return nil
+}
+
+// Kubelet keeps block metadata in <pv>/data beside dev, outside the
+// per-pod publish tree. Derive all paths from the same canonical root.
+func blockKubeletPaths(path string, stats bool) (root, pv, publish string, ok bool) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return
+	}
+	uid := filepath.Base(path)
+	parent := filepath.Dir(path)
+	grand := filepath.Dir(parent)
+	root = filepath.Dir(grand)
+	if !strings.HasSuffix(root, "/plugins/kubernetes.io/csi/volumeDevices") {
+		return
+	}
+	pv = filepath.Base(parent)
+	if stats {
+		if pv != "dev" {
+			return
+		}
+		pv = filepath.Base(grand)
+	} else if filepath.Base(grand) != "publish" {
+		return
+	}
+	publish = filepath.Join(root, "publish", pv, uid)
+	return root, pv, publish, true
+}
+
+func (ns *NodeServer) localMetadataMatches(id, pv, path string) bool {
+	data, err := csiVolumeMetadata(path)
+	return err == nil && data.DriverName == ns.configuredDriverName() && data.VolumeHandle == id && data.SpecVolID == pv && (data.NodeName == "" || data.NodeName == ns.Driver.nodeID)
+}
+
+// Reconcile only for unpublish. A pending target is never active for
+// stats or automatic rebinding. The normal ownership check still proves
+// the mounted device independently of kubelet metadata.
+func (ns *NodeServer) reconcileLocalTarget(ctx context.Context, s localDiskSession, id, path string) localDiskSession {
+	has := func(t localDiskPublishedTarget) bool { return t.TargetPath == path }
+	if slices.ContainsFunc(s.PublishedTargets, has) {
+		return s
+	}
+	if slices.ContainsFunc(s.PendingTargets, has) {
+		s.PublishedTargets = append(s.PublishedTargets, localDiskPublishedTarget{TargetPath: path})
+		return s
+	}
+	if s.FSType != "" {
+		pv := filepath.Base(filepath.Dir(path))
+		uid := podUIDFromKubeletPath(path)
+		if uid == "" || !strings.HasSuffix(path, "/pods/"+uid+"/volumes/kubernetes.io~csi/"+pv+"/mount") || (s.PVName != "" && s.PVName != pv) || !ns.localMetadataMatches(id, pv, path) {
+			return s
+		}
+	} else {
+		root, pv, _, ok := blockKubeletPaths(path, false)
+		if !ok || (s.PVName != "" && s.PVName != pv) || (s.StagingTargetPath != "" && s.StagingTargetPath != filepath.Join(root, "staging", pv)) || !ns.localMetadataMatches(id, pv, filepath.Join(root, pv, "data", "device")) {
+			return s
+		}
+		if s.VolumeID == "" {
+			// Never infer the expected device from the mount being retired.
+			s.DevicePath = ns.legacyBlockDevice(ctx, id, pv)
+			if s.DevicePath == "" {
+				return s
+			}
+			s.VolumeID = id
+		}
+	}
+	s.PublishedTargets = append(s.PublishedTargets, localDiskPublishedTarget{TargetPath: path})
+	return s
+}
+
+func (ns *NodeServer) legacyBlockDevice(ctx context.Context, id, pv string) string {
+	rt := ns.Driver.kubeRuntime
+	if rt != nil && rt.enabled && rt.client != nil {
+		record, err := rt.client.CoreV1().PersistentVolumes().Get(ctx, pv, metav1.GetOptions{})
+		if err != nil || record.Spec.CSI == nil || record.Spec.CSI.Driver != ns.configuredDriverName() || record.Spec.CSI.VolumeHandle != id {
+			return ""
+		}
+		attrs := record.Spec.CSI.VolumeAttributes
+		serial := attrs[publishContextDeviceSerial]
+		if image := attrs[publishContextOpenNebulaImageID]; image != "" {
+			n, err := strconv.Atoi(image)
+			if err != nil || n < 0 {
+				return ""
+			}
+			expected := fmt.Sprintf("onecsi-%d", n)
+			if serial != "" && !strings.EqualFold(serial, expected) {
+				return ""
+			}
+			serial = expected
+		}
+		if serial != "" {
+			if resolved, ok := ns.deviceResolver.resolveByID(serial); ok {
+				return resolved.DevicePath
+			}
+			return ""
+		}
+	}
+	// Legacy handles may themselves be the configured device basename.
+	if filepath.IsLocal(id) && filepath.Base(id) == id && id != "." {
+		return ns.getDeviceName(id)
+	}
+	return ""
+}
+
+func (ns *NodeServer) verifyBlockStatsAlias(s localDiskSession, path string) error {
+	mismatch := fmt.Errorf("unverified block stats alias")
+	root, pv, publish, ok := blockKubeletPaths(path, true)
+	if !ok || s.FSType != "" || s.StagingTargetPath != filepath.Join(root, "staging", pv) || (s.PVName != "" && pv != s.PVName) || !slices.ContainsFunc(s.PublishedTargets, func(t localDiskPublishedTarget) bool { return t.TargetPath == publish }) {
+		return mismatch
+	}
+	if err := ns.verifyLocalOwnership(s, publish, s.DevicePath, false); err != nil {
+		return err
+	}
+	s.PublishedTargets = append(s.PublishedTargets, localDiskPublishedTarget{TargetPath: path})
+	if err := ns.verifyLocalOwnership(s, path, s.DevicePath, false); err != nil {
+		return err
+	}
+	var alias, recorded unix.Stat_t
+	if nodeDeviceStat(path, &alias) != nil || nodeDeviceStat(publish, &recorded) != nil || alias.Mode&unix.S_IFMT != unix.S_IFBLK || recorded.Mode&unix.S_IFMT != unix.S_IFBLK || alias.Rdev != recorded.Rdev {
 		return mismatch
 	}
 	return nil

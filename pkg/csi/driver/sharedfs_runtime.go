@@ -277,7 +277,7 @@ func (req cephFSMountRequest) readKey() (string, error) {
 	if _, err := csiVolumeMetadata(req.Target); err != nil {
 		return "", invalid
 	}
-	dir, err := os.OpenFile(sharedCephFSKeyringDir(req.Target), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	dir, err := openPrivateDirectory(sharedCephFSKeyringDir(req.Target), true)
 	if err != nil {
 		return "", invalid
 	}

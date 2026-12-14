@@ -60,6 +60,7 @@ const (
 )
 
 type sharedFilesystemPublishedTarget struct {
+	MountIdentity   string                     `json:"mountIdentity,omitempty"`
 	TargetPath      string                     `json:"targetPath"`
 	MountOptions    []string                   `json:"mountOptions,omitempty"`
 	OrdinaryBinding *sharedFilesystemPVBinding `json:"ordinaryBinding,omitempty"`
@@ -84,6 +85,8 @@ func sharedFilesystemBinding(pv *corev1.PersistentVolume) sharedFilesystemPVBind
 }
 
 type sharedFilesystemSession struct {
+	ResolvedMonitors   []string                          `json:"resolvedMonitors,omitempty"`
+	TransportUnknown   bool                              `json:"transportUnknown,omitempty"`
 	Unstaging          bool                              `json:"unstaging,omitempty"`
 	VolumeID           string                            `json:"volumeID"`
 	Mounter            sharedFilesystemMounter           `json:"mounter"`
@@ -106,8 +109,9 @@ type sharedFilesystemSessionHealth struct {
 }
 
 type sharedFilesystemSessionStore struct {
-	root string
-	mu   sync.Mutex
+	write sessionWriter
+	root  string
+	mu    sync.Mutex
 }
 
 type sharedFilesystemRecoveryManager struct {
@@ -154,7 +158,7 @@ func (s *sharedFilesystemSessionStore) Save(session sharedFilesystemSession) err
 	if session.SecretFilePath == "" && session.StagingTargetPath != "" {
 		session.SecretFilePath = sharedCephFSSecretPath(session.StagingTargetPath)
 	}
-	session.StageMountOptions = uniqueStrings(session.StageMountOptions)
+	session.StageMountOptions = canonicalStageOptions(session.StageMountOptions)
 	session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(session.PublishedTargets)
 	if len(session.UnpublishedTargets) != 0 && !session.tracksRetiredTargets() {
 		session.UnpublishedTargets = nil
@@ -172,8 +176,7 @@ func (s *sharedFilesystemSessionStore) Save(session sharedFilesystemSession) err
 	}
 
 	targetPath := s.pathForVolume(session.VolumeID)
-	tmpPath := targetPath + ".tmp"
-	return durableSharedFilesystemWrite(tmpPath, targetPath, payload)
+	return s.write.save(targetPath, payload)
 }
 
 func (s *sharedFilesystemSessionStore) Load(volumeID string) (sharedFilesystemSession, bool, error) {
@@ -203,7 +206,7 @@ func (s *sharedFilesystemSessionStore) loadLocked(volumeID string) (sharedFilesy
 	if session.SecretFilePath == "" && session.StagingTargetPath != "" {
 		session.SecretFilePath = sharedCephFSSecretPath(session.StagingTargetPath)
 	}
-	session.StageMountOptions = uniqueStrings(session.StageMountOptions)
+	session.StageMountOptions = canonicalStageOptions(session.StageMountOptions)
 	session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(session.PublishedTargets)
 	if session.Mounter == "" {
 		session.Mounter = sharedFilesystemMounterFuse
@@ -268,7 +271,7 @@ func (s *sharedFilesystemSessionStore) List() ([]sharedFilesystemSession, error)
 		if session.SecretFilePath == "" && session.StagingTargetPath != "" {
 			session.SecretFilePath = sharedCephFSSecretPath(session.StagingTargetPath)
 		}
-		session.StageMountOptions = uniqueStrings(session.StageMountOptions)
+		session.StageMountOptions = canonicalStageOptions(session.StageMountOptions)
 		session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(session.PublishedTargets)
 		if session.Mounter == "" {
 			session.Mounter = sharedFilesystemMounterFuse
@@ -567,6 +570,17 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	m.ns.Driver.metrics.RecordCephFSSubvolume("recovery_attempt_"+string(session.Mounter), "attempted")
 
 	if health.RecoverStage {
+		if session.TransportUnknown {
+			return fmt.Errorf("cannot recover kernel stage without verified transport policy")
+		}
+		if err := m.ns.prepareKernelEndpoints(ctx, &session); err != nil {
+			return err
+		}
+		if len(session.ResolvedMonitors) > 0 {
+			if err := m.store.Save(session); err != nil {
+				return err
+			}
+		}
 		for _, target := range session.PublishedTargets {
 			if err := m.ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
 				return fmt.Errorf("failed to cleanup stale target %s before stage recovery: %w", target.TargetPath, err)
@@ -994,6 +1008,19 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 	if err != nil {
 		return sharedFilesystemSession{}, err
 	}
+	if stageMount.Type == "ceph" {
+		infos, err := ns.sharedFS.mountInfo()
+		if err != nil {
+			return sharedFilesystemSession{}, err
+		}
+		mp, err := localDiskMountAt(infos, stageMount.Path)
+		if err != nil || mp == nil || mp.FsType != "ceph" {
+			return sharedFilesystemSession{}, fmt.Errorf("missing or ambiguous kernel stage")
+		}
+		stageMount.Opts = append(slices.Clone(stageMount.Opts), mp.MountOptions...)
+		stageMount.Opts = append(stageMount.Opts, mp.SuperOptions...)
+		stageMount.Device = mp.Source
+	}
 
 	datastore, ok := datastoreCache[metadata.DatastoreID]
 	if !ok {
@@ -1028,10 +1055,66 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 		KeyringPath:       sharedCephFSKeyringPath(stageMount.Path),
 		SecretFilePath:    sharedCephFSSecretPath(stageMount.Path),
 	}
+	if session.Mounter == sharedFilesystemMounterKernel {
+		if err := ns.restoreKernelPolicy(ctx, &session); err != nil {
+			return sharedFilesystemSession{}, err
+		}
+		if err := verifyStageSource(ctx, session, mount.MountInfo{FsType: "ceph", Source: stageMount.Device, SuperOptions: stageMount.Opts}); err != nil {
+			return sharedFilesystemSession{}, err
+		}
+		session.ResolvedMonitors = parseMonitorsFromKernelMountDevice(stageMount.Device)
+	}
 	if err := validateSharedFilesystemSession(session); err != nil {
 		return sharedFilesystemSession{}, err
 	}
 	return session, nil
+}
+
+func mergeKernelPolicy(s *sharedFilesystemSession, opts []string) error {
+	for _, o := range canonicalStageOptions(opts) {
+		key, _, _ := strings.Cut(o, "=")
+		if key != "ms_mode" && key != "recover_session" {
+			continue
+		}
+		if err := validateSharedFilesystemMountOptions([]string{o}); err != nil {
+			return err
+		}
+		for _, prior := range s.StageMountOptions {
+			if strings.HasPrefix(prior, key+"=") && prior != o {
+				return fmt.Errorf("conflicting CephFS %s evidence", key)
+			}
+		}
+		if !slices.Contains(s.StageMountOptions, o) {
+			s.StageMountOptions = append(s.StageMountOptions, o)
+		}
+	}
+	s.TransportUnknown = !slices.ContainsFunc(s.StageMountOptions, func(o string) bool { return strings.HasPrefix(o, "ms_mode=") })
+	return nil
+}
+
+// Datastore defaults and other sessions are not evidence of this
+// volume's transport policy. Consult only the exact kubelet PV.
+func (ns *NodeServer) restoreKernelPolicy(ctx context.Context, s *sharedFilesystemSession) error {
+	if err := mergeKernelPolicy(s, nil); err != nil {
+		return err
+	}
+	rt := ns.Driver.kubeRuntime
+	if rt == nil || !rt.enabled || rt.client == nil {
+		return nil
+	}
+	data, err := csiVolumeMetadata(s.StagingTargetPath)
+	if err != nil || data.SpecVolID == "" {
+		return nil
+	}
+	pv, err := rt.client.CoreV1().PersistentVolumes().Get(ctx, data.SpecVolID, metav1.GetOptions{})
+	if err != nil || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != ns.configuredDriverName() || pv.Spec.CSI.VolumeHandle != s.VolumeID {
+		return nil
+	}
+	opts := splitCSV(pv.Spec.CSI.VolumeAttributes[sharedPublishContextCephFSMounts])
+	for _, flags := range pv.Spec.MountOptions {
+		opts = append(opts, splitCSV(flags)...)
+	}
+	return mergeKernelPolicy(s, opts)
 }
 
 func (ns *NodeServer) resolveSharedFilesystemDatastore(ctx context.Context, datastoreID int) (opennebula.Datastore, error) {
@@ -1245,6 +1328,32 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 	if !ok {
 		return fmt.Errorf("cannot reconstruct session from publish request")
 	}
+	if session.Mounter == sharedFilesystemMounterKernel {
+		infos, err := ns.sharedFS.mountInfo()
+		if err != nil {
+			return err
+		}
+		stage, err := localDiskMountAt(infos, session.StagingTargetPath)
+		if err != nil {
+			return err
+		}
+		if stage != nil {
+			opts := append(slices.Clone(stage.MountOptions), stage.SuperOptions...)
+			if err := mergeKernelPolicy(&session, opts); err != nil {
+				return err
+			}
+			if err := verifyStageSource(ctx, session, *stage); err != nil {
+				return err
+			}
+			session.ResolvedMonitors = parseMonitorsFromKernelMountDevice(stage.Source)
+		}
+		if err := ns.restoreKernelPolicy(ctx, &session); err != nil {
+			return err
+		}
+		if err := validateSharedFilesystemSession(session); err != nil {
+			return err
+		}
+	}
 	session.PublishedTargets, err = ns.discoverSharedFilesystemTargets(volumeID, session.StagingTargetPath)
 	if err != nil {
 		return err
@@ -1330,7 +1439,7 @@ func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVol
 	if localDiskReaderOnly(req.GetVolumeCapability()) || strings.EqualFold(strings.TrimSpace(req.GetPublishContext()[sharedPublishContextCephFSReadonly]), "true") {
 		options = append(slices.DeleteFunc(options, func(o string) bool { return o == "rw" }), "ro")
 	}
-	return uniqueStrings(options)
+	return canonicalStageOptions(options)
 }
 
 func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context, volumeID string, target sharedFilesystemPublishedTarget, volumeContext map[string]string) error {
@@ -1365,6 +1474,17 @@ func (ns *NodeServer) updateSharedFilesystemPublishedTarget(ctx context.Context,
 			}
 		}
 	}
+	infos, err := ns.sharedFS.mountInfo()
+	if err != nil {
+		return err
+	}
+	// Publish intent precedes the bind. Capture the verified source
+	// superblock, never an existing, potentially stale target.
+	stage, err := localDiskMountAt(infos, session.StagingTargetPath)
+	if err != nil || stage == nil {
+		return fmt.Errorf("cannot identify publish stage")
+	}
+	target.MountIdentity = sharedBindIdentity(*stage)
 	session.PublishedTargets = append(targets, target)
 	if err := ns.verifySharedSessionBindings(ctx, &session, target.TargetPath, volumeContext); err != nil {
 		if ns.Driver.featureGates.CephFSStrictNodeBinding {
@@ -1477,16 +1597,43 @@ func normalizeSharedFilesystemPublishedTargets(targets []sharedFilesystemPublish
 	return normalized
 }
 
+// Preserve the last choice in each mutually exclusive option family.
+func canonicalStageOptions(options []string) []string {
+	families := map[string]string{"ro": "rw", "noexec": "exec", "nosuid": "suid", "nodev": "dev", "strictatime": "atime", "relatime": "atime", "noatime": "atime", "nodiratime": "diratime", "async": "sync"}
+	seen := map[string]bool{}
+	var out []string
+	for i := len(options) - 1; i >= 0; i-- {
+		o := options[i]
+		key := o
+		if family, ok := families[o]; ok {
+			key = family
+		}
+		if k, _, ok := strings.Cut(o, "="); ok && (k == "ms_mode" || k == "recover_session") {
+			key = k
+		}
+		if !seen[key] {
+			out = append(out, o)
+			seen[key] = true
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
 // Never persist kernel-generated Ceph options (including credentials).
 func sharedStageOptionsFromMount(point mount.MountPoint) []string {
 	var opts []string
 	for _, o := range point.Opts {
 		switch o {
-		case "ro", "noatime", "nodiratime", "relatime", "nosuid", "nodev", "noexec", "sync", "dirsync":
+		case "ro", "strictatime", "noatime", "nodiratime", "relatime", "nosuid", "nodev", "noexec", "sync", "dirsync":
 			opts = append(opts, o)
+		default:
+			if strings.HasPrefix(o, "ms_mode=") || strings.HasPrefix(o, "recover_session=") {
+				opts = append(opts, o)
+			}
 		}
 	}
-	return uniqueStrings(opts)
+	return canonicalStageOptions(opts)
 }
 
 func sharedFilesystemMountOptionsFromMountPoint(mountPoint mount.MountPoint) []string {
@@ -1534,7 +1681,7 @@ func sharedFilesystemStageMountOptions(req *csi.NodeStageVolumeRequest) []string
 	if localDiskReaderOnly(req.GetVolumeCapability()) || strings.EqualFold(strings.TrimSpace(publishContext[sharedPublishContextCephFSReadonly]), "true") {
 		options = append(slices.DeleteFunc(options, func(o string) bool { return o == "rw" }), "ro")
 	}
-	return uniqueStrings(options)
+	return canonicalStageOptions(options)
 }
 
 func sharedFilesystemBindMountOptions(req *csi.NodePublishVolumeRequest) []string {
@@ -1640,7 +1787,7 @@ func ensureSharedFilesystemCephConf(stagingTargetPath string) (string, error) {
 		return confPath, nil
 	}
 	contents := []byte("[global]\n")
-	if err := durableSharedFilesystemWrite(confPath+".tmp", confPath, contents); err != nil {
+	if err := durableSharedFilesystemWrite(confPath, contents); err != nil {
 		return "", status.Errorf(codes.Internal, "failed to write CephFS config file: %v", err)
 	}
 	return confPath, nil
@@ -1660,12 +1807,12 @@ func ensureSharedFilesystemCredentials(stagingTargetPath, userID, userKey string
 
 	keyringPath := sharedCephFSKeyringPath(stagingTargetPath)
 	keyringContents := []byte("[client." + userID + "]\n\tkey = " + userKey + "\n")
-	if err := durableSharedFilesystemWrite(keyringPath+".tmp", keyringPath, keyringContents); err != nil {
+	if err := durableSharedFilesystemWrite(keyringPath, keyringContents); err != nil {
 		return "", "", status.Errorf(codes.Internal, "failed to write CephFS keyring file: %v", err)
 	}
 
 	secretPath := sharedCephFSSecretPath(stagingTargetPath)
-	if err := durableSharedFilesystemWrite(secretPath+".tmp", secretPath, []byte(userKey+"\n")); err != nil {
+	if err := durableSharedFilesystemWrite(secretPath, []byte(userKey+"\n")); err != nil {
 		return "", "", status.Errorf(codes.Internal, "failed to write CephFS secret file: %v", err)
 	}
 
@@ -1765,6 +1912,16 @@ func validateSharedFilesystemMountOptions(options []string) error {
 			key = strings.TrimSpace(prefix)
 		}
 		switch key {
+		case "ms_mode":
+			switch option {
+			case "ms_mode=secure", "ms_mode=crc", "ms_mode=legacy", "ms_mode=prefer-crc", "ms_mode=prefer-secure":
+			default:
+				return fmt.Errorf("invalid CephFS ms_mode")
+			}
+		case "recover_session":
+			if option != "recover_session=clean" && option != "recover_session=no" {
+				return fmt.Errorf("invalid CephFS recover_session")
+			}
 		case "key", "source", "secret", "secretfile", "mon_addr", "keyring", "conf", "name", "fs", "mds_namespace", "client_mountpoint", "client_fs":
 			return fmt.Errorf("disallowed CephFS mount option %q", key)
 		}

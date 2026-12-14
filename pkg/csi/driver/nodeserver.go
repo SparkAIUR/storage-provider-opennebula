@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -505,7 +506,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			if err != nil {
 				return nil, err
 			}
-			if stage, err := localDiskMountAt(infos, stagingTargetPath); err != nil || stage != nil || len(session.PublishedTargets) > 0 {
+			if stage, err := localDiskMountAt(infos, stagingTargetPath); err != nil || stage != nil || len(session.PublishedTargets) > 0 || len(session.PendingTargets) > 0 {
 				return nil, status.Error(codes.FailedPrecondition, "filesystem session still active")
 			}
 			session.FSType = ""
@@ -514,7 +515,15 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		if !exists {
 			session = localDiskSession{VolumeID: volumeID, DevicePath: devicePath, StagingTargetPath: stagingTargetPath}
 		}
-		resp, err = ns.handleBlockVolumePublish(devicePath, targetPath, volumeCapability, options)
+		if session.PVName == "" {
+			session.PVName = volumeContext[paramPVName]
+		}
+		resp, err = ns.publishBlockWithIntent(devicePath, targetPath, volumeCapability, options, func() error {
+			if err := ns.beginLocalPublish(session, targetPath, options); err != nil {
+				return status.Error(codes.Internal, "cannot persist block publish intent")
+			}
+			return nil
+		})
 		if err == nil {
 			err = ns.updateLocalDiskPublishedTarget(session, targetPath, options)
 		}
@@ -544,6 +553,10 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 
 func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, volumeCapability *csi.VolumeCapability, options []string) (*csi.NodePublishVolumeResponse, error) {
 
+	return ns.publishBlockWithIntent(devicePath, targetPath, volumeCapability, options, nil)
+}
+
+func (ns *NodeServer) publishBlockWithIntent(devicePath, targetPath string, volumeCapability *csi.VolumeCapability, options []string, beforeMount func() error) (*csi.NodePublishVolumeResponse, error) {
 	options = localDiskOptions(options, localDiskReaderOnly(volumeCapability), true)
 	var device unix.Stat_t
 	if err := nodeDeviceStat(devicePath, &device); err != nil {
@@ -610,6 +623,11 @@ func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, vol
 		}
 	}
 
+	if beforeMount != nil {
+		if err := beforeMount(); err != nil {
+			return nil, err
+		}
+	}
 	// mount the device at the target path
 	fsType := "" // Block volumes do not require a filesystem type
 	err := ns.mounter.Mount(devicePath, targetPath, fsType, options)
@@ -655,6 +673,9 @@ func (ns *NodeServer) handleMountVolumePublish(ctx context.Context, req *csi.Nod
 		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify local disk mounts: %v", err)
 	}
 	if !mounted {
+		if err := ns.beginLocalPublish(session, target, options); err != nil {
+			return nil, status.Error(codes.Internal, "cannot persist filesystem publish intent")
+		}
 		if err := ns.mounter.Mount(stage, target, fsType, options); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to bind local disk stage: %v", err)
 		}
@@ -684,7 +705,7 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 
 	if opennebula.IsSharedFilesystemVolumeID(volumeID) {
 		err := ns.sharedTeardown(ctx, volumeID, "sharedfs_unpublish_deadline", func(ctx context.Context) error {
-			if err := ns.verifyTargetContext(ctx, volumeID, targetPath, true); err != nil {
+			if err := ns.verifyRetiringTarget(ctx, volumeID, targetPath); err != nil {
 				return cleanupStatus(codes.FailedPrecondition, err)
 			}
 			if err := ctx.Err(); err != nil {
@@ -728,6 +749,10 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	if exists && (session.VolumeID != volumeID || session.StagingTargetPath == targetPath) {
 		return nil, status.Error(codes.FailedPrecondition, "invalid local target")
 	}
+	if _, _, _, alias := blockKubeletPaths(targetPath, true); alias {
+		return nil, status.Error(codes.FailedPrecondition, "global block map is not a publish target")
+	}
+	session = ns.reconcileLocalTarget(ctx, session, volumeID, targetPath)
 	if err := ns.verifyLocalOwnership(session, targetPath, session.DevicePath, true); err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "cannot verify local target: %v", err)
 	}
@@ -749,6 +774,7 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 
 // Bound both RPC latency and the number of outstanding kernel calls that
 // cannot be interrupted when a filesystem stops responding.
+var volumeStatsActive sync.Map
 var volumeStatsSlots = make(chan struct{}, 32)
 
 func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
@@ -757,9 +783,14 @@ func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVo
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	id := req.GetVolumeId()
+	if _, busy := volumeStatsActive.LoadOrStore(id, struct{}{}); busy {
+		return nil, status.Error(codes.ResourceExhausted, "volume stats already in progress")
+	}
 	select {
 	case volumeStatsSlots <- struct{}{}:
 	default:
+		volumeStatsActive.Delete(id)
 		return nil, status.Error(codes.ResourceExhausted, "volume stats workers busy")
 	}
 	type result struct {
@@ -768,8 +799,9 @@ func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVo
 	}
 	done := make(chan result, 1)
 	go func() {
-		defer func() { <-volumeStatsSlots }()
 		response, err := ns.collectVolumeStats(ctx, req)
+		<-volumeStatsSlots
+		volumeStatsActive.Delete(id)
 		done <- result{response, err}
 	}()
 	select {
@@ -783,7 +815,7 @@ func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVo
 	}
 }
 
-func (ns *NodeServer) statsError(ctx context.Context, id, path string, err error) error {
+func (ns *NodeServer) statsError(ctx context.Context, id, path string, err error, observed *localStatsObservation) error {
 	if ctx.Err() != nil {
 		return status.FromContextError(ctx.Err()).Err()
 	}
@@ -795,7 +827,7 @@ func (ns *NodeServer) statsError(ctx context.Context, id, path string, err error
 			return nodeErrorReason(status.Error(codes.FailedPrecondition, "CephFS mount I/O error"), "cephfs_mount_io_error")
 		}
 	} else if isStaleLocalDiskPathError(err) {
-		return ns.staleDiskStats(ctx, id, path, err)
+		return ns.staleDiskStats(ctx, id, path, err, observed)
 	}
 	return status.Errorf(codes.Internal, "volume stats failed: %v", err)
 }
@@ -804,7 +836,7 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 	// In-memory mount-utils fixtures model raw images as regular files and
 	// anonymous mounts as path-only entries. Neither exists in kernel mountinfo.
 	if _, fake := ns.mounter.Interface.(*mount.FakeMounter); fake {
-		if info.Mode().IsRegular() {
+		if info != nil && info.Mode().IsRegular() && !strings.Contains(path, "/volumeDevices/") {
 			return nil
 		}
 		if mp, ok, err := ns.mountPointForPath(path); err == nil && ok && mp.Device == "" && mp.Type == "" {
@@ -814,7 +846,7 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 	missing := status.Error(codes.FailedPrecondition, "volume path is not an owned mount")
 	if opennebula.IsSharedFilesystemVolumeID(id) {
 		session, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
-		if err != nil || !exists || session.VolumeID != id || !info.IsDir() {
+		if err != nil || !exists || session.VolumeID != id || (info != nil && !info.IsDir()) {
 			return missing
 		}
 		infos, err := ns.sharedFS.mountInfo()
@@ -826,7 +858,8 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 			return missing
 		}
 		if path != session.StagingTargetPath {
-			if ns.verifyTargetContext(ctx, id, path, false) != nil || ns.verifySharedFilesystemBind(session.StagingTargetPath, path) != nil {
+			leaf, err := localDiskMountAt(infos, path)
+			if err != nil || leaf == nil || !sameSharedFilesystemMount(*stage, *leaf) || !slices.ContainsFunc(session.PublishedTargets, func(t sharedFilesystemPublishedTarget) bool { return t.TargetPath == path }) || ns.verifyPodTargetMetadata(id, path) != nil {
 				return missing
 			}
 		}
@@ -835,6 +868,12 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 	session, exists, err := ns.loadLocalDiskSession(id)
 	if err != nil || !exists || session.VolumeID != id {
 		return missing
+	}
+	if _, _, _, alias := blockKubeletPaths(path, true); alias {
+		if ns.verifyBlockStatsAlias(session, path) != nil {
+			return missing
+		}
+		return nil
 	}
 	if err := ns.verifyLocalOwnership(session, path, session.DevicePath, false); err != nil {
 		return missing
@@ -853,12 +892,23 @@ func (ns *NodeServer) collectVolumeStats(ctx context.Context, req *csi.NodeGetVo
 		return nil, status.Error(codes.InvalidArgument, "volume path is required")
 	}
 
+	var observed *localStatsObservation
+	if !opennebula.IsSharedFilesystemVolumeID(volumeID) {
+		observed = ns.observeLocalStats(volumeID, volumePath)
+	}
+	// The kernel mount table is authoritative. Avoid probing an unowned
+	// filesystem or running an external stat on a disconnected bind.
+	if _, fake := ns.mounter.Interface.(*mount.FakeMounter); !fake {
+		if err := ns.verifyStatsMount(ctx, volumeID, volumePath, nil); err != nil {
+			return nil, err
+		}
+	}
 	info, err := nodeVolumePathStat(volumePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, status.Errorf(codes.NotFound, "volume path %s was not found", volumePath)
 		}
-		return nil, ns.statsError(ctx, volumeID, volumePath, err)
+		return nil, ns.statsError(ctx, volumeID, volumePath, err, observed)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
@@ -869,7 +919,7 @@ func (ns *NodeServer) collectVolumeStats(ctx context.Context, req *csi.NodeGetVo
 	if info.IsDir() {
 		var fs unix.Statfs_t
 		if err := nodeVolumePathFS(volumePath, &fs); err != nil {
-			return nil, ns.statsError(ctx, volumeID, volumePath, err)
+			return nil, ns.statsError(ctx, volumeID, volumePath, err, observed)
 		}
 		if err := ns.verifyStatsMount(ctx, volumeID, volumePath, info); err != nil {
 			return nil, err
@@ -899,9 +949,9 @@ func (ns *NodeServer) collectVolumeStats(ctx context.Context, req *csi.NodeGetVo
 		}, nil
 	}
 
-	sizeBytes, err := ns.getBlockVolumeSize(volumePath)
+	sizeBytes, err := ns.getBlockVolumeSizeWithExec(ctx, volumePath, ns.mounter.Exec)
 	if err != nil {
-		return nil, ns.statsError(ctx, volumeID, volumePath, err)
+		return nil, ns.statsError(ctx, volumeID, volumePath, err, observed)
 	}
 	if err := ns.verifyStatsMount(ctx, volumeID, volumePath, info); err != nil {
 		return nil, err
@@ -1016,7 +1066,7 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "volume expansion binding changed: %v", err)
 		}
-		lastDeviceBytes, err = ns.getBlockVolumeSizeWithExec(devicePath, nodeExpandExec{Interface: ns.mounter.Exec, ctx: ctx})
+		lastDeviceBytes, err = ns.getBlockVolumeSizeWithExec(ctx, devicePath, nodeExpandExec{Interface: ns.mounter.Exec, ctx: ctx})
 		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, status.FromContextError(contextErr).Err()
 		}
@@ -1459,11 +1509,7 @@ func (ns *NodeServer) NodeGetCapabilities(_ context.Context, req *csi.NodeGetCap
 	return &csi.NodeGetCapabilitiesResponse{Capabilities: capabilities}, nil
 }
 
-func (ns *NodeServer) getBlockVolumeSize(volumePath string) (int64, error) {
-	return ns.getBlockVolumeSizeWithExec(volumePath, ns.mounter.Exec)
-}
-
-func (ns *NodeServer) getBlockVolumeSizeWithExec(volumePath string, executor utilexec.Interface) (int64, error) {
+func (ns *NodeServer) getBlockVolumeSizeWithExec(ctx context.Context, volumePath string, executor utilexec.Interface) (int64, error) {
 	info, err := os.Stat(volumePath)
 	if err != nil {
 		return 0, err
@@ -1473,7 +1519,7 @@ func (ns *NodeServer) getBlockVolumeSizeWithExec(volumePath string, executor uti
 		return info.Size(), nil
 	}
 
-	output, err := executor.Command("blockdev", "--getsize64", volumePath).CombinedOutput()
+	output, err := executor.CommandContext(ctx, "blockdev", "--getsize64", volumePath).CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("blockdev failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}
