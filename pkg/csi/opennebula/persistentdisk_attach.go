@@ -109,23 +109,25 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 	}
 	var hostArtifactTarget *HostArtifactAttachmentTarget
 	authorize, _ := ctx.Value(attachAuthorizationKey{}).(func(context.Context, *HostArtifactAttachmentTarget) error)
-	disk := shared.NewDisk()
-	disk.Add(shared.ImageID, volumeID)
-	disk.Add(shared.Serial, fmt.Sprintf("onecsi-%d", volumeID))
-	if attempt != "" {
-		disk.Add(attachAttemptField, attempt)
-	}
-	addDiskParams(disk, effectiveParams)
-	if immutable {
-		disk.Add("READONLY", "YES")
-	}
 	klog.V(1).InfoS("Computed dynamic hotplug timeout for attach",
 		"volume", volume,
 		"node", node,
 		"sizeBytes", sizeBytes,
 		"timeout", hotplugTimeout)
 
-	diskTemplate := disk.String()
+	refresh := func(ctx context.Context) error {
+		image, _, err := p.resolveAttachImage(ctx, volume)
+		if err != nil || image.ID != volumeID {
+			return status.Error(codes.Unavailable, "retry attachment image is unverified")
+		}
+		fresh, err := p.inspectAttachmentEnvironmentForImage(ctx, image, nodeID, vmName)
+		if err != nil {
+			return status.Error(codes.Unavailable, "retry attachment environment is unverified")
+		}
+		volumeImage, report = image, fresh
+		effectiveParams, migrateImageDevPrefix, err = p.prepareAttachDiskParams(ctx, volume, image, nodeID, vmName, params, report)
+		return err
+	}
 	var preAttachVMError string
 	var attemptStartedAt time.Time
 	attachDisk := func(ctx context.Context) error {
@@ -137,21 +139,23 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			preAttachVMError = strings.TrimSpace(p.latestVMError(ctx, nodeID))
 			attemptStartedAt = time.Now().UTC()
 		}
-		err := p.verifyPublishMutation(ctx, nodeID, volumeID, vmName, func() error {
-			var err error
-			hostArtifactTarget, err = p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, effectiveParams, report)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if err != nil {
-				return status.Error(codes.Unavailable, "host artifact attachment target is unverified")
-			}
-			if authorize != nil {
-				return authorize(ctx, hostArtifactTarget)
-			}
-			return nil
-		})
-		if err != nil {
+		verify := func() error {
+			return p.verifyPublishMutation(ctx, nodeID, volumeID, vmName, func() error {
+				var err error
+				hostArtifactTarget, err = p.hostArtifactAttachmentTargetForResolved(ctx, volume, node, volumeID, nodeID, vmName, effectiveParams, report)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if err != nil {
+					return status.Error(codes.Unavailable, "host artifact attachment target is unverified")
+				}
+				if authorize != nil {
+					return authorize(ctx, hostArtifactTarget)
+				}
+				return nil
+			})
+		}
+		if err := verify(); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -161,11 +165,37 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			if err := p.reconcileImageDevPrefix(ctx, volumeImage, volumeID, migrateImageDevPrefix); err != nil {
 				return status.Errorf(codes.Unavailable, "failed to migrate image %d DEV_PREFIX to %q for volume %s: %v", volumeID, migrateImageDevPrefix, volume, err)
 			}
+			// The prefix is durable even when attach fails. Verify the merge
+			// and re-authorize the independently mutable disk attachment.
+			if err := refresh(ctx); err != nil {
+				return err
+			}
+			prefix, err := volumeImage.Template.Get(imk.DevPrefix)
+			if err != nil || !strings.EqualFold(strings.TrimSpace(prefix), "sd") || effectiveParams["devPrefix"] != "sd" {
+				return status.Error(codes.Unavailable, "image DEV_PREFIX migration is unverified")
+			}
+			if err := verify(); err != nil {
+				return err
+			}
+		}
+		disk := shared.NewDisk()
+		disk.Add(shared.ImageID, volumeID)
+		disk.Add(shared.Serial, fmt.Sprintf("onecsi-%d", volumeID))
+		if attempt != "" {
+			disk.Add(attachAttemptField, attempt)
+		}
+		addDiskParams(disk, effectiveParams)
+		if immutable {
+			disk.Add("READONLY", "YES")
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if dispatch != nil {
 			dispatch.definitelyIdle = false
 		}
-		err = p.ctrl.VM(nodeID).DiskAttachContext(ctx, diskTemplate)
+		err := p.ctrl.VM(nodeID).DiskAttachContext(ctx, disk.String())
 		if dispatch != nil {
 			var refusal *gocaerrors.ResponseError
 			authRefused := errors.As(err, &refusal) && strings.TrimSpace(refusal.Msg) != "" &&
@@ -212,13 +242,8 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			return status.Error(codes.Unavailable, "attach outcome is unverified")
 		}
 		retryAttach = func(ctx context.Context) error {
-			var err error
-			report, err = p.inspectAttachmentEnvironment(ctx, volumeID, nodeID, vmName)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if err != nil {
-				return status.Error(codes.Unavailable, "retry attachment environment is unverified")
+			if err := refresh(ctx); err != nil {
+				return err
 			}
 			return attachDisk(ctx)
 		}
@@ -685,6 +710,14 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Conte
 	}
 
 	migrateImageDevPrefix := ""
+	if DevPrefixMigrationRequested(ctx, volume) && imageDevPrefix == "sd" && (guardDevPrefix == "vd" || guardDevPrefix == "sd") {
+		if !scsiStatus.Observed || !scsiStatus.HasVirtioSCSIController {
+			return nil, "", status.Error(codes.FailedPrecondition, "migrated image requires virtio-scsi")
+		}
+		guardDevPrefix = "sd"
+		effective["devPrefix"] = "sd"
+		delete(effective, "virtioBLKQueues")
+	}
 	if policy.VirtioSCSIMigrationOverride && (guardDevPrefix == "" || guardDevPrefix == "vd") {
 		switch {
 		case !scsiStatus.Observed:
@@ -698,7 +731,9 @@ func (p *PersistentDiskVolumeProvider) prepareAttachDiskParams(ctx context.Conte
 			if DevPrefixMigrationRequested(ctx, volume) {
 				klog.InfoS("Applying per-volume virtio-scsi migration", "volume", volume, "node", vmName, "vmID", nodeID, "from", guardDevPrefix, "to", "sd", "annotation", MigrateDevPrefixAnnotation)
 			}
-			migrateImageDevPrefix = "sd"
+			if imageDevPrefix != "sd" {
+				migrateImageDevPrefix = "sd"
+			}
 			guardDevPrefix = "sd"
 			effective["devPrefix"] = "sd"
 			delete(effective, "virtioBLKQueues")

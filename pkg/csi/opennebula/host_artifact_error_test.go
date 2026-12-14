@@ -82,6 +82,7 @@ func TestQuarantineRecovered(t *testing.T) {
 	}
 	for _, running := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ready running=%v", running), func(t *testing.T) {
+			target := target
 			lcm := 0
 			if running {
 				lcm = 3
@@ -102,6 +103,8 @@ func TestQuarantineRecovered(t *testing.T) {
 					return false, "unexpected " + method, 0x800
 				}
 			})
+			require.False(t, p.QuarantineRecovered(t.Context(), target))
+			target.VMID, target.DiskID, target.ImageID = 0, 0, 0
 			require.Equal(t, running, p.QuarantineRecovered(t.Context(), target))
 		})
 	}
