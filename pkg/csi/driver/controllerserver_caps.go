@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -102,8 +103,13 @@ func (s *ControllerServer) ListVolumes(ctx context.Context, req *csi.ListVolumes
 func (s *ControllerServer) ControllerGetCapabilities(ctx context.Context, req *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
 	klog.V(1).InfoS("ControllerGetCapabilities called", "req", protosanitizer.StripSecrets(req))
 
+	snapshotCreation := s.sharedFilesystemProvider != nil && s.driver.featureGates.CephFSSnapshots &&
+		slices.Contains(s.driver.getAllowedDatastoreTypes(), "cephfs")
 	capabilities := make([]*csi.ControllerServiceCapability, 0, len(controllerCapabilityTypes))
 	for _, cap := range controllerCapabilityTypes {
+		if cap == csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT && !snapshotCreation {
+			continue
+		}
 		capabilities = append(capabilities, &csi.ControllerServiceCapability{
 			Type: &csi.ControllerServiceCapability_Rpc{
 				Rpc: &csi.ControllerServiceCapability_RPC{Type: cap},

@@ -18,6 +18,7 @@ package opennebula
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
@@ -202,6 +203,10 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 	)
 }
 
+// ErrDeletionPrecondition distinguishes failed authority and absence checks
+// from failures of the image deletion RPC itself.
+var ErrDeletionPrecondition = errors.New("volume deletion precondition failed")
+
 func (p *PersistentDiskVolumeProvider) DeleteVolume(ctx context.Context, volume string) error {
 	expectedID, pinned := ctx.Value(expectedImageIdentity{}).(int)
 	vmID, _ := ctx.Value(expectedDeletionVMIdentity{}).(int)
@@ -213,32 +218,32 @@ func (p *PersistentDiskVolumeProvider) DeleteVolume(ctx context.Context, volume 
 		}
 		if admission.verify != nil {
 			if err := admission.verify(ctx, -1, false); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 			}
 		}
 		return ErrVolumeNotFound
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 	}
 	if pinned && volumeID != expectedID {
-		return fmt.Errorf("live image differs from the expected deletion identity")
+		return fmt.Errorf("%w: live image differs from the expected deletion identity", ErrDeletionPrecondition)
 	}
 	ctx = WithExpectedImageID(ctx, volumeID)
 	if err := p.checkVolumeDeletion(ctx, volume, volumeID, vmID); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 	}
 	if admission.prepare != nil {
 		if err := admission.prepare(ctx, volumeID); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 		}
 		if err := p.checkVolumeDeletion(ctx, volume, volumeID, vmID); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 		}
 	}
 	if admission.verify != nil {
 		if err := admission.verify(ctx, volumeID, false); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 		}
 	}
 	if err := p.ctrl.Image(volumeID).DeleteContext(ctx); err != nil {
@@ -252,16 +257,40 @@ func (p *PersistentDiskVolumeProvider) DeleteVolume(ctx context.Context, volume 
 
 func (p *PersistentDiskVolumeProvider) confirmVolumeDeletion(ctx context.Context, volume string, imageID, vmID int, verify func(context.Context, int, bool) error) error {
 	if err := p.VerifyVolumeAbsent(ctx, volume, imageID, vmID); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
 	}
 	if verify != nil {
-		return verify(ctx, imageID, true)
+		if err := verify(ctx, imageID, true); err != nil {
+			return fmt.Errorf("%w: %w", ErrDeletionPrecondition, err)
+		}
 	}
 	return ctx.Err()
 }
 
+func (p *PersistentDiskVolumeProvider) readDeletionImage(ctx context.Context, id int) (*img.Image, error) {
+	response, err := p.ctrl.Client.ImageInfo(ctx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	data := []byte(response.Body())
+	var inventory struct {
+		Containers []imageAuthorityField `xml:"SNAPSHOTS"`
+	}
+	if xml.Unmarshal(data, &inventory) != nil {
+		return nil, fmt.Errorf("%w: malformed deletion evidence", ErrConflictingAttachmentEvidence)
+	}
+	if err := validateSnapshotContainers(inventory.Containers); err != nil {
+		return nil, err
+	}
+	info, err := decodeScopedImageInfo(data, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
+	if err != nil {
+		return nil, err
+	}
+	return validateAttachmentImage(info)
+}
+
 func (p *PersistentDiskVolumeProvider) checkVolumeDeletion(ctx context.Context, volume string, volumeID, vmID int) error {
-	info, err := p.readAttachmentImageInfo(ctx, volumeID)
+	info, err := p.readDeletionImage(ctx, volumeID)
 	if err != nil {
 		return fmt.Errorf("cannot establish deletion authority for image %d: %w", volumeID, err)
 	}

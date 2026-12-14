@@ -21,13 +21,32 @@ import (
 	"fmt"
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"math"
 	"strconv"
 )
 
+type expansionLimitKey struct{}
+
+// WithExpansionLimit carries the CSI upper bound through both provider interfaces.
+func WithExpansionLimit(ctx context.Context, limit int64) context.Context {
+	return context.WithValue(ctx, expansionLimitKey{}, limit)
+}
+
+func checkExpansionLimit(ctx context.Context, size int64) error {
+	if limit, _ := ctx.Value(expansionLimitKey{}).(int64); limit > 0 && size > limit {
+		return status.Error(codes.OutOfRange, "expanded capacity exceeds requested limit")
+	}
+	return nil
+}
+
 func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume string, size int64, allowDetached bool) (int64, error) {
 	if size <= 0 {
 		return 0, fmt.Errorf("requested capacity must be positive")
+	}
+	if err := checkExpansionLimit(ctx, size); err != nil {
+		return 0, err
 	}
 	if err := p.verifyPinnedVolumeHandle(ctx, volume); err != nil {
 		return 0, err
@@ -36,6 +55,9 @@ func (p *PersistentDiskVolumeProvider) ExpandVolume(ctx context.Context, volume 
 		return p.readResizeImage(ctx, id, volume, false)
 	})
 	if err != nil {
+		return 0, err
+	}
+	if err := checkExpansionLimit(ctx, int64(current)); err != nil {
 		return 0, err
 	}
 	if size < int64(current) {
@@ -68,6 +90,12 @@ func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, v
 		if size%sizeConversion != 0 {
 			mb++
 		}
+		if mb > math.MaxInt64/sizeConversion {
+			return 0, status.Error(codes.OutOfRange, "rounded disk size overflows capacity")
+		}
+		if err := checkExpansionLimit(ctx, mb*sizeConversion); err != nil {
+			return 0, err
+		}
 		if err := p.ctrl.VM(vmID).Disk(diskID).ResizeContext(ctx, strconv.FormatInt(mb, 10)); err != nil {
 			return 0, fmt.Errorf("resize outcome uncertain; retry after observing completion: %w", err)
 		}
@@ -82,6 +110,9 @@ func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, v
 		return observed >= size, nil
 	})
 	if err != nil {
+		return 0, err
+	}
+	if err := checkExpansionLimit(ctx, completed); err != nil {
 		return 0, err
 	}
 	if err := p.persistVerifiedSize(ctx, volume, identity, diskID, id, completed); err != nil {

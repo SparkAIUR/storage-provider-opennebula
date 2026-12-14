@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func exclusiveDiskImage(body string) string {
+	return strings.Replace(body, "<PERSISTENT_TYPE>SHAREABLE</PERSISTENT_TYPE>", "", 1)
+}
+
 func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 	const owned = "<OWNER>csi.opennebula.io</OWNER>"
 	for _, tc := range []struct {
@@ -21,6 +26,15 @@ func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 		inUse, denied bool
 		want          codes.Code
 	}{
+		{"clone", owned + "<CSI_CLONE_SOURCE_IMAGE_ID>8</CSI_CLONE_SOURCE_IMAGE_ID>", false, false, codes.AlreadyExists},
+		{"self", owned + "<CSI_IMAGE_ID>99</CSI_IMAGE_ID>", false, false, codes.AlreadyExists},
+		{"validation", owned + "<CSI_VALIDATION_CLAIM_UID>other</CSI_VALIDATION_CLAIM_UID>", false, false, codes.AlreadyExists},
+		{"fs", owned + "<FS>ext4</FS>", false, false, codes.AlreadyExists},
+		{"prefix", owned + "<DEV_PREFIX>vd</DEV_PREFIX>", false, false, codes.AlreadyExists},
+		{"shareable", owned, false, false, codes.AlreadyExists},
+		{"nonpersistent", owned, false, false, codes.AlreadyExists},
+		{"duplicate fs", owned + "<FS>xfs</FS><FS>xfs</FS>", false, false, codes.Unavailable},
+		{"nested prefix", owned + "<DEV_PREFIX><VALUE>sd</VALUE></DEV_PREFIX>", false, false, codes.Unavailable},
 		{"ready", owned, false, false, codes.OK},
 		{"attached", owned, true, false, codes.OK},
 		{"foreign", "<OWNER>operator</OWNER>", false, false, codes.AlreadyExists},
@@ -33,6 +47,15 @@ func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 			provider, wire := nodeAttachmentProvider(t)
 			wire.mu.Lock()
 			wire.imageTemplateFields = tc.owner
+			wire.alterDirectImage = func(body string) string {
+				if tc.name == "shareable" {
+					return body
+				}
+				if tc.name == "nonpersistent" {
+					body = strings.Replace(body, "<PERSISTENT>1", "<PERSISTENT>0", 1)
+				}
+				return exclusiveDiskImage(body)
+			}
 			wire.disks = map[int]int{}
 			if tc.inUse {
 				wire.disks[41] = 128
@@ -138,5 +161,48 @@ func TestPhase1CephFSExpandPreservesRetryableCodes(t *testing.T) {
 			require.Equal(t, want, status.Code(err), "%v", err)
 			sharedProvider.AssertExpectations(t)
 		})
+	}
+}
+
+func TestPhase1ExpansionBoundsAndContext(t *testing.T) {
+	for _, id := range []string{"disk", "cephfs:volume"} {
+		t.Run(id, func(t *testing.T) {
+			disk, shared := &MockOpenNebulaVolumeProviderTestify{}, &MockSharedFilesystemProviderTestify{}
+			cs := getTestControllerServerWithAllowedTypes(disk, shared, "local,cephfs")
+			cs.driver.featureGates.CephFSExpansion = true
+			req := &csi.ControllerExpandVolumeRequest{VolumeId: id, CapacityRange: &csi.CapacityRange{RequiredBytes: 2, LimitBytes: 1}}
+			_, err := cs.ControllerExpandVolume(t.Context(), req)
+			require.Equal(t, codes.OutOfRange, status.Code(err))
+			req.CapacityRange.LimitBytes = 1 << 20
+			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+				if id == "disk" {
+					disk.On("ExpandVolume", mock.Anything, id, int64(2), mock.Anything).Return(int64(0), cause).Once()
+				} else {
+					shared.On("ExpandSharedVolume", mock.Anything, id, int64(2), mock.Anything).Return(int64(0), cause).Once()
+				}
+				_, err = cs.ControllerExpandVolume(t.Context(), req)
+				require.Equal(t, status.FromContextError(cause).Code(), status.Code(err))
+			}
+		})
+	}
+}
+
+func TestPhase1SnapshotCapabilities(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		cs := getTestControllerServerWithAllowedTypes(&MockOpenNebulaVolumeProviderTestify{}, &MockSharedFilesystemProviderTestify{}, "local,cephfs")
+		cs.driver.featureGates.CephFSSnapshots = enabled
+		resp, err := cs.ControllerGetCapabilities(t.Context(), &csi.ControllerGetCapabilitiesRequest{})
+		require.NoError(t, err)
+		var list, create bool
+		for _, capability := range resp.Capabilities {
+			switch capability.GetRpc().GetType() {
+			case csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT:
+				create = true
+			case csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS:
+				list = true
+			}
+		}
+		require.True(t, list)
+		require.Equal(t, enabled, create)
 	}
 }

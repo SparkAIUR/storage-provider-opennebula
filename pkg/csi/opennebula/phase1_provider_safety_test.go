@@ -36,6 +36,7 @@ func TestPhase1SnapshotOwnership(t *testing.T) {
 		{"absent", "", 0x400, codes.OK, codes.OK},
 		{"denied", "", 0x200, codes.Unavailable, codes.Unavailable},
 		{"ambiguous", "", 0x800, codes.Unavailable, codes.Unavailable},
+		{"unknown snapshot row", strings.ReplaceAll(owned, "SNAPSHOT>", "UNKNOWN>"), 0, codes.Unavailable, codes.Unavailable},
 		{"missing snapshot ID", strings.Replace(owned, "<ID>3</ID>", "", 1), 0, codes.Unavailable, codes.Unavailable},
 		{"duplicate snapshot ID", strings.Replace(owned, "</SNAPSHOTS>", "<SNAPSHOT><ID>3</ID></SNAPSHOT></SNAPSHOTS>", 1), 0, codes.Unavailable, codes.Unavailable},
 		{"snapshot absent", strings.Replace(owned, "<ID>3", "<ID>4", 1), 0, codes.OK, codes.OK},
@@ -270,7 +271,7 @@ func TestPhase1ReplayRechecksOwnerWithoutRestrictingStaticLookup(t *testing.T) {
 			return true, "<IMAGE_POOL>" + phase1Image("") + "</IMAGE_POOL>", 0
 		case "one.image.info":
 			if owned {
-				return true, phase1Image(phase1Owner), 0
+				return true, strings.Replace(phase1Image(phase1Owner), "<IMAGE>", "<IMAGE><PERSISTENT>1</PERSISTENT>", 1), 0
 			}
 			return true, phase1Image(""), 0
 		case "one.datastorepool.info":
@@ -306,4 +307,38 @@ func TestPhase1CephFSExpandRechecksBackingAfterResize(t *testing.T) {
 	require.Zero(t, size)
 	require.Len(t, model.mentioning("fs subvolume resize"), 1)
 	require.Empty(t, model.mentioning("fs subvolume info"))
+}
+
+func TestPhase1SharedSnapshotVerification(t *testing.T) {
+	p := cephFSCloneFixture(t, newCephModel())
+	rows, _, err := p.ListSharedSnapshots(t.Context(), rc4HandlePrefix+"n0", "different", 0, "", nil)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	rows, _, err = p.ListSharedSnapshots(t.Context(), rc4HandlePrefix+"n0", "", 0, "", nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.False(t, rows[0].ReadyToUse)
+}
+
+func TestPhase1SnapshotContainerBlocksVolumeDelete(t *testing.T) {
+	p := lifecycleFixture(t, func(method string) (bool, string, int) {
+		require.Equal(t, "one.image.info", method)
+		return true, strings.ReplaceAll(phase1Image(phase1Owner), "SNAPSHOT>", "UNKNOWN>"), 0
+	})
+	require.ErrorIs(t, p.checkVolumeDeletion(t.Context(), "source", 7, 0), ErrConflictingAttachmentEvidence)
+}
+
+func TestPhase1ExpansionLimits(t *testing.T) {
+	disk, state := growthCompatibilityFixture(t, "7.4.2", false)
+	limit := int64(128*sizeConversion + 1)
+	_, err := disk.ExpandVolume(WithExpansionLimit(t.Context(), limit), "volume-test", limit, false)
+	require.Equal(t, codes.OutOfRange, status.Code(err), "%v", err)
+	require.Zero(t, state.resizeCalls.Load())
+	require.Zero(t, state.metadataWrites.Load())
+	model := newCephModel()
+	model.hook("--format json fs subvolume info cephfs-prod src --group_name csi", func(context.Context) ([]byte, error, bool) { return []byte(`{"bytes_quota":3145728}`), nil, true })
+	shared := cephFSCloneFixture(t, model)
+	req := cephFSCloneRequest(t, nil)
+	_, err = shared.ExpandSharedVolume(WithExpansionLimit(t.Context(), 2<<20), req.SourceVolumeID, 2<<20, req.Secrets)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
 }

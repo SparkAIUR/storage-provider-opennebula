@@ -304,6 +304,7 @@ func testUnpinnedDeleteRetryAfterLostReplyUsesPVIdentity(t *testing.T, imageID i
 	wire.mu.Lock()
 	wire.ceph, wire.ready, wire.allowImageDelete, wire.loseDeleteReply = true, true, true, true
 	wire.imageTemplateFields = "<OWNER>csi.opennebula.io</OWNER>"
+	wire.alterDirectImage = exclusiveDiskImage
 	wire.zeroImage = imageID == 0
 	delete(wire.disks, 41)
 	wire.marker = 128 * 1024 * 1024

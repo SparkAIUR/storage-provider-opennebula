@@ -37,7 +37,7 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
-		if errors.Is(err, ErrRestorationDiskSlotChanged) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRestorationDiskSlotChanged) {
 			return "", err
 		}
 		return "", deny(err.Error())
@@ -49,6 +49,9 @@ func (p *PersistentDiskVolumeProvider) authorizePersistentDiskGrowth(ctx context
 	version, err := p.ctrl.SystemVersionContext(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	if err != nil {
 		return deny(fmt.Sprintf("cannot authenticate provider version: %v", err))

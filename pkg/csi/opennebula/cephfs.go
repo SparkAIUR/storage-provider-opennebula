@@ -240,6 +240,9 @@ func (p *CephFSVolumeProvider) PublishSharedVolume(ctx context.Context, volumeID
 }
 
 func (p *CephFSVolumeProvider) ExpandSharedVolume(ctx context.Context, volumeID string, sizeBytes int64, secrets map[string]string) (int64, error) {
+	if err := checkExpansionLimit(ctx, sizeBytes); err != nil {
+		return 0, err
+	}
 	if sizeBytes <= 0 {
 		return 0, &datastoreConfigError{message: "requested CephFS volume size must be greater than zero"}
 	}
@@ -253,6 +256,9 @@ func (p *CephFSVolumeProvider) ExpandSharedVolume(ctx context.Context, volumeID 
 	}
 
 	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, err
+	}
 	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
 		return 0, fmt.Errorf("%w: CephFS backing for datastore %d changed or could not be verified", ErrConflictingAttachmentEvidence, metadata.DatastoreID)
 	}
@@ -361,6 +367,9 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 		if err != nil {
 			return nil, "", err
 		}
+		if sourceVolumeID != "" && sourceVolumeID != metadata.SourceVolumeID {
+			return nil, "", nil
+		}
 		var info cephFSSnapshotInfo
 		if len(secrets) > 0 {
 			info, err = p.getSnapshotInfo(ctx, datastore, metadata, secrets)
@@ -376,7 +385,7 @@ func (p *CephFSVolumeProvider) ListSharedSnapshots(ctx context.Context, snapshot
 			SourceVolumeID: metadata.SourceVolumeID,
 			CreationTime:   info.listCreationTime(metadata),
 			SizeBytes:      info.BytesQuota,
-			ReadyToUse:     true,
+			ReadyToUse:     len(secrets) > 0,
 		})
 	case strings.TrimSpace(sourceVolumeID) != "":
 		volumeMetadata, datastore, err := p.validateSharedVolume(ctx, sourceVolumeID)
@@ -549,15 +558,24 @@ func (p *CephFSVolumeProvider) expandDynamicSubvolume(ctx context.Context, datas
 	}
 
 	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, err
+	}
 	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
 		return 0, status.Error(codes.Unavailable, "CephFS backing could not be verified after resize")
 	}
 	info, err := p.getSubvolumeInfo(ctx, datastore, metadata, secrets)
 	if err != nil || info.BytesQuota <= 0 || info.BytesQuota < sizeBytes {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			return 0, status.Error(codes.Canceled, "CephFS quota readback canceled")
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			return 0, status.Error(codes.DeadlineExceeded, "CephFS quota readback timed out")
 		}
 		return 0, status.Error(codes.Unavailable, "CephFS quota has not been verified at the requested size")
+	}
+	if err := checkExpansionLimit(ctx, info.BytesQuota); err != nil {
+		return 0, err
 	}
 	return info.BytesQuota, nil
 }

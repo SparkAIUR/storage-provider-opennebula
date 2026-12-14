@@ -225,15 +225,15 @@ func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, ha
 		driver = server.Driver
 	}
 	outcome := codes.Internal // a panic is recorded before RecoverPanic rethrows it
+	backend := "unknown"
+	if request, ok := req.(interface{ GetVolumeId() string }); ok && request.GetVolumeId() != "" {
+		backend = "disk"
+		if opennebula.IsSharedFilesystemVolumeID(request.GetVolumeId()) {
+			backend = "cephfs"
+		}
+	}
 	if driver != nil && driver.metrics != nil {
 		started := time.Now()
-		backend := "unknown"
-		if request, ok := req.(interface{ GetVolumeId() string }); ok && request.GetVolumeId() != "" {
-			backend = "disk"
-			if opennebula.IsSharedFilesystemVolumeID(request.GetVolumeId()) {
-				backend = "cephfs"
-			}
-		}
 		// Canonical method and status names distinguish terminal observations
 		// from the handlers' existing snake_case operation series.
 		method := info.FullMethod[strings.LastIndexByte(info.FullMethod, '/')+1:]
@@ -251,7 +251,7 @@ func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, ha
 	}
 	if err != nil {
 		klog.ErrorS(nil, "GRPC error", "method", info.FullMethod, "error_reason", telemetry.GRPCErrorReason(err), "error", telemetry.ScrubString(err.Error()))
-		telemetry.CaptureGRPCError(ctx, info.FullMethod, err, nil)
+		telemetry.CaptureGRPCError(ctx, info.FullMethod, err, map[string]string{"backend": backend})
 	} else {
 		klog.V(5).Infof("GRPC response: %s", protosanitizer.StripSecrets(resp))
 	}

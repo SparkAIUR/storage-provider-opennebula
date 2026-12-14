@@ -952,24 +952,93 @@ func diskOwnedByCSI(image *img.Image) (bool, error) {
 
 // GoCA drops empty template elements. Check the raw fields as well so an
 // empty duplicate cannot turn an ambiguous owner into a valid replay.
-func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volume string, imageID int, required ...string) (*img.Image, error) {
+type diskReplayRequirements struct {
+	fs        string
+	shareable bool
+}
+
+// WithDiskReplayRequirements scopes ordinary create retries to the requested
+// disk format and access mode without affecting static volume lookups.
+func WithDiskReplayRequirements(ctx context.Context, fs string, shareable bool) context.Context {
+	return context.WithValue(ctx, diskReplayRequirements{}, diskReplayRequirements{fs, shareable})
+}
+
+func verifyReplayTemplate(fields []imageAuthorityField, id int, request diskReplayRequirements, selection DatastoreSelectionConfig) error {
+	values := map[string]string{}
+	ambiguous := status.Error(codes.Unavailable, "disk replay metadata is ambiguous")
+	conflict := status.Error(codes.AlreadyExists, "existing disk metadata differs from the requested volume")
+	for _, field := range fields {
+		key := field.XMLName.Local
+		switch key {
+		case imageSelfTag, cloneParentTag, validationClaimTag, fsTypeTag, "PERSISTENT_TYPE", "DEV_PREFIX":
+		default:
+			continue
+		}
+		value := strings.TrimSpace(field.Value)
+		if _, duplicate := values[key]; duplicate || value == "" || len(field.Children) != 0 {
+			return ambiguous
+		}
+		values[key] = value
+	}
+	for _, key := range []string{imageSelfTag, cloneParentTag} {
+		if raw, ok := values[key]; ok {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				return ambiguous
+			}
+			if key == cloneParentTag || n != id {
+				return conflict
+			}
+		}
+	}
+	// Older images may lack self, FS and DEV_PREFIX. Missing PERSISTENT_TYPE
+	// denotes ordinary exclusive persistence, never shareability.
+	kind := strings.ToUpper(values["PERSISTENT_TYPE"])
+	if kind != "" && kind != "SHAREABLE" && kind != "IMMUTABLE" && kind != "PERSISTENT" {
+		return ambiguous
+	}
+	if values[validationClaimTag] != selection.ValidationClaimUID ||
+		(kind == "SHAREABLE") != request.shareable || kind == "IMMUTABLE" ||
+		(values[fsTypeTag] != "" && !strings.EqualFold(values[fsTypeTag], request.fs)) ||
+		(values["DEV_PREFIX"] != "" && selection.DevPrefix != "" && values["DEV_PREFIX"] != selection.DevPrefix) {
+		return conflict
+	}
+	return nil
+}
+
+func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volume string, imageID int, selection DatastoreSelectionConfig, required ...string) (*img.Image, error) {
 	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "cannot verify existing disk")
 	}
 	data := []byte(response.Body())
 	var fields struct {
-		Owners []imageAuthorityField `xml:"TEMPLATE>OWNER"`
+		Template struct {
+			Owners []imageAuthorityField `xml:"OWNER"`
+			Fields []imageAuthorityField `xml:",any"`
+		} `xml:"TEMPLATE"`
 	}
 	image, err := decodeScopedImageInfo(data, append(required, "ID", "NAME", "DATASTORE_ID")...)
 	if err != nil || image.ID != imageID || image.Name != volume || image.DatastoreID == nil {
 		return nil, status.Error(codes.Unavailable, "disk image identity or readiness is unverified")
 	}
-	if xml.Unmarshal(data, &fields) != nil || len(fields.Owners) > 1 || (len(fields.Owners) == 1 && len(fields.Owners[0].Children) != 0) {
+	if xml.Unmarshal(data, &fields) != nil || len(fields.Template.Owners) > 1 || (len(fields.Template.Owners) == 1 && len(fields.Template.Owners[0].Children) != 0) {
 		return nil, status.Error(codes.Unavailable, "disk ownership evidence is ambiguous")
 	}
-	if len(fields.Owners) == 0 || fields.Owners[0].Value != csiDiskOwner {
+	if len(fields.Template.Owners) == 0 || fields.Template.Owners[0].Value != csiDiskOwner {
 		return nil, status.Error(codes.AlreadyExists, "same-name disk is not owned by this CSI driver")
+	}
+	request, requested := ctx.Value(diskReplayRequirements{}).(diskReplayRequirements)
+	// Selector-only inspections can use legacy rows without persistence.
+	// A CSI replay always supplies the requirements and must prove persistence.
+	if image.Persistent == nil && requested {
+		return nil, status.Error(codes.Unavailable, "disk persistence is unverified")
+	}
+	if image.Persistent != nil && *image.Persistent == 0 {
+		return nil, status.Error(codes.AlreadyExists, "existing disk is not persistent")
+	}
+	if err := verifyReplayTemplate(fields.Template.Fields, imageID, request, selection); err != nil {
+		return nil, err
 	}
 	return image, nil
 }
@@ -987,7 +1056,7 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 			return Datastore{}, 0, err
 		}
 	} else {
-		initial, err := p.readReplayImage(ctx, volume, imageID)
+		initial, err := p.readReplayImage(ctx, volume, imageID, selection)
 		if err != nil {
 			return Datastore{}, 0, err
 		}
@@ -1003,11 +1072,12 @@ func (p *PersistentDiskVolumeProvider) InspectDiskForResponse(ctx context.Contex
 	}
 
 	var image *img.Image
+	_, replay := ctx.Value(diskReplayRequirements{}).(diskReplayRequirements)
 	switch {
+	case cloneSourceID == nil && (replay || expected == nil):
+		image, err = p.readReplayImage(ctx, volume, imageID, selection, "STATE", "SIZE")
 	case claimUID != "":
 		image, err = p.readValidationDisk(ctx, imageID, datastore.ID, claimUID, "STATE", "SIZE")
-	case expected == nil && cloneSourceID == nil:
-		image, err = p.readReplayImage(ctx, volume, imageID, "STATE", "SIZE")
 	default:
 		required := []string{"STATE", "SIZE"}
 		if cloneSourceID != nil {

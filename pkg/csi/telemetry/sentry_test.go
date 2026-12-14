@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -542,4 +543,40 @@ func TestLogErrorAndSendTestEvent(t *testing.T) {
 	flush2()
 	time.Sleep(50 * time.Millisecond)
 	assert.Empty(t, mock.itemsOfType("log"))
+}
+
+func TestGRPCErrorReasonBoundedDetails(t *testing.T) {
+	for _, reason := range []string{"hotplug_transfer_in_progress",
+		"topology_label_missing",
+		"cephfs_mount_stale",
+		"cephfs_mount_io_error",
+		"local_disk_stale",
+		"sharedfs_unpublish_deadline",
+		"sharedfs_cleanup_deadline",
+		"publish_placement_race",
+		"publish_pv_read_error",
+		"delete_volume_precondition",
+		"delete_volume_provider_error",
+		"etcd_request_timeout"} {
+		st, err := status.New(codes.Unavailable, "operation failed").WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: "csi.opennebula.io"})
+		require.NoError(t, err)
+		require.Equal(t, reason, GRPCErrorReason(st.Err()))
+	}
+	require.Equal(t, "etcd_request_timeout", GRPCErrorReason(apierrors.NewTimeoutError("read failed", 1)))
+	require.Equal(t, "unknown", GRPCErrorReason(context.DeadlineExceeded))
+}
+
+func TestPhase1CaptureEtcdTimeout(t *testing.T) {
+	clearSentryEnv(t)
+	mock := newMockSentryServer(t)
+	t.Setenv(envSentryDSN, mock.dsn)
+	flush, err := InitFromEnv("controller", "test")
+	require.NoError(t, err)
+	CaptureError(t.Context(), "controller", "refresh", errors.New("read failed: etcdserver: request timed out"), nil)
+	flush()
+	events := mock.itemsOfType("event")
+	require.Len(t, events, 1)
+	var event sentry.Event
+	require.NoError(t, json.Unmarshal(events[0], &event))
+	require.Equal(t, "etcd_request_timeout", event.Tags["error_reason"])
 }

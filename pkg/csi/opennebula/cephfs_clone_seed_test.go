@@ -1747,7 +1747,7 @@ func TestCephFSRestoreAcceptsLegacyHandlesWithoutTimeEvidence(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []VolumeSnapshot{{
 				SnapshotID: tc.handle, SourceVolumeID: req.SourceVolumeID,
-				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: true,
+				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: false,
 			}}, found)
 
 			readErr := errors.New("snapshot info unavailable")
@@ -1808,7 +1808,9 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 	require.Zero(t, issued.SizeBytes)
 	found, _, err := provider.ListSharedSnapshots(ctx, legacy.SnapshotID, "", 0, "", nil)
 	require.NoError(t, err)
-	require.Equal(t, []VolumeSnapshot{*legacy}, found)
+	unverified := *legacy
+	unverified.ReadyToUse = false
+	require.Equal(t, []VolumeSnapshot{unverified}, found)
 
 	issued.SizeBytes = 1 << 30
 	issued.CreationNanosecond = nil
@@ -1841,7 +1843,7 @@ func TestCephFSSnapshotRepliesUseZeroForUnknownQuota(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []VolumeSnapshot{{
 				SnapshotID: entry.SnapshotID, SourceVolumeID: req.SourceVolumeID,
-				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: true,
+				CreationTime: time.Unix(0, 0).UTC(), ReadyToUse: false,
 			}}, found)
 			require.Empty(t, next)
 			found, _, err = provider.ListSharedSnapshots(ctx, entry.SnapshotID, "", 0, "", req.Secrets)
