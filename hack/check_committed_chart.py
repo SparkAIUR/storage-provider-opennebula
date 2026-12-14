@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import re
 import subprocess
 from pathlib import Path
 from urllib.request import urlopen
@@ -81,10 +82,46 @@ def verify_published_rc1_assets():
             raise EvidenceError("could not verify the published RC1 image index") from exc
 
 
+def candidate_asset(tag, name):
+    url = f"https://github.com/SparkAIUR/storage-provider-opennebula/releases/download/{tag}/{name}"
+    limit = 1024 * 1024 if name.endswith(".tgz") else 4096
+    with urlopen(url, timeout=30) as response:
+        data = response.read(limit + 1)
+    require(0 < len(data) <= limit, "invalid published asset size")
+    return data
+
+
+def verify_candidate_assets(evidence, ref):
+    release = parse_candidate_chart_version(evidence["chartVersion"])
+    require(ref == "refs/tags/" + release.tag and release.target and release.stable_version == "0.6.0"
+            and evidence["chartVersion"] != RC1_VERSION, "candidate tag differs from qualification")
+    git_output("fetch", "--no-tags", "--no-recurse-submodules", "origin", ref)
+    require(git_output("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+            == evidence["sourceCommit"], "published tag differs from qualified candidate")
+    chart = f"opennebula-csi-{release.tag[1:]}.tgz"
+    assets = {name: candidate_asset(release.tag, name) for name in
+              (chart, "image.txt", "source-commit.txt", "source-tree.txt")}
+    digest = hashlib.sha256(assets[chart]).hexdigest()
+    require(evidence.get("chartArchiveSHA256", digest) == digest, "published candidate archive differs")
+    for name, field in (("source-commit.txt", "sourceCommit"), ("source-tree.txt", "sourceTree")):
+        require(assets[name] == (evidence[field] + "\n").encode(), "published candidate source differs")
+    pin = evidence["images"]["opennebula-csi"]
+    repo, _, image_digest = pin.partition("@")
+    require(repo in ("ghcr.io/sparkaiur/opennebula-csi", "nudevco/opennebula-csi", "docker.io/nudevco/opennebula-csi")
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest)
+            and assets["image.txt"] == f"ghcr.io/sparkaiur/opennebula-csi@{image_digest}\n".encode(),
+            "published candidate image differs")
+    checksums = [f"{hashlib.sha256(data).hexdigest()}  _candidate/{name}" for name, data in assets.items()]
+    require(sorted(candidate_asset(release.tag, "SHA256SUMS").decode().splitlines()) == sorted(checksums),
+            "published candidate checksums differ")
+    return digest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--candidate-ref")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stable", action="store_true")
     mode.add_argument("--allow-published-rc1", action="store_true")
@@ -109,6 +146,8 @@ def main(argv=None):
             )
         if published_rc1:
             verify_published_rc1_assets()
+        elif args.candidate_ref or args.stable:
+            verify_candidate_assets(evidence, args.candidate_ref)
     except EvidenceError as exc:
         parser.exit(1, f"{exc}\n")
     except (OSError, subprocess.SubprocessError, yaml.YAMLError, KeyError, TypeError, ValueError, RecursionError):

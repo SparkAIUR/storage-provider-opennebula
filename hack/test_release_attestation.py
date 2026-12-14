@@ -1,11 +1,13 @@
 """Exercise compact validation, authenticated review binding, and promotion continuation."""
 
+import contextlib
 import copy
 import io
 import unittest
 import zipfile
 from unittest.mock import patch
 
+import check_committed_chart as chart
 import release_attestation as att
 import publish_rc1 as promotion
 from evidence_input import EvidenceError, canonical_json, strict_json_loads
@@ -194,6 +196,111 @@ class PublicationContinuationTest(unittest.TestCase):
 
 
 class CandidateTagQualificationTest(unittest.TestCase):
+    tag = "v0.6.0-rc.6.one.7.4.2"
+    ref = "refs/tags/" + tag
+
+    def test_candidate_compact_dispatch_and_summary(self):
+        fixture = fixtures.ProjectionTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.realistic_dispatch_fixture(3, snapshotter=False)
+        cb = strict_json_loads((fixture.restricted / "candidate.json").read_bytes())
+        rb = strict_json_loads((fixture.restricted / "native.json").read_bytes())
+        cb.update(chartVersion=self.tag[1:], sourceCommit="b" * 40, sourceTree="c" * 40,
+                  chartArchiveSHA256="d" * 64)
+        rb.update(sourceCommit=cb["sourceCommit"], sourceTree=cb["sourceTree"], providerVersion="7.4.2-1")
+        for row in rb["clusters"].values():
+            bundle = row["readback"]
+            bundle.pop("captureCompletedAt", None)
+            bundle["helmRelease"]["status"]["lastAttemptedRevision"] = cb["chartVersion"]
+        fixture.write_restricted(cb, rb)
+        data = att.build((fixture.restricted / "native.json").read_bytes(), cb, self.tag)
+        path = fixture.root / "dispatch.json"
+        path.write_text(canonical_json({"inputs": {"attestation_json": data.decode()}}))
+        files, candidate, digest = att.read_dispatch(path, target_ref=self.ref)
+        self.assertEqual(files, {att.FILE: data})
+        self.assertEqual(candidate["sourceTree"], cb["sourceTree"])
+        summary = att.promotion_summary(files, 99, self.ref)
+        self.assertEqual(summary["evidenceSHA256"], digest)
+        self.assertEqual(summary["chartArchiveSHA256"], cb["chartArchiveSHA256"])
+        self.assertEqual(summary["providerVersion"], "7.4.2-1")
+        self.assertNotIn("captureCompletedAt", summary["clusters"]["hpldb"])
+        promotion_root = fixture.root / "promotion"
+        promotion_root.mkdir()
+        with contextlib.chdir(promotion_root), patch.dict("os.environ", GITHUB_REF=self.ref,
+                GITHUB_RUN_ID="101", RUN_ID="99", GITHUB_SHA=cb["sourceCommit"], GITHUB_RUN_ATTEMPT="1",
+                GITHUB_REPOSITORY=att.REPO, STABLE_TAG="v0.6.0"):
+            folder = promotion_root / "qualification"
+            folder.mkdir()
+            (folder / att.FILE).write_bytes(data)
+            att.summarize_download()
+            run = {"id": 99, "head_sha": cb["sourceCommit"], "head_branch": self.tag, "run_attempt": 1,
+                   "actor": {"id": 1}, "triggering_actor": {"id": 1}, "event": "workflow_dispatch"}
+            artifacts = {"total_count": 1, "artifacts": [{"id": 7, "digest": "sha256:" + "f" * 64}]}
+            review = [{"state": "approved", "environments": [{"id": 3}], "user": {"type": "User", "id": 2},
+                       "comment": f"attempt=1 qualification-attestation-sha256={digest}"}]
+            with (patch.object(att, "require_run", return_value=run),
+                  patch.object(att, "api_json", side_effect=[artifacts, review, dict(run, id=101), review]),
+                  patch.object(att, "read_artifact", return_value=files),
+                  patch.object(att, "require_environment", return_value=3)):
+                att.verify_promotion()
+            bound = strict_json_loads((promotion_root / "qualification-summary.json").read_bytes())
+            self.assertEqual(bound["qualificationArtifactId"], 7)
+            self.assertEqual(bound["qualificationRunAttempt"], 1)
+        doc = strict_json_loads(data)
+        for changed in (dict(doc, dispatchRef=att.BRANCH), dict(doc, providerVersion="7.4.3-1"),
+                        dict(doc, inlinePayloadCharacters=65535), dict(doc, provenance={}),
+                        dict(doc, candidate=dict(candidate, chartArchiveSHA256="bad")),
+                        dict(doc, candidate=dict(candidate, images={})), dict(doc, clusters={})):
+            with self.assertRaises(EvidenceError):
+                att.load(canonical_json(changed).encode(), target_ref=self.ref)
+        for invalid in (data + b" ", data + b" " * 16384):
+            with self.assertRaises(EvidenceError):
+                att.load(invalid, target_ref=self.ref)
+        with self.assertRaises(EvidenceError):
+            att.read_dispatch(path)
+
+    def test_qualification_policy_coexistence_and_exact_tag_run(self):
+        config = {"id": 1, "can_admins_bypass": False,
+                  "deployment_branch_policy": {"custom_branch_policies": True},
+                  "protection_rules": [{"type": "required_reviewers", "prevent_self_review": True,
+                                        "reviewers": [{"id": 1}]}]}
+        branch = {"name": att.BRANCH, "type": "branch"}
+        tag = {"name": "v0.6.0-rc.*.one.7.4.*", "type": "tag"}
+        for ref in (self.ref, att.REF):
+            with patch.object(att, "api_json", side_effect=[config, {"branch_policies": [branch, tag]}]):
+                self.assertEqual(att.require_environment(att.QUALIFY_ENV, ref), 1)
+        for ref, policies in ((att.REF, [branch, branch, tag]), (self.ref, [branch])):
+            with patch.object(att, "api_json", side_effect=[config, {"branch_policies": policies}]):
+                with self.assertRaises(EvidenceError):
+                    att.require_environment(att.QUALIFY_ENV, ref)
+        run = {"id": 1, "run_attempt": 1, "head_branch": self.tag, "head_sha": "b" * 40,
+               "event": "workflow_dispatch", "path": ".github/workflows/native-qualification.yaml",
+               "repository": {"full_name": att.REPO}, "head_repository": {"full_name": att.REPO},
+               "status": "completed", "conclusion": "success"}
+        with patch.dict("os.environ", GITHUB_SHA=run["head_sha"]):
+            for changed in (dict(run, head_branch=None), dict(run, head_branch=att.BRANCH),
+                            dict(run, run_attempt=2), dict(run, path=run["path"] + "@main")):
+                with patch.object(att, "api_json", side_effect=[run, changed]), self.assertRaises(EvidenceError):
+                    att.require_run(1, successful=True, ref=self.ref)
+
+    def test_published_candidate_assets(self):
+        pin = "ghcr.io/sparkaiur/opennebula-csi@sha256:" + "7" * 64
+        evidence = {"sourceCommit": "b" * 40, "sourceTree": "c" * 40, "chartVersion": self.tag[1:],
+                    "chartArchiveSHA256": att.sha(b"archive"), "images": {"opennebula-csi": pin}}
+        assets = {"image.txt": (pin + "\n").encode(), "source-commit.txt": b"b" * 40 + b"\n",
+                  "source-tree.txt": b"c" * 40 + b"\n", f"opennebula-csi-{self.tag[1:]}.tgz": b"archive"}
+        assets["SHA256SUMS"] = "".join(f"{att.sha(data)}  _candidate/{name}\n"
+                                        for name, data in assets.items()).encode()
+        with (patch.object(chart, "git_output", return_value=b"b" * 40),
+              patch.object(chart, "candidate_asset", side_effect=lambda tag, name: assets[name])):
+            chart.verify_candidate_assets(evidence, self.ref)
+            with self.assertRaisesRegex(EvidenceError, "archive"):
+                chart.verify_candidate_assets(dict(evidence, chartArchiveSHA256="0" * 64), self.ref)
+            assets["image.txt"] = b"wrong"
+            with self.assertRaisesRegex(EvidenceError, "image"):
+                chart.verify_candidate_assets(evidence, self.ref)
+
     def test_candidate_tag_dispatch_records_742_revision_qualification(self):
         fixture = fixtures.ProjectionTest()
         fixture.setUp()

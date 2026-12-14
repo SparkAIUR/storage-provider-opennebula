@@ -49,7 +49,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py record
-          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --allow-published-rc1 --evidence qualified-candidate.json --source-commit "$GITHUB_SHA"
+          mode=(--allow-published-rc1)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            mode=(--candidate-ref "$GITHUB_REF")
+          fi
+          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py "${mode[@]}" --evidence qualified-candidate.json --source-commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ github.ref == 'refs/heads/release/csi-0.6.0' && 'native-qualification-1' || 'native-qualification' }}

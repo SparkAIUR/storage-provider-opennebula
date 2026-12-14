@@ -29,31 +29,50 @@ type ControllerLeadership struct {
 	mu               sync.RWMutex
 	generation       uint64
 	runElection      func(context.Context)
-	onStartedLeading func(context.Context)
+	termCtx          context.Context
+	cancelTerm       context.CancelFunc
+	reloadMu         sync.Mutex
+	onStartedLeading func(context.Context) error
 }
 
-func (l *ControllerLeadership) SetOnStartedLeading(fn func(context.Context)) {
+func (l *ControllerLeadership) SetOnStartedLeading(hook any) {
 	if l == nil {
 		return
 	}
 	l.mu.Lock()
-	l.onStartedLeading = fn
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	// Keep compatibility with callers that register a notification-only callback.
+	switch fn := hook.(type) {
+	case nil:
+		l.onStartedLeading = nil
+	case func(context.Context) error:
+		l.onStartedLeading = fn
+	case func(context.Context):
+		l.onStartedLeading = func(ctx context.Context) error { fn(ctx); return nil }
+	default:
+		panic("invalid leadership callback")
+	}
 }
 
-func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) {
-	if l == nil {
-		return
-	}
+func (l *ControllerLeadership) runStartedLeadingHook(ctx context.Context) error {
 	l.mu.RLock()
 	fn := l.onStartedLeading
 	l.mu.RUnlock()
 	if fn == nil {
-		return
+		return nil
+	}
+	// A delayed callback from an old term must finish before a new reload.
+	l.reloadMu.Lock()
+	defer l.reloadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	reloadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	fn(reloadCtx)
+	if err := fn(reloadCtx); err != nil {
+		return err
+	}
+	return reloadCtx.Err()
 }
 
 func NewControllerLeadership(ctx context.Context, cfg config.CSIPluginConfig) (*ControllerLeadership, error) {
@@ -156,10 +175,26 @@ func (l *ControllerLeadership) startedLeading(leaderCtx context.Context) {
 	}
 	l.generation++
 	term := l.generation
+	if l.cancelTerm != nil {
+		l.cancelTerm()
+	}
+	l.termCtx, l.cancelTerm = context.WithCancel(leaderCtx)
+	leaderCtx = l.termCtx
 	l.isLeader.Store(false)
 	l.mu.Unlock()
 
-	l.runStartedLeadingHook(leaderCtx)
+	for delay := 250 * time.Millisecond; ; delay = min(5*time.Second, 2*delay) {
+		err := l.runStartedLeadingHook(leaderCtx)
+		if err == nil {
+			break
+		}
+		klog.ErrorS(err, "Leader state reload failed, keeping admission closed")
+		select {
+		case <-leaderCtx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -173,6 +208,9 @@ func (l *ControllerLeadership) startedLeading(leaderCtx context.Context) {
 func (l *ControllerLeadership) stoppedLeading() {
 	l.mu.Lock()
 	l.generation++
+	if l.cancelTerm != nil {
+		l.cancelTerm()
+	}
 	l.isLeader.Store(false)
 	l.mu.Unlock()
 	klog.InfoS("Controller leader election lost", "leaseName", l.leaseName, "leaseNamespace", l.leaseNamespace, "identity", l.identity)

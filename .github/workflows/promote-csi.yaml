@@ -21,7 +21,7 @@ concurrency:
 permissions: {}
 jobs:
   promote:
-    if: startsWith(github.ref, 'refs/tags/') && inputs.qualification_artifact_id == '' && inputs.qualification_artifact_digest == ''
+    if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.run_attempt == 1 && startsWith(github.ref, 'refs/tags/v0.6.0-rc.') && inputs.qualification_artifact_id == '' && inputs.qualification_artifact_digest == ''
     environment: csi-stable-promotion
     permissions: {contents: write, packages: write, actions: read}
     runs-on: spark
@@ -29,44 +29,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Require configured protected publication environment
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/environments/csi-stable-promotion" > environment.json
-          python3 - <<'PYCODE'
-          import json
-          rules=json.load(open('environment.json'))['protection_rules']
-          assert any(r['type']=='required_reviewers' and r.get('reviewers') for r in rules), 'Configure required reviewers before publication/qualification'
-          PYCODE
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.13.8"
       - name: Download trusted qualification artifact
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ inputs.qualification_run }}
         run: |
-          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
-          python3 - <<'PY'
-          import json,os
-          run=json.load(open('run.json'))
-          workflow_path, separator, ref = run['path'].partition('@')
-          assert workflow_path=='.github/workflows/native-qualification.yaml' and (not separator or ref)
-          assert run['head_sha']==os.environ['GITHUB_SHA'] and run['conclusion']=='success'
-          assert run['event']=='workflow_dispatch'
-          PY
+          uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py check-run
           gh run download "$RUN_ID" --name native-qualification --dir qualification
-          test "$(cd qualification && ls -A | LC_ALL=C sort | tr '\n' ' ')" = "candidate.json native-projection.json "
-          for name in candidate.json native-projection.json; do
-            test -f "qualification/$name"
-            test ! -L "qualification/$name"
-          done
-          python3 hack/upgrade_evidence.py summary --candidate qualification/candidate.json --evidence qualification/native-projection.json --qualification-run "$RUN_ID" > qualification-summary.json
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-        with:
-          version: "0.13.8"
+          uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py summary
       - name: Enforce stable publication hold
         run: |
-          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --stable --evidence qualification-summary.json --source-commit "$GITHUB_SHA"
+          uv run --no-project --with PyYAML==6.0.3 python hack/check_committed_chart.py --stable --candidate-ref "$GITHUB_REF" --evidence qualification-summary.json --source-commit "$GITHUB_SHA"
+      - name: Verify candidate tag, first attempts and independent approvals
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.qualification_run }}
+          STABLE_TAG: ${{ inputs.stable_tag }}
+        run: uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py verify-promotion
       - uses: azure/setup-helm@v4
         with:
           version: v3.21.4
@@ -90,7 +72,11 @@ jobs:
             tag_status=$?
             test "$tag_status" -eq 2
           fi
-          uv run --no-project --with PyYAML==6.0.3 python hack/promote_chart.py --candidate qualification/candidate.json --receipt qualification/native-projection.json --version "${STABLE_TAG#v}" --output _stable
+          if test -f qualification/qualification-attestation.json; then
+            uv run --no-project --with PyYAML==6.0.3 python hack/release_attestation.py build-chart
+          else
+            uv run --no-project --with PyYAML==6.0.3 python hack/promote_chart.py --candidate qualification/candidate.json --receipt qualification/native-projection.json --version "${STABLE_TAG#v}" --output _stable
+          fi
           python3 hack/guard_candidate_publication.py --stable --tag "$STABLE_TAG"
           IMAGE="$(python3 -c 'import json;print(json.load(open("qualification/candidate.json"))["images"]["opennebula-csi"])')"
           [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
