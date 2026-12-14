@@ -273,7 +273,7 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 	for _, field := range image.Fields {
 		key := field.XMLName.Local
 		switch key {
-		case "ID", "NAME", "PERSISTENT", "SIZE":
+		case "ID", "NAME", "PERSISTENT", "SIZE", "FS":
 		case "STATE", "RUNNING_VMS", "CLONING_OPS", "DATASTORE_ID", "VMS", "SOURCE", "SNAPSHOTS":
 		default:
 			continue
@@ -281,7 +281,7 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 		if seen[key] {
 			return fmt.Errorf("%w: repeated image field %s", ErrConflictingAttachmentEvidence, key)
 		}
-		if key == "DATASTORE_ID" || slices.Contains(required, key) || (key == "PERSISTENT" && slices.Contains(required, "SIZE")) {
+		if key == "FS" || key == "DATASTORE_ID" || slices.Contains(required, key) || (key == "PERSISTENT" && slices.Contains(required, "SIZE")) {
 			invalid := func() error {
 				return fmt.Errorf("%w: required image field %s is invalid", ErrConflictingAttachmentEvidence, key)
 			}
@@ -296,8 +296,8 @@ func validateImageAuthorityXML(data []byte, required ...string) error {
 						return invalid()
 					}
 				}
-			case "NAME":
-				if len(field.Children) != 0 || strings.TrimSpace(field.Value) == "" {
+			case "NAME", "FS":
+				if field.XMLName.Space != "" || len(field.Children) != 0 || strings.TrimSpace(field.Value) == "" {
 					return invalid()
 				}
 			default:

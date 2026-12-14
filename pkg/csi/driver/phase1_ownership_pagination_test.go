@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func exclusiveDiskImage(body string) string {
@@ -30,6 +32,11 @@ func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 		{"self", owned + "<CSI_IMAGE_ID>99</CSI_IMAGE_ID>", false, false, codes.AlreadyExists},
 		{"validation", owned + "<CSI_VALIDATION_CLAIM_UID>other</CSI_VALIDATION_CLAIM_UID>", false, false, codes.AlreadyExists},
 		{"fs", owned + "<FS>ext4</FS>", false, false, codes.AlreadyExists},
+		{"omitted prefix", owned + "<DEV_PREFIX>VD</DEV_PREFIX>", false, false, codes.OK},
+		{"conflicting fs", owned + "<FS>xfs</FS>", false, false, codes.AlreadyExists},
+		{"root fs", owned, false, false, codes.AlreadyExists},
+		{"duplicate root fs", owned, false, false, codes.Unavailable},
+		{"both fs", owned + "<FS>XFS</FS>", false, false, codes.OK},
 		{"prefix", owned + "<DEV_PREFIX>vd</DEV_PREFIX>", false, false, codes.AlreadyExists},
 		{"shareable", owned, false, false, codes.AlreadyExists},
 		{"nonpersistent", owned, false, false, codes.AlreadyExists},
@@ -48,6 +55,14 @@ func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 			wire.mu.Lock()
 			wire.imageTemplateFields = tc.owner
 			wire.alterDirectImage = func(body string) string {
+				switch tc.name {
+				case "root fs", "conflicting fs":
+					body = strings.Replace(body, "</IMAGE>", "<FS>ext4</FS></IMAGE>", 1)
+				case "duplicate root fs":
+					body = strings.Replace(body, "</IMAGE>", "<FS>xfs</FS><FS>xfs</FS></IMAGE>", 1)
+				case "both fs":
+					body = strings.Replace(body, "</IMAGE>", "<FS>xfs</FS></IMAGE>", 1)
+				}
 				if tc.name == "shareable" {
 					return body
 				}
@@ -67,12 +82,19 @@ func TestPhase1CreateVolumeReplayOwnership(t *testing.T) {
 			cs := NewControllerServer(newStickyTestDriver(t), provider, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
+			params := map[string]string{storageClassParamDatastoreIDs: "100"}
+			if tc.name == "prefix" {
+				params["devPrefix"] = "sd"
+			}
 			resp, err := cs.CreateVolume(ctx, &csi.CreateVolumeRequest{
 				Name: "volume-test", CapacityRange: &csi.CapacityRange{RequiredBytes: 128 << 20},
 				VolumeCapabilities: []*csi.VolumeCapability{newPublishReq("volume-test", "worker").VolumeCapability},
-				Parameters:         map[string]string{storageClassParamDatastoreIDs: "100"},
+				Parameters:         params,
 			})
 			require.Equal(t, tc.want, status.Code(err), "%v", err)
+			if tc.name == "omitted prefix" {
+				require.Equal(t, "vd", resp.Volume.VolumeContext["devPrefix"])
+			}
 			if tc.want == codes.OK {
 				require.EqualValues(t, 128<<20, resp.GetVolume().GetCapacityBytes())
 			} else {
@@ -205,4 +227,36 @@ func TestPhase1SnapshotCapabilities(t *testing.T) {
 		require.True(t, list)
 		require.Equal(t, enabled, create)
 	}
+}
+
+func TestHotplugQueueDefaultNamespace(t *testing.T) {
+	q := NewHotplugQueueManager(nil, "", nil, 0, 0)
+	require.Equal(t, namespaceFromServiceAccount(), q.namespace)
+	require.NotEmpty(t, q.namespace)
+}
+
+func TestQuarantinePeerCacheMiss(t *testing.T) {
+	rt := &KubeRuntime{enabled: true, client: fake.NewSimpleClientset()}
+	a, b := NewVolumeQuarantineManager(rt, "default"), NewVolumeQuarantineManager(rt, "default")
+	_, _, err := a.MarkFailure(t.Context(), VolumeQuarantineState{VolumeID: "vol", Reason: "drift"}, 1, time.Hour)
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, b.Clear(t.Context(), "vol"))
+	}
+	cm, err := a.GetConfigMap(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, cm.Data, "vol")
+}
+
+func TestPhase1PublishRejectsLegacyFill(t *testing.T) {
+	cs := NewControllerServer(newStickyTestDriver(t), nil, nil)
+	binding := &VolumeRuntimeContext{verifiedClaimBinding: true, pvUID: "pv", PVCUID: "pvc", PVCAnnotations: map[string]string{annotationLastNodePref: "worker"}}
+	pv := &corev1.PersistentVolume{}
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{}
+	for _, key := range []string{annotationPreferredLastNode, annotationLegacyLastAttachedNode, annotationLastNodePref} {
+		pv.Annotations = map[string]string{key: "worker"}
+		require.False(t, cs.verifiedPublishFill(binding, pv, "worker"), key)
+	}
+	pv.Annotations = map[string]string{annotationPlacementSummary: `{"lastAttachedNode":"worker"}`}
+	require.False(t, cs.verifiedPublishFill(binding, pv, "worker"))
 }

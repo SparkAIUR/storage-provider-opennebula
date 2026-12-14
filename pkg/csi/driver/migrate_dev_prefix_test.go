@@ -99,7 +99,7 @@ func TestQuarantinePhysicalHoldSurvivesVolumeDeletion(t *testing.T) {
 	m := d.hostArtifactQuarantine
 	state, _, err := m.MarkFailure(ctx, HostArtifactQuarantineState{Key: "vm-11.disk-2", VolumeID: "a", VMID: 11, DiskID: 2, NodeName: "node", LVName: "lv-one-11-2"}, 1, time.Hour)
 	require.NoError(t, err)
-	server.cleanupDeletedVolumeState(ctx, "a")
+	require.NoError(t, server.cleanupDeletedVolumeState(ctx, "a"))
 	r := &AttachmentReconciler{server: server}
 	r.cleanupStaleDriverState(ctx, nil, nil, nil)
 	require.NoError(t, m.LoadFromConfigMap(ctx))
@@ -202,4 +202,25 @@ func TestQuarantineClearByVolumePreservesReusedSlot(t *testing.T) {
 	require.True(t, injected)
 	require.NoError(t, m.LoadFromConfigMap(ctx))
 	require.Equal(t, replacement, m.Snapshot()[old.Key])
+}
+
+func TestQuarantinePeerHostClear(t *testing.T) {
+	rt := &KubeRuntime{enabled: true, client: fake.NewSimpleClientset()}
+	a, b := NewHostArtifactQuarantineManager(rt, "default"), NewHostArtifactQuarantineManager(rt, "default")
+	hold, _, err := a.MarkFailure(t.Context(), HostArtifactQuarantineState{Key: "vm-11.disk-2", VMID: 11, DiskID: 2, VolumeID: "vol", NodeName: "worker"}, 1, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, b.Clear(t.Context(), hold.Key))
+	require.NoError(t, b.ClearByVolume(t.Context(), "vol"))
+	cm, err := a.GetConfigMap(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, cm.Data, hold.Key)
+}
+
+func TestQuarantineCleanupReadFailure(t *testing.T) {
+	d := newStickyTestDriver(t)
+	client := fake.NewSimpleClientset()
+	d.volumeQuarantine = NewVolumeQuarantineManager(&KubeRuntime{enabled: true, client: client}, "default")
+	client.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, fmt.Errorf("read refused") })
+	server := NewControllerServer(d, nil, nil)
+	require.Equal(t, codes.Unavailable, status.Code(server.cleanupDeletedVolumeState(t.Context(), "vol")))
 }

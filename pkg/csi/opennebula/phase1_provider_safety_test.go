@@ -342,3 +342,31 @@ func TestPhase1ExpansionLimits(t *testing.T) {
 	_, err = shared.ExpandSharedVolume(WithExpansionLimit(t.Context(), 2<<20), req.SourceVolumeID, 2<<20, req.Secrets)
 	require.Equal(t, codes.OutOfRange, status.Code(err))
 }
+
+const snapshotMetadata74 = "<ALLOW_ORPHANS>NO</ALLOW_ORPHANS><CURRENT_BASE>-1</CURRENT_BASE><NEXT_SNAPSHOT>0</NEXT_SNAPSHOT>"
+
+func TestPhase1SnapshotMetadata(t *testing.T) {
+	for _, extra := range []string{"", "<SNAPSHOT><ID>0</ID></SNAPSHOT>"} {
+		image, err := decodeSnapshotImage([]byte("<IMAGE><ID>1</ID><NAME>x</NAME><SNAPSHOTS>" + snapshotMetadata74 + extra + "</SNAPSHOTS></IMAGE>"))
+		require.NoError(t, err)
+		require.Equal(t, -1, image.Snapshots.CurrentBase)
+		require.Len(t, image.Snapshots.Snapshots, strings.Count(extra, "<SNAPSHOT>"))
+	}
+	for _, bad := range []string{"<ALLOW_ORPHANS>maybe</ALLOW_ORPHANS>", "<CURRENT_BASE>-2</CURRENT_BASE>", "<NEXT_SNAPSHOT>-1</NEXT_SNAPSHOT>", "<NEXT_SNAPSHOT><ID>1</ID></NEXT_SNAPSHOT>", snapshotMetadata74 + snapshotMetadata74, "</SNAPSHOTS><SNAPSHOTS>", "<SNAPSHOT><ID>bad</ID></SNAPSHOT>"} {
+		_, err := decodeSnapshotImage([]byte("<IMAGE><ID>1</ID><NAME>x</NAME><SNAPSHOTS>" + bad + "</SNAPSHOTS></IMAGE>"))
+		require.Error(t, err, bad)
+	}
+}
+
+func TestPhase1ExpansionRoundedRetry(t *testing.T) {
+	disk, state := growthCompatibilityFixture(t, "7.4.2", false)
+	const rounded = 256 * sizeConversion
+	for range 2 {
+		size, err := disk.ExpandVolume(WithExpansionLimit(t.Context(), rounded), "volume-test", rounded-1, false)
+		require.NoError(t, err)
+		require.EqualValues(t, rounded, size)
+	}
+	require.EqualValues(t, 1, state.resizeCalls.Load())
+	_, err := disk.ExpandVolume(WithExpansionLimit(t.Context(), rounded-1), "volume-test", rounded-1, false)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+}

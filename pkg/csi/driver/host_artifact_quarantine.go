@@ -51,6 +51,7 @@ func NewHostArtifactQuarantineManager(runtime *KubeRuntime, namespace string) *H
 	m.init(runtime, namespace, hostArtifactStateConfigMapName, ConfigMapJSONStoreOptions[HostArtifactQuarantineState]{
 		DefaultNamespace: true,
 		UseAuthorityJSON: true,
+		Quarantine:       true,
 		StateLabel:       "host artifact quarantine state",
 		PruneEntry:       func(raw string, now time.Time) bool { return pruneQuarantine(raw, now, hostQuarantineExpired) },
 		DecodeEntry: func(key, _ string, state *HostArtifactQuarantineState) (string, bool) {
@@ -357,6 +358,9 @@ func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volum
 		return nil
 	}
 	entries := m.Snapshot()
+	now := time.Now().UTC()
+	// A cold manager can collect expired entries. Never replace a cached
+	// observation with a newer peer hold before the conditional delete.
 	if m.Enabled() {
 		cm, err := m.GetConfigMap(ctx)
 		if err != nil && !errors.IsNotFound(err) {
@@ -364,14 +368,16 @@ func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volum
 		}
 		if err == nil {
 			for key, raw := range cm.Data {
+				if _, cached := entries[key]; cached {
+					continue
+				}
 				var state HostArtifactQuarantineState
-				if decodeAttachmentQuarantine(raw, &state) == nil && state.Key == key {
+				if decodeAttachmentQuarantine(raw, &state) == nil && state.Key == key && hostQuarantineExpired(state, now) {
 					entries[key] = state
 				}
 			}
 		}
 	}
-	now := time.Now().UTC()
 	var firstErr error
 	for key, state := range entries {
 		if strings.TrimSpace(state.VolumeID) != volumeID || retainPhysicalHold(state, now) {

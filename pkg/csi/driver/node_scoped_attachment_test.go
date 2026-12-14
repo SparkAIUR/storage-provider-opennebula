@@ -8020,7 +8020,14 @@ func TestControllerPublishReplacementAttachRetry(t *testing.T) {
 								held, err := s.readAttachmentHistory(ctx, volume)
 								require.NoError(t, err)
 								require.Equal(t, received, held)
-								require.NoError(t, fresh.volumeQuarantine.Clear(ctx, volume))
+								// Simulate an operator resolving the observed hold before rebinding.
+								require.NoError(t, fresh.volumeQuarantine.RefreshEntry(ctx, volume))
+								observed, present := fresh.volumeQuarantine.Get(volume)
+								require.True(t, present)
+								require.Equal(t, volume, observed.VolumeID)
+								cleared, err := fresh.volumeQuarantine.removeObserved(ctx, volume, observed)
+								require.NoError(t, err)
+								require.True(t, cleared)
 								pvs, claims := kube.CoreV1().PersistentVolumes(), kube.CoreV1().PersistentVolumeClaims(pvc.Namespace)
 								current, err := pvs.Get(ctx, pv.Name, metav1.GetOptions{})
 								require.NoError(t, err)
@@ -10854,7 +10861,7 @@ func TestPublishMoveSurfacesFailedCleanupOfUnsentReservation(t *testing.T) {
 }
 
 func TestControllerPublishPlacementReadmission(t *testing.T) {
-	for _, mode := range []string{"initial", "queued", "post-resize", "persistent", "read error", "grant", "migration", "pin"} {
+	for _, mode := range []string{"initial", "queued", "post-resize", "persistent", "read error", "grant", "migration", "pin", "legacy preferred"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			const volume = "volume-test"
@@ -10872,6 +10879,8 @@ func TestControllerPublishPlacementReadmission(t *testing.T) {
 					fresh.Annotations[annotationPlacementSummary] = `{"backend":"ceph","selectionPolicy":"least-used","datastoreID":1,"datastoreName":"default"}`
 				}
 				switch mode {
+				case "legacy preferred":
+					fresh.Annotations[annotationPreferredLastNode] = node.Name
 				case "grant":
 					fresh.Annotations[annotationAllowCrossNodeUntil] = "2099-01-01T00:00:00Z"
 				case "migration":

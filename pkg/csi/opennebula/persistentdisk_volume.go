@@ -273,13 +273,11 @@ func (p *PersistentDiskVolumeProvider) readDeletionImage(ctx context.Context, id
 		return nil, err
 	}
 	data := []byte(response.Body())
-	var inventory struct {
-		Containers []imageAuthorityField `xml:"SNAPSHOTS"`
-	}
+	var inventory snapshotInventory
 	if xml.Unmarshal(data, &inventory) != nil {
 		return nil, fmt.Errorf("%w: malformed deletion evidence", ErrConflictingAttachmentEvidence)
 	}
-	if err := validateSnapshotContainers(inventory.Containers); err != nil {
+	if _, err := validateSnapshotContainers(inventory.Containers); err != nil {
 		return nil, err
 	}
 	info, err := decodeScopedImageInfo(data, "STATE", "RUNNING_VMS", "VMS", "CLONING_OPS")
