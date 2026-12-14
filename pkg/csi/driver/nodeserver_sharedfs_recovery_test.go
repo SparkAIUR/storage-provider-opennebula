@@ -712,24 +712,32 @@ func TestSharedFilesystemRejectsMountOptionAndFieldInjection(t *testing.T) {
 			mutate func(*csi.NodeStageVolumeRequest)
 		}{
 			{
-				name:   "secret mount option",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "secret=evil" },
+				name: "secret mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.PublishContext[sharedPublishContextCephFSMounts] = "secret=evil"
+				},
 			},
 			{
-				name:   "secretfile mount option",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "secretfile=/etc/shadow" },
+				name: "secretfile mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.PublishContext[sharedPublishContextCephFSMounts] = "secretfile=/etc/shadow"
+				},
 			},
 			{
-				name:   "mon_addr mount option",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMounts] = "mon_addr=1.2.3.4" },
+				name: "mon_addr mount option",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.PublishContext[sharedPublishContextCephFSMounts] = "mon_addr=1.2.3.4"
+				},
 			},
 			{
 				name:   "leading dash mount flag",
 				mutate: func(r *csi.NodeStageVolumeRequest) { r.VolumeCapability.GetMount().MountFlags = []string{"-oexec"} },
 			},
 			{
-				name:   "newline in userKey",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.Secrets[sharedNodeStageSecretUserKeyKey] = "abc\n[client.admin]" },
+				name: "newline in userKey",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.Secrets[sharedNodeStageSecretUserKeyKey] = "abc\n[client.admin]"
+				},
 			},
 			{
 				name:   "invalid userID",
@@ -740,12 +748,16 @@ func TestSharedFilesystemRejectsMountOptionAndFieldInjection(t *testing.T) {
 				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSFSName] = "cephfs,ro" },
 			},
 			{
-				name:   "subpath traversal",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSSubpath] = "/volumes/../etc" },
+				name: "subpath traversal",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.PublishContext[sharedPublishContextCephFSSubpath] = "/volumes/../etc"
+				},
 			},
 			{
-				name:   "monitor injection",
-				mutate: func(r *csi.NodeStageVolumeRequest) { r.PublishContext[sharedPublishContextCephFSMonitors] = "10.0.0.1/bad" },
+				name: "monitor injection",
+				mutate: func(r *csi.NodeStageVolumeRequest) {
+					r.PublishContext[sharedPublishContextCephFSMonitors] = "10.0.0.1/bad"
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -860,4 +872,25 @@ func TestResolveSharedFilesystemDatastoreWithoutOneAuth(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "ONE_AUTH is not configured")
 	})
+}
+
+func TestSharedFilesystemReconstructUsesOnlyOwnStageOptions(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	ns := getTestNodeServer(nil)
+	id, first, _ := stageSharedFilesystemFixture(t, ns, "readonly")
+	_, second, _ := sharedFilesystemFixturePaths(t, ns, "writable")
+	other, ok, err := ns.sharedFilesystemRecovery.store.Load(id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	other.StageMountOptions = []string{"ro", "noexec"}
+	require.NoError(t, ns.sharedFilesystemRecovery.store.Save(other))
+	_, _, err = ensureSharedFilesystemCredentials(second, other.UserID, kernelFixtureKey)
+	require.NoError(t, err)
+	cache := map[int]opennebula.Datastore{}
+	_, err = ns.reconstructSharedFilesystemSessionFromMount(t.Context(), mount.MountPoint{Path: first, Type: "fuse.ceph-fuse", Opts: other.StageMountOptions}, nil, cache)
+	require.NoError(t, err)
+	session, err := ns.reconstructSharedFilesystemSessionFromMount(t.Context(), mount.MountPoint{Path: second, Type: "fuse.ceph-fuse", Opts: []string{"rw", "nosuid"}}, nil, cache)
+	require.NoError(t, err)
+	require.Equal(t, other.Monitors, session.Monitors)
+	require.Equal(t, []string{"nosuid"}, session.StageMountOptions)
 }

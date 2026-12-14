@@ -14,6 +14,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	mount "k8s.io/mount-utils"
@@ -387,4 +388,149 @@ func TestPhase1NodeRejectsNonKubeletUnstage(t *testing.T) {
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
 	}
 	require.DirExists(t, req.StagingTargetPath)
+}
+
+func requireNodeReason(t *testing.T, err error, code codes.Code, reason string) {
+	t.Helper()
+	require.Equal(t, code, status.Code(err))
+	details := status.Convert(err).Details()
+	require.Len(t, details, 1)
+	info := details[0].(*errdetails.ErrorInfo)
+	require.Equal(t, "csi.opennebula.io", info.Domain)
+	require.Equal(t, reason, info.Reason)
+}
+
+func TestPhase1NodeStatsBoundaryAndReasons(t *testing.T) {
+	ns := getTestNodeServer(nil)
+	path := t.TempDir()
+	req := &csi.NodeGetVolumeStatsRequest{VolumeId: "disk", VolumePath: path}
+	_, err := ns.NodeGetVolumeStats(t.Context(), req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	old := nodeVolumePathStat
+	defer func() { nodeVolumePathStat = old }()
+	for _, cause := range []error{unix.EIO, unix.ESTALE, unix.ENXIO, unix.ENODEV, unix.ENOTCONN} {
+		nodeVolumePathStat = func(string) (os.FileInfo, error) { return nil, cause }
+		req.VolumeId = "cephfs:sentinel"
+		_, err = ns.NodeGetVolumeStats(t.Context(), req)
+		reason := "cephfs_mount_io_error"
+		if cause == unix.ENOTCONN {
+			reason = "cephfs_mount_stale"
+		}
+		requireNodeReason(t, err, codes.FailedPrecondition, reason)
+	}
+	ns.localDiskSessions = newLocalDiskSessionStore(t.TempDir())
+	req.VolumeId = "disk"
+	nodeVolumePathStat = func(string) (os.FileInfo, error) { return nil, unix.EIO }
+	_, err = ns.NodeGetVolumeStats(t.Context(), req)
+	requireNodeReason(t, err, codes.FailedPrecondition, "local_disk_stale")
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	nodeVolumePathStat = func(string) (os.FileInfo, error) { close(entered); <-release; return old(path) }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := ns.NodeGetVolumeStats(ctx, req); done <- err }()
+	<-entered
+	cancel()
+	defer close(release)
+	select {
+	case err := <-done:
+		require.Equal(t, codes.Canceled, status.Code(err))
+	case <-time.After(time.Second):
+		t.Fatal("stat blocked RPC cancellation")
+	}
+}
+
+func TestPhase1NodeSharedTeardownContext(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	ns := getTestNodeServer(nil)
+	id, stage, target := stageSharedFilesystemFixture(t, ns, "deadline")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := ns.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
+	requireNodeReason(t, err, codes.Canceled, "sharedfs_unpublish_deadline")
+	ns.sharedFS.unmount = func(context.Context, string) error { return context.DeadlineExceeded }
+	_, err = ns.NodeUnstageVolume(t.Context(), &csi.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: stage})
+	requireNodeReason(t, err, codes.DeadlineExceeded, "sharedfs_cleanup_deadline")
+	_, err = ns.NodeExpandVolume(t.Context(), &csi.NodeExpandVolumeRequest{VolumeId: id, VolumePath: stage, CapacityRange: &csi.CapacityRange{RequiredBytes: 42}, VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}}}})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+func TestPhase1NodeUnpublishRejectsForeignRoot(t *testing.T) {
+	ns := getTestNodeServer(nil)
+	ns.localDiskSessions = newLocalDiskSessionStore(t.TempDir())
+	stage, target := t.TempDir(), t.TempDir()
+	device := filepath.Join(t.TempDir(), "disk")
+	require.NoError(t, os.WriteFile(device, nil, 0600))
+	require.NoError(t, ns.localDiskSessions.Save(localDiskSession{VolumeID: "disk", DevicePath: device, FSType: "ext4", StagingTargetPath: stage, PublishedTargets: []localDiskPublishedTarget{{TargetPath: target}}}))
+	ns.localMountInfo = func() ([]mount.MountInfo, error) {
+		return []mount.MountInfo{{MountPoint: stage, Root: "/", FsType: "ext4", Source: device}, {MountPoint: target, Root: "/foreign", FsType: "ext4", Source: device}}, nil
+	}
+	_, err := ns.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: "disk", TargetPath: target})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.DirExists(t, target)
+}
+
+func TestPhase1NodeUnstageDeadlineWhileStoreBusy(t *testing.T) {
+	withSharedFilesystemTestPaths(t)
+	ns := getTestNodeServer(nil)
+	id, stage, _ := stageSharedFilesystemFixture(t, ns, "busy-store")
+	store := ns.sharedFilesystemRecovery.store
+	store.mu.Lock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ns.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: stage})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		store.mu.Unlock()
+		requireNodeReason(t, err, codes.DeadlineExceeded, "sharedfs_cleanup_deadline")
+	case <-time.After(time.Second):
+		store.mu.Unlock()
+		t.Fatal("session IO blocked cleanup deadline")
+	}
+	wait, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	_, release, err := ns.lockSharedFilesystemOperation(wait, id)
+	require.NoError(t, err)
+	defer release()
+	session, ok, err := store.Load(id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, session.Unstaging)
+}
+
+func TestPhase1NodeBlockUnpublishChecksRdevAndPersistence(t *testing.T) {
+	ns, req, device := phase1Disk(t)
+	target := filepath.Join(filepath.Dir(req.StagingTargetPath), "block")
+	require.NoError(t, os.WriteFile(target, nil, 0600))
+	session := localDiskSession{VolumeID: req.VolumeId, DevicePath: device, StagingTargetPath: req.StagingTargetPath, PublishedTargets: []localDiskPublishedTarget{{TargetPath: target}}}
+	require.NoError(t, ns.localDiskSessions.Save(session))
+	ns.localMountInfo = func() ([]mount.MountInfo, error) {
+		return []mount.MountInfo{{MountPoint: target, Source: "devtmpfs", Root: "/vda"}}, nil
+	}
+	old := nodeDeviceStat
+	defer func() { nodeDeviceStat = old }()
+	nodeDeviceStat = func(path string, stat *unix.Stat_t) error {
+		stat.Mode = unix.S_IFBLK
+		stat.Rdev = 1
+		if path == target {
+			stat.Rdev = 2
+		}
+		return nil
+	}
+	unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: target}
+	_, err := ns.NodeUnpublishVolume(t.Context(), unpublish)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.FileExists(t, target)
+	ns.localMountInfo = func() ([]mount.MountInfo, error) { return nil, nil }
+	require.NoError(t, os.Mkdir(ns.localDiskSessions.pathForVolume(req.VolumeId)+".tmp", 0700))
+	_, err = ns.NodeUnpublishVolume(t.Context(), unpublish)
+	require.Equal(t, codes.Internal, status.Code(err))
+	saved, ok, err := ns.localDiskSessions.Load(req.VolumeId)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, saved.PublishedTargets, 1)
 }

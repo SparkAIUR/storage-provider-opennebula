@@ -99,7 +99,7 @@ func (s *localDiskSessionStore) Save(session localDiskSession) error {
 	normalizeLocalDiskIdentity(session.Identity)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.MkdirAll(s.root, 0o755); err != nil {
+	if err := ensurePrivateSessionDirectory(s.root); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(session, "", "  ")
@@ -368,9 +368,9 @@ func checkLocalDiskDirectory(stage string) error {
 	current := "/"
 	for _, part := range strings.Split(strings.TrimPrefix(stage, "/"), "/") {
 		current = filepath.Join(current, part)
-		// macOS temp directories use the system /var alias.
-		if runtime.GOOS == "darwin" && current == "/var" {
-			if destination, err := os.Readlink(current); err == nil && destination == "private/var" {
+		// macOS temp directories use the system /var and /tmp aliases.
+		if runtime.GOOS == "darwin" && (current == "/var" || current == "/tmp") {
+			if destination, err := os.Readlink(current); err == nil && destination == "private"+current {
 				continue
 			}
 		}
@@ -479,7 +479,9 @@ func (ns *NodeServer) recordLocalDiskStageSession(ctx context.Context, req *csi.
 		RecoveryTicket:    strings.TrimSpace(publishContext[publishContextRecoveryTicket]),
 	}
 	session.RecoveryAdoptedDevice = strings.EqualFold(strings.TrimSpace(publishContext[publishContextRecoveryAdoptedDevice]), "true")
-	if existing, exists, err := ns.loadLocalDiskSession(session.VolumeID); err == nil && exists {
+	if existing, exists, err := ns.loadLocalDiskSession(session.VolumeID); err != nil {
+		return err
+	} else if exists {
 		session.PublishedTargets = existing.PublishedTargets
 	}
 	if report == nil {
@@ -517,16 +519,10 @@ func (ns *NodeServer) updateLocalDiskPublishedTarget(session localDiskSession, t
 	return ns.localDiskSessions.Save(session)
 }
 
-func (ns *NodeServer) removeLocalDiskPublishedTarget(volumeID, targetPath string) {
-	if ns == nil || ns.localDiskSessions == nil || strings.TrimSpace(volumeID) == "" {
-		return
-	}
-	session, exists, err := ns.localDiskSessions.Load(volumeID)
+func (ns *NodeServer) removeLocalDiskPublishedTarget(volumeID, targetPath string) error {
+	session, exists, err := ns.loadLocalDiskSession(volumeID)
 	if err != nil || !exists {
-		if err != nil {
-			klog.ErrorS(err, "Failed to load local disk session for target removal", "volumeID", volumeID)
-		}
-		return
+		return err
 	}
 	filtered := make([]localDiskPublishedTarget, 0, len(session.PublishedTargets))
 	for _, target := range session.PublishedTargets {
@@ -536,7 +532,7 @@ func (ns *NodeServer) removeLocalDiskPublishedTarget(volumeID, targetPath string
 		filtered = append(filtered, target)
 	}
 	session.PublishedTargets = filtered
-	ns.recordLocalDiskSession(session)
+	return ns.localDiskSessions.Save(session)
 }
 
 func (ns *NodeServer) evaluateLocalDiskPath(volumeID, path string) (localDiskMountHealth, error) {
@@ -622,6 +618,11 @@ func (ns *NodeServer) duplicateLocalDiskMount(volumeID, devicePath string) (stri
 }
 
 func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, cause error) error {
+	return ns.staleDiskStats(context.Background(), volumeID, volumePath, cause)
+}
+
+func (ns *NodeServer) staleDiskStats(ctx context.Context, volumeID, volumePath string, cause error) (result error) {
+	defer func() { result = nodeErrorReason(result, "local_disk_stale") }()
 	ns.recordLocalVolumeHealth("stale_mount_detected", "observed")
 	release, lockErr := ns.tryLockLocalDiskOperation(volumeID)
 	if lockErr != nil {
@@ -640,7 +641,7 @@ func (ns *NodeServer) handleStaleLocalDiskPath(volumeID, volumePath string, caus
 	if !ns.localRWOStaleMountRecoveryEnabled() {
 		return status.Errorf(codes.FailedPrecondition, "stale local disk mount detected at %s: %v; local RWO stale mount recovery is disabled", volumePath, cause)
 	}
-	if err := ns.recoverLocalDiskSessionLocked(context.Background(), session, "volume_stats"); err != nil {
+	if err := ns.recoverLocalDiskSessionLocked(ctx, session, "volume_stats"); err != nil {
 		ns.recordLocalDiskPVCWarning(session, eventReasonLocalVolumeRecoveryFailed, err.Error())
 		return status.Errorf(codes.FailedPrecondition, "stale local disk mount detected at %s and recovery failed: %v", volumePath, err)
 	}
@@ -657,6 +658,9 @@ func (ns *NodeServer) recoverLocalDiskSession(ctx context.Context, session local
 }
 
 func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session localDiskSession, reason string) error {
+	if session.FSType == "" {
+		return fmt.Errorf("filesystem recovery requires a recorded filesystem type")
+	}
 	if !ns.localRWOStaleMountRecoveryEnabled() {
 		return fmt.Errorf("local RWO stale mount recovery is disabled")
 	}
@@ -689,10 +693,24 @@ func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session
 	if err != nil {
 		return ns.recordLocalDiskRecoveryFailure(session, err)
 	}
+	if err := ns.verifyLocalOwnership(session, session.StagingTargetPath, devicePath, true); err != nil {
+		return ns.recordLocalDiskRecoveryFailure(session, err)
+	}
+	for _, t := range session.PublishedTargets {
+		if err := ns.verifyLocalOwnership(session, t.TargetPath, devicePath, true); err != nil {
+			return ns.recordLocalDiskRecoveryFailure(session, err)
+		}
+	}
 	for _, target := range session.PublishedTargets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := mount.CleanupMountPoint(target.TargetPath, ns.mounter.Interface, true); err != nil {
 			return ns.recordLocalDiskRecoveryFailure(session, fmt.Errorf("failed to cleanup stale target %s: %w", target.TargetPath, err))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := mount.CleanupMountPoint(session.StagingTargetPath, ns.mounter.Interface, true); err != nil {
 		return ns.recordLocalDiskRecoveryFailure(session, fmt.Errorf("failed to cleanup stale stage %s: %w", session.StagingTargetPath, err))
@@ -701,9 +719,6 @@ func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session
 		return ns.recordLocalDiskRecoveryFailure(session, err)
 	}
 	fsType := strings.TrimSpace(session.FSType)
-	if fsType == "" {
-		fsType = defaultFSType
-	}
 	session.StageMountOptions = localDiskOptions(session.StageMountOptions, false, false)
 	if err := ns.mounter.FormatAndMount(devicePath, session.StagingTargetPath, fsType, session.StageMountOptions); err != nil {
 		return ns.recordLocalDiskRecoveryFailure(session, fmt.Errorf("failed to remount recovered device %s at %s: %w", devicePath, session.StagingTargetPath, err))
@@ -723,7 +738,9 @@ func (ns *NodeServer) recoverLocalDiskSessionLocked(ctx context.Context, session
 	session.LastRecoveredAt = &now
 	session.LastRecoveryError = ""
 	session.RecoveryAttempts++
-	ns.recordLocalDiskSession(session)
+	if err := ns.localDiskSessions.Save(session); err != nil {
+		return err
+	}
 	ns.recordLocalVolumeHealth("recovery", "succeeded")
 	ns.recordLocalDiskPVCEvent(session, eventReasonLocalVolumeRecoverySucceeded, fmt.Sprintf("recovered stale local RWO mount for volume %s using %s", session.VolumeID, devicePath))
 	return nil
@@ -989,7 +1006,9 @@ func (ns *NodeServer) recordLocalDiskRecoveryFailure(session localDiskSession, e
 	session.LastRecoveryError = err.Error()
 	now := time.Now().UTC()
 	session.LastRecoveredAt = &now
-	ns.recordLocalDiskSession(session)
+	if persistErr := ns.localDiskSessions.Save(session); persistErr != nil {
+		err = errors.Join(err, persistErr)
+	}
 	ns.recordLocalVolumeHealth("recovery", "failed")
 	if !errors.Is(err, context.Canceled) {
 		nodeID := ""
@@ -1098,7 +1117,7 @@ func isStaleLocalDiskPathError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, unix.EIO) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENXIO) {
+	if errors.Is(err, unix.ESTALE) || errors.Is(err, unix.EIO) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENXIO) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
@@ -1136,4 +1155,69 @@ func normalizeLocalDiskPublishedTargets(targets []localDiskPublishedTarget) []lo
 		normalized = append(normalized, seen[key])
 	}
 	return normalized
+}
+
+// Cleanup must be possible even when stat on the filesystem returns EIO.
+// Use mountinfo and the backing device, never filesystem health, as authority.
+func (ns *NodeServer) verifyLocalOwnership(session localDiskSession, path, device string, allowAbsent bool) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return fmt.Errorf("unsafe local path")
+	}
+	if err := checkLocalDiskDirectory(filepath.Dir(path)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("unsafe local target parent: %w", err)
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe local target symlink")
+	}
+	infos, err := ns.localMountInfo()
+	if err != nil {
+		return err
+	}
+	for _, mp := range infos {
+		if strings.HasPrefix(mp.MountPoint, path+"/") {
+			return fmt.Errorf("nested local mount")
+		}
+	}
+	leaf, err := localDiskMountAt(infos, path)
+	if err != nil {
+		return err
+	}
+	if leaf == nil {
+		if allowAbsent {
+			return nil
+		}
+		return fmt.Errorf("local disk mount missing")
+	}
+	mismatch := fmt.Errorf("local mount ownership mismatch")
+	if device == "" || session.VolumeID == "" {
+		return mismatch
+	}
+	if path != session.StagingTargetPath && !slices.ContainsFunc(session.PublishedTargets, func(t localDiskPublishedTarget) bool { return t.TargetPath == path }) {
+		return mismatch
+	}
+	if session.FSType == "" {
+		var src, dst unix.Stat_t
+		if nodeDeviceStat(device, &src) != nil || nodeDeviceStat(path, &dst) != nil || src.Mode&unix.S_IFMT != unix.S_IFBLK || dst.Mode&unix.S_IFMT != unix.S_IFBLK || src.Rdev != dst.Rdev {
+			return mismatch
+		}
+		return nil
+	}
+	stage, err := localDiskMountAt(infos, session.StagingTargetPath)
+	if err != nil || stage == nil || !sameSharedFilesystemMount(*stage, *leaf) || stage.FsType != session.FSType || (stage.Root != "/" && stage.FsType != "btrfs") {
+		return mismatch
+	}
+	expected, err := localDiskBackingDevice(ns.mounter.Interface, device)
+	if err != nil {
+		return err
+	}
+	for _, source := range []string{stage.Source, leaf.Source} {
+		actual, err := localDiskBackingDevice(ns.mounter.Interface, source)
+		if err != nil || actual != expected {
+			return mismatch
+		}
+	}
+	if expected.kind == unix.S_IFBLK && stage.FsType != "btrfs" && (int(unix.Major(expected.device)) != stage.Major || int(unix.Minor(expected.device)) != stage.Minor) {
+		return mismatch
+	}
+	return nil
 }

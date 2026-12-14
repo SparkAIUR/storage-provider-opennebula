@@ -52,13 +52,13 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if .Values.probes.enabled }}
           startupProbe:
-            httpGet: {path: /healthz, port: 9808}
+            httpGet: {path: /healthz, port: {{ .Values.node.healthzPort }}}
 {{ toYaml .Values.probes.startup | nindent 12 }}
           livenessProbe:
-            httpGet: {path: /healthz, port: 9808}
+            httpGet: {path: /healthz, port: {{ .Values.node.healthzPort }}}
 {{ toYaml .Values.probes.liveness | nindent 12 }}
           readinessProbe:
-            httpGet: {path: /healthz, port: 9808}
+            httpGet: {path: /healthz, port: {{ .Values.node.healthzPort }}}
 {{ toYaml .Values.probes.readiness | nindent 12 }}
           {{- end }}
           {{- if or .Values.debugPort .Values.metrics.driver.enabled }}
@@ -165,7 +165,10 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --probe-timeout=3s
-            - --http-endpoint=:9808
+            - --health-port={{ .Values.node.healthzPort }}
+          ports:
+            - name: healthz
+              containerPort: {{ .Values.node.healthzPort }}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

@@ -163,7 +163,7 @@ func (s *sharedFilesystemSessionStore) Save(session sharedFilesystemSession) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := os.MkdirAll(s.root, 0o755); err != nil {
+	if err := ensurePrivateSessionDirectory(s.root); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(session, "", "  ")
@@ -1013,7 +1013,7 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 		if err != nil {
 			return sharedFilesystemSession{}, err
 		}
-		datastoreCache[metadata.DatastoreID] = datastore
+		datastoreCache[metadata.DatastoreID] = opennebula.Datastore{ID: metadata.DatastoreID, CephFS: &opennebula.CephFSDatastoreAttributes{Monitors: slices.Clone(datastore.CephFS.Monitors)}}
 	}
 
 	session := sharedFilesystemSession{
@@ -1024,7 +1024,7 @@ func (ns *NodeServer) reconstructSharedFilesystemSessionFromMount(ctx context.Co
 		Monitors:          append([]string(nil), datastore.CephFS.Monitors...),
 		FSName:            metadata.FSName,
 		Subpath:           metadata.Subpath,
-		StageMountOptions: uniqueStrings(datastore.CephFS.MountOptions),
+		StageMountOptions: sharedStageOptionsFromMount(stageMount),
 		KeyringPath:       sharedCephFSKeyringPath(stageMount.Path),
 		SecretFilePath:    sharedCephFSSecretPath(stageMount.Path),
 	}
@@ -1067,7 +1067,7 @@ func (ns *NodeServer) resolveSharedFilesystemDatastore(ctx context.Context, data
 				if decErr != nil || meta.DatastoreID != datastoreID || len(existing.Monitors) == 0 {
 					continue
 				}
-				if validateSharedFilesystemMonitors(existing.Monitors) != nil || validateSharedFilesystemMountOptions(existing.StageMountOptions) != nil {
+				if validateSharedFilesystemMonitors(existing.Monitors) != nil {
 					continue
 				}
 				return opennebula.Datastore{
@@ -1075,8 +1075,7 @@ func (ns *NodeServer) resolveSharedFilesystemDatastore(ctx context.Context, data
 					Category: "FILE",
 					Backend:  "cephfs",
 					CephFS: &opennebula.CephFSDatastoreAttributes{
-						Monitors:     append([]string(nil), existing.Monitors...),
-						MountOptions: append([]string(nil), existing.StageMountOptions...),
+						Monitors: append([]string(nil), existing.Monitors...),
 					},
 				}, nil
 			}
@@ -1179,7 +1178,7 @@ func (ns *NodeServer) handleDisconnectedSharedFilesystemPath(volumeID, volumePat
 			ns.sharedFilesystemRecovery.enqueue(volumeID, "volume_stats")
 		}
 	}
-	return status.Errorf(codes.FailedPrecondition, "stale CephFS mount detected at %s: %v; restage the volume to recover", volumePath, err)
+	return nodeErrorReason(status.Errorf(codes.FailedPrecondition, "stale CephFS mount detected at %s: %v; restage the volume to recover", volumePath, err), "cephfs_mount_stale")
 }
 
 func (ns *NodeServer) recordSharedFilesystemSession(session sharedFilesystemSession) error {
@@ -1215,6 +1214,17 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 		}
 		if session.StagingTargetPath != req.GetStagingTargetPath() {
 			return fmt.Errorf("staging path differs from persisted session")
+		}
+		infos, err := ns.sharedFS.mountInfo()
+		if err != nil {
+			return err
+		}
+		for _, stage := range infos {
+			if stage.MountPoint == session.StagingTargetPath {
+				if err := verifyStageSource(ctx, session, stage); err != nil {
+					return err
+				}
+			}
 		}
 		if err := ns.pruneSharedFilesystemUnpublishedTargets(ctx, &session); err != nil {
 			return err
@@ -1276,7 +1286,11 @@ func (ns *NodeServer) sharedFilesystemSessionFromPublishRequest(req *csi.NodePub
 		return sharedFilesystemSession{}, false, err
 	}
 	if mountPoint, mounted, err := ns.mountPointForPath(stagingTargetPath); err == nil && mounted {
-		mounterName = sharedFilesystemMounterFromMountType(mountPoint.Type)
+		actual := sharedFilesystemMounterFromMountType(mountPoint.Type)
+		if firstNonEmpty(publishContext[sharedPublishContextCephFSMounter], req.GetVolumeContext()[storageClassParamCephFSMounter]) != "" && actual != mounterName {
+			return sharedFilesystemSession{}, false, fmt.Errorf("CephFS stage mounter mismatch")
+		}
+		mounterName = actual
 	}
 
 	keyringPath := sharedCephFSKeyringPath(stagingTargetPath)
@@ -1313,8 +1327,8 @@ func sharedFilesystemStageMountOptionsFromPublishRequest(req *csi.NodePublishVol
 			options = append(options, splitCSV(flag)...)
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(req.GetPublishContext()[sharedPublishContextCephFSReadonly]), "true") {
-		options = append(options, "ro")
+	if localDiskReaderOnly(req.GetVolumeCapability()) || strings.EqualFold(strings.TrimSpace(req.GetPublishContext()[sharedPublishContextCephFSReadonly]), "true") {
+		options = append(slices.DeleteFunc(options, func(o string) bool { return o == "rw" }), "ro")
 	}
 	return uniqueStrings(options)
 }
@@ -1463,6 +1477,18 @@ func normalizeSharedFilesystemPublishedTargets(targets []sharedFilesystemPublish
 	return normalized
 }
 
+// Never persist kernel-generated Ceph options (including credentials).
+func sharedStageOptionsFromMount(point mount.MountPoint) []string {
+	var opts []string
+	for _, o := range point.Opts {
+		switch o {
+		case "ro", "noatime", "nodiratime", "relatime", "nosuid", "nodev", "noexec", "sync", "dirsync":
+			opts = append(opts, o)
+		}
+	}
+	return uniqueStrings(opts)
+}
+
 func sharedFilesystemMountOptionsFromMountPoint(mountPoint mount.MountPoint) []string {
 	options := make([]string, 0, len(mountPoint.Opts))
 	for _, option := range mountPoint.Opts {
@@ -1505,8 +1531,8 @@ func sharedFilesystemStageMountOptions(req *csi.NodeStageVolumeRequest) []string
 			options = append(options, splitCSV(flag)...)
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(publishContext[sharedPublishContextCephFSReadonly]), "true") {
-		options = append(options, "ro")
+	if localDiskReaderOnly(req.GetVolumeCapability()) || strings.EqualFold(strings.TrimSpace(publishContext[sharedPublishContextCephFSReadonly]), "true") {
+		options = append(slices.DeleteFunc(options, func(o string) bool { return o == "rw" }), "ro")
 	}
 	return uniqueStrings(options)
 }
@@ -1731,15 +1757,16 @@ func validateSharedFilesystemMonitors(monitors []string) error {
 func validateSharedFilesystemMountOptions(options []string) error {
 	for _, option := range options {
 		if option == "" || strings.HasPrefix(option, "-") || hasControlOrWhitespace(option) || strings.ContainsAny(option, ",;") {
-			return fmt.Errorf("invalid CephFS mount option %q", option)
+			name, _, _ := strings.Cut(option, "=")
+			return fmt.Errorf("invalid CephFS mount option %q", name)
 		}
 		key := strings.ToLower(strings.TrimSpace(option))
 		if prefix, _, ok := strings.Cut(key, "="); ok {
 			key = strings.TrimSpace(prefix)
 		}
 		switch key {
-		case "secret", "secretfile", "mon_addr", "keyring", "conf", "name", "fs", "mds_namespace", "client_mountpoint", "client_fs":
-			return fmt.Errorf("disallowed CephFS mount option %q", option)
+		case "key", "source", "secret", "secretfile", "mon_addr", "keyring", "conf", "name", "fs", "mds_namespace", "client_mountpoint", "client_fs":
+			return fmt.Errorf("disallowed CephFS mount option %q", key)
 		}
 	}
 	return nil
