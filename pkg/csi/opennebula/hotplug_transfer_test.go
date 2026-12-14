@@ -105,6 +105,9 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 	}{
 		{name: "PV", operation: "attach", annotation: "pv", prefix: "vd", want: "sd"},
 		{name: "claim", operation: "attach", annotation: "claim", want: "sd"},
+		{name: "retry bus changed", operation: "attach", annotation: "pv", prefix: "vd", want: "sd"},
+		{name: "merge revoked", operation: "attach", annotation: "pv", prefix: "vd", want: "sd"},
+		{name: "partial migration", operation: "attach", annotation: "pv", prefix: "vd", want: "sd"},
 		{name: "legacy", operation: "attach", prefix: "vd", want: "vd"},
 		{name: "strict", operation: "attach", annotation: "pv", prefix: "vd", noSCSI: true},
 		{name: "attach refused", operation: "attach", prefix: "vd", refused: true},
@@ -135,7 +138,7 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 					return true, fmt.Sprintf(`<IMAGE><ID>7</ID><NAME>vol-7</NAME><STATE>%d</STATE><SIZE>128</SIZE><PERSISTENT>1</PERSISTENT><DATASTORE_ID>100</DATASTORE_ID><RUNNING_VMS>%d</RUNNING_VMS><CLONING_OPS>0</CLONING_OPS><VMS>%s</VMS><TEMPLATE><DEV_PREFIX>%s</DEV_PREFIX></TEMPLATE></IMAGE>`, state, running, vms, prefix), 0
 				case "one.vm.info":
 					lcm, bus, disk := vm.Running, "<SD_DISK_BUS>scsi</SD_DISK_BUS>", ""
-					if tc.noSCSI {
+					if tc.noSCSI || (tc.name == "retry bus changed" && rpcCount.Load() > 0) {
 						bus = ""
 					}
 					if tc.operation == "detach" && !attached.Load() && polls.Add(1) == 1 {
@@ -156,7 +159,14 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 					updated.Store(true)
 					return true, "7", 0
 				case "one.vm.attach", "one.vm.detach":
-					rpcCount.Add(1)
+					if rpcCount.Add(1) == 1 {
+						switch tc.name {
+						case "retry bus changed":
+							return false, "wrong state HOTPLUG_NIC", 0x800
+						case "partial migration":
+							return false, "attach refused", 0x800
+						}
+					}
 					if tc.refused {
 						return false, "wrong state HOTPLUG_EPILOG_POWEROFF: private detail", 0x800
 					}
@@ -180,6 +190,14 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 			default:
 				ctx = WithDevPrefixMigration(ctx, "different-volume", ann, nil)
 			}
+			if tc.name == "merge revoked" {
+				ctx = WithAttachAuthorization(ctx, func(context.Context, *HostArtifactAttachmentTarget) error {
+					if updated.Load() {
+						return status.Error(codes.Unavailable, "grant revoked")
+					}
+					return nil
+				})
+			}
 			var err error
 			if tc.operation == "detach" {
 				err = p.DetachVolume(ctx, "vol-7", "node-a")
@@ -188,6 +206,22 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 			}
 			require.False(t, p.DiskBusPolicy().VirtioSCSIMigrationOverride)
 			require.Equal(t, tc.want == "sd", updated.Load())
+			switch tc.name {
+			case "retry bus changed":
+				require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+				require.EqualValues(t, 1, rpcCount.Load())
+				return
+			case "merge revoked":
+				require.ErrorContains(t, err, "grant revoked")
+				require.Zero(t, rpcCount.Load())
+				return
+			case "partial migration":
+				require.Error(t, err)
+				require.NoError(t, p.AttachVolume(ctx, "vol-7", "node-a", false, map[string]string{"devPrefix": "vd"}))
+				require.EqualValues(t, 2, rpcCount.Load())
+				require.Contains(t, payload.Load().(string), "DEV_PREFIX=\"sd\"")
+				return
+			}
 			if tc.noSCSI {
 				require.Equal(t, codes.FailedPrecondition, status.Code(err))
 				require.Zero(t, rpcCount.Load())
@@ -210,5 +244,18 @@ func TestHotplugTransferLifecycle(t *testing.T) {
 				require.NotContains(t, payload.Load(), "VIRTIO_BLK_QUEUES")
 			}
 		})
+	}
+}
+
+func TestHotplugTransferDiagnosis(t *testing.T) {
+	for _, state := range []vm.LCMState{vm.Hotplug, vm.HotplugPrologPoweroff, vm.HotplugEpilogPoweroff, vm.HotplugResize} {
+		now := time.Now()
+		old := hotplugObservation("node", now.Add(-10*time.Minute), "same")
+		old.LCMStateRaw = int(state)
+		old.DiskAttachFlag = "YES"
+		current := old
+		current.LastObservedAt = now
+		d, _ := ClassifyHotplugObservation(current, &old, HotplugDiagnosisConfig{})
+		require.Equal(t, HotplugClassificationProgressing, d.Classification, state.String())
 	}
 }

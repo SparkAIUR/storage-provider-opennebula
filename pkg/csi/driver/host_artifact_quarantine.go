@@ -2,7 +2,7 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"slices"
 	"strings"
@@ -356,33 +356,28 @@ func (m *HostArtifactQuarantineManager) ClearByVolume(ctx context.Context, volum
 	if m == nil || volumeID == "" {
 		return nil
 	}
-	keys := map[string]struct{}{}
-	for key, state := range m.Snapshot() {
-		if strings.TrimSpace(state.VolumeID) == volumeID || strings.TrimSpace(key) == volumeID {
-			keys[key] = struct{}{}
-		}
-	}
+	entries := m.Snapshot()
 	if m.Enabled() {
 		cm, err := m.GetConfigMap(ctx)
 		if err != nil && !errors.IsNotFound(err) {
 			return err
 		}
-		if err == nil && cm != nil {
+		if err == nil {
 			for key, raw := range cm.Data {
 				var state HostArtifactQuarantineState
-				if jsonErr := json.Unmarshal([]byte(raw), &state); jsonErr == nil {
-					if strings.TrimSpace(state.VolumeID) == volumeID || strings.TrimSpace(key) == volumeID {
-						keys[key] = struct{}{}
-					}
-				} else if strings.TrimSpace(key) == volumeID {
-					keys[key] = struct{}{}
+				if decodeAttachmentQuarantine(raw, &state) == nil && state.Key == key {
+					entries[key] = state
 				}
 			}
 		}
 	}
+	now := time.Now().UTC()
 	var firstErr error
-	for key := range keys {
-		if err := m.Clear(ctx, key); err != nil && firstErr == nil {
+	for key, state := range entries {
+		if strings.TrimSpace(state.VolumeID) != volumeID || retainPhysicalHold(state, now) {
+			continue
+		}
+		if _, err := m.removeObserved(ctx, key, state); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -408,4 +403,9 @@ func hostArtifactQuarantineMessage(state HostArtifactQuarantineState) string {
 
 func hostQuarantineExpired(state HostArtifactQuarantineState, now time.Time) bool {
 	return quarantineExpired(state.FirstObservedAt, state.LastObservedAt, state.ExpiresAt, now, defaultHostQuarantineTTL)
+}
+
+// A deleted PV or Kubernetes node says nothing about the host's LV.
+func retainPhysicalHold(state HostArtifactQuarantineState, now time.Time) bool {
+	return (state.Classification == opennebula.HostArtifactConflictClassification || state.LVName != "") && !hostQuarantineExpired(state, now)
 }

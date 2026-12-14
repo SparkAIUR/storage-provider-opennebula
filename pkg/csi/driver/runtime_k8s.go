@@ -22,8 +22,8 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/fields"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -311,6 +311,7 @@ type VolumeRuntimeContext struct {
 	AccessModes             []corev1.PersistentVolumeAccessMode
 	Backend                 string
 	backendAttribute        string
+	pvAttributes            map[string]string
 	DatastoreID             int
 	datastorePlacementKnown bool
 	RestartMode             string
@@ -647,18 +648,18 @@ func (r *KubeRuntime) DeleteConfigMapKey(ctx context.Context, namespace, name, k
 	if namespace == "" {
 		namespace = namespaceFromServiceAccount()
 	}
-	cmClient := r.client.CoreV1().ConfigMaps(namespace)
-	payload, err := json.Marshal(map[string]any{
-		"data": map[string]any{key: nil},
-	})
-	if err != nil {
-		return err
-	}
-	_, err = cmClient.Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
+	cm, err := r.GetConfigMap(ctx, namespace, name)
 	if errors.IsNotFound(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	raw, ok := cm.Data[key]
+	if !ok {
+		return nil
+	}
+	return r.deleteConfigMapKeyIfCurrent(ctx, cm, key, raw)
 }
 
 func (r *KubeRuntime) deleteConfigMapKeyIfCurrent(ctx context.Context, observed *corev1.ConfigMap, key, value string) error {
@@ -673,6 +674,15 @@ func (r *KubeRuntime) deleteConfigMapKeyIfCurrent(ctx context.Context, observed 
 		}
 		if raw, present := current.Data[key]; current.UID != observed.UID || !present || raw != value {
 			return nil
+		}
+		if observed.Name == hotplugQueueStateConfigMapName {
+			annotation := hotplugSnapshotAnnotationKey(key)
+			before, had := observed.Annotations[annotation]
+			after, has := current.Annotations[annotation]
+			if had != has || before != after {
+				return nil
+			}
+			delete(current.Annotations, annotation)
 		}
 		delete(current.Data, key)
 		_, err = client.Update(ctx, current, metav1.UpdateOptions{})
@@ -831,6 +841,7 @@ func volumeRuntimeContextForClaim(pv *corev1.PersistentVolume, pvc *corev1.Persi
 	}
 	runtimeCtx.Backend = strings.TrimSpace(pv.Annotations[annotationBackend])
 	runtimeCtx.backendAttribute = pv.Spec.CSI.VolumeAttributes[annotationBackend]
+	runtimeCtx.pvAttributes = cloneStringMap(pv.Spec.CSI.VolumeAttributes)
 	runtimeCtx.RestartMode = strings.TrimSpace(runtimeCtx.PVAnnotations[annotationRestartOpt])
 	if rawGrace := strings.TrimSpace(runtimeCtx.PVAnnotations[annotationDetachGrace]); rawGrace != "" {
 		if parsed, convErr := strconv.Atoi(rawGrace); convErr == nil {

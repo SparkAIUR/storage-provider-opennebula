@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -660,6 +662,100 @@ func samePublishAnnotations(admitted, current map[string]string, ignored ...stri
 	return matches(admitted, current) && matches(current, admitted)
 }
 
+type publishFillWindowKey struct{}
+
+// The token also prevents a coalesced waiter from replaying the owner's admission.
+type publishFillWindow struct {
+	node       string
+	authorized atomic.Bool
+}
+type publishPlacementFill struct {
+	window  *publishFillWindow
+	binding *VolumeRuntimeContext
+	imageID int
+}
+
+func (*publishPlacementFill) Error() string {
+	return "Publish placement metadata changed during admission"
+}
+func (e *publishPlacementFill) GRPCStatus() *status.Status {
+	return publishEvidenceStatus("publish_placement_race", e.Error())
+}
+
+func publishEvidenceStatus(reason, message string) *status.Status {
+	st := status.New(codes.Unavailable, message)
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{Domain: "csi.opennebula.io", Reason: reason})
+	if err != nil {
+		return st
+	}
+	return detailed
+}
+
+func publishReadFailure(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	return publishEvidenceStatus("publish_pv_read_error", "Publish PV or claim is unreadable").Err()
+}
+
+// Accept only additions backed by immutable CSI attributes or the values
+// this publish would write. Existing values and authority flags stay pinned.
+func (s *ControllerServer) verifiedPublishFill(binding *VolumeRuntimeContext, pv *corev1.PersistentVolume, node string) bool {
+	if !binding.verifiedClaimBinding || binding.pvUID == "" || binding.PVCUID == "" || binding.pvDeleting || binding.pvcDeleting || node == "" {
+		return false
+	}
+	before, after := binding.PVAnnotations, pv.Annotations
+	expected := map[string]string{
+		annotationLastAttachedNode: node, annotationLegacyLastAttachedNode: node, annotationPreferredLastNode: node,
+		annotationRestartOpt: binding.RestartMode, annotationDetachGrace: strconv.Itoa(s.effectiveDetachGraceSeconds(binding)),
+		annotationLastNodePref: binding.PVCAnnotations[annotationLastNodePref],
+	}
+	for _, key := range []string{annotationBackend, annotationDatastoreID, annotationDatastoreName, annotationSelectionPolicy} {
+		expected[key] = pv.Spec.CSI.VolumeAttributes[key]
+	}
+	ignored := []string{annotationPlacementSummary}
+	for key, value := range expected {
+		old, had := before[key]
+		current, has := after[key]
+		if had == has && old == current {
+			continue
+		}
+		if old != "" || current == "" || current != value {
+			return false
+		}
+		ignored = append(ignored, key)
+	}
+	if !samePublishAnnotations(before, after, ignored...) {
+		return false
+	}
+	if before[annotationPlacementSummary] == after[annotationPlacementSummary] {
+		_, had := before[annotationPlacementSummary]
+		_, has := after[annotationPlacementSummary]
+		return had == has && len(ignored) > 1
+	}
+	old, err := readPlacementReport(before)
+	var fresh PlacementReport
+	if err != nil || decodeCephRetentionProtection(after[annotationPlacementSummary], &fresh) != nil {
+		return false
+	}
+	prior, next := placementIdentityAnnotations(old), placementIdentityAnnotations(fresh)
+	prior[annotationLastAttachedNode], next[annotationLastAttachedNode] = old.LastAttachedNode, fresh.LastAttachedNode
+	prior[annotationRestartOpt], next[annotationRestartOpt] = old.RestartOptimization, fresh.RestartOptimization
+	if old.DetachGraceSeconds != 0 {
+		prior[annotationDetachGrace] = strconv.Itoa(old.DetachGraceSeconds)
+	}
+	if fresh.DetachGraceSeconds != 0 {
+		next[annotationDetachGrace] = strconv.Itoa(fresh.DetachGraceSeconds)
+	}
+	for key, value := range expected {
+		if prior[key] != next[key] && (prior[key] != "" || next[key] == "" || next[key] != value) {
+			return false
+		}
+	}
+	return (old.FallbackUsed == nil || reflect.DeepEqual(old.FallbackUsed, fresh.FallbackUsed)) &&
+		(old.CompatibilityAwareSelection == nil || reflect.DeepEqual(old.CompatibilityAwareSelection, fresh.CompatibilityAwareSelection))
+}
+
 func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID string, imageID int, binding *VolumeRuntimeContext, history VolumeHistoryRecord, requestedPin *string) (publishPVAdmission, error) {
 	runtime := s.driver.kubeRuntime
 	if runtime == nil || !runtime.enabled {
@@ -677,9 +773,10 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 			binding = runtime.volumeRuntimeContext(ctx, pv)
 		}
 	}
-	// VolumeRuntimeContext retains only the backend attribute. Pin the full
-	// attribute set on admission, across all subsequent dispatch/readback checks.
 	var admittedAttributes map[string]string
+	if binding != nil {
+		admittedAttributes = binding.pvAttributes
+	}
 	check := func(ctx context.Context, binding *VolumeRuntimeContext) error {
 		if binding == nil {
 			pv, err := s.ownedDeletionPV(ctx, volumeID)
@@ -690,8 +787,11 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 		}
 		volumes := runtime.client.CoreV1().PersistentVolumes()
 		pv, err := volumes.Get(ctx, binding.PVName, metav1.GetOptions{})
-		if err != nil || !publishPVMatches(pv, binding, s.driver.name, volumeID) {
-			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", err)
+		if err != nil {
+			return publishReadFailure(ctx)
+		}
+		if !publishPVIdentityMatches(pv, binding, s.driver.name, volumeID) {
+			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", nil)
 		}
 		if admittedAttributes == nil {
 			admittedAttributes = cloneStringMap(pv.Spec.CSI.VolumeAttributes)
@@ -705,18 +805,45 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 		if err := s.verifyPVImageAssertions(ctx, pv, imageID, history, false, nil); err != nil {
 			return err
 		}
+		var claim *corev1.PersistentVolumeClaim
 		if pv.Status.Phase == corev1.VolumeBound || binding.verifiedClaimBinding {
-			pvc, replaced, err := runtime.attachmentClaim(ctx, pv)
-			if err != nil || pvc == nil || replaced || !binding.verifiedClaimBinding || pvc.UID != binding.PVCUID ||
+			if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID == "" {
+				return attachmentEvidenceUnavailable("Publish claim identity is unverified", nil)
+			}
+			pvc, err := runtime.client.CoreV1().PersistentVolumeClaims(pv.Spec.ClaimRef.Namespace).Get(ctx, pv.Spec.ClaimRef.Name, metav1.GetOptions{})
+			if err != nil {
+				return publishReadFailure(ctx)
+			}
+			claim = pvc
+			if pvc == nil || pvc.Spec.VolumeName != pv.Name || pvc.UID != pv.Spec.ClaimRef.UID || !binding.verifiedClaimBinding || pvc.UID != binding.PVCUID ||
 				pvc.Name != binding.PVCName || pvc.Namespace != binding.PVCNamespace || pvc.Status.Phase != binding.pvcPhase ||
 				(pvc.DeletionTimestamp != nil) != binding.pvcDeleting || !samePublishAnnotations(binding.PVCAnnotations, pvc.Annotations) ||
 				pv.DeletionTimestamp != nil || pvc.DeletionTimestamp != nil {
 				return attachmentEvidenceUnavailable("Publish claim identity is unverified", err)
 			}
 		}
+		checkAnnotations := func(current *corev1.PersistentVolume) error {
+			if samePublishAnnotations(binding.PVAnnotations, current.Annotations) {
+				return nil
+			}
+			window, _ := ctx.Value(publishFillWindowKey{}).(*publishFillWindow)
+			if window != nil && !window.authorized.Load() && s.verifiedPublishFill(binding, current, window.node) {
+				return &publishPlacementFill{window: window, binding: volumeRuntimeContextForClaim(current, claim), imageID: imageID}
+			}
+			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", nil)
+		}
+		if err := checkAnnotations(pv); err != nil {
+			return err
+		}
 		current, err := volumes.Get(ctx, binding.PVName, metav1.GetOptions{})
-		if err != nil || !publishPVMatches(current, binding, s.driver.name, volumeID) || !reflect.DeepEqual(current.Spec.CSI.VolumeAttributes, pv.Spec.CSI.VolumeAttributes) {
-			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", err)
+		if err != nil {
+			return publishReadFailure(ctx)
+		}
+		if !publishPVIdentityMatches(current, binding, s.driver.name, volumeID) || !reflect.DeepEqual(current.Spec.CSI.VolumeAttributes, pv.Spec.CSI.VolumeAttributes) {
+			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", nil)
+		}
+		if err := checkAnnotations(current); err != nil {
+			return err
 		}
 		return ctx.Err()
 	}

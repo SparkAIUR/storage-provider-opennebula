@@ -35,6 +35,16 @@ import (
 
 // TODO: Process VolumeCapability, readonly
 func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	window := &publishFillWindow{node: req.NodeId}
+	resp, err := s.controllerPublishVolume(ctx, req, window, nil)
+	var fill *publishPlacementFill
+	if errors.As(err, &fill) && fill.window == window && ctx.Err() == nil {
+		return s.controllerPublishVolume(ctx, req, window, fill)
+	}
+	return resp, err
+}
+
+func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest, window *publishFillWindow, retry *publishPlacementFill) (*csi.ControllerPublishVolumeResponse, error) {
 	started := time.Now()
 	klog.V(1).InfoS("ControllerPublishVolume called", "req", protosanitizer.StripSecrets(req))
 	if req.VolumeId == "" {
@@ -110,7 +120,11 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	if err != nil {
 		return nil, err
 	}
-	lookup, imageHistory, runtimeCtx, lookupErr := s.lookupVolumeForPublish(ctx, req.VolumeId, req.NodeId)
+	var prior *VolumeRuntimeContext
+	if retry != nil {
+		prior = retry.binding
+	}
+	lookup, imageHistory, runtimeCtx, lookupErr := s.lookupVolumeForPublishWithContext(ctx, req.VolumeId, req.NodeId, prior)
 	if lookupErr != nil {
 		outcome := "not_found"
 		if status.Code(lookupErr) == codes.FailedPrecondition {
@@ -122,11 +136,14 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		return nil, lookupErr
 	}
 	volumeID := lookup.ImageID
+	if retry != nil && retry.imageID != volumeID {
+		return nil, attachmentEvidenceUnavailable("Publish image changed during admission", nil)
+	}
 	var requestedPin *string
 	if raw, present := req.GetVolumeContext()[opennebula.ValidationImageIDAttribute]; present {
 		requestedPin = &raw
 	}
-	pvAdmission, err := s.publishPVImageCheck(ctx, req.VolumeId, volumeID, runtimeCtx, imageHistory, requestedPin)
+	pvAdmission, err := s.publishPVImageCheck(context.WithValue(ctx, publishFillWindowKey{}, window), req.VolumeId, volumeID, runtimeCtx, imageHistory, requestedPin)
 	if err != nil {
 		return nil, err
 	}
@@ -320,10 +337,13 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	var completed *diskPublishCompletion
 	var updateMetadata bool
 	queueErr := s.withQueuedHotplug(ctx, req.NodeId, "attach", req.VolumeId, priority, func(queueCtx context.Context) error {
-		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(queueCtx, controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		if lockErr != nil {
+			return lockErr
+		}
 		defer releaseLocks()
 
-		if err := recheckPublishPVImage(queueCtx); err != nil {
+		if err := recheckPublishPVImage(context.WithValue(queueCtx, publishFillWindowKey{}, window)); err != nil {
 			return err
 		}
 		history, replacement, err := s.replacementPublishHistory(queueCtx, req, runtimeCtx, publishNode)
@@ -360,7 +380,8 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 			if history.PendingReplacementAttach != nil {
 				return attachmentEvidenceUnavailable("prepared replacement Ceph attach requires settled provider absence", nil)
 			}
-			if err := s.restoreRetainedVolumeCapacity(queueCtx, req, nodeID, volumeID, publishNode, readerReleaseProven); err != nil {
+			retainedCtx := context.WithValue(queueCtx, publishFillWindowKey{}, window)
+			if err := s.restoreRetainedVolumeCapacity(retainedCtx, req, nodeID, volumeID, publishNode, readerReleaseProven); err != nil {
 				return err
 			}
 			if localErr := s.rejectIfLocalDeviceReportBlocksAttachSuccess(queueCtx, req.VolumeId, req.NodeId, target, req.GetVolumeContext(), runtimeCtx); localErr != nil {
@@ -368,7 +389,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 				s.driver.metrics.RecordControllerPublishDuration("disk", "unavailable", time.Since(started))
 				return localErr
 			}
-			observation, err := s.verifyPublishedAttachment(queueCtx, req.VolumeId, req.NodeId, volumeID, nodeID, target, "", publishNode, readerReleaseProven)
+			observation, err := s.verifyPublishedAttachment(retainedCtx, req.VolumeId, req.NodeId, volumeID, nodeID, target, "", publishNode, readerReleaseProven)
 			if err != nil {
 				return err
 			}
@@ -461,7 +482,11 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 			admission.binding = binding
 			queueCtx = context.WithValue(queueCtx, publishPVImageCheckKey{}, admission)
 		}
-		attachCtx := s.authorizeHostArtifactAttach(s.publishMutationContext(queueCtx, req, nodeID, volumeID, publishNode, true), req)
+		mutationCtx := queueCtx
+		if reservation == nil && !replacement && priority == hotplugQueuePriorityNormal {
+			mutationCtx = context.WithValue(queueCtx, publishFillWindowKey{}, window)
+		}
+		attachCtx := s.authorizeHostArtifactAttach(s.publishMutationContext(mutationCtx, req, nodeID, volumeID, publishNode, true), req)
 		var attempt *replacementAttachAttempt
 		var admission *replacementAttachAdmission
 		var dispatch *opennebula.ReplacementAttachDispatch
@@ -582,7 +607,7 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		}
 		var activeTimeoutErr *HotplugQueueActiveTimeoutError
 		if errors.As(queueErr, &activeTimeoutErr) {
-			diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			diagCtx, diagCancel := context.WithTimeout(ctx, 10*time.Second)
 			if diagnosis, ok := s.diagnoseAndPersistHotplug(diagCtx, req.NodeId); ok {
 				s.driver.metrics.RecordHotplugRecovery("attach", strings.ToLower(diagnosis.Classification), "queue_active_timeout")
 			}
@@ -797,7 +822,10 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 	completed := false
 	queueErr := s.withQueuedHotplug(withAllowDetachPauseRescue(ctx), req.NodeId, "detach", req.VolumeId, hotplugQueuePriorityNormal, func(queueCtx context.Context) error {
 		completed = true
-		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(queueCtx, controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+		if lockErr != nil {
+			return lockErr
+		}
 		defer releaseLocks()
 
 		var current VolumeHistoryRecord
@@ -926,7 +954,7 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 		}
 		var activeTimeoutErr *HotplugQueueActiveTimeoutError
 		if errors.As(queueErr, &activeTimeoutErr) {
-			diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			diagCtx, diagCancel := context.WithTimeout(ctx, 10*time.Second)
 			if diagnosis, ok := s.diagnoseAndPersistHotplug(diagCtx, req.NodeId); ok {
 				s.driver.metrics.RecordHotplugRecovery("detach", strings.ToLower(diagnosis.Classification), "queue_active_timeout")
 			}
@@ -954,7 +982,10 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 }
 
 func (s *ControllerServer) confirmMissingUnpublish(ctx context.Context, volume, node string, history VolumeHistoryRecord) error {
-	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(node), controllerVolumeLockKey(volume))
+	releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerNodeLockKey(node), controllerVolumeLockKey(volume))
+	if lockErr != nil {
+		return status.FromContextError(lockErr).Err()
+	}
 	defer releaseLocks()
 
 	if runtime := s.driver.kubeRuntime; runtime != nil && runtime.enabled {
@@ -1019,7 +1050,10 @@ func (s *ControllerServer) verifyUnpinnedVolumeAbsence(ctx context.Context, volu
 }
 
 func (s *ControllerServer) confirmUnpublishAbsence(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest, imageID, vmID int, retiredRequired bool) (*csi.ControllerUnpublishVolumeResponse, error) {
-	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	if lockErr != nil {
+		return nil, status.FromContextError(lockErr).Err()
+	}
 	defer releaseLocks()
 
 	if err := ctx.Err(); err != nil {
@@ -1205,7 +1239,15 @@ func (s *ControllerServer) publishMutationContext(ctx context.Context, req *csi.
 				return attachmentEvidenceUnavailable("Publish move history changed before provider dispatch", nil)
 			}
 		}
-		return recheckPublishPVImage(ctx)
+		if err := recheckPublishPVImage(ctx); err != nil {
+			return err
+		}
+		// Once a provider mutation has been authorized, no later observation
+		// (including a second write in the same operation) may replay Publish.
+		if window, _ := ctx.Value(publishFillWindowKey{}).(*publishFillWindow); window != nil {
+			window.authorized.Store(true)
+		}
+		return nil
 	})
 }
 
@@ -1536,7 +1578,10 @@ func (s *ControllerServer) startMaintenanceDetachHold(ctx context.Context, req *
 	if req == nil || s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled || s.driver.stickyAttachments == nil {
 		return false, nil, nil
 	}
-	releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	if lockErr != nil {
+		return true, nil, status.FromContextError(lockErr).Err()
+	}
 	defer releaseLocks()
 	if !s.driver.maintenanceMode.Active() {
 		return false, nil, nil
@@ -1751,6 +1796,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 		return true, nil, status.Error(codes.Unavailable, message)
 	}
 
+	quarantine := s.driver.volumeQuarantine.observed(req.VolumeId)
 	oldNodeID, oldNodeErr := s.volumeProvider.NodeExists(ctx, state.NodeID)
 	if oldNodeErr != nil || oldNodeID <= 0 {
 		return true, nil, attachmentEvidenceUnavailable("old attachment node is unknown", oldNodeErr)
@@ -1797,7 +1843,7 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 	}
 	s.clearHotplugGuardState(ctx, state.NodeID)
 	if s.driver.volumeQuarantine != nil {
-		_ = s.driver.volumeQuarantine.Clear(ctx, req.VolumeId)
+		_ = s.driver.volumeQuarantine.clearIfCurrent(ctx, req.VolumeId, quarantine)
 	}
 	if accepted {
 		s.recordSafeDetach(ctx, req.VolumeId, state.NodeID)
@@ -1836,7 +1882,10 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 		return
 	}
 	_ = s.withQueuedHotplug(ctx, current.NodeID, "detach", current.VolumeID, hotplugQueuePriorityBackground, func(queueCtx context.Context) error {
-		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(current.NodeID), controllerVolumeLockKey(current.VolumeID))
+		releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(queueCtx, controllerNodeLockKey(current.NodeID), controllerVolumeLockKey(current.VolumeID))
+		if lockErr != nil {
+			return lockErr
+		}
 		defer releaseLocks()
 
 		confirmed, ok := s.driver.stickyAttachments.Get(current.VolumeID)
@@ -1849,6 +1898,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 			return nil
 		}
 
+		quarantine := s.driver.volumeQuarantine.observed(confirmed.VolumeID)
 		volumeID, _, volumeErr := s.volumeProvider.VolumeExists(queueCtx, confirmed.VolumeID)
 		nodeID, nodeErr := s.volumeProvider.NodeExists(queueCtx, confirmed.NodeID)
 		if volumeErr != nil || nodeErr != nil || volumeID < 0 || nodeID <= 0 {
@@ -1880,7 +1930,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 				return err
 			}
 			if s.driver.volumeQuarantine != nil {
-				_ = s.driver.volumeQuarantine.Clear(queueCtx, confirmed.VolumeID)
+				_ = s.driver.volumeQuarantine.clearIfCurrent(queueCtx, confirmed.VolumeID, quarantine)
 			}
 			s.driver.metrics.RecordStickyDetach("already_absent", confirmed.Reason)
 			s.driver.metrics.RecordStickyDetachResidency("already_absent", time.Since(confirmed.StartedAt))
@@ -1926,7 +1976,7 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 		}
 		s.clearHotplugGuardState(queueCtx, confirmed.NodeID)
 		if s.driver.volumeQuarantine != nil {
-			_ = s.driver.volumeQuarantine.Clear(queueCtx, confirmed.VolumeID)
+			_ = s.driver.volumeQuarantine.clearIfCurrent(queueCtx, confirmed.VolumeID, quarantine)
 		}
 		if err := s.driver.stickyAttachments.Clear(queueCtx, confirmed.VolumeID); err != nil {
 			klog.V(2).InfoS("Failed to clear sticky attachment state after detach", "volumeID", confirmed.VolumeID, "err", err)

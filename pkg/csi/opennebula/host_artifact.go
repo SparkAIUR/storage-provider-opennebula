@@ -198,7 +198,12 @@ func (p *PersistentDiskVolumeProvider) QuarantineRecovered(ctx context.Context, 
 		(target.ImageID > 0 && metadata.ImageID != target.ImageID) {
 		return false
 	}
-	info, err := p.readVMInfo(ctx, metadata.RequestedNodeID, vmState|vmDisks)
+	fields := vmState | vmDisks
+	checkHost := target.HostID != 0 || target.HostName != "" || target.SystemDatastoreID != 0
+	if checkHost {
+		fields |= vmHistory
+	}
+	info, err := p.readVMInfo(ctx, metadata.RequestedNodeID, fields)
 	if err != nil || info.Name != metadata.requestedVMName {
 		return false
 	}
@@ -208,11 +213,19 @@ func (p *PersistentDiskVolumeProvider) QuarantineRecovered(ctx context.Context, 
 	}
 	slot, disk, err := volumeDiskFromVM(info, metadata.ImageID, info.ID, true)
 	if metadata.ImageRunningVMs == 0 {
-		return metadata.ImageStateRaw == int(img.Ready) && errors.Is(err, ErrAttachmentNotFound)
+		// Only metadata drift can be disproven by an empty census. A physical
+		// slot may still contain the conflicting LV after detach or PV deletion.
+		return target.VMID == 0 && target.DiskID == 0 && target.LVName == "" && target.HostName == "" && target.HostID == 0 && metadata.ImageStateRaw == int(img.Ready) && errors.Is(err, ErrAttachmentNotFound)
 	}
 	if err != nil || metadata.ImageRunningVMs != 1 || !metadata.AttachedToRequestedNode ||
 		(target.DiskID > 0 && target.DiskID != slot) {
 		return false
+	}
+	if checkHost {
+		h := latestHistoryRecord(info)
+		if h == nil || (target.HostID != 0 && h.HID != target.HostID) || (target.HostName != "" && h.Hostname != target.HostName) || (target.SystemDatastoreID != 0 && h.DSID != target.SystemDatastoreID) {
+			return false
+		}
 	}
 	record, err := attachmentDiskRecord(info, info.Template.GetDisks(), *disk, metadata.ImageID)
 	return err == nil && !record.ReplacementMarked && record == metadata.DiskRecords[0] &&

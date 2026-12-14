@@ -2,7 +2,6 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -480,7 +479,7 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	if r.server.driver.stickyAttachments != nil {
 		for volumeID, state := range r.server.driver.stickyAttachments.Snapshot() {
 			if pvByHandle[volumeID] == nil || nodeMissing(existingNodes, state.NodeID) {
-				_ = r.server.driver.stickyAttachments.Clear(ctx, volumeID)
+				_, _ = r.server.driver.stickyAttachments.removeObserved(ctx, volumeID, state)
 			}
 		}
 	}
@@ -494,9 +493,9 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 		}
 	}
 	if r.server.driver.volumeRepairState != nil {
-		for volumeID := range r.server.driver.volumeRepairState.Snapshot() {
+		for volumeID, state := range r.server.driver.volumeRepairState.Snapshot() {
 			if pvByHandle[volumeID] == nil {
-				_ = r.server.driver.volumeRepairState.Clear(ctx, volumeID)
+				_, _ = r.server.driver.volumeRepairState.removeObserved(ctx, volumeID, state)
 			}
 		}
 	}
@@ -516,10 +515,13 @@ func (r *AttachmentReconciler) cleanupStaleDriverState(ctx context.Context, pvBy
 	}
 	if r.server.driver.hostArtifactQuarantine != nil {
 		for key, state := range r.server.driver.hostArtifactQuarantine.Snapshot() {
+			if retainPhysicalHold(state, now) {
+				continue
+			}
 			if (strings.TrimSpace(state.VolumeID) != "" && pvByHandle[strings.TrimSpace(state.VolumeID)] == nil) ||
 				(!state.ExpiresAt.IsZero() && !state.ExpiresAt.After(now)) ||
 				nodeMissing(existingNodes, state.NodeName) {
-				_ = r.server.driver.hostArtifactQuarantine.Clear(ctx, key)
+				_, _ = r.server.driver.hostArtifactQuarantine.removeObserved(ctx, key, state)
 			}
 		}
 	}
@@ -579,24 +581,12 @@ func (r *AttachmentReconciler) cleanupNodeScopedState(ctx context.Context, exist
 		if err != nil {
 			continue
 		}
-		retiredAnnotations := map[string]any{}
-		for key := range cm.Data {
+		for key, raw := range cm.Data {
 			if name == hotplugStateConfigMapName && isMaintenanceConfigMapKey(key) {
 				continue
 			}
 			if nodeMissing(existingNodes, key) {
-				_ = r.server.driver.kubeRuntime.DeleteConfigMapKey(ctx, namespace, name, key)
-				if name == hotplugQueueStateConfigMapName && cm.Annotations != nil {
-					annKey := hotplugSnapshotAnnotationKey(key)
-					if _, exists := cm.Annotations[annKey]; exists {
-						retiredAnnotations[annKey] = nil
-					}
-				}
-			}
-		}
-		if len(retiredAnnotations) > 0 {
-			if payload, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": retiredAnnotations}}); err == nil {
-				_, _ = r.server.driver.kubeRuntime.client.CoreV1().ConfigMaps(namespace).Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
+				_ = r.server.driver.kubeRuntime.deleteConfigMapKeyIfCurrent(ctx, cm, key, raw)
 			}
 		}
 	}
@@ -718,7 +708,10 @@ func (r *AttachmentReconciler) detachObservedAttachment(ctx context.Context, att
 	}
 	detached := false
 	err := r.server.withQueuedHotplug(ctx, attachment.NodeName, "detach", attachment.VolumeHandle, priority, func(queueCtx context.Context) error {
-		releaseLocks := r.server.driver.operationLocks.Acquire(controllerNodeLockKey(attachment.NodeName), controllerVolumeLockKey(attachment.VolumeHandle))
+		releaseLocks, lockErr := r.server.driver.operationLocks.AcquireContext(queueCtx, controllerNodeLockKey(attachment.NodeName), controllerVolumeLockKey(attachment.VolumeHandle))
+		if lockErr != nil {
+			return lockErr
+		}
 		defer releaseLocks()
 
 		decision := r.server.evaluateVolumeReconcile(queueCtx, attachment.NodeName, "detach", attachment.VolumeHandle)

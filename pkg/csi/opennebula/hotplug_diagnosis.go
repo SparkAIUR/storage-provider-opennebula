@@ -108,6 +108,9 @@ func BuildHotplugObservation(node string, vmInfo *vmSchema.VM, nowFunc func() ti
 	obs.VMID = vmInfo.ID
 	obs.VMName = vmInfo.Name
 	obs.State = vmState.String()
+	if raw := vmSchema.LCMState(vmInfo.LCMStateRaw); isActiveHotplugTransferLCMState(raw) {
+		vmLCM = raw
+	}
 	obs.LCMState = vmLCM.String()
 	obs.LCMStateRaw = vmInfo.LCMStateRaw
 	obs.LastPoll = vmInfo.LastPoll
@@ -218,6 +221,12 @@ func ClassifyHotplugObservation(current HotplugObservation, previous *HotplugObs
 		diagnosis.Classification = HotplugClassificationReady
 		diagnosis.Reason = "vm_running"
 		diagnosis.Message = "OpenNebula VM is running and available for hotplug operations"
+		// A generic HOTPLUG without a pending disk may still be stuck.
+	case isActiveHotplugTransferLCMState(vmSchema.LCMState(updated.LCMStateRaw)) &&
+		(updated.LCMStateRaw != int(vmSchema.Hotplug) || strings.EqualFold(updated.DiskAttachFlag, "YES")):
+		diagnosis.Classification = HotplugClassificationProgressing
+		diagnosis.Reason = "hotplug_transfer_in_progress"
+		diagnosis.Message = "OpenNebula is transferring disk data. Disk metadata can remain unchanged during transfer."
 	case updated.LCMStateRaw == int(vmSchema.Hotplug):
 		unchangedFor := now.Sub(updated.LastChangedAt)
 		if age >= cfg.StuckAfter && unchangedFor >= cfg.ProgressWindow {
