@@ -15,7 +15,10 @@ import (
 
 const hotplugQueueStateConfigMapName = "opennebula-csi-hotplug-queue-state"
 
-var errHotplugQueueActiveLimit = errors.New("hotplug queue active limit reached")
+var (
+	errHotplugQueueActiveLimit    = errors.New("hotplug queue active limit reached")
+	errHotplugQueueCallerHeadroom = errors.New("hotplug queue caller deadline headroom reached")
+)
 
 type HotplugQueueTimeoutError struct {
 	Node      string
@@ -521,7 +524,12 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 	if err := req.ctx.Err(); err != nil {
 		return err
 	}
-	limit := m.maxActive
+	runCtx := req.ctx
+	if m.maxActive > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeoutCause(runCtx, m.maxActive, errHotplugQueueActiveLimit)
+		defer cancel()
+	}
 	if !req.deadline.IsZero() {
 		// Reserve up to ten seconds for readback and returning the RPC.
 		remaining := time.Until(req.deadline)
@@ -529,26 +537,25 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 		if budget <= 0 {
 			return context.DeadlineExceeded
 		}
-		if limit <= 0 || budget < limit {
-			limit = budget
+		if m.maxActive <= 0 || budget < m.maxActive {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeoutCause(runCtx, budget, errHotplugQueueCallerHeadroom)
+			defer cancel()
 		}
-	}
-	runCtx := req.ctx
-	if limit > 0 {
-		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeoutCause(runCtx, limit, errHotplugQueueActiveLimit)
-		defer cancel()
 	}
 	err := m.validateAndRun(runCtx, req)
 	if callerErr := req.ctx.Err(); callerErr != nil {
 		return callerErr
+	}
+	if context.Cause(runCtx) == errHotplugQueueCallerHeadroom {
+		return context.DeadlineExceeded
 	}
 	if context.Cause(runCtx) == errHotplugQueueActiveLimit {
 		return &HotplugQueueActiveTimeoutError{
 			Node:      req.node,
 			Operation: req.operation,
 			Volume:    req.volume,
-			Timeout:   limit,
+			Timeout:   m.maxActive,
 		}
 	}
 	return err

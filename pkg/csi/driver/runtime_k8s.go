@@ -648,18 +648,18 @@ func (r *KubeRuntime) DeleteConfigMapKey(ctx context.Context, namespace, name, k
 	if namespace == "" {
 		namespace = namespaceFromServiceAccount()
 	}
-	cm, err := r.GetConfigMap(ctx, namespace, name)
-	if errors.IsNotFound(err) {
-		return nil
-	}
+	cmClient := r.client.CoreV1().ConfigMaps(namespace)
+	payload, err := json.Marshal(map[string]any{
+		"data": map[string]any{key: nil},
+	})
 	if err != nil {
 		return err
 	}
-	raw, ok := cm.Data[key]
-	if !ok {
+	_, err = cmClient.Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
+	if errors.IsNotFound(err) {
 		return nil
 	}
-	return r.deleteConfigMapKeyIfCurrent(ctx, cm, key, raw)
+	return err
 }
 
 func (r *KubeRuntime) deleteConfigMapKeyIfCurrent(ctx context.Context, observed *corev1.ConfigMap, key, value string) error {
