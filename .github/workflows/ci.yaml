@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -46,7 +48,7 @@ jobs:
       - name: Verify Go safety checks
         run: |
           go vet ./...
-          go test -race -timeout 45m ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...
+          go test -race -count=1 -timeout 45m ./pkg/csi/config/... ./cmd/... ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...
 
       - name: Verify release evidence tooling
         run: env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'
@@ -55,19 +57,19 @@ jobs:
         run: helm lint helm/opennebula-csi
 
       - name: Render chart with inline credentials
-        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-multi-datastore.yaml
+        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-multi-datastore.yaml > /dev/null
 
       - name: Render chart with existing secret
-        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-existing-secret.yaml
+        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-existing-secret.yaml > /dev/null
 
       - name: Render chart with Ceph example
-        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-ceph-ceph-mode.yaml
+        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-ceph-ceph-mode.yaml > /dev/null
 
       - name: Render chart with CephFS static example
-        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-cephfs-static.yaml
+        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-cephfs-static.yaml > /dev/null
 
       - name: Render chart with CephFS dynamic example
-        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-cephfs-dynamic.yaml
+        run: helm template opennebula-csi helm/opennebula-csi --values examples/helm-values-cephfs-dynamic.yaml > /dev/null
 
       - name: Validate StorageClass reconcile render guard
         run: bash hack/validate-storageclass-reconcile-render.sh

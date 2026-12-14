@@ -190,7 +190,7 @@ func (d *Driver) Run(ctx context.Context) error {
 
 	var controllerServer *ControllerServer
 	if isController {
-		controllerLeadership, err := NewControllerLeadership(ctx, d.PluginConfig)
+		controllerLeadership, err := prepareControllerLeadership(d.PluginConfig)
 		if err != nil {
 			return err
 		}
@@ -238,6 +238,10 @@ func (d *Driver) Run(ctx context.Context) error {
 				loadHotplugQueueMaxActive(d.PluginConfig),
 				controllerServer.validateHotplugQueueRequest,
 			)
+		}
+		// NewControllerServer registers reloadLeaderState before election can begin.
+		if controllerLeadership.Enabled() {
+			go controllerLeadership.runElection(ctx)
 		}
 	}
 

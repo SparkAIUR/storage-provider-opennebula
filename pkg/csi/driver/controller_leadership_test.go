@@ -160,3 +160,37 @@ func TestRunControllerLeaderElectionLoopStopsWhenContextCancelled(t *testing.T) 
 		t.Fatalf("expected runner to execute once before shutdown, got %d", got)
 	}
 }
+
+func TestControllerLeadershipLateReload(t *testing.T) {
+	for _, stop := range []bool{true, false} {
+		l := &ControllerLeadership{enabled: true}
+		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		l.SetOnStartedLeading(func(context.Context) {
+			close(entered)
+			<-release
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { defer close(done); l.startedLeading(ctx) }()
+		<-entered
+		if l.IsLeader() {
+			t.Error("leader published before reload")
+		}
+		if stop {
+			l.stoppedLeading()
+		} else {
+			cancel()
+		}
+		close(release)
+		<-done
+		cancel()
+		if l.IsLeader() {
+			t.Fatal("late reload restored leadership")
+		}
+		l.SetOnStartedLeading(nil)
+		l.startedLeading(context.Background())
+		if !l.IsLeader() {
+			t.Fatal("next term did not acquire leadership")
+		}
+		l.stoppedLeading()
+	}
+}

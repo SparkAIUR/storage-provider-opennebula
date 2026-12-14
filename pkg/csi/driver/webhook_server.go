@@ -103,8 +103,8 @@ func newWebhookHTTPServer(d *Driver, addr, certPath, keyPath string) (*http.Serv
 	server := &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		TLSConfig:         tlsConfig,
 		Handler: http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {

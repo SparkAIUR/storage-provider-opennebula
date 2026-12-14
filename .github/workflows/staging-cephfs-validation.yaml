@@ -35,12 +35,6 @@ jobs:
       VALUES_FILE: ${{ inputs.values_file }}
       NAMESPACE: ${{ inputs.namespace }}
       RELEASE_NAME: ${{ inputs.release_name }}
-      ONE_XMLRPC: ${{ secrets.STAGING_ONE_XMLRPC }}
-      ONE_AUTH: ${{ secrets.STAGING_ONE_AUTH }}
-      CEPHFS_ADMIN_ID: ${{ secrets.STAGING_CEPHFS_ADMIN_ID }}
-      CEPHFS_ADMIN_KEY: ${{ secrets.STAGING_CEPHFS_ADMIN_KEY }}
-      CEPHFS_NODE_USER_ID: ${{ secrets.STAGING_CEPHFS_NODE_USER_ID }}
-      CEPHFS_NODE_USER_KEY: ${{ secrets.STAGING_CEPHFS_NODE_USER_KEY }}
       CSI_IMAGE_REPOSITORY: ghcr.io/sparkaiur/opennebula-csi
       CSI_IMAGE_TAG: staging-${{ github.sha }}
     steps:
@@ -80,17 +74,25 @@ jobs:
         with:
           version: v3.21.4
 
-      - name: Configure kubeconfig
-        env:
-          KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
-        run: |
-          test -n "${KUBECONFIG_B64}"
-          echo "${KUBECONFIG_B64}" | base64 -d > "${RUNNER_TEMP}/kubeconfig"
-          echo "KUBECONFIG=${RUNNER_TEMP}/kubeconfig" >> "${GITHUB_ENV}"
-
       - name: Validate CephFS staging deployment
         env:
+          ONE_XMLRPC: ${{ secrets.STAGING_ONE_XMLRPC }}
+          ONE_AUTH: ${{ secrets.STAGING_ONE_AUTH }}
+          CEPHFS_ADMIN_ID: ${{ secrets.STAGING_CEPHFS_ADMIN_ID }}
+          CEPHFS_ADMIN_KEY: ${{ secrets.STAGING_CEPHFS_ADMIN_KEY }}
+          CEPHFS_NODE_USER_ID: ${{ secrets.STAGING_CEPHFS_NODE_USER_ID }}
+          CEPHFS_NODE_USER_KEY: ${{ secrets.STAGING_CEPHFS_NODE_USER_KEY }}
+          KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
           CSI_IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           LAB_CLUSTER_UID: ${{ inputs.lab_cluster_uid }}
           ISOLATED_DISPOSABLE_CLUSTER_APPROVAL: ${{ inputs.isolated_cluster_approval }}
-        run: bash hack/validate-staging-cephfs.sh
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${KUBECONFIG_B64}"
+          KUBECONFIG="$(mktemp "${RUNNER_TEMP}/kubeconfig.XXXXXXXX")"
+          export KUBECONFIG
+          trap 'rm -f -- "$KUBECONFIG"' EXIT
+          printf '%s' "$KUBECONFIG_B64" | base64 -d > "$KUBECONFIG"
+          unset KUBECONFIG_B64
+          bash hack/validate-staging-cephfs.sh

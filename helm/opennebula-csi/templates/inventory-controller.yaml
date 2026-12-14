@@ -66,6 +66,12 @@ spec:
 {{ toYaml . | nindent 12 }}
             {{- end }}
           env:
+            - name: ONE_CSI_INVENTORY_LEADER_ELECTION_LEASE_DURATION_SECONDS
+              value: {{ .Values.inventoryController.leaderElection.leaseDuration | quote }}
+            - name: ONE_CSI_INVENTORY_LEADER_ELECTION_RENEW_DEADLINE_SECONDS
+              value: {{ .Values.inventoryController.leaderElection.renewDeadline | quote }}
+            - name: ONE_CSI_INVENTORY_LEADER_ELECTION_RETRY_PERIOD_SECONDS
+              value: {{ .Values.inventoryController.leaderElection.retryPeriod | quote }}
 {{ include "opennebula-csi.driverCommonEnv" (dict "context" . "component" "inventoryController") | nindent 12 }}
             {{- with include "opennebula-csi.sentryEnv" . }}
               {{- . | nindent 12 }}

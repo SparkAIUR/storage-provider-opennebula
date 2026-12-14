@@ -144,9 +144,15 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	if metricsAddr == "" {
 		metricsAddr = "0"
 	}
+	leaseDuration := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_LEASE_DURATION_SECONDS", 45)) * time.Second
+	renewDeadline := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_RENEW_DEADLINE_SECONDS", 30)) * time.Second
+	retryPeriod := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_RETRY_PERIOD_SECONDS", 10)) * time.Second
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		LeaderElection:         true,
+		LeaseDuration:          &leaseDuration,
+		RenewDeadline:          &renewDeadline,
+		RetryPeriod:            &retryPeriod,
 		LeaderElectionID:       loadInventoryLeaderElectionID(cfg),
 		HealthProbeBindAddress: ":8081",
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
