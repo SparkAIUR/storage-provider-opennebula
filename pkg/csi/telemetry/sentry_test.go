@@ -557,13 +557,14 @@ func TestGRPCErrorReasonBoundedDetails(t *testing.T) {
 		"publish_pv_read_error",
 		"delete_volume_precondition",
 		"delete_volume_provider_error",
+		"delete_volume_cleanup_error",
 		"etcd_request_timeout"} {
 		st, err := status.New(codes.Unavailable, "operation failed").WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: "csi.opennebula.io"})
 		require.NoError(t, err)
 		require.Equal(t, reason, GRPCErrorReason(st.Err()))
 	}
 	require.Equal(t, "etcd_request_timeout", GRPCErrorReason(apierrors.NewTimeoutError("read failed", 1)))
-	require.Equal(t, "unknown", GRPCErrorReason(context.DeadlineExceeded))
+	require.Equal(t, "kubernetes_api_transient", GRPCErrorReason(context.DeadlineExceeded))
 }
 
 func TestPhase1CaptureEtcdTimeout(t *testing.T) {
@@ -579,4 +580,55 @@ func TestPhase1CaptureEtcdTimeout(t *testing.T) {
 	var event sentry.Event
 	require.NoError(t, json.Unmarshal(events[0], &event))
 	require.Equal(t, "etcd_request_timeout", event.Tags["error_reason"])
+}
+
+func TestBoundedTransportAndStorageReasons(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{status.Error(codes.ResourceExhausted, "no configured datastores are compatible with required system datastores [55]"), "datastore_topology_mismatch"},
+		{status.Error(codes.ResourceExhausted, "quota exceeded"), "unknown"},
+		{status.Error(codes.Unavailable, "cannot confirm CephFS PV ownership from the live PV list"), "sharedfs_pv_ownership_unverified"},
+		{errors.New("dial tcp 10.96.0.1:443: no route to host"), "kubernetes_api_transient"},
+		{status.Error(codes.Unavailable, "connection refused"), "kubernetes_api_transient"},
+		{errors.New("lookup kube: i/o timeout"), "kubernetes_api_transient"},
+		{errors.New("GOCA client error [REQUEST_HTTP]: lookup one: i/o timeout"), "opennebula_transport_transient"},
+		{errors.New("GOCA client error [REQUEST_HTTP]: context deadline exceeded"), "opennebula_transport_transient"},
+		{errors.New("GOCA client error [REQUEST_HTTP]: x509: certificate expired"), "unknown"},
+	} {
+		require.Equal(t, tc.want, GRPCErrorReason(tc.err), tc.err.Error())
+	}
+	for _, domain := range []string{"external", "csi.opennebula.io"} {
+		reason := "delete_volume_cleanup_error"
+		if domain == "csi.opennebula.io" {
+			reason = "unbounded-123"
+		}
+		st, err := status.New(codes.Internal, "failed").WithDetails(&errdetails.ErrorInfo{Domain: domain, Reason: reason})
+		require.NoError(t, err)
+		require.Equal(t, "unknown", GRPCErrorReason(st.Err()))
+	}
+}
+
+func TestCaptureErrorBoundedFingerprint(t *testing.T) {
+	clearSentryEnv(t)
+	mock := newMockSentryServer(t)
+	t.Setenv(envSentryDSN, mock.dsn)
+	flush, err := InitFromEnv("controller", "test")
+	require.NoError(t, err)
+	CaptureError(t.Context(), "controller", "startup", errors.New("dial tcp 10.96.0.1:443: no route to host"), nil)
+	CaptureError(t.Context(), "controller", "startup", errors.New("GOCA client error [REQUEST_HTTP]: lookup host: i/o timeout"), nil)
+	CaptureError(t.Context(), "controller", "startup", status.Error(codes.ResourceExhausted, "no configured datastores are compatible"), nil)
+	flush()
+	events := mock.itemsOfType("event")
+	require.Len(t, events, 3)
+	want := map[string]string{"kubernetes_api_transient": "errors.errorString", "opennebula_transport_transient": "errors.errorString", "datastore_topology_mismatch": "ResourceExhausted"}
+	for _, raw := range events {
+		var ev sentry.Event
+		require.NoError(t, json.Unmarshal(raw, &ev))
+		reason := ev.Tags["error_reason"]
+		require.Contains(t, want, reason)
+		require.Equal(t, []string{"controller", "startup", want[reason], reason}, ev.Fingerprint)
+		delete(want, reason)
+	}
 }

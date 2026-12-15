@@ -17,6 +17,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/klog/v2"
+	"math"
 	"net/http"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,13 +102,19 @@ type Syncer struct {
 	syncDatastoresFn             func(context.Context) error
 	syncNodesFn                  func(context.Context) error
 
-	healthMu          sync.RWMutex
-	startedAt         time.Time
-	lastDatastoreSync time.Time
-	lastNodeSync      time.Time
+	captureDatastoreError      func(context.Context, error)
+	healthMu                   sync.RWMutex
+	previousDatastoreTransient bool
+	startedAt                  time.Time
+	lastDatastoreSync          time.Time
+	lastNodeSync               time.Time
 }
 
 func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error {
+	election, err := inventoryElectionDurations(cfg)
+	if err != nil {
+		return err
+	}
 	selectionConfig, err := cfg.WithControllerValidationSelection()
 	if err != nil {
 		return fmt.Errorf("load controller datastore settings for inventory validation: %w", err)
@@ -144,15 +154,12 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 	if metricsAddr == "" {
 		metricsAddr = "0"
 	}
-	leaseDuration := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_LEASE_DURATION_SECONDS", 45)) * time.Second
-	renewDeadline := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_RENEW_DEADLINE_SECONDS", 30)) * time.Second
-	retryPeriod := time.Duration(loadResync(cfg, "ONE_CSI_INVENTORY_LEADER_ELECTION_RETRY_PERIOD_SECONDS", 10)) * time.Second
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		LeaderElection:         true,
-		LeaseDuration:          &leaseDuration,
-		RenewDeadline:          &renewDeadline,
-		RetryPeriod:            &retryPeriod,
+		LeaseDuration:          &election.LeaseDuration,
+		RenewDeadline:          &election.RenewDeadline,
+		RetryPeriod:            &election.RetryPeriod,
 		LeaderElectionID:       loadInventoryLeaderElectionID(cfg),
 		HealthProbeBindAddress: ":8081",
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
@@ -247,6 +254,7 @@ func (s *Syncer) recordDatastoreSyncSuccess() {
 	}
 	s.healthMu.Lock()
 	s.lastDatastoreSync = s.now()
+	s.previousDatastoreTransient = false
 	s.healthMu.Unlock()
 }
 
@@ -318,9 +326,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 	nodeTicker := time.NewTicker(s.resyncNodes)
 	defer nodeTicker.Stop()
 
-	if err := s.syncDatastoresOnce(ctx); err != nil {
-		ctrl.Log.Error(err, "initial datastore inventory sync failed")
-	}
+	_ = s.syncDatastoresOnce(ctx)
 	if err := s.syncNodesOnce(ctx); err != nil {
 		ctrl.Log.Error(err, "initial node inventory sync failed")
 	}
@@ -330,9 +336,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-dsTicker.C:
-			if err := s.syncDatastoresOnce(ctx); err != nil {
-				ctrl.Log.Error(err, "datastore inventory sync failed")
-			}
+			_ = s.syncDatastoresOnce(ctx)
 		case <-nodeTicker.C:
 			if err := s.syncNodesOnce(ctx); err != nil {
 				ctrl.Log.Error(err, "node inventory sync failed")
@@ -352,8 +356,26 @@ func (s *Syncer) syncDatastoresOnce(ctx context.Context) error {
 	}
 	if err == nil {
 		s.recordDatastoreSyncSuccess()
-	} else if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-		telemetry.CaptureError(ctx, "inventory-controller", "sync_datastores", err, nil)
+	} else {
+		canceled := ctx.Err() != nil || errors.Is(err, context.Canceled)
+		transient := !canceled && transientInventoryError(err)
+		s.healthMu.Lock()
+		first := transient && !s.previousDatastoreTransient
+		s.previousDatastoreTransient = transient
+		s.healthMu.Unlock()
+		switch {
+		case canceled:
+			return err
+		case first:
+			klog.Warningf("Transient datastore inventory sync failure (%s), will retry on next tick", telemetry.GRPCErrorReason(err))
+		default:
+			ctrl.Log.Error(err, "datastore inventory sync failed")
+			if s.captureDatastoreError != nil {
+				s.captureDatastoreError(ctx, err)
+			} else {
+				telemetry.CaptureError(ctx, "inventory-controller", "sync_datastores", err, nil)
+			}
+		}
 	}
 	return err
 }
@@ -434,6 +456,36 @@ func loadInventoryLeaderElectionID(cfg config.CSIPluginConfig) string {
 		return "opennebula-csi-inventory-controller"
 	}
 	return strings.TrimSpace(value)
+}
+
+func inventoryElectionDurations(cfg config.CSIPluginConfig) (leaderelection.LeaderElectionConfig, error) {
+	var election leaderelection.LeaderElectionConfig
+	for _, setting := range []struct {
+		key      string
+		fallback int
+		target   *time.Duration
+	}{
+		{"ONE_CSI_INVENTORY_LEADER_ELECTION_LEASE_DURATION_SECONDS", 45, &election.LeaseDuration},
+		{"ONE_CSI_INVENTORY_LEADER_ELECTION_RENEW_DEADLINE_SECONDS", 30, &election.RenewDeadline},
+		{"ONE_CSI_INVENTORY_LEADER_ELECTION_RETRY_PERIOD_SECONDS", 10, &election.RetryPeriod},
+	} {
+		seconds := int64(setting.fallback)
+		if raw, ok := cfg.GetString(setting.key); ok {
+			var err error
+			seconds, err = strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
+				return election, fmt.Errorf("%s must be a positive integer duration in seconds", setting.key)
+			}
+		}
+		*setting.target = time.Duration(seconds) * time.Second
+	}
+	if election.LeaseDuration <= election.RenewDeadline {
+		return election, fmt.Errorf("inventory leader election: leaseDuration (%s) must exceed renewDeadline (%s)", election.LeaseDuration, election.RenewDeadline)
+	}
+	if float64(election.RenewDeadline) <= leaderelection.JitterFactor*float64(election.RetryPeriod) {
+		return election, fmt.Errorf("inventory leader election: renewDeadline (%s) must exceed %g times retryPeriod (%s)", election.RenewDeadline, leaderelection.JitterFactor, election.RetryPeriod)
+	}
+	return election, nil
 }
 
 func loadResync(cfg config.CSIPluginConfig, key string, fallback int) int {

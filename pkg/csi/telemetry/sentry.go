@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
@@ -310,8 +311,13 @@ func CaptureError(ctx context.Context, component, operation string, err error, t
 			scope.SetTag("grpc_code", grpcSt.Code().String())
 		}
 		applyExtraTags(scope, tags)
-		scope.SetTag("error_reason", GRPCErrorReason(err))
-		scope.SetFingerprint([]string{comp, op, errType})
+		reason := GRPCErrorReason(err)
+		scope.SetTag("error_reason", reason)
+		fingerprint := []string{comp, op, errType}
+		if reason != "unknown" {
+			fingerprint = append(fingerprint, reason)
+		}
+		scope.SetFingerprint(fingerprint)
 	})
 	hub.CaptureException(err)
 }
@@ -491,6 +497,9 @@ func expectedCSIRetry(method string, st *status.Status) bool {
 // GRPCErrorReason is shared by logs and Sentry. Only bounded classifications
 // may enter fingerprints, even when the status originates in another service.
 func GRPCErrorReason(err error) string {
+	if err == nil {
+		return "unknown"
+	}
 	st := status.Convert(err)
 	for _, detail := range st.Details() {
 		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == "csi.opennebula.io" {
@@ -510,13 +519,27 @@ func GRPCErrorReason(err error) string {
 				"publish_pv_read_error",
 				"delete_volume_precondition",
 				"delete_volume_provider_error",
+				"delete_volume_cleanup_error",
 				"etcd_request_timeout":
 				return info.Reason
 			}
 		}
 	}
-	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || strings.Contains(strings.ToLower(st.Message()), "etcdserver: request timed out") {
+	message := strings.ToLower(st.Message())
+	if st.Code() == codes.ResourceExhausted && strings.Contains(message, "no configured datastores are compatible") {
+		return "datastore_topology_mismatch"
+	}
+	if strings.Contains(message, "cannot confirm cephfs pv ownership from the live pv list") {
+		return "sharedfs_pv_ownership_unverified"
+	}
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || strings.Contains(message, "etcdserver: request timed out") {
 		return "etcd_request_timeout"
+	}
+	if IsTransientTransport(err) {
+		if strings.Contains(message, "request_http") || strings.Contains(message, "goca client error") || strings.Contains(message, "/rpc2") {
+			return "opennebula_transport_transient"
+		}
+		return "kubernetes_api_transient"
 	}
 	switch st.Message() {
 	case podReleaseWait:
@@ -532,6 +555,27 @@ func GRPCErrorReason(err error) string {
 		return "hotplug_busy"
 	}
 	return "unknown"
+}
+
+// IsTransientTransport also handles GOCA and gRPC errors that flatten the network cause into text.
+func IsTransientTransport(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var networkErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, fragment := range []string{
+		"connection refused", "no route to host", "i/o timeout", "context deadline exceeded",
+		"connection reset by peer", "network is unreachable", "temporary failure in name resolution", "connection timed out",
+	} {
+		if strings.Contains(msg, fragment) {
+			return true
+		}
+	}
+	return strings.Contains(msg, "request_http") && strings.Contains(msg, "timeout")
 }
 
 func shouldDropGRPCError(err error) bool {

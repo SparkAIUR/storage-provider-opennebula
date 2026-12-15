@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"github.com/OpenNebula/one/src/oca/go/src/goca"
+	gocaerrors "github.com/OpenNebula/one/src/oca/go/src/goca/errors"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
 	datastoreSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/datastore"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
 	vmSchema "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -21,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
+	"net/http"
 	crlog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sort"
 	"strconv"
@@ -30,6 +33,55 @@ import (
 
 // Pool callers share the result (including errors) across all nodes in a tick.
 func inventoryRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	// Reserve half the tick for subsequent reads and status writes, once per pool.
+	if deadline, ok := ctx.Deadline(); ok {
+		poolCtx, cancel := context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+		ctx = poolCtx
+	}
+	return inventoryReadWithTimeout(ctx, 10*time.Second, read)
+}
+
+func inventoryPointRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	// The caller already divided the remaining tick among nodes.
+	return inventoryReadWithTimeout(ctx, 2*time.Second, read)
+}
+
+func transientInventoryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		for _, cause := range joined.Unwrap() {
+			if !transientInventoryError(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	var response *gocaerrors.ResponseError
+	if errors.As(err, &response) {
+		return response.Code == gocaerrors.OneActionError && strings.EqualFold(strings.TrimSpace(response.Msg), "provider unavailable")
+	}
+	var client *gocaerrors.ClientError
+	if errors.As(err, &client) {
+		if client.Code == gocaerrors.ClientRespHTTP && client.HttpResp != nil {
+			switch client.HttpResp.StatusCode {
+			case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				return true
+			default:
+				return false
+			}
+		}
+		if client.Code != gocaerrors.ClientReqHTTP && client.Code != gocaerrors.ClientGRPCFault {
+			return false
+		}
+	}
+	return telemetry.IsTransientTransport(err) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err)
+}
+
+func inventoryReadWithTimeout[T any](ctx context.Context, budget time.Duration, read func(context.Context) (T, error)) (T, error) {
 	var value T
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -46,10 +98,6 @@ func inventoryRead[T any](ctx context.Context, read func(context.Context) (T, er
 			case <-time.After(50 * time.Millisecond):
 			}
 		}
-		budget := 2 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			budget = min(budget, time.Until(deadline)/2)
-		}
 		call, cancel := context.WithTimeout(ctx, budget)
 		value, err = read(call)
 		if call.Err() != nil {
@@ -59,7 +107,7 @@ func inventoryRead[T any](ctx context.Context, read func(context.Context) (T, er
 		if ctx.Err() != nil {
 			return value, ctx.Err()
 		}
-		if err == nil {
+		if !transientInventoryError(err) {
 			break
 		}
 	}
@@ -525,7 +573,7 @@ func (s *Syncer) buildNodeStatusWithResolver(ctx context.Context, item inventory
 		vmCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(vmResolver.remainingNodes+1))
 		defer cancel()
 	}
-	body, err := inventoryRead(vmCtx, func(ctx context.Context) ([]byte, error) {
+	body, err := inventoryPointRead(vmCtx, func(ctx context.Context) ([]byte, error) {
 		response, err := s.ctrl.Client.VMInfo(ctx, vmID, true)
 		opennebula.CloseClientErrorResponse(err)
 		if err != nil {

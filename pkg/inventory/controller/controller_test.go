@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"encoding/xml"
+	"errors"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -908,4 +910,58 @@ func boolPtr(value bool) *bool {
 
 func int64PtrTest(value int64) *int64 {
 	return &value
+}
+
+func TestInventoryElectionStartup(t *testing.T) {
+	for _, tc := range []struct{ lease, renew, retry, want string }{
+		{"21", "20", "19", "renewDeadline"},
+		{"45", "12", "10", "renewDeadline"},
+		{"30", "30", "10", "leaseDuration"},
+		{"29", "30", "10", "leaseDuration"},
+		{"45", "30", "0", "RETRY_PERIOD_SECONDS"},
+		{"bad", "30", "10", "LEASE_DURATION_SECONDS"},
+		{"45", "30", "10", ""},
+		{"21", "20", "16", ""},
+	} {
+		t.Run(tc.lease+"-"+tc.renew+"-"+tc.retry, func(t *testing.T) {
+			t.Setenv("ONE_CSI_INVENTORY_LEADER_ELECTION_LEASE_DURATION_SECONDS", tc.lease)
+			t.Setenv("ONE_CSI_INVENTORY_LEADER_ELECTION_RENEW_DEADLINE_SECONDS", tc.renew)
+			t.Setenv("ONE_CSI_INVENTORY_LEADER_ELECTION_RETRY_PERIOD_SECONDS", tc.retry)
+			cfg := config.LoadConfiguration()
+			if tc.want != "" {
+				require.ErrorContains(t, Run(t.Context(), cfg, Options{}), tc.want)
+				return
+			}
+			_, err := inventoryElectionDurations(cfg)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestDatastoreSyncDebouncesTransientFailures(t *testing.T) {
+	transient := errors.New("GOCA client error [REQUEST_HTTP]: lookup one: i/o timeout")
+	permanent := errors.New("authentication failed")
+	var result error
+	var captures []error
+	s := &Syncer{
+		syncDatastoresFn:      func(context.Context) error { return result },
+		captureDatastoreError: func(_ context.Context, err error) { captures = append(captures, err) },
+	}
+	for i, tc := range []struct {
+		err   error
+		count int
+	}{
+		{transient, 0}, {nil, 0}, {transient, 0}, {context.DeadlineExceeded, 1}, {transient, 2},
+		{permanent, 3}, {transient, 3}, {errors.Join(transient, permanent), 4},
+		{transient, 4}, {context.Canceled, 4}, {transient, 4}, {nil, 4},
+	} {
+		result = tc.err
+		require.ErrorIs(t, s.syncDatastoresOnce(t.Context()), result)
+		require.Len(t, captures, tc.count, "tick %d", i)
+		if i == 0 {
+			require.True(t, s.lastDatastoreSync.IsZero())
+		}
+	}
+	require.Equal(t, []error{context.DeadlineExceeded, transient, permanent, errors.Join(transient, permanent)}, captures)
+	require.False(t, s.lastDatastoreSync.IsZero())
 }
