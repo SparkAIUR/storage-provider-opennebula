@@ -6,6 +6,15 @@ This document uses two words with different meanings. A path is **admitted** on 
 
 Qualification is per exact provider patch. A 7.4.0 receipt does not qualify 7.4.2, and a 7.4.2 receipt will not qualify a later patch.
 
+## rc.7 stability changes
+
+The planned `v0.6.0-rc.7.one.7.4.2` candidate needs its own native receipts. The identity table below records the original RC1 baseline.
+
+- CephFS checks the backend subpath before deletion or resize. [Recovery](cephfs-recovery.md#rc7-recovery-checks) protects transport settings and stored monitor endpoints for legacy kernel sessions.
+- Controller operations belong to the leadership term that admitted them. Lock waits honor cancellation, and compare-and-swap prevents an old cooldown clear from removing a newer cooldown.
+- Sentry uses bounded error classes and fingerprints. Debouncing transient API and inventory synchronization failures reduces duplicate reports.
+- Spark CI and release verification run six driver race shards on `spark-ci` with Go 1.27.4 and `GOTOOLCHAIN: local`. Staging runs on `spark-build`, while qualification and promotion use `spark`. The candidate image publication job remains on `ubuntu-latest`.
+
 ## Candidate identity
 
 | Field | Value |

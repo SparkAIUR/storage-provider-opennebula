@@ -2,6 +2,8 @@ OpenNebula 7.4.2 upgrade and qualification
 
 The active compatibility target for this line is **OpenNebula `7.4.2`** (including numeric package-revision variants such as `7.4.2-1`). Going forward, compatibility and maintenance branches follow the `v<opennebula-host-version>` naming pattern (for example, branch `v7.4.2` for OpenNebula `7.4.2`). See the [OpenNebula 7.4.2 candidate notes](opennebula-742-candidate.md) and [supervised hpldb procedure](opennebula-742-candidate.md#supervised-hpldb-rollout) for candidate provider behavior, version checks, and activation steps. Historical OpenNebula 7.4.0 rollout notes below are preserved for reference.
 
+For [rc.7](opennebula-742-candidate.md#rc7-stability-changes), exercise [CephFS recovery](cephfs-recovery.md#rc7-recovery-checks) and controller failover on disposable volumes. Verify that an operation waiting for a lock stops on cancellation, work from a previous leadership term cannot resume under a new term, and stale cleanup preserves a newer cooldown. Check Sentry grouping and debounce behavior during transient API and inventory sync failures. Record these observations with the exact candidate digest.
+
 The 7.4.0 plan prohibits direct OpenNebula host actions and supersedes the earlier provider upgrade choice. Affected LVM growth and reattach and the hpldb 24-hour observation remain open. Source integration does not grant a feature waiver or authorize publication or rollout.
 
 The 7.4.0 integration pairs Go 1.27.4, Kubernetes libraries 0.36.6 and CSI 1.13. Its qualification targets are Kubernetes 1.36 on hpldb and 1.35 on hplsvc/bravo. Local unit, protocol, render, race and container checks do not establish provider or deployment acceptance.

@@ -11,24 +11,128 @@ jobs:
     permissions:
       contents: read
     runs-on: spark-ci
+    timeout-minutes: 60
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: https://goproxy.internal.nu-dev.io,https://proxy.golang.org,direct
+      GOPRIVATE: github.com/SparkAIUR/*,github.com/AI-Hivemind/*,github.com/SprkDevOps/*
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-go@v5
-        with: {go-version-file: go.mod}
+        with:
+          go-version: '1.27.4'
       - uses: azure/setup-helm@v4
         with:
           version: v3.21.4
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
         with:
           version: "0.13.14"
-      - run: |
+      - name: Cache golangci-lint binary
+        uses: actions/cache@v4
+        with:
+          path: bin/golangci-lint-v2.15.0
+          key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-go1.27.4-v2.15.0
+      - name: Lint and vet Go code
+        run: |
           make lint
-          go test -count=1 ./...
           go vet ./...
-          go test -race -count=1 -timeout 45m ./pkg/csi/config/... ./cmd/... ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...
-          env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'
+      - name: Run Go race tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          go test -race -c -o "$tmp/driver.race.test" ./pkg/csi/driver
+          "$tmp/driver.race.test" -test.list '.*' | grep '^Test' > "$tmp/tests.txt"
+          test -s "$tmp/tests.txt"
+
+          go test -race -count=1 -timeout 20m \
+            ./cmd/... ./pkg/csi/config/... ./pkg/csi/opennebula/... ./pkg/csi/telemetry/... ./pkg/inventory/... \
+            > "$tmp/other.log" 2>&1 &
+          other_pid=$!
+
+          shards=6
+          pids=()
+          shard_ids=()
+          for i in $(seq 0 $((shards - 1))); do
+            regex="$(awk -v n="$shards" -v idx="$i" '(NR-1)%n == idx { printf "%s%s", (c++?"|":""), $0 }' "$tmp/tests.txt")"
+            if [[ -z "$regex" ]]; then
+              continue
+            fi
+            (
+              cd pkg/csi/driver
+              "$tmp/driver.race.test" -test.count=1 -test.timeout=20m -test.run "^(${regex})$" > "$tmp/shard-${i}.log" 2>&1
+            ) &
+            pids+=($!)
+            shard_ids+=("$i")
+          done
+
+          rc=0
+          if wait "$other_pid"; then
+            echo "=== Other Go packages PASSED ==="
+            grep -E '^(ok|FAIL|\?)\s' "$tmp/other.log" || tail -n 10 "$tmp/other.log"
+          else
+            echo "=== Other Go packages FAILED ==="
+            cat "$tmp/other.log"
+            rc=1
+          fi
+
+          for j in "${!pids[@]}"; do
+            idx="${shard_ids[$j]}"
+            if wait "${pids[$j]}"; then
+              echo "=== Driver race shard ${idx} PASSED ==="
+              tail -n 3 "$tmp/shard-${idx}.log"
+            else
+              echo "=== Driver race shard ${idx} FAILED ==="
+              cat "$tmp/shard-${idx}.log"
+              rc=1
+            fi
+          done
+
+          exit "$rc"
+      - name: Verify release evidence tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" \
+            uv run --no-project --with PyYAML==6.0.3 python -c 'import yaml'
+
+          pids=()
+          files=(hack/test_*.py)
+          for f in "${files[@]}"; do
+            mod="$(basename "$f" .py)"
+            (
+              env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" \
+                uv run --offline --no-project --with PyYAML==6.0.3 \
+                python -m unittest discover -s hack -p "$(basename "$f")" \
+                > "$tmp/${mod}.log" 2>&1
+            ) &
+            pids+=($!)
+          done
+
+          rc=0
+          for j in "${!pids[@]}"; do
+            f="${files[$j]}"
+            mod="$(basename "$f" .py)"
+            if wait "${pids[$j]}"; then
+              echo "=== ${f} PASSED ==="
+              tail -n 5 "$tmp/${mod}.log"
+            else
+              echo "=== ${f} FAILED ==="
+              cat "$tmp/${mod}.log"
+              rc=1
+            fi
+          done
+
+          exit "$rc"
+      - name: Validate Helm chart and version alignment
+        run: |
           helm lint helm/opennebula-csi
           bash hack/validate-chart-version-alignment.sh "$GITHUB_REF_NAME"
           bash hack/validate-storageclass-reconcile-render.sh
@@ -39,6 +143,7 @@ jobs:
       contents: write
       packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Require configured protected publication environment
@@ -89,7 +194,7 @@ jobs:
           mkdir -p _candidate
           printf '%s\n' "$IMAGE" > _candidate/image.txt
           git rev-parse HEAD > _candidate/source-commit.txt
-          git rev-parse HEAD^{tree} > _candidate/source-tree.txt
+          git rev-parse 'HEAD^{tree}' > _candidate/source-tree.txt
           helm package helm/opennebula-csi --destination _candidate
           sha256sum _candidate/* > _candidate/SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --prerelease --title "$GITHUB_REF_NAME" --notes 'Candidate artifacts only. Native qualification and stable promotion remain gated.' _candidate/*
@@ -102,16 +207,33 @@ jobs:
         env:
           RC_TAG: ${{ github.ref_name }}
         run: |
-          mkdir -p _candidate-pages/charts/candidates
-          cp _candidate/*.tgz _candidate-pages/charts/candidates/
-          cd _candidate-pages/charts/candidates
-          if test -f index.yaml; then
-            helm repo index . --merge index.yaml --url https://sparkaiur.github.io/storage-provider-opennebula/charts/candidates/
-          else
-            helm repo index . --url https://sparkaiur.github.io/storage-provider-opennebula/charts/candidates/
-          fi
-          git add .
+          set -euo pipefail
+          archives=("$PWD"/_candidate/*.tgz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          cd _candidate-pages
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git commit -m "Candidate chart $RC_TAG"
-          git push
+          channel=charts/candidates
+          for attempt in 1 2 3; do
+            git fetch --no-tags origin refs/heads/gh-pages
+            git switch --detach FETCH_HEAD
+            mkdir -p "$channel"
+            target="$channel/${archive##*/}"
+            if test -e "$target"; then
+              cmp "$archive" "$target"
+            else
+              cp "$archive" "$target"
+            fi
+            args=("$channel" --url "https://sparkaiur.github.io/storage-provider-opennebula/$channel/")
+            if test -f "$channel/index.yaml"; then
+              args+=(--merge "$channel/index.yaml")
+            fi
+            helm repo index "${args[@]}"
+            git add -- "$target" "$channel/index.yaml"
+            git diff --cached --quiet && exit 0
+            git commit -m "Candidate chart $RC_TAG"
+            if git push origin HEAD:refs/heads/gh-pages; then exit 0; fi
+            echo "Pages push failed on attempt $attempt" >&2
+          done
+          exit 1

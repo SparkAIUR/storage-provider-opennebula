@@ -1,5 +1,9 @@
 # CephFS recovery and v0.5.28 rollout
 
+## rc.7 recovery checks
+
+For the 7.4.2 candidate, verify that a mismatched backend subpath blocks both delete and resize. During recovery of a legacy kernel mount, check that the recovered mount honors the transport policy, including any required `ms_mode`. Confirm that a failed monitor refresh leaves usable persisted endpoints intact. Record the remount and I/O results separately from the historical rollout below.
+
 ## Release and rollout status
 
 [`v0.5.28`](https://github.com/SparkAIUR/storage-provider-opennebula/releases/tag/v0.5.28)

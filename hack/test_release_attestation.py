@@ -188,8 +188,9 @@ class PublicationContinuationTest(unittest.TestCase):
             from pathlib import Path
 
             promotion.publish(Path("fixture"), promotion.att.ue.RC1_SOURCE_COMMIT)
-        self.assertEqual(command.call_count, 2)
-        self.assertTrue(all(call.args[3] == "inspect" for call in command.call_args_list))
+        self.assertEqual(command.call_count, 3)
+        self.assertTrue(all(call.args[3] == "inspect" for call in command.call_args_list[:2]))
+        command.assert_called_with("gh", "api", "--method", "POST", f"repos/{att.REPO}/pages/builds")
         self.assertEqual([call.kwargs["write"] for call in pages.call_args_list], [False, True])
         served.assert_called_once()
         readback.assert_called_once()
@@ -297,6 +298,15 @@ class CandidateTagQualificationTest(unittest.TestCase):
             chart.verify_candidate_assets(evidence, self.ref)
             with self.assertRaisesRegex(EvidenceError, "archive"):
                 chart.verify_candidate_assets(dict(evidence, chartArchiveSHA256="0" * 64), self.ref)
+            archive = f"opennebula-csi-{self.tag[1:]}.tgz"
+            with patch.dict(assets, {archive: b"replacement"}):
+                assets["SHA256SUMS"] = "".join(
+                    f"{att.sha(data)}  _candidate/{name}\n"
+                    for name, data in assets.items() if name != "SHA256SUMS"
+                ).encode()
+                for candidate in (evidence, {k: v for k, v in evidence.items() if k != "chartArchiveSHA256"}):
+                    with self.assertRaisesRegex(EvidenceError, "archive"):
+                        chart.verify_candidate_assets(candidate, self.ref)
             assets["image.txt"] = b"wrong"
             with self.assertRaisesRegex(EvidenceError, "image"):
                 chart.verify_candidate_assets(evidence, self.ref)
@@ -356,6 +366,9 @@ class CandidateTagQualificationTest(unittest.TestCase):
             att.review_current_dispatch(out, preflight=False)
         self.assertEqual((out / "candidate.json").read_bytes(), cb_bytes)
         self.assertEqual((out / "native-projection.json").read_bytes(), pr_bytes)
+        summary = att.promotion_summary({name: (out / name).read_bytes() for name in att.INLINE_FILES},
+                                        run["id"], self.ref)
+        self.assertEqual(summary["chartArchiveSHA256"], cb["chartArchiveSHA256"])
         self.assertEqual(strict_json_loads((fixture.root / "qualified-candidate.json").read_bytes())["chartVersion"], tag.removeprefix("v"))
 
 

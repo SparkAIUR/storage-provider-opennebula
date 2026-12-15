@@ -247,11 +247,13 @@ def project(receipt_bytes, candidate):
     restricted_candidate = canonical_sha256(candidate)
     required_images, observed = _qualification_images(receipt)
     images = {name: pin for name, pin in candidate["images"].items() if name in required_images}
+    ue.require("chartArchiveSHA256" in candidate, "candidate chartArchiveSHA256 required")
     projected_candidate = {
         "sourceCommit": candidate["sourceCommit"],
         "sourceTree": candidate["sourceTree"],
         "images": images,
         "chartVersion": candidate["chartVersion"],
+        "chartArchiveSHA256": candidate["chartArchiveSHA256"],
         "clusterUIDs": {c: alias("uid", candidate["clusterUIDs"][c]) for c in CLUSTER_ORDER},
         "nodeRevisions": {c: alias("revision", candidate["nodeRevisions"][c]) for c in CLUSTER_ORDER},
         "quarantineExceptions": {
@@ -486,6 +488,7 @@ CANDIDATE = {
     "sourceTree": SHA1,
     "images": Map(NAME, PIN),
     "chartVersion": CHART_VERSION,
+    "chartArchiveSHA256": HASH,
     "clusterUIDs": Map(CLUSTER, _alias("uid")),
     "nodeRevisions": Map(CLUSTER, _alias("revision")),
     "quarantineExceptions": Map(CLUSTER, _alias("quarantine")),
@@ -628,6 +631,7 @@ def summary(receipt_bytes, candidate_bytes, qualification_run):
         "sourceCommit": receipt["sourceCommit"],
         "sourceTree": receipt["sourceTree"],
         "chartVersion": candidate["chartVersion"],
+        "chartArchiveSHA256": candidate["chartArchiveSHA256"],
         "providerVersion": receipt["providerVersion"],
         "images": receipt["images"],
         "qualificationRun": int(qualification_run),

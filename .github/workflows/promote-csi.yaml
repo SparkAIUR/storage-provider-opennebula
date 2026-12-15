@@ -25,6 +25,7 @@ jobs:
     environment: csi-stable-promotion
     permissions: {contents: write, packages: write, actions: read}
     runs-on: spark
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,7 +65,7 @@ jobs:
         run: |
           [[ "$STABLE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(python3 -c 'import json;print(json.load(open("qualification/candidate.json"))["sourceCommit"])')" = "$GITHUB_SHA"
-          test "$(python3 -c 'import json;print(json.load(open("qualification/candidate.json"))["sourceTree"])')" = "$(git rev-parse HEAD^{tree})"
+          test "$(python3 -c 'import json;print(json.load(open("qualification/candidate.json"))["sourceTree"])')" = "$(git rev-parse 'HEAD^{tree}')"
           if git ls-remote --exit-code --refs origin "refs/tags/$STABLE_TAG" > stable-tag.ref; then
             git fetch --no-tags origin "refs/tags/$STABLE_TAG"
             test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
@@ -97,24 +98,42 @@ jobs:
         env:
           STABLE_TAG: ${{ inputs.stable_tag }}
         run: |
-          mkdir -p _qualified-pages/charts/qualified
-          cp _stable/*.tgz _qualified-pages/charts/qualified/
-          cd _qualified-pages/charts/qualified
-          if test -f index.yaml; then
-            helm repo index . --merge index.yaml --url https://sparkaiur.github.io/storage-provider-opennebula/charts/qualified/
-          else
-            helm repo index . --url https://sparkaiur.github.io/storage-provider-opennebula/charts/qualified/
-          fi
-          git add .
+          set -euo pipefail
+          archives=("$PWD"/_stable/*.tgz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          cd _qualified-pages
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git commit -m "Qualified stable chart $STABLE_TAG"
-          git push
+          channel=charts/qualified
+          for attempt in 1 2 3; do
+            git fetch --no-tags origin refs/heads/gh-pages
+            git switch --detach FETCH_HEAD
+            mkdir -p "$channel"
+            target="$channel/${archive##*/}"
+            if test -e "$target"; then
+              cmp "$archive" "$target"
+            else
+              cp "$archive" "$target"
+            fi
+            args=("$channel" --url "https://sparkaiur.github.io/storage-provider-opennebula/$channel/")
+            if test -f "$channel/index.yaml"; then
+              args+=(--merge "$channel/index.yaml")
+            fi
+            helm repo index "${args[@]}"
+            git add -- "$target" "$channel/index.yaml"
+            git diff --cached --quiet && exit 0
+            git commit -m "Qualified stable chart $STABLE_TAG"
+            if git push origin HEAD:refs/heads/gh-pages; then exit 0; fi
+            echo "Pages push failed on attempt $attempt" >&2
+          done
+          exit 1
 
   verify-rc1:
     if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.ref == 'refs/heads/release/csi-0.6.0' && inputs.stable_tag == 'v0.6.0'
     permissions: {contents: read, actions: read}
-    runs-on: ubuntu-latest
+    runs-on: spark
+    timeout-minutes: 20
     env:
       QUALIFICATION_RUN: ${{ inputs.qualification_run }}
       QUALIFICATION_ARTIFACT: ${{ inputs.qualification_artifact_id }}
@@ -131,6 +150,7 @@ jobs:
           version: v3.21.4
       - name: Verify qualification provenance and render stable chart
         env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uv run --no-project --with PyYAML==6.0.3 python hack/publish_rc1.py prepare
   publish-rc1:
@@ -139,8 +159,9 @@ jobs:
     concurrency:
       group: csi-qualified-pages
       cancel-in-progress: false
-    permissions: {contents: write, packages: write, actions: read}
-    runs-on: ubuntu-latest
+    permissions: {contents: write, packages: write, actions: read, pages: write}
+    runs-on: spark
+    timeout-minutes: 20
     env:
       QUALIFICATION_RUN: ${{ inputs.qualification_run }}
       QUALIFICATION_ARTIFACT: ${{ inputs.qualification_artifact_id }}
@@ -157,6 +178,7 @@ jobs:
           version: v3.21.4
       - name: Recheck protections and approved qualification
         env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PYTHONPATH=hack uv run --no-project --with PyYAML==6.0.3 python -c 'from release_attestation import require_environment, PROMOTE_ENV; require_environment(PROMOTE_ENV)'
@@ -173,6 +195,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish and verify stable release
         env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uv run --no-project --with PyYAML==6.0.3 python hack/publish_rc1.py publish
       - uses: actions/upload-artifact@v4

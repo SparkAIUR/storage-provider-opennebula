@@ -10,12 +10,21 @@ on:
       - v0.5.x
       - v7.4.2
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   test-and-validate:
     runs-on: spark-ci
+    timeout-minutes: 60
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: https://goproxy.internal.nu-dev.io,https://proxy.golang.org,direct
+      GOPRIVATE: github.com/SparkAIUR/*,github.com/AI-Hivemind/*,github.com/SprkDevOps/*
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,7 +34,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.27.4'
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
@@ -36,22 +45,115 @@ jobs:
         with:
           version: "0.13.14"
 
+      - name: Cache golangci-lint binary
+        uses: actions/cache@v4
+        with:
+          path: bin/golangci-lint-v2.15.0
+          key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-go1.27.4-v2.15.0
+
       - name: Validate chart/image version alignment
         run: bash hack/validate-chart-version-alignment.sh
-
-      - name: Run Go tests
-        run: go test -count=1 ./...
 
       - name: Lint Go code
         run: make lint
 
-      - name: Verify Go safety checks
+      - name: Vet Go code
+        run: go vet ./...
+
+      - name: Run Go race tests
+        shell: bash
         run: |
-          go vet ./...
-          go test -race -count=1 -timeout 45m ./pkg/csi/config/... ./cmd/... ./pkg/csi/driver ./pkg/csi/opennebula ./pkg/inventory/...
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          go test -race -c -o "$tmp/driver.race.test" ./pkg/csi/driver
+          "$tmp/driver.race.test" -test.list '.*' | grep '^Test' > "$tmp/tests.txt"
+          test -s "$tmp/tests.txt"
+
+          go test -race -count=1 -timeout 20m \
+            ./cmd/... ./pkg/csi/config/... ./pkg/csi/opennebula/... ./pkg/csi/telemetry/... ./pkg/inventory/... \
+            > "$tmp/other.log" 2>&1 &
+          other_pid=$!
+
+          shards=6
+          pids=()
+          shard_ids=()
+          for i in $(seq 0 $((shards - 1))); do
+            regex="$(awk -v n="$shards" -v idx="$i" '(NR-1)%n == idx { printf "%s%s", (c++?"|":""), $0 }' "$tmp/tests.txt")"
+            if [[ -z "$regex" ]]; then
+              continue
+            fi
+            (
+              cd pkg/csi/driver
+              "$tmp/driver.race.test" -test.count=1 -test.timeout=20m -test.run "^(${regex})$" > "$tmp/shard-${i}.log" 2>&1
+            ) &
+            pids+=($!)
+            shard_ids+=("$i")
+          done
+
+          rc=0
+          if wait "$other_pid"; then
+            echo "=== Other Go packages PASSED ==="
+            grep -E '^(ok|FAIL|\?)\s' "$tmp/other.log" || tail -n 10 "$tmp/other.log"
+          else
+            echo "=== Other Go packages FAILED ==="
+            cat "$tmp/other.log"
+            rc=1
+          fi
+
+          for j in "${!pids[@]}"; do
+            idx="${shard_ids[$j]}"
+            if wait "${pids[$j]}"; then
+              echo "=== Driver race shard ${idx} PASSED ==="
+              tail -n 3 "$tmp/shard-${idx}.log"
+            else
+              echo "=== Driver race shard ${idx} FAILED ==="
+              cat "$tmp/shard-${idx}.log"
+              rc=1
+            fi
+          done
+
+          exit "$rc"
 
       - name: Verify release evidence tooling
-        run: env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" uv run --no-project --with PyYAML==6.0.3 python -m unittest discover -s hack -p 'test_*.py'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" \
+            uv run --no-project --with PyYAML==6.0.3 python -c 'import yaml'
+
+          pids=()
+          files=(hack/test_*.py)
+          for f in "${files[@]}"; do
+            mod="$(basename "$f" .py)"
+            (
+              env -u UV_NO_CACHE UV_CACHE_DIR="${RUNNER_TEMP}/uv-cache" \
+                uv run --offline --no-project --with PyYAML==6.0.3 \
+                python -m unittest discover -s hack -p "$(basename "$f")" \
+                > "$tmp/${mod}.log" 2>&1
+            ) &
+            pids+=($!)
+          done
+
+          rc=0
+          for j in "${!pids[@]}"; do
+            f="${files[$j]}"
+            mod="$(basename "$f" .py)"
+            if wait "${pids[$j]}"; then
+              echo "=== ${f} PASSED ==="
+              tail -n 5 "$tmp/${mod}.log"
+            else
+              echo "=== ${f} FAILED ==="
+              cat "$tmp/${mod}.log"
+              rc=1
+            fi
+          done
+
+          exit "$rc"
 
       - name: Lint chart
         run: helm lint helm/opennebula-csi

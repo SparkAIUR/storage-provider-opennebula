@@ -102,7 +102,7 @@ def verify_candidate_assets(evidence, ref):
     assets = {name: candidate_asset(release.tag, name) for name in
               (chart, "image.txt", "source-commit.txt", "source-tree.txt")}
     digest = hashlib.sha256(assets[chart]).hexdigest()
-    require(evidence.get("chartArchiveSHA256", digest) == digest, "published candidate archive differs")
+    require(evidence.get("chartArchiveSHA256") == digest, "published candidate archive differs")
     for name, field in (("source-commit.txt", "sourceCommit"), ("source-tree.txt", "sourceTree")):
         require(assets[name] == (evidence[field] + "\n").encode(), "published candidate source differs")
     pin = evidence["images"]["opennebula-csi"]

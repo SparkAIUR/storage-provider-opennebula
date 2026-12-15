@@ -185,6 +185,10 @@ The helper checks local bytes, exact identity and version, and the complete nati
 
 The detailed `OpenNebulaNativeQualification/v1` receipt and its candidate are restricted. They hold raw cluster readback, HelmRelease values, ControllerRevisions, workload configuration, node names, UIDs, commands, private artifact URIs and operator identity. They stay in operator custody and are never workflow inputs, workflow artifacts or release assets.
 
+For rc.7, record the approved candidate chart archive’s lowercase SHA-256 hex digest in `restricted/candidate.json` as `chartArchiveSHA256` before binding the native receipt. The inline projection and release summary carry this pin. Promotion rejects a missing pin or a changed archive even if someone regenerates `SHA256SUMS`. Reproject and review older evidence that lacks a pin before dispatch.
+
+Candidate and qualified chart publishers fetch the latest `gh-pages` and rebuild the index on each of up to three push attempts. The protected RC1 publisher explicitly requests a legacy Pages build even on continuation, then verifies the served index and archive.
+
 Run the local projection in the controlled workspace before dispatch. Use a fresh output directory for each run.
 
 ```bash

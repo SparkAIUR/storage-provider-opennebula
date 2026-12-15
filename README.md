@@ -19,6 +19,8 @@ This fork is focused on Omni deployments on OpenNebula and removes the old requi
 - Support `local`, OpenNebula Ceph RBD, and SparkAI CephFS datastores.
 - Keep the internal selection/provider structure ready for future `nfs` support.
 
+The [rc.7 candidate](docs/opennebula-742-candidate.md#rc7-stability-changes) targets safer CephFS delete, resize and recovery, controller failover and more consistent Sentry grouping. Spark CI runs six driver race-test shards. Native qualification for this candidate remains open.
+
 ## Validated Staging Matrix
 
 The staging lab validated the following matrix on earlier releases. Legacy `v0.6.0-rc.4` targets OpenNebula `7.4.0`; active branch `v7.4.2` (`v0.6.0-rc.5.one.7.4.2` / `v0.6.0-rc.6.one.7.4.2`) targets OpenNebula `7.4.2` (including `7.4.2-1` numeric package revisions), with native qualification tracked in the [OpenNebula 7.4.2 candidate notes](docs/opennebula-742-candidate.md#unresolved-paths).

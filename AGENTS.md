@@ -18,7 +18,8 @@
   - Namespace-scoped `configmaps`, `leases`, and validation resources (`jobs`, `pods`, validation PVCs) stay in `Role`/`RoleBinding`, not `ClusterRole`.
   - Node ServiceAccount keeps only point `get` on `persistentvolumeclaims` (required by `TestNodePluginKeepsOnlyPointClaimReads`), `get, list` on `persistentvolumes`, `list` on `pods`, and `get, list` on `opennebuladatastores`.
   - `helm/opennebula-csi/templates/last-node-preference-webhook.yaml` must keep the single literal `{{- $existing := lookup "v1" "Secret" $namespace $secretName -}}` line in the auto-gen fallback branch for `hack/promote_chart.py` compatibility.
-  - All six GitHub workflows must retain `azure/setup-helm@v4` with `version: v3.21.4` for `hack/test_strict_evidence.py`.
+  - Keep all eight `azure/setup-helm@v4` installers across five workflows pinned to `version: v3.21.4` (`hack/test_strict_evidence.py`). `native-qualification.yaml` has no Helm step.
+- **Spark CI** uses `spark-ci` for CI and release verification (six driver race shards), `spark-build` for staging and `spark` for qualification and promotion. Go jobs pin `go-version: '1.27.4'` and `GOTOOLCHAIN: local`.
 
 ## Verification Commands
 

@@ -225,6 +225,8 @@ def publish(output, commit):
         manifest_digest(descriptor, RC1_IMAGE_DIGEST)
     release = make_or_complete_draft(release, output, commit, missing)
     update_pages(output / CHART, write=True)
+    # Token pushes do not trigger legacy Pages. Retry the build on continuation too.
+    command("gh", "api", "--method", "POST", f"repos/{att.REPO}/pages/builds")
     require_served_pages(output / CHART)
     if release["draft"]:
         command("gh", "release", "edit", TAG, "--repo", att.REPO, "--draft=false")

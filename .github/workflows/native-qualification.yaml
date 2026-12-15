@@ -25,6 +25,7 @@ jobs:
   preflight:
     if: github.repository == 'SparkAIUR/storage-provider-opennebula' && github.run_attempt == 1 && (github.ref == 'refs/heads/release/csi-0.6.0' || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-rc.') && contains(github.ref, '.one.7.4.')))
     runs-on: spark
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +38,7 @@ jobs:
     needs: preflight
     environment: csi-native-qualification
     runs-on: spark
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:

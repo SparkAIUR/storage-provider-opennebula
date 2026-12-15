@@ -122,6 +122,7 @@ class ReleaseCompatibilityTest(unittest.TestCase):
     def stable_assets(self, candidate_version="0.6.0-rc.4", provider="7.4.0"):
         fixtures.EvidenceTest.setUp(self)
         self.candidate["chartVersion"] = candidate_version
+        self.candidate["chartArchiveSHA256"] = raw_sha256(b"approved chart")
         self.readback["openNebulaVersion"] = provider
         self.readback["imageDigest"] = "sha256:" + "7" * 64
         driver_image = "nudevco/opennebula-csi@" + self.readback["imageDigest"]

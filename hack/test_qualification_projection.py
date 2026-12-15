@@ -22,7 +22,9 @@ from pathlib import Path
 
 import yaml
 
+import qualification_projection as qp
 import test_release_compatibility as compat
+from evidence_input import EvidenceError
 
 HACK = Path(__file__).resolve().parent
 ROOT = HACK.parent
@@ -193,6 +195,17 @@ class ProjectionTest(RestrictedFixture, unittest.TestCase):
         self.public = self.root / "public"
         self.candidate_p = json.loads((self.public / "candidate.json").read_text())
         self.receipt_p = json.loads((self.public / "native-projection.json").read_text())
+
+    def test_archive_pin_survives_inline_projection_and_summary(self):
+        digest = self.restricted_candidate["chartArchiveSHA256"]
+        self.assertEqual(self.candidate_p["chartArchiveSHA256"], digest)
+        summary = qp.summary((self.public / "native-projection.json").read_bytes(),
+                             (self.public / "candidate.json").read_bytes(), "42")
+        self.assertEqual(summary["chartArchiveSHA256"], digest)
+        del self.restricted_candidate["chartArchiveSHA256"]
+        self.write_restricted(self.restricted_candidate, self.restricted_receipt)
+        with self.assertRaisesRegex(EvidenceError, "chartArchiveSHA256"):
+            qp.project(self.receipt_bytes, self.restricted_candidate)
 
     def write_test_approval(self, receipt):
         path = self.root / "reviewed-hashes.json"
