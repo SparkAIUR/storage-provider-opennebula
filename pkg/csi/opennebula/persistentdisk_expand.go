@@ -94,6 +94,7 @@ func (p *PersistentDiskVolumeProvider) expandAttachedDisk(ctx context.Context, v
 			return 0, err
 		}
 		if err := p.ctrl.VM(vmID).Disk(diskID).ResizeContext(ctx, strconv.FormatInt(mb, 10)); err != nil {
+			CloseClientErrorResponse(err)
 			return 0, fmt.Errorf("resize outcome uncertain; retry after observing completion: %w", err)
 		}
 	}

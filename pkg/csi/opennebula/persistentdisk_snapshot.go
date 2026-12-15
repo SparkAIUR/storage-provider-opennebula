@@ -52,6 +52,7 @@ func (p *PersistentDiskVolumeProvider) CreateSnapshot(ctx context.Context, sourc
 // failures and malformed responses must never establish deletion or absence.
 func (p *PersistentDiskVolumeProvider) snapshotImage(ctx context.Context, imageID int) (*img.Image, error) {
 	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
+	CloseClientErrorResponse(err)
 	if IsAuthoritativeVolumeAbsence(err) {
 		return nil, nil
 	}
@@ -211,6 +212,7 @@ func (p *PersistentDiskVolumeProvider) DeleteSnapshot(ctx context.Context, handl
 		return nil
 	}
 	if err := p.ctrl.Image(imageID).Snapshot(snapshotID).DeleteContext(ctx); err != nil {
+		CloseClientErrorResponse(err)
 		return status.Error(codes.Unavailable, "snapshot deletion could not be confirmed")
 	}
 	return p.waitForResourceStatusContext(ctx, imageID, p.hotplugPolicy.BaseTimeout, func(ctx context.Context, id int) (bool, error) {

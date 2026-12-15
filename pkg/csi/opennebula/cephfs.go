@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +33,7 @@ const (
 )
 
 type CephFSVolumeProvider struct {
+	mutating         sync.Map
 	ctrl             *goca.Controller
 	exec             utilexec.Interface
 	selectionRuntime *datastoreSelectionRuntime
@@ -52,6 +54,15 @@ func NewCephFSVolumeProvider(client *OpenNebulaClient, exec utilexec.Interface) 
 	}, nil
 }
 
+// CSI handles change across recreations. Fence the backing name itself,
+// including aliases and sanitized names, through the final readback.
+func (p *CephFSVolumeProvider) acquireSubvolume(name string) (func(), error) {
+	if _, busy := p.mutating.LoadOrStore(name, struct{}{}); busy {
+		return nil, status.Error(codes.Aborted, "CephFS subvolume operation already in progress")
+	}
+	return func() { p.mutating.Delete(name) }, nil
+}
+
 func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req SharedVolumeRequest) (*SharedVolumeCreateResult, error) {
 	if req.Selection.ValidationClaimUID != "" {
 		return nil, ErrCephFSInventoryValidationDisabled
@@ -67,6 +78,13 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 
 	staticPath := sharedFilesystemPath(req.Parameters)
 	overrideGroup := sharedFilesystemSubvolumeGroup(req.Parameters)
+	if staticPath == "" {
+		release, err := p.acquireSubvolume(sanitizeSubvolumeName(req.Name))
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	var insufficientCapacity []string
 	var candidateErrors []error
 	attemptedDatastores := make([]int, 0, len(candidates))
@@ -195,16 +213,23 @@ func (p *CephFSVolumeProvider) CreateSharedVolume(ctx context.Context, req Share
 }
 
 func (p *CephFSVolumeProvider) DeleteSharedVolume(ctx context.Context, volumeID string, secrets map[string]string) error {
-	metadata, datastore, err := p.validateSharedVolume(ctx, volumeID)
+	metadata, datastore, err := p.validateSharedVolumeWith(ctx, volumeID, true)
 	if err != nil {
 		return err
 	}
-
 	if metadata.Mode == SharedVolumeModeStatic {
 		return nil
 	}
-	if metadata.SubvolumeName == "" {
-		return &datastoreConfigError{message: fmt.Sprintf("shared volume %q is missing subvolume metadata", volumeID)}
+	release, err := p.acquireSubvolume(metadata.SubvolumeName)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := p.verifyDynamicSubvolume(ctx, datastore, metadata, secrets); err != nil {
+		if errors.Is(err, errCephSubvolumeNotFound) {
+			return nil
+		}
+		return err
 	}
 
 	args := []string{"fs", "subvolume", "rm", metadata.FSName, metadata.SubvolumeName}
@@ -247,22 +272,47 @@ func (p *CephFSVolumeProvider) ExpandSharedVolume(ctx context.Context, volumeID 
 		return 0, &datastoreConfigError{message: "requested CephFS volume size must be greater than zero"}
 	}
 
-	metadata, datastore, err := p.validateSharedVolume(ctx, volumeID)
+	metadata, datastore, err := p.validateSharedVolumeWith(ctx, volumeID, true)
 	if err != nil {
 		return 0, err
 	}
-	if metadata.Mode != SharedVolumeModeDynamic {
-		return 0, &datastoreConfigError{message: fmt.Sprintf("shared volume %q is static and cannot be expanded", volumeID)}
-	}
-
-	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	release, err := p.acquireSubvolume(metadata.SubvolumeName)
+	if err != nil {
 		return 0, err
 	}
-	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
-		return 0, fmt.Errorf("%w: CephFS backing for datastore %d changed or could not be verified", ErrConflictingAttachmentEvidence, metadata.DatastoreID)
+	defer release()
+	if err := p.verifyDynamicSubvolume(ctx, datastore, metadata, secrets); err != nil {
+		return 0, err
 	}
 	return p.expandDynamicSubvolume(ctx, datastore, metadata, sizeBytes, secrets)
+}
+
+// The caller holds the name fence. A group override is valid, so query
+// exactly the group in the handle, never the current datastore default.
+func (p *CephFSVolumeProvider) verifyDynamicSubvolume(ctx context.Context, datastore Datastore, metadata SharedVolumeMetadata, secrets map[string]string) error {
+	if metadata.Mode != SharedVolumeModeDynamic || metadata.Backend != sharedBackendCephFS ||
+		strings.TrimSpace(metadata.SubvolumeName) == "" || strings.TrimSpace(metadata.SubvolumeGroup) == "" ||
+		metadata.Subpath == "/" || cleanSharedPath(metadata.Subpath) != metadata.Subpath {
+		return &datastoreConfigError{message: "invalid dynamic CephFS subvolume metadata"}
+	}
+	if datastore.Backend != datastoreTypeCephFS || metadata.FSName != datastore.CephFS.FSName {
+		return fmt.Errorf("%w: CephFS filesystem differs from the handle", ErrConflictingAttachmentEvidence)
+	}
+	current, err := p.lookupHandleDatastore(ctx, metadata.DatastoreID, true)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if err != nil || cephFSBackingIdentity(datastoreFromSchema(current)) != cephFSBackingIdentity(datastore) {
+		return fmt.Errorf("%w: CephFS backing for datastore %d changed or could not be verified", ErrConflictingAttachmentEvidence, metadata.DatastoreID)
+	}
+	path, err := p.getSubvolumePath(ctx, datastore, metadata, secrets)
+	if err != nil {
+		return err
+	}
+	if path != metadata.Subpath {
+		return fmt.Errorf("%w: CephFS subvolume path differs from the handle", ErrConflictingAttachmentEvidence)
+	}
+	return ctx.Err()
 }
 
 func (p *CephFSVolumeProvider) CreateSharedSnapshot(ctx context.Context, sourceVolumeID string, snapshotName string, secrets map[string]string) (*VolumeSnapshot, error) {
@@ -471,8 +521,7 @@ func (p *CephFSVolumeProvider) validateSharedVolume(ctx context.Context, volumeI
 }
 
 // validateSharedVolumeWith resolves a volume handle's datastore. Clone
-// sources (strict) use the verified pool and refuse duplicate datastore
-// identity; existing-handle lifecycle operations keep the ordinary lookup.
+// sources, deletion and expansion require unique, verified datastore identity.
 func (p *CephFSVolumeProvider) validateSharedVolumeWith(ctx context.Context, volumeID string, strict bool) (SharedVolumeMetadata, Datastore, error) {
 	metadata, err := DecodeSharedVolumeID(volumeID)
 	if err != nil {
@@ -528,6 +577,7 @@ func (p *CephFSVolumeProvider) lookupHandleDatastore(ctx context.Context, datast
 		return selectDatastoreAuthority(rows, datastoreID, false)
 	}
 	pool, err := p.ctrl.Datastores().InfoContext(ctx)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return datastoreSchema.Datastore{}, err
 	}

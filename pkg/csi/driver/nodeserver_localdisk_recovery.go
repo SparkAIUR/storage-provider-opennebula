@@ -1203,15 +1203,19 @@ func normalizeLocalDiskPublishedTargets(targets []localDiskPublishedTarget) []lo
 // Cleanup must be possible even when stat on the filesystem returns EIO.
 // Use mountinfo and the backing device, never filesystem health, as authority.
 func (ns *NodeServer) verifyLocalOwnership(session localDiskSession, path, device string, allowAbsent bool) error {
+	infos, err := ns.localMountInfo()
+	if err != nil {
+		return err
+	}
+	return ns.verifyLocalOwnershipFromMountInfo(session, path, device, allowAbsent, infos)
+}
+
+func (ns *NodeServer) verifyLocalOwnershipFromMountInfo(session localDiskSession, path, device string, allowAbsent bool, infos []mount.MountInfo) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return fmt.Errorf("unsafe local path")
 	}
 	if err := checkLocalDiskDirectory(filepath.Dir(path)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("unsafe local target parent: %w", err)
-	}
-	infos, err := ns.localMountInfo()
-	if err != nil {
-		return err
 	}
 	for _, mp := range infos {
 		if strings.HasPrefix(mp.MountPoint, path+"/") {

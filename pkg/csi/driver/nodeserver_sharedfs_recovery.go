@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 	"unicode"
@@ -84,9 +85,13 @@ func sharedFilesystemBinding(pv *corev1.PersistentVolume) sharedFilesystemPVBind
 	}
 }
 
+const kernelPolicyVersion = 1
+
 type sharedFilesystemSession struct {
+	PolicyVersion      int                               `json:"policyVersion,omitempty"`
+	PendingMonitors    []string                          `json:"pendingMonitors,omitempty"`
 	ResolvedMonitors   []string                          `json:"resolvedMonitors,omitempty"`
-	TransportUnknown   bool                              `json:"transportUnknown,omitempty"`
+	TransportUnknown   bool                              `json:"transportUnknown"`
 	Unstaging          bool                              `json:"unstaging,omitempty"`
 	VolumeID           string                            `json:"volumeID"`
 	Mounter            sharedFilesystemMounter           `json:"mounter"`
@@ -114,13 +119,18 @@ type sharedFilesystemSessionStore struct {
 	mu    sync.Mutex
 }
 
+type recoveryFailure struct {
+	lastReported    time.Time
+	transientPVList bool
+}
+
 type sharedFilesystemRecoveryManager struct {
 	ns           *NodeServer
 	store        *sharedFilesystemSessionStore
 	queue        chan string
 	mu           sync.Mutex
 	queued       map[string]struct{}
-	lastFailures map[string]time.Time
+	lastFailures map[string]recoveryFailure
 	again        map[string]bool
 	failures     map[string]int
 }
@@ -134,7 +144,7 @@ func newSharedFilesystemRecoveryManager(ns *NodeServer) *sharedFilesystemRecover
 		store:        newSharedFilesystemSessionStore(sharedFilesystemSessionRootPath),
 		queue:        make(chan string, 128),
 		queued:       make(map[string]struct{}),
-		lastFailures: make(map[string]time.Time),
+		lastFailures: make(map[string]recoveryFailure),
 		again:        make(map[string]bool),
 		failures:     make(map[string]int),
 	}
@@ -170,6 +180,9 @@ func (s *sharedFilesystemSessionStore) Save(session sharedFilesystemSession) err
 	if err := ensurePrivateSessionDirectory(s.root); err != nil {
 		return err
 	}
+	if session.Mounter == sharedFilesystemMounterKernel {
+		session.PolicyVersion = kernelPolicyVersion
+	}
 	payload, err := json.MarshalIndent(session, "", "  ")
 	if err != nil {
 		return err
@@ -193,12 +206,29 @@ func (s *sharedFilesystemSessionStore) loadLocked(volumeID string) (sharedFilesy
 		}
 		return sharedFilesystemSession{}, false, err
 	}
-	var session sharedFilesystemSession
-	if err := json.Unmarshal(payload, &session); err != nil {
+	session, err := decodeSharedSession(payload)
+	if err != nil {
 		return sharedFilesystemSession{}, false, err
 	}
 	if session.VolumeID != strings.TrimSpace(volumeID) {
 		return sharedFilesystemSession{}, false, fmt.Errorf("persisted session volume does not match its record key")
+	}
+	return session, true, nil
+}
+
+func decodeSharedSession(payload []byte) (sharedFilesystemSession, error) {
+	// A missing flag is not evidence that using the default transport is safe.
+	session := sharedFilesystemSession{TransportUnknown: true}
+	if err := json.Unmarshal(payload, &session); err != nil {
+		return sharedFilesystemSession{}, err
+	}
+	if session.VolumeID == "" || session.VolumeID != strings.TrimSpace(session.VolumeID) {
+		return sharedFilesystemSession{}, fmt.Errorf("invalid persisted session volume ID")
+	}
+	if session.Mounter != sharedFilesystemMounterKernel {
+		session.TransportUnknown = false
+	} else if session.PolicyVersion != kernelPolicyVersion {
+		session.TransportUnknown = true
 	}
 	if session.KeyringPath == "" && session.StagingTargetPath != "" {
 		session.KeyringPath = sharedCephFSKeyringPath(session.StagingTargetPath)
@@ -211,7 +241,7 @@ func (s *sharedFilesystemSessionStore) loadLocked(volumeID string) (sharedFilesy
 	if session.Mounter == "" {
 		session.Mounter = sharedFilesystemMounterFuse
 	}
-	return session, true, nil
+	return session, nil
 }
 
 func (s *sharedFilesystemSessionStore) Delete(volumeID string) error {
@@ -250,38 +280,29 @@ func (s *sharedFilesystemSessionStore) List() ([]sharedFilesystemSession, error)
 	}
 
 	sessions := make([]sharedFilesystemSession, 0, len(entries))
+	var failures []error
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
 		payload, err := os.ReadFile(filepath.Join(s.root, entry.Name()))
-		if err != nil {
-			return nil, err
-		}
 		var session sharedFilesystemSession
-		if err := json.Unmarshal(payload, &session); err != nil {
-			return nil, err
+		if err == nil {
+			session, err = decodeSharedSession(payload)
 		}
-		if entry.Name() != filepath.Base(s.pathForVolume(session.VolumeID)) {
-			return nil, fmt.Errorf("persisted session filename does not match its volume")
+		if err == nil && entry.Name() != filepath.Base(s.pathForVolume(session.VolumeID)) {
+			err = fmt.Errorf("persisted session filename does not match its volume")
 		}
-		if session.KeyringPath == "" && session.StagingTargetPath != "" {
-			session.KeyringPath = sharedCephFSKeyringPath(session.StagingTargetPath)
-		}
-		if session.SecretFilePath == "" && session.StagingTargetPath != "" {
-			session.SecretFilePath = sharedCephFSSecretPath(session.StagingTargetPath)
-		}
-		session.StageMountOptions = canonicalStageOptions(session.StageMountOptions)
-		session.PublishedTargets = normalizeSharedFilesystemPublishedTargets(session.PublishedTargets)
-		if session.Mounter == "" {
-			session.Mounter = sharedFilesystemMounterFuse
+		if err != nil {
+			failures = append(failures, fmt.Errorf("skipping session %q: %w", entry.Name(), err))
+			continue
 		}
 		sessions = append(sessions, session)
 	}
 	sort.Slice(sessions, func(i, j int) bool {
 		return sessions[i].VolumeID < sessions[j].VolumeID
 	})
-	return sessions, nil
+	return sessions, errors.Join(failures...)
 }
 
 func (s *sharedFilesystemSessionStore) pathForVolume(volumeID string) string {
@@ -360,6 +381,28 @@ func (m *sharedFilesystemRecoveryManager) enqueue(volumeID, reason string) {
 	}
 }
 
+// Preserve the public gRPC error while identifying only transient list
+// failures for the recovery worker's telemetry policy.
+type transientPVListError struct{ error }
+
+func (e *transientPVListError) Unwrap() error { return e.error }
+
+func recoveryPVListError(err error, strict bool) error {
+	var failure error
+	if strict {
+		failure = attachmentEvidenceUnavailable("cannot confirm CephFS PV ownership from the live PV list", err)
+	} else {
+		failure = fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
+	}
+	if utilnet.IsConnectionRefused(err) || utilnet.IsConnectionReset(err) || utilnet.IsTimeout(err) ||
+		utilnet.IsHTTP2ConnectionLost(err) || utilnet.IsProbableEOF(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) {
+		return &transientPVListError{failure}
+	}
+	return failure
+}
+
 func (m *sharedFilesystemRecoveryManager) recoverQueuedVolume(ctx context.Context, volumeID string) {
 	started := time.Now()
 	err := m.recoverVolume(ctx, volumeID)
@@ -368,14 +411,20 @@ func (m *sharedFilesystemRecoveryManager) recoverQueuedVolume(ctx context.Contex
 	retry := m.again[volumeID] || err != nil
 	delete(m.again, volumeID)
 	delete(m.queued, volumeID)
-	if err == nil && !retry {
+	if err == nil {
 		delete(m.failures, volumeID)
 		delete(m.lastFailures, volumeID)
-	} else if err != nil {
-		lastFailure := m.lastFailures[volumeID]
-		if lastFailure.IsZero() || time.Since(lastFailure) > 10*time.Minute {
+	} else {
+		// Debounce only consecutive transient PV list failures. Neither the
+		// pending metric nor the normal retry schedule depends on reporting.
+		failure := m.lastFailures[volumeID]
+		var transient *transientPVListError
+		previousTransient := failure.transientPVList
+		failure.transientPVList = errors.As(err, &transient)
+		debounce := failure.transientPVList && !previousTransient
+		if failure.lastReported.IsZero() || time.Since(failure.lastReported) > 10*time.Minute {
 			klog.ErrorS(err, "Shared filesystem recovery failed", "volumeID", volumeID, "duration", time.Since(started))
-			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			if !debounce && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				nodeID := ""
 				if m.ns != nil && m.ns.Driver != nil {
 					nodeID = m.ns.Driver.nodeID
@@ -385,8 +434,11 @@ func (m *sharedFilesystemRecoveryManager) recoverQueuedVolume(ctx context.Contex
 					"node_id":   nodeID,
 				})
 			}
-			m.lastFailures[volumeID] = time.Now()
+			if !debounce {
+				failure.lastReported = time.Now()
+			}
 		}
+		m.lastFailures[volumeID] = failure
 		outcome := "failed"
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 			outcome = "timeout"
@@ -415,8 +467,10 @@ func (m *sharedFilesystemRecoveryManager) recoverQueuedVolume(ctx context.Contex
 func (m *sharedFilesystemRecoveryManager) enqueueUnhealthySessions(ctx context.Context, reason string) {
 	sessions, err := m.store.List()
 	if err != nil {
-		klog.ErrorS(err, "Failed to list shared filesystem sessions")
-		return
+		klog.ErrorS(err, "Failed to read one or more shared filesystem sessions")
+		if sessions == nil {
+			return
+		}
 	}
 	present := make(map[string]bool, len(sessions))
 	for _, session := range sessions {
@@ -424,7 +478,7 @@ func (m *sharedFilesystemRecoveryManager) enqueueUnhealthySessions(ctx context.C
 	}
 	m.mu.Lock()
 	for id := range m.lastFailures {
-		if !present[id] {
+		if err == nil && !present[id] {
 			delete(m.lastFailures, id)
 		}
 	}
@@ -438,38 +492,36 @@ func (m *sharedFilesystemRecoveryManager) enqueueUnhealthySessions(ctx context.C
 	}
 }
 
+// Only a successful, empty owned-PV list proves absence. API errors
+// (including NotFound on the list resource) cannot authorize cleanup.
+func (m *sharedFilesystemRecoveryManager) confirmOrphanAbsence(ctx context.Context, session sharedFilesystemSession) bool {
+	rt := m.ns.Driver.kubeRuntime
+	if rt.client == nil || !rt.enabled {
+		return false
+	}
+	for _, target := range session.PublishedTargets {
+		uid := podUIDFromKubeletPath(target.TargetPath)
+		if uid == "" {
+			return false
+		}
+		if exists, known := m.ns.podUIDExistsKnown(ctx, uid); !known || exists {
+			return false
+		}
+	}
+	pvs, err := rt.ownedPVsForHandle(ctx, firstNonEmpty(rt.driverName, DefaultDriverName), session.VolumeID, -1)
+	if err != nil {
+		klog.V(2).InfoS("Skipping CephFS session GC because PV absence could not be confirmed", "volumeID", session.VolumeID, "err", err)
+		return false
+	}
+	return len(pvs) == 0 && ctx.Err() == nil
+}
+
 func (m *sharedFilesystemRecoveryManager) garbageCollectOrphanedSession(ctx context.Context, session sharedFilesystemSession) (bool, error) {
 	if m == nil || m.ns == nil || m.ns.Driver == nil || m.ns.Driver.kubeRuntime == nil || !m.ns.Driver.kubeRuntime.enabled || strings.TrimSpace(session.VolumeID) == "" {
 		return false, nil
 	}
-	allPodsGone := true
-	for _, target := range session.PublishedTargets {
-		podUID := podUIDFromKubeletPath(target.TargetPath)
-		if podUID == "" {
-			allPodsGone = false
-			break
-		}
-		exists, known := m.ns.podUIDExistsKnown(ctx, podUID)
-		if !known {
-			klog.V(2).InfoS("Skipping CephFS session GC because pod liveness could not be confirmed", "volumeID", session.VolumeID, "podUID", podUID)
-			allPodsGone = false
-			break
-		}
-		if exists {
-			allPodsGone = false
-			break
-		}
-	}
-	if !allPodsGone {
+	if !m.confirmOrphanAbsence(ctx, session) {
 		return false, nil
-	}
-	if m.ns.Driver != nil && m.ns.Driver.kubeRuntime != nil {
-		if _, err := m.ns.Driver.kubeRuntime.ResolveVolumeRuntimeContext(ctx, session.VolumeID); err == nil {
-			return false, nil
-		} else if !strings.Contains(strings.ToLower(err.Error()), "persistent volume for handle") {
-			klog.V(2).InfoS("Skipping CephFS session GC because volume runtime context could not be confirmed", "volumeID", session.VolumeID, "err", err)
-			return false, nil
-		}
 	}
 	if err := m.ns.verifySharedFilesystemSessionMode(ctx, session, true); err != nil {
 		return false, nil
@@ -483,6 +535,10 @@ func (m *sharedFilesystemRecoveryManager) garbageCollectOrphanedSession(ctx cont
 				return false, nil
 			}
 		}
+	}
+	// Probes can block long enough for a PV or pod to reappear.
+	if !m.confirmOrphanAbsence(ctx, session) {
+		return false, nil
 	}
 	// Save each target's direction first. If interrupted, normal recovery can
 	// prune those targets and repeat GC for the remaining orphaned targets.
@@ -552,7 +608,14 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	if err := m.ns.verifySharedRecoveryBindings(ctx, &session, metadata, publishTarget, false, nil); err != nil {
 		return err
 	}
-	if !slices.EqualFunc(previousTargets, session.PublishedTargets, func(before, after sharedFilesystemPublishedTarget) bool {
+	policyRestored := false
+	if session.TransportUnknown {
+		if err := m.ns.refreshKernelPolicy(ctx, &session); err != nil {
+			return err
+		}
+		policyRestored = !session.TransportUnknown
+	}
+	if policyRestored || !slices.EqualFunc(previousTargets, session.PublishedTargets, func(before, after sharedFilesystemPublishedTarget) bool {
 		return before.OrdinaryBinding == after.OrdinaryBinding
 	}) {
 		if err := m.store.Save(session); err != nil {
@@ -562,6 +625,12 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 	health, err := m.ns.evaluateSharedFilesystemSession(ctx, session)
 	if err != nil {
 		return err
+	}
+	if !health.RecoverStage && len(session.PendingMonitors) > 0 {
+		// The previous process may have exited after mount but before promotion.
+		if err := m.ns.commitKernelEndpoints(ctx, &session); err != nil {
+			return err
+		}
 	}
 	if !health.RecoverStage && len(health.TargetsToRebind) == 0 {
 		return nil
@@ -576,11 +645,6 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		if err := m.ns.prepareKernelEndpoints(ctx, &session); err != nil {
 			return err
 		}
-		if len(session.ResolvedMonitors) > 0 {
-			if err := m.store.Save(session); err != nil {
-				return err
-			}
-		}
 		for _, target := range session.PublishedTargets {
 			if err := m.ns.cleanupSharedFilesystemPath(ctx, target.TargetPath); err != nil {
 				return fmt.Errorf("failed to cleanup stale target %s before stage recovery: %w", target.TargetPath, err)
@@ -589,8 +653,17 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		if err := m.ns.cleanupSharedFilesystemPath(ctx, session.StagingTargetPath); err != nil {
 			return status.Errorf(codes.Internal, "failed to cleanup stale shared filesystem stage %s: %v", session.StagingTargetPath, err)
 		}
+		if session.Mounter == sharedFilesystemMounterKernel {
+			// Only record the pending DNS result once the old mount is gone.
+			if err := m.store.Save(session); err != nil {
+				return err
+			}
+		}
 		if err := m.ns.mountSharedFilesystemSession(ctx, session); err != nil {
 			m.ns.Driver.metrics.RecordCephFSSubvolume("recovery_"+string(session.Mounter), "failed")
+			return err
+		}
+		if err := m.ns.commitKernelEndpoints(ctx, &session); err != nil {
 			return err
 		}
 		for _, target := range session.PublishedTargets {
@@ -665,10 +738,7 @@ func (ns *NodeServer) verifySharedRecoveryBindings(ctx context.Context, session 
 					return nil
 				}
 			}
-			if strict {
-				return attachmentEvidenceUnavailable("cannot confirm CephFS PV ownership from the live PV list", err)
-			}
-			return fmt.Errorf("cannot confirm recovery PV ownership from the live PV list: %w", err)
+			return recoveryPVListError(err, strict)
 		}
 		if strict && !sharedBindingMatchesVolumeContext(pvs, requestedPV, volumeContext) {
 			return attachmentEvidenceUnavailable("CephFS volume context conflicts with the live binding", nil)
@@ -916,7 +986,17 @@ func (m *sharedFilesystemRecoveryManager) seedSessionsFromMounts(ctx context.Con
 				return
 			}
 			session.StagingTargetPath = mountPoint.Path
-			session.Mounter = sharedFilesystemMounterFromMountType(mountPoint.Type)
+			if exists && session.Mounter != sharedFilesystemMounterFromMountType(mountPoint.Type) {
+				klog.ErrorS(fmt.Errorf("persisted mounter mismatch"), "Refusing CephFS session seed", "volumeID", volumeID)
+				return
+			}
+			if session.TransportUnknown {
+				if err := m.ns.refreshKernelPolicy(ctx, &session); err != nil {
+					klog.ErrorS(err, "Cannot verify kernel transport policy", "volumeID", volumeID)
+					return
+				}
+			}
+
 			if session.KeyringPath == "" {
 				session.KeyringPath = sharedCephFSKeyringPath(mountPoint.Path)
 			}
@@ -1092,6 +1172,40 @@ func mergeKernelPolicy(s *sharedFilesystemSession, opts []string) error {
 	return nil
 }
 
+// An old session may have been reconstructed without the transport
+// flags. Only current, source-verified mountinfo or the exact PV can
+// promote it. Keep old flags as constraints, never as proof by themselves.
+func (ns *NodeServer) refreshKernelPolicy(ctx context.Context, s *sharedFilesystemSession) error {
+	infos, err := ns.sharedFS.mountInfo()
+	if err != nil {
+		return err
+	}
+	stage, err := localDiskMountAt(infos, s.StagingTargetPath)
+	if err != nil {
+		return err
+	}
+	evidence := sharedFilesystemSession{VolumeID: s.VolumeID, StagingTargetPath: s.StagingTargetPath}
+	if stage != nil {
+		if err := verifyStageSource(ctx, *s, *stage); err != nil {
+			return err
+		}
+		if err := mergeKernelPolicy(&evidence, stage.MountOptions); err != nil {
+			return err
+		}
+		if err := mergeKernelPolicy(&evidence, stage.SuperOptions); err != nil {
+			return err
+		}
+	}
+	if err := ns.restoreKernelPolicy(ctx, &evidence); err != nil {
+		return err
+	}
+	if err := mergeKernelPolicy(s, evidence.StageMountOptions); err != nil {
+		return err
+	}
+	s.TransportUnknown = evidence.TransportUnknown
+	return nil
+}
+
 // Datastore defaults and other sessions are not evidence of this
 // volume's transport policy. Consult only the exact kubelet PV.
 func (ns *NodeServer) restoreKernelPolicy(ctx context.Context, s *sharedFilesystemSession) error {
@@ -1103,11 +1217,11 @@ func (ns *NodeServer) restoreKernelPolicy(ctx context.Context, s *sharedFilesyst
 		return nil
 	}
 	data, err := csiVolumeMetadata(s.StagingTargetPath)
-	if err != nil || data.SpecVolID == "" {
+	if err != nil || data.SpecVolID == "" || data.DriverName != ns.configuredDriverName() || data.VolumeHandle != s.VolumeID {
 		return nil
 	}
 	pv, err := rt.client.CoreV1().PersistentVolumes().Get(ctx, data.SpecVolID, metav1.GetOptions{})
-	if err != nil || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != ns.configuredDriverName() || pv.Spec.CSI.VolumeHandle != s.VolumeID {
+	if err != nil || pv.Name != data.SpecVolID || pv.Spec.CSI == nil || pv.Spec.CSI.Driver != ns.configuredDriverName() || pv.Spec.CSI.VolumeHandle != s.VolumeID {
 		return nil
 	}
 	opts := splitCSV(pv.Spec.CSI.VolumeAttributes[sharedPublishContextCephFSMounts])

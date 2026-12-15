@@ -36,6 +36,7 @@ import (
 
 func (p *PersistentDiskVolumeProvider) findAttachedVolumeDisk(ctx context.Context, volumeID int) (int, int, bool, int64, error) {
 	vmPool, err := p.ctrl.VMs().InfoContext(ctx)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return 0, 0, false, 0, fmt.Errorf("failed to get vm info while locating attached volume %d: %w", volumeID, err)
 	}
@@ -1025,6 +1026,7 @@ func verifyReplayTemplate(rootFS string, fields []imageAuthorityField, id int, r
 
 func (p *PersistentDiskVolumeProvider) readReplayImage(ctx context.Context, volume string, imageID int, selection DatastoreSelectionConfig, required ...string) (*img.Image, error) {
 	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "cannot verify existing disk")
 	}

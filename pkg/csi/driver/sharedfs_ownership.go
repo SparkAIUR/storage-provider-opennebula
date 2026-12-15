@@ -458,7 +458,7 @@ func verifyStageSource(ctx context.Context, session sharedFilesystemSession, sta
 	}
 	if prefix, subpath, ok := strings.Cut(stage.Source, "=/"); ok {
 		user, fs, ok := strings.Cut(prefix, "@")
-		if !ok || user != session.UserID || !strings.HasSuffix(fs, "."+session.FSName) || "/"+subpath != session.Subpath {
+		if len(session.PendingMonitors) > 0 || !ok || user != session.UserID || !strings.HasSuffix(fs, "."+session.FSName) || "/"+subpath != session.Subpath {
 			return mismatch
 		}
 		return nil
@@ -470,6 +470,11 @@ func verifyStageSource(ctx context.Context, session sharedFilesystemSession, sta
 	observed := parseMonitorsFromKernelMountDevice(stage.Source)
 	if len(observed) == 0 {
 		return mismatch
+	}
+	// Pending endpoints are persisted only after the previous stage is gone.
+	// Verify that exact direct-mount source before promoting them.
+	if len(session.PendingMonitors) > 0 {
+		session.ResolvedMonitors = session.PendingMonitors
 	}
 	if len(session.ResolvedMonitors) > 0 {
 		if !sameMonitorSet(observed, session.ResolvedMonitors) {

@@ -130,18 +130,25 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 			return nil, status.Error(codes.FailedPrecondition, "staging path differs from persisted session")
 		}
 		if session.Mounter == sharedFilesystemMounterKernel && old.Mounter == session.Mounter {
+			requestHasMode := slices.ContainsFunc(session.StageMountOptions, func(o string) bool { return strings.HasPrefix(o, "ms_mode=") })
 			if err := mergeKernelPolicy(&session, old.StageMountOptions); err != nil {
 				return nil, status.Error(codes.FailedPrecondition, err.Error())
 			}
-			session.TransportUnknown = old.TransportUnknown && session.TransportUnknown
+			session.TransportUnknown = old.TransportUnknown && !requestHasMode
 		}
 		session.ResolvedMonitors = old.ResolvedMonitors
+		session.PendingMonitors = old.PendingMonitors
 		session.PublishedTargets = old.PublishedTargets
 		session.UnpublishedTargets = old.UnpublishedTargets
 	}
 	_, mounted, err := ns.mountPointForPath(stagingTargetPath)
 	if err != nil {
 		return nil, err
+	}
+	if session.TransportUnknown {
+		if err := ns.refreshKernelPolicy(ctx, &session); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 	}
 	if mounted && !exists && session.Mounter == sharedFilesystemMounterKernel {
 		infos, err := ns.sharedFS.mountInfo()
@@ -221,6 +228,9 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
+	if session.TransportUnknown {
+		return nil, status.Error(codes.FailedPrecondition, "cannot remount kernel stage without verified transport policy")
+	}
 	if err := ns.prepareKernelEndpoints(ctx, &session); err != nil {
 		return nil, err
 	}
@@ -231,10 +241,9 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		ns.Driver.metrics.RecordCephFSSubvolume("mount", "failure")
 		return nil, err
 	}
-	if err := ns.recordSharedFilesystemSession(session); err != nil {
+	if err := ns.commitKernelEndpoints(ctx, &session); err != nil {
 		return nil, err
 	}
-
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
@@ -486,6 +495,12 @@ func (ns *NodeServer) mountSharedFilesystemSession(ctx context.Context, session 
 	var err error
 	switch session.Mounter {
 	case sharedFilesystemMounterKernel:
+		if session.TransportUnknown {
+			return status.Error(codes.FailedPrecondition, "cannot mount kernel stage without verified transport policy")
+		}
+		if len(session.PendingMonitors) > 0 {
+			session.ResolvedMonitors = session.PendingMonitors
+		}
 		err = ns.mountSharedFilesystemKernel(ctx, session)
 	case sharedFilesystemMounterFuse:
 		err = ns.mountSharedFilesystemFuse(ctx, session)
@@ -543,7 +558,7 @@ func (ns *NodeServer) prepareKernelEndpoints(ctx context.Context, session *share
 	if session.Mounter != sharedFilesystemMounterKernel {
 		return nil
 	}
-	session.ResolvedMonitors = nil
+	session.PendingMonitors = nil
 	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err == nil {
 		return nil
 	}
@@ -551,8 +566,28 @@ func (ns *NodeServer) prepareKernelEndpoints(ctx context.Context, session *share
 	if err != nil {
 		return err
 	}
-	session.ResolvedMonitors = endpoints
+	session.PendingMonitors = endpoints
 	return nil
+}
+
+func (ns *NodeServer) commitKernelEndpoints(ctx context.Context, s *sharedFilesystemSession) error {
+	if len(s.PendingMonitors) == 0 {
+		return nil
+	}
+	infos, err := ns.sharedFS.mountInfo()
+	if err != nil {
+		return err
+	}
+	stage, err := localDiskMountAt(infos, s.StagingTargetPath)
+	if err != nil || stage == nil {
+		return fmt.Errorf("missing or ambiguous remounted kernel stage")
+	}
+	if err := verifyStageSource(ctx, *s, *stage); err != nil {
+		return err
+	}
+	s.ResolvedMonitors = s.PendingMonitors
+	s.PendingMonitors = nil
+	return ns.recordSharedFilesystemSession(*s)
 }
 
 func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session sharedFilesystemSession) error {

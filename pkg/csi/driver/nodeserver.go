@@ -844,13 +844,40 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 		}
 	}
 	missing := status.Error(codes.FailedPrecondition, "volume path is not an owned mount")
-	if opennebula.IsSharedFilesystemVolumeID(id) {
-		session, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
-		if err != nil || !exists || session.VolumeID != id || (info != nil && !info.IsDir()) {
+	shared := opennebula.IsSharedFilesystemVolumeID(id)
+	if _, _, _, alias := blockKubeletPaths(path, true); !shared && alias {
+		session, exists, err := ns.loadLocalDiskSession(id)
+		if err != nil || !exists || session.VolumeID != id || ns.verifyBlockStatsAlias(session, path) != nil {
 			return missing
 		}
-		infos, err := ns.sharedFS.mountInfo()
-		if err != nil {
+		return nil
+	}
+	read := ns.localMountInfo
+	if shared {
+		read = ns.sharedFS.mountInfo
+	}
+	infos, err := read()
+	if err != nil {
+		return missing
+	}
+	// A removed pod bind may outlive its session in kubelet's stats queue.
+	// Only a canonical kubelet leaf with no mount or nested references
+	// qualifies for the missing-pod-mount telemetry exception.
+	uid := podUIDFromKubeletPath(path)
+	pv := filepath.Base(filepath.Dir(path))
+	if uid != "" && filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		strings.HasSuffix(path, "/pods/"+uid+"/volumes/kubernetes.io~csi/"+pv+"/mount") {
+		leaf, err := localDiskMountAt(infos, path)
+		if err != nil || slices.ContainsFunc(infos, func(mp mount.MountInfo) bool { return strings.HasPrefix(mp.MountPoint, path+"/") }) {
+			return missing
+		}
+		if leaf == nil {
+			return status.Errorf(codes.NotFound, "volume path %s was not found", path)
+		}
+	}
+	if shared {
+		session, exists, err := ns.sharedFilesystemRecovery.store.Load(id)
+		if err != nil || !exists || session.VolumeID != id || (info != nil && !info.IsDir()) {
 			return missing
 		}
 		stage, err := localDiskMountAt(infos, session.StagingTargetPath)
@@ -869,13 +896,7 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 	if err != nil || !exists || session.VolumeID != id {
 		return missing
 	}
-	if _, _, _, alias := blockKubeletPaths(path, true); alias {
-		if ns.verifyBlockStatsAlias(session, path) != nil {
-			return missing
-		}
-		return nil
-	}
-	if err := ns.verifyLocalOwnership(session, path, session.DevicePath, false); err != nil {
+	if err := ns.verifyLocalOwnershipFromMountInfo(session, path, session.DevicePath, false, infos); err != nil {
 		return missing
 	}
 	return nil

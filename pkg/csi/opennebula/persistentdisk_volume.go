@@ -154,6 +154,7 @@ func (p *PersistentDiskVolumeProvider) CreateVolume(ctx context.Context, name st
 		}
 		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		imageID, err := p.ctrl.Images().CreateContext(ctx, tpl.String(), uint(datastore.ID))
+		CloseClientErrorResponse(err)
 		finishAttempt()
 		if err != nil {
 			p.selectionRuntime.recordResult(datastore.ID, false)
@@ -247,6 +248,7 @@ func (p *PersistentDiskVolumeProvider) DeleteVolume(ctx context.Context, volume 
 		}
 	}
 	if err := p.ctrl.Image(volumeID).DeleteContext(ctx); err != nil {
+		CloseClientErrorResponse(err)
 		return fmt.Errorf("delete image %d: %w", volumeID, err)
 	}
 	if err := p.waitForResourceStatusContext(ctx, volumeID, p.hotplugPolicy.BaseTimeout, p.volumeDeletedContext); err != nil {
@@ -269,6 +271,7 @@ func (p *PersistentDiskVolumeProvider) confirmVolumeDeletion(ctx context.Context
 
 func (p *PersistentDiskVolumeProvider) readDeletionImage(ctx context.Context, id int) (*img.Image, error) {
 	response, err := p.ctrl.Client.ImageInfo(ctx, id, true)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +335,9 @@ func (p *PersistentDiskVolumeProvider) VerifyVolumeAbsent(ctx context.Context, v
 	if imageID < 0 {
 		return fmt.Errorf("image identity is required to verify volume absence")
 	}
-	if _, err := p.ctrl.Image(imageID).InfoContext(ctx, true); !IsAuthoritativeVolumeAbsence(err) {
+	_, err := p.ctrl.Image(imageID).InfoContext(ctx, true)
+	CloseClientErrorResponse(err)
+	if !IsAuthoritativeVolumeAbsence(err) {
 		if err != nil {
 			return fmt.Errorf("cannot verify pinned image absence: %w", err)
 		}
@@ -618,6 +623,7 @@ func (p *PersistentDiskVolumeProvider) CloneVolume(ctx context.Context, name str
 		}
 		finishAttempt := p.selectionRuntime.beginAttempt(datastore.ID)
 		cloneID, err := p.ctrl.Image(sourceVolumeID).CloneContext(ctx, name, datastore.ID)
+		CloseClientErrorResponse(err)
 		finishAttempt()
 		if err != nil {
 			p.selectionRuntime.recordResult(datastore.ID, false)
@@ -695,6 +701,7 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 	}
 
 	images, err := p.ctrl.Images().InfoContext(ctx, parameters.PoolWhoAll, -1, -1)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list volumes: %w", err)
 	}
@@ -733,6 +740,7 @@ func (p *PersistentDiskVolumeProvider) ListVolumes(ctx context.Context, owner st
 // resolution rather than the strict provisioning checks.
 func (p *PersistentDiskVolumeProvider) GetCapacity(ctx context.Context, selection DatastoreSelectionConfig) (int64, error) {
 	datastores, err := p.ctrl.Datastores().InfoContext(ctx)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get datastores info: %w", err)
 	}

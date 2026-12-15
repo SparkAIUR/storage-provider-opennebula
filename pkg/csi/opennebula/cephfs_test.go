@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	utilexec "k8s.io/utils/exec"
 )
 
@@ -462,4 +464,88 @@ func TestSnapshotAndSharedFSCodecsAndSubpath(t *testing.T) {
 	assert.Len(t, sanitizeSubvolumeName(strings.Repeat("a", 150)), 96)
 	assert.Equal(t, "/a/b", cleanSharedPath(" a/b/ "))
 	assert.Empty(t, cleanSharedPath("  "))
+}
+
+func TestCephFSMutationRequiresCurrentSubpath(t *testing.T) {
+	for _, op := range []string{"delete", "resize"} {
+		for _, scenario := range []string{"replacement", "unknown-mode", "wrong-fs", "duplicate", "absent", "unconfirmed"} {
+			t.Run(op+"/"+scenario, func(t *testing.T) {
+				m := newCephModel()
+				p := cephFSCloneFixture(t, m)
+				req := cephFSCloneRequest(t, nil)
+				meta, err := DecodeSharedVolumeID(req.SourceVolumeID)
+				require.NoError(t, err)
+				const get = "fs subvolume getpath cephfs-prod src --group_name csi"
+				switch scenario {
+				case "replacement":
+					m.hook(get, func(context.Context) ([]byte, error, bool) { return []byte("/volumes/csi/src/new-id"), nil, true })
+				case "unknown-mode":
+					meta.Mode = "other"
+				case "wrong-fs":
+					meta.FSName = "foreign"
+				case "duplicate":
+					m.poolReply = func(_ int, rows string) string { return rows + rows }
+				case "absent":
+					delete(m.subvolumes, "src")
+				case "unconfirmed":
+					m.hook(get, func(context.Context) ([]byte, error, bool) {
+						return []byte("Error ENOENT: subvolume 'other' does not exist"), errCephENOENT, true
+					})
+				}
+				id, err := EncodeSharedVolumeID(meta)
+				require.NoError(t, err)
+				if op == "delete" {
+					err = p.DeleteSharedVolume(t.Context(), id, req.Secrets)
+				} else {
+					_, err = p.ExpandSharedVolume(t.Context(), id, 2<<20, req.Secrets)
+				}
+				if scenario == "absent" && op == "delete" {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				require.Empty(t, m.mentioning("fs subvolume rm"))
+				require.Empty(t, m.mentioning("fs subvolume resize"))
+				if scenario == "replacement" || scenario == "absent" || scenario == "unconfirmed" {
+					require.Equal(t, 1, m.count(get))
+				}
+			})
+		}
+	}
+}
+
+func TestCephFSBackingNameExclusion(t *testing.T) {
+	m := newCephModel()
+	p := cephFSCloneFixture(t, m)
+	req := cephFSCloneRequest(t, nil)
+	name := sanitizeSubvolumeName(req.Name)
+	m.subvolumes[name] = 1 << 30
+	id, err := EncodeSharedVolumeID(SharedVolumeMetadata{DatastoreID: 300, Mode: SharedVolumeModeDynamic, FSName: "cephfs-prod", SubvolumeGroup: "csi", SubvolumeName: name, Subpath: "/volumes/csi/" + name})
+	require.NoError(t, err)
+	entered, release := make(chan struct{}), make(chan struct{})
+	m.hook("fs subvolume rm cephfs-prod "+name+" --group_name csi", func(ctx context.Context) ([]byte, error, bool) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil, true
+	})
+	done := make(chan error, 1)
+	go func() { done <- p.DeleteSharedVolume(t.Context(), id, req.Secrets) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("delete did not reach rm: %v", err)
+	}
+	_, createErr := p.CreateSharedVolume(t.Context(), SharedVolumeRequest{Name: req.Name, Selection: req.Selection, Secrets: req.Secrets})
+	_, resizeErr := p.ExpandSharedVolume(t.Context(), id, 2<<20, req.Secrets)
+	_, cloneErr := p.CloneSharedVolume(t.Context(), req)
+	close(release)
+	require.NoError(t, <-done)
+	for _, err := range []error{createErr, resizeErr, cloneErr} {
+		require.Equal(t, codes.Aborted, status.Code(err))
+	}
+	require.Empty(t, m.mentioning("fs subvolume resize"))
+	require.Empty(t, m.mentioning("fs subvolume snapshot clone"))
 }

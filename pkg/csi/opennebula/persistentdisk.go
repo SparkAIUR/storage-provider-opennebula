@@ -142,6 +142,7 @@ var ErrConflictingAttachmentEvidence = errors.New("attachment evidence is contra
 
 func (p *PersistentDiskVolumeProvider) readImagePool(ctx context.Context) (string, error) {
 	response, err := p.ctrl.Client.ImagePoolInfo(ctx, parameters.PoolWhoAll, -1, -1)
+	CloseClientErrorResponse(err)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", ctxErr
 	}
@@ -373,6 +374,7 @@ func validateAttachmentImage(info *img.Image) (*img.Image, error) {
 
 func (p *PersistentDiskVolumeProvider) readScopedImageInfo(ctx context.Context, imageID int, required ...string) (*img.Image, error) {
 	response, err := p.ctrl.Client.ImageInfo(ctx, imageID, true)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return nil, err
 	}
@@ -545,6 +547,7 @@ func imageTemplateErrorDetail(image *img.Image, state img.State) string {
 
 func (p *PersistentDiskVolumeProvider) volumeReadyContext(ctx context.Context, volumeID int) (bool, error) {
 	image, err := p.ctrl.Image(volumeID).InfoContext(ctx, true)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return false, fmt.Errorf("failed to get Disk info: %w", err)
 	}

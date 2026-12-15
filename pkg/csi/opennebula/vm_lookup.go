@@ -211,6 +211,7 @@ func readVMPool(ctx context.Context, ctrl *goca.Controller, extended bool) ([]vm
 		read = ctrl.Client.VMPoolInfoExtended
 	}
 	response, err := read(ctx, parameters.PoolWhoAll, -1, -1, -1, "")
+	CloseClientErrorResponse(err)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -280,6 +281,7 @@ func attachmentVMsFromRows(rows []vmAuthorityXML, imageID int, requested attachm
 
 func (p *PersistentDiskVolumeProvider) readVMInfo(ctx context.Context, vmID int, required vmEvidence) (*vmSchema.VM, error) {
 	response, err := p.ctrl.Client.VMInfo(ctx, vmID, true)
+	CloseClientErrorResponse(err)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}

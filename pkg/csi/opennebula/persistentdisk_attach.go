@@ -196,6 +196,7 @@ func (p *PersistentDiskVolumeProvider) AttachVolume(ctx context.Context, volume 
 			dispatch.definitelyIdle = false
 		}
 		err := p.ctrl.VM(nodeID).DiskAttachContext(ctx, disk.String())
+		CloseClientErrorResponse(err)
 		if dispatch != nil {
 			var refusal *gocaerrors.ResponseError
 			authRefused := errors.As(err, &refusal) && strings.TrimSpace(refusal.Msg) != "" &&
@@ -368,6 +369,7 @@ func (p *PersistentDiskVolumeProvider) classifyHostArtifactConflict(ctx context.
 
 func (p *PersistentDiskVolumeProvider) latestVMError(ctx context.Context, nodeID int) string {
 	vmInfo, err := p.ctrl.VM(nodeID).InfoContext(ctx, true)
+	CloseClientErrorResponse(err)
 	if err != nil {
 		return ""
 	}
@@ -808,7 +810,9 @@ func (p *PersistentDiskVolumeProvider) reconcileImageDevPrefix(ctx context.Conte
 			return nil
 		}
 	}
-	return p.ctrl.Image(volumeID).UpdateContext(ctx, fmt.Sprintf("%s = %q", imk.DevPrefix, targetPrefix), parameters.Merge)
+	err := p.ctrl.Image(volumeID).UpdateContext(ctx, fmt.Sprintf("%s = %q", imk.DevPrefix, targetPrefix), parameters.Merge)
+	CloseClientErrorResponse(err)
+	return err
 }
 
 func addDiskParams(disk *shared.Disk, params map[string]string) {

@@ -58,6 +58,12 @@ func (p *CephFSVolumeProvider) CloneSharedVolume(ctx context.Context, req Shared
 		return nil, &datastoreConfigError{message: "shared filesystem clone requires exactly one source reference"}
 	}
 
+	releaseName, lockErr := p.acquireSubvolume(sanitizeSubvolumeName(req.Name))
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer releaseName()
+
 	var (
 		sourceMetadata  SharedVolumeMetadata
 		sourceDatastore Datastore

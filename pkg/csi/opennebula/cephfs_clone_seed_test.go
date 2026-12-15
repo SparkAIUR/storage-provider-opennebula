@@ -73,7 +73,7 @@ type cephModel struct {
 }
 
 func newCephModel() *cephModel {
-	return &cephModel{snapshots: map[string]bool{}, subvolumes: map[string]int64{}}
+	return &cephModel{snapshots: map[string]bool{}, subvolumes: map[string]int64{"src": 1 << 30}}
 }
 
 func (m *cephModel) Command(cmd string, args ...string) utilexec.Cmd {

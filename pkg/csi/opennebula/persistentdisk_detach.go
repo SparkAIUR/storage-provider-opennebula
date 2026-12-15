@@ -127,6 +127,7 @@ func (p *PersistentDiskVolumeProvider) DetachVolumeWithAuthority(ctx context.Con
 			return deny(detachEvidenceError(ctx, "detach acceptance recording is unavailable", nil))
 		}
 		reply, err := p.ctrl.Client.VMDiskDetach(ctx, nodeID, diskID)
+		CloseClientErrorResponse(err)
 		if err != nil {
 			if transfer := hotplugTransferRefusal(err); transfer != nil {
 				return transfer
