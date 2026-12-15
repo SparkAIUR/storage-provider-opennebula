@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"strings"
@@ -223,6 +224,9 @@ func (s *ControllerServer) hotplugCooldownState(ctx context.Context, node string
 		return opennebula.HotplugCooldownState{}, false
 	}
 	if state, ok := s.openNebulaNodeHotplugPauseState(ctx, node); ok {
+		if controllerDispatchError(ctx) != nil {
+			return state, true
+		}
 		state = s.driver.hotplugGuard.MarkPaused(state)
 		s.persistHotplugStateSnapshot(ctx, state)
 		s.driver.metrics.RecordHotplugGuard(strings.TrimSpace(state.Operation), state.Reason, "paused")
@@ -232,10 +236,9 @@ func (s *ControllerServer) hotplugCooldownState(ctx context.Context, node string
 	if !ok {
 		return opennebula.HotplugCooldownState{}, false
 	}
+	cm, err := s.observeCooldowns(ctx)
 	health := s.nodeHotplugHealth(ctx, node, cooldown.LastObservedReady)
-	if s.hotplugGuardStateCleared(cooldown, health) {
-		s.driver.hotplugGuard.Clear(node)
-		s.clearHotplugStateSnapshot(ctx, node)
+	if err == nil && s.hotplugGuardStateCleared(cooldown, health) && s.changeCooldown(ctx, cm, node, &cooldown, nil) {
 		return opennebula.HotplugCooldownState{}, false
 	}
 	cooldown.KubernetesReady = health.KubernetesReady
@@ -385,10 +388,34 @@ func (s *ControllerServer) reconcileHotplugGuardCleanup(ctx context.Context) {
 	if s == nil || s.driver == nil || s.driver.hotplugGuard == nil || !s.nodeHotplugGuardEnabled() {
 		return
 	}
-	if s.driver.controllerLeadership != nil && !s.driver.controllerLeadership.IsLeader() {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if controllerDispatchError(ctx) != nil {
 		return
 	}
-	for node, state := range s.driver.hotplugGuard.Snapshot() {
+	states := s.driver.hotplugGuard.Snapshot()
+	cm, err := s.observeCooldowns(ctx)
+	if err != nil {
+		klog.V(2).InfoS("Skipping hotplug cleanup while persisted state is unavailable", "err", err)
+		return
+	}
+	// Startup and HotplugGuard.Get omit expired entries from the local cache.
+	if cm != nil {
+		now := time.Now().UTC()
+		for node, raw := range cm.Data {
+			if _, cached := states[node]; cached || isMaintenanceConfigMapKey(node) {
+				continue
+			}
+			var state opennebula.HotplugCooldownState
+			if json.Unmarshal([]byte(raw), &state) == nil && !state.PauseUntilReady && !state.ExpiresAt.IsZero() && now.After(state.ExpiresAt) {
+				s.changeCooldown(ctx, cm, node, nil, nil)
+			}
+		}
+	}
+	for node, state := range states {
+		if controllerDispatchError(ctx) != nil {
+			return
+		}
 		node = strings.TrimSpace(node)
 		if node == "" {
 			continue
@@ -400,18 +427,22 @@ func (s *ControllerServer) reconcileHotplugGuardCleanup(ctx context.Context) {
 			continue
 		}
 		if s.hotplugGuardStateCleared(state, health) {
-			s.driver.hotplugGuard.Clear(node)
-			s.clearHotplugStateSnapshot(ctx, node)
+			if !s.changeCooldown(ctx, cm, node, &state, nil) {
+				continue
+			}
 			klog.V(2).InfoS("Cleared stale hotplug guard state",
 				"node", node, "operation", state.Operation, "volumeID", state.Volume,
 				"kubernetesReady", health.KubernetesReady, "openNebulaReady", health.OpenNebulaReady,
 				"unschedulable", health.Unschedulable)
 			continue
 		}
-		state.KubernetesReady = health.KubernetesReady
-		state.OpenNebulaReady = health.OpenNebulaReady
-		state.Unschedulable = health.Unschedulable
-		s.persistHotplugStateSnapshot(ctx, state)
+		next := state
+		next.KubernetesReady = health.KubernetesReady
+		next.OpenNebulaReady = health.OpenNebulaReady
+		next.Unschedulable = health.Unschedulable
+		if next != state {
+			s.changeCooldown(ctx, cm, node, &state, &next)
+		}
 	}
 }
 
@@ -478,6 +509,11 @@ func (s *ControllerServer) hotplugQueueEnabled() bool {
 }
 
 func (s *ControllerServer) withQueuedHotplug(ctx context.Context, node, operation, volume string, priority HotplugQueuePriority, fn func(context.Context) error) error {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if err := controllerDispatchError(ctx); err != nil {
+		return err
+	}
 	if !s.hotplugQueueEnabled() {
 		return fn(ctx)
 	}
@@ -500,7 +536,7 @@ func (s *ControllerServer) validateHotplugQueueRequest(ctx context.Context, node
 
 func (s *ControllerServer) handleHotplugTimeout(ctx context.Context, node, volume string, params map[string]string, operation, backend string, err error) {
 	var timeoutErr *opennebula.HotplugTimeoutError
-	if ctx.Err() != nil || !errors.As(err, &timeoutErr) {
+	if controllerDispatchError(ctx) != nil || !errors.As(err, &timeoutErr) {
 		return
 	}
 
@@ -520,7 +556,7 @@ func (s *ControllerServer) handleHotplugTimeout(ctx context.Context, node, volum
 	}
 
 	health := s.nodeHotplugHealth(ctx, node, timeoutErr.LastObservedReady)
-	if !s.hotplugNodeUnhealthy(health) {
+	if controllerDispatchError(ctx) != nil || !s.hotplugNodeUnhealthy(health) {
 		return
 	}
 
@@ -562,7 +598,7 @@ func (s *ControllerServer) handleHotplugTimeout(ctx context.Context, node, volum
 }
 
 func (s *ControllerServer) persistHotplugStateSnapshot(ctx context.Context, state opennebula.HotplugCooldownState) {
-	if s.driver == nil || s.driver.kubeRuntime == nil {
+	if s.driver == nil || s.driver.kubeRuntime == nil || controllerDispatchError(ctx) != nil {
 		return
 	}
 	payload, err := json.Marshal(state)
@@ -577,24 +613,91 @@ func (s *ControllerServer) persistHotplugStateSnapshot(ctx context.Context, stat
 	}
 }
 
-func (s *ControllerServer) clearHotplugStateSnapshot(ctx context.Context, node string) {
-	if s.driver == nil || s.driver.kubeRuntime == nil {
-		return
+func (s *ControllerServer) observeCooldowns(ctx context.Context) (*corev1.ConfigMap, error) {
+	runtime := s.driver.kubeRuntime
+	if runtime == nil || !runtime.enabled {
+		return nil, nil
 	}
-	if err := s.driver.kubeRuntime.DeleteConfigMapKey(ctx, namespaceFromServiceAccount(), hotplugStateConfigMapName, node); err != nil {
-		klog.V(2).InfoS("Failed to clear hotplug cooldown snapshot", "node", node, "err", err)
+	cm, err := runtime.GetConfigMap(ctx, namespaceFromServiceAccount(), hotplugStateConfigMapName)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
 	}
+	return cm, err
+}
+
+// A nil expected state requires an empty cache slot. A nil next state removes
+// the entry. Never hold the guard mutex across a Kubernetes API call.
+func (s *ControllerServer) changeCooldown(ctx context.Context, cm *corev1.ConfigMap, node string, expected, next *opennebula.HotplugCooldownState) bool {
+	guard := s.driver.hotplugGuard
+	matchesLocked := func() bool {
+		state, ok := guard.states[node]
+		if expected == nil {
+			return !ok
+		}
+		return ok && state == *expected
+	}
+	stillCurrent := func() bool {
+		guard.mu.Lock()
+		defer guard.mu.Unlock()
+		return matchesLocked()
+	}
+	if isMaintenanceConfigMapKey(node) || controllerDispatchError(ctx) != nil || !stillCurrent() {
+		return false
+	}
+	if cm != nil {
+		if raw, exists := cm.Data[node]; exists {
+			if expected != nil {
+				var stored opennebula.HotplugCooldownState
+				if json.Unmarshal([]byte(raw), &stored) != nil {
+					return false
+				}
+				stored.Node = node
+				if stored != *expected {
+					return false
+				}
+			}
+			var replacement *string
+			if next != nil {
+				payload, err := json.Marshal(next)
+				if err != nil {
+					return false
+				}
+				value := string(payload)
+				replacement = &value
+			}
+			changed, err := s.driver.kubeRuntime.changeConfigMapKeyIfCurrent(ctx, cm, node, raw, replacement, stillCurrent)
+			if err != nil {
+				klog.V(2).InfoS("Failed to update hotplug cooldown snapshot", "node", node, "err", err)
+			}
+			if !changed || err != nil {
+				return false
+			}
+		}
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if controllerDispatchError(ctx) != nil || !matchesLocked() {
+		return false
+	}
+	if next == nil {
+		delete(guard.states, node)
+	} else {
+		guard.states[node] = *next
+	}
+	return true
 }
 
 func (s *ControllerServer) clearHotplugGuardState(ctx context.Context, node string) {
 	if s == nil || s.driver == nil || s.driver.hotplugGuard == nil || strings.TrimSpace(node) == "" {
 		return
 	}
-	if state, ok := s.driver.hotplugGuard.Snapshot()[node]; ok && state.PauseUntilReady {
+	state, ok := s.driver.hotplugGuard.Snapshot()[node]
+	if !ok || state.PauseUntilReady {
 		return
 	}
-	s.driver.hotplugGuard.Clear(node)
-	s.clearHotplugStateSnapshot(ctx, node)
+	if cm, err := s.observeCooldowns(ctx); err == nil {
+		s.changeCooldown(ctx, cm, node, &state, nil)
+	}
 }
 
 func (s *ControllerServer) testConnectivity() {

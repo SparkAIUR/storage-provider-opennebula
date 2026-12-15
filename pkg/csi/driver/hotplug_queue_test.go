@@ -8,7 +8,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -407,4 +410,53 @@ func TestHotplugQueueBlockedSnapshotPreservesAdmissionAndCompletionOrder(t *test
 	waitHotplugSnapshot(t, manager, client, "node-a", 0)
 	manager.persistSnapshot(old)
 	waitHotplugSnapshot(t, manager, client, "node-a", 0)
+}
+
+func TestHotplugQueueSeparatesLeadershipTerms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTestDriver()
+		d.PluginConfig.OverrideVal(config.HotplugQueueEnabledVar, true)
+		leader := &ControllerLeadership{enabled: true}
+		d.controllerLeadership = leader
+		server := &ControllerServer{driver: d}
+		d.hotplugQueue = NewHotplugQueueManager(nil, "default", d.metrics, time.Minute, time.Second)
+		gate := make(chan struct{})
+		var validations atomic.Int32
+		d.hotplugQueue.Configure(true, 0, 0, 0, func(context.Context, string, string, string) HotplugQueueValidation {
+			if validations.Add(1) == 1 {
+				<-gate
+			}
+			return HotplugQueueValidation{Decision: HotplugQueueValidationValid}
+		})
+		var stale, fresh atomic.Int32
+		enqueue := func(volume string, counter *atomic.Int32) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				done <- server.withQueuedHotplug(t.Context(), "node", "detach", volume, hotplugQueuePriorityBackground, func(context.Context) error {
+					counter.Add(1)
+					return nil
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+		leader.startedLeading(t.Context())
+		active := enqueue("active", &stale)
+		pending := enqueue("pending", &stale)
+		require.Equal(t, 1, d.hotplugQueue.Snapshot()["node"].QueuedCount)
+		leader.stoppedLeading()
+		leader.startedLeading(t.Context())
+		retryActive := enqueue("active", &fresh)
+		retryPending := enqueue("pending", &fresh)
+		duplicate := enqueue("pending", &fresh)
+		close(gate)
+		synctest.Wait()
+		require.ErrorIs(t, <-active, context.Canceled)
+		require.ErrorIs(t, <-pending, context.Canceled)
+		require.NoError(t, <-retryActive)
+		require.NoError(t, <-retryPending)
+		require.NoError(t, <-duplicate)
+		require.Zero(t, stale.Load())
+		require.EqualValues(t, 2, fresh.Load())
+	})
 }

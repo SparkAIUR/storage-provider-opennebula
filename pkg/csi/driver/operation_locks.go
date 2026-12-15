@@ -67,6 +67,12 @@ func (o *OperationLocks) AcquireContext(ctx context.Context, keys ...string) (fu
 		}
 	}
 	for _, ref := range refs {
+		// A ready lock and a canceled context can both win the select.
+		// Stop before taking another key if cancellation is already visible.
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
 		select {
 		case ref.held <- struct{}{}:
 			acquired++

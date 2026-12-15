@@ -522,7 +522,9 @@ func (s *ControllerServer) reconcileLocalDeviceRecovery(ctx context.Context) {
 	if s == nil || s.driver == nil || s.driver.kubeRuntime == nil || !s.driver.kubeRuntime.enabled || s.volumeProvider == nil {
 		return
 	}
-	if s.driver.controllerLeadership != nil && !s.driver.controllerLeadership.IsLeader() {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if controllerDispatchError(ctx) != nil {
 		return
 	}
 	cm, err := s.driver.kubeRuntime.GetConfigMap(ctx, namespaceFromServiceAccount(), localDeviceStateConfigMapName)
@@ -544,6 +546,9 @@ func (s *ControllerServer) reconcileLocalDeviceRecovery(ctx context.Context) {
 
 	now := time.Now().UTC()
 	for _, key := range keys {
+		if controllerDispatchError(ctx) != nil {
+			return
+		}
 		raw := strings.TrimSpace(cm.Data[key])
 		if raw == "" {
 			continue
@@ -652,6 +657,9 @@ func (s *ControllerServer) recoverLocalDeviceReport(ctx context.Context, key str
 	}
 
 	attempt, report, err := s.executeLocalDeviceRecovery(ctx, report, runtimeCtx, volumeNumericID, nodeNumericID)
+	if dispatchErr := controllerDispatchError(ctx); dispatchErr != nil {
+		return dispatchErr
+	}
 	if err != nil {
 		if s.driver.metrics != nil {
 			s.driver.metrics.RecordLocalVolumeHealth("device_recovery", "failed")
@@ -679,15 +687,21 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 	node := strings.TrimSpace(report.Node)
 	volumeID := strings.TrimSpace(report.VolumeID)
 	params := localDeviceRecoveryParams(report, runtimeCtx)
-	attempt := &localDeviceRecoveryAttempt{
-		ExpectedTarget:  firstNonEmpty(strings.TrimSpace(report.ExpectedTarget), strings.TrimSpace(report.VolumeName)),
-		AttachmentState: localDeviceAttachmentStateMetadataDetached,
-		MetadataNode:    node,
+	// A canceled waiter may return while its callback is still running.
+	// Only publish the finished episode, and never block on an abandoned waiter.
+	type recoveryResult struct {
+		episode LocalDeviceMissingReport
+		attempt *localDeviceRecoveryAttempt
 	}
-	episode := report
-	started := false
+	result := make(chan recoveryResult, 1)
 	err := s.withQueuedHotplug(ctx, node, "reattach", volumeID, hotplugQueuePriorityCritical, func(queueCtx context.Context) error {
-		releaseLocks := s.driver.operationLocks.Acquire(controllerNodeLockKey(node), controllerVolumeLockKey(volumeID))
+		episode := report
+		var attempt *localDeviceRecoveryAttempt
+		defer func() { result <- recoveryResult{episode, attempt} }()
+		releaseLocks, lockErr := s.driver.operationLocks.AcquireContext(queueCtx, controllerNodeLockKey(node), controllerVolumeLockKey(volumeID))
+		if lockErr != nil {
+			return lockErr
+		}
 		defer releaseLocks()
 
 		publishNode, err := s.publishNodeIdentity(queueCtx, node)
@@ -753,15 +767,27 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 			return fmt.Errorf("attachment absence is not proven for volume %s on node %s", volumeID, node)
 		}
 		sizeBytes, sizeErr := s.volumeProvider.ResolveVolumeSizeBytes(queueCtx, volumeID)
+		if err := controllerDispatchError(queueCtx); err != nil {
+			return err
+		}
+		var started bool
 		episode, started, err = s.beginLocalDeviceRecovery(queueCtx, localDeviceReportKey(node, volumeID), report)
 		if err != nil || !started {
 			return err
 		}
-		attempt.Method = localDeviceRecoveryMethodRuntimeRepublish
+		attempt = &localDeviceRecoveryAttempt{
+			ExpectedTarget:  firstNonEmpty(strings.TrimSpace(report.ExpectedTarget), strings.TrimSpace(report.VolumeName)),
+			AttachmentState: localDeviceAttachmentStateMetadataDetached,
+			MetadataNode:    node,
+			Method:          localDeviceRecoveryMethodRuntimeRepublish,
+		}
 
 		attachStarted := time.Now()
 		request := &csi.ControllerPublishVolumeRequest{VolumeId: volumeID, NodeId: node, VolumeContext: params}
 		attachCtx := s.authorizeHostArtifactAttach(s.publishMutationContext(queueCtx, request, nodeNumericID, volumeNumericID, publishNode, false), request)
+		if err := controllerDispatchError(attachCtx); err != nil {
+			return err
+		}
 		if err := s.volumeProvider.AttachVolume(attachCtx, volumeID, node, false, params); err != nil {
 			if conflict, ok := opennebula.AsHostArtifactConflictError(err); ok {
 				return s.handleHostArtifactConflictForVolumeNode(queueCtx, volumeID, node, params, conflict)
@@ -772,6 +798,9 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 		target, err = s.volumeProvider.GetVolumeInNode(queueCtx, volumeNumericID, nodeNumericID)
 		if err != nil {
 			return status.Errorf(codes.Unavailable, "failed to confirm recovered same-node attachment: %v", err)
+		}
+		if err := controllerDispatchError(queueCtx); err != nil {
+			return err
 		}
 		attempt.AttachmentState = localDeviceAttachmentStateRuntimeUnconfirmed
 		attempt.MetadataAttached = true
@@ -786,10 +815,16 @@ func (s *ControllerServer) executeLocalDeviceRecovery(ctx context.Context, repor
 			"volumeID", volumeID, "node", node, "target", target)
 		return nil
 	})
-	if err != nil || !started {
-		return nil, episode, err
+	select {
+	case completed := <-result:
+		if err != nil {
+			return nil, completed.episode, err
+		}
+		return completed.attempt, completed.episode, nil
+	default:
+		// Canceled or coalesced before our callback published a result.
+		return nil, report, err
 	}
-	return attempt, episode, nil
 }
 
 func (s *ControllerServer) localDeviceReportReady(report LocalDeviceMissingReport, now time.Time) (bool, string) {
@@ -1015,6 +1050,9 @@ func (s *ControllerServer) clearLocalDeviceReportWithEvent(ctx context.Context, 
 }
 
 func (s *ControllerServer) clearLocalDeviceReport(ctx context.Context, key string) error {
+	if err := controllerDispatchError(ctx); err != nil {
+		return err
+	}
 	return s.driver.kubeRuntime.DeleteConfigMapKey(ctx, namespaceFromServiceAccount(), localDeviceStateConfigMapName, key)
 }
 
@@ -1068,6 +1106,9 @@ func updateLocalDeviceReportIf(ctx context.Context, runtime *KubeRuntime, namesp
 			if marshalErr != nil {
 				return marshalErr
 			}
+			if err := controllerDispatchError(ctx); err != nil {
+				return err
+			}
 			_, err = cmClient.Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: localDeviceStateConfigMapName, Namespace: namespace},
 				Data:       map[string]string{key: string(payload)},
@@ -1096,6 +1137,9 @@ func updateLocalDeviceReportIf(ctx context.Context, runtime *KubeRuntime, namesp
 			delete(current.Data, key)
 		} else {
 			current.Data[key] = string(payload)
+		}
+		if err := controllerDispatchError(ctx); err != nil {
+			return err
 		}
 		_, err = cmClient.Update(ctx, current, metav1.UpdateOptions{})
 		return err

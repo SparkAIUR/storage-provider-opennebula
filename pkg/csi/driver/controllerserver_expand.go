@@ -131,7 +131,10 @@ func (s *ControllerServer) ControllerExpandVolume(ctx context.Context, req *csi.
 		}, nil
 	}
 
-	release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.GetVolumeId()))
+	release, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerVolumeLockKey(req.GetVolumeId()))
+	if lockErr != nil {
+		return nil, checkResult("disk", 0, lockErr)
+	}
 	defer release()
 
 	pin, err := s.validationImagePinForHandle(ctx, req.GetVolumeId())

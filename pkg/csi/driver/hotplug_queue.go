@@ -171,6 +171,8 @@ type HotplugQueueNodeSnapshot struct {
 
 type hotplugQueueRequest struct {
 	id               uint64
+	generation       uint64
+	stopTerm         func() bool
 	node             string
 	operation        string
 	volume           string
@@ -271,15 +273,18 @@ func (m *HotplugQueueManager) SetSnapshotDebounce(debounce time.Duration) {
 }
 
 func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume string, priority HotplugQueuePriority, fn func(context.Context) error) error {
-	if err := ctx.Err(); err != nil {
+	if err := controllerDispatchError(ctx); err != nil {
 		return err
 	}
 	if m == nil || node == "" {
 		return fn(ctx)
 	}
+	// A coalesced request can outlive one waiter, but never its term.
+	term := termFromContext(ctx)
 	reqCtx, cancelReq := context.WithCancelCause(context.WithoutCancel(ctx))
 	req := &hotplugQueueRequest{
 		id:               m.seq.Add(1),
+		generation:       term.generation,
 		node:             node,
 		operation:        operation,
 		volume:           volume,
@@ -294,6 +299,9 @@ func (m *HotplugQueueManager) Run(ctx context.Context, node, operation, volume s
 		done:             make(chan struct{}),
 	}
 
+	if term.lifetime != nil {
+		req.stopTerm = context.AfterFunc(term.lifetime, func() { cancelReq(context.Canceled) })
+	}
 	req.deadline, _ = ctx.Deadline()
 	req, coalesced := m.enqueue(req)
 	waitLimit := req.waitLimit
@@ -525,7 +533,7 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 	if m == nil || req == nil {
 		return nil
 	}
-	if err := req.ctx.Err(); err != nil {
+	if err := controllerDispatchError(req.ctx); err != nil {
 		return err
 	}
 	runCtx := req.ctx
@@ -548,7 +556,7 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 		}
 	}
 	err := m.validateAndRun(runCtx, req)
-	if callerErr := req.ctx.Err(); callerErr != nil {
+	if callerErr := controllerDispatchError(req.ctx); callerErr != nil {
 		return callerErr
 	}
 	if context.Cause(runCtx) == errHotplugQueueCallerHeadroom {
@@ -568,7 +576,7 @@ func (m *HotplugQueueManager) runRequest(req *hotplugQueueRequest) error {
 func (m *HotplugQueueManager) validateAndRun(runCtx context.Context, req *hotplugQueueRequest) error {
 	if m.validator != nil {
 		validation := m.validator(runCtx, req.node, req.operation, req.volume)
-		if err := runCtx.Err(); err != nil {
+		if err := controllerDispatchError(runCtx); err != nil {
 			return err
 		}
 		if validation.ReconcileDecision != nil {
@@ -604,7 +612,7 @@ func (m *HotplugQueueManager) validateAndRun(runCtx context.Context, req *hotplu
 		}
 	}
 
-	if err := runCtx.Err(); err != nil {
+	if err := controllerDispatchError(runCtx); err != nil {
 		return err
 	}
 	return req.fn(runCtx)
@@ -873,6 +881,9 @@ func (req *hotplugQueueRequest) cleanup(cause error) {
 	if req == nil || req.cancelReq == nil {
 		return
 	}
+	if req.stopTerm != nil {
+		req.stopTerm()
+	}
 	req.cancelReq(cause)
 }
 
@@ -904,6 +915,7 @@ func findDuplicateRequest(queue *hotplugNodeQueue, req *hotplugQueueRequest) *ho
 func sameQueueRequest(a, b *hotplugQueueRequest) bool {
 	return a != nil &&
 		b != nil &&
+		a.generation == b.generation &&
 		a.node == b.node &&
 		a.operation == b.operation &&
 		a.volume == b.volume

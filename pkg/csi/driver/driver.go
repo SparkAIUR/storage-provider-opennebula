@@ -298,7 +298,6 @@ func (d *Driver) loadHotplugGuardState(ctx context.Context) error {
 		return err
 	}
 	states := make(map[string]opennebula.HotplugCooldownState, len(cm.Data))
-	expiredKeys := make([]string, 0)
 	now := time.Now().UTC()
 	for node, raw := range cm.Data {
 		if isMaintenanceConfigMapKey(node) {
@@ -309,21 +308,14 @@ func (d *Driver) loadHotplugGuardState(ctx context.Context) error {
 			return fmt.Errorf("invalid cooldown for %s: %w", node, err)
 		}
 		if !state.PauseUntilReady && !state.ExpiresAt.IsZero() && now.After(state.ExpiresAt) {
-			expiredKeys = append(expiredKeys, node)
 			continue
 		}
 		state.Node = node
 		states[node] = state
 	}
-	if err := d.replaceCooldowns(ctx, states); err != nil {
-		return err
-	}
-	for _, key := range expiredKeys {
-		if err := d.kubeRuntime.DeleteConfigMapKey(ctx, namespaceFromServiceAccount(), hotplugStateConfigMapName, key); err != nil {
-			klog.V(2).InfoS("Failed to garbage-collect expired hotplug guard state", "node", key, "err", err)
-		}
-	}
-	return nil
+	// Startup and leadership reload are read-only. The admitted leader
+	// collects expired persisted keys during its cleanup pass.
+	return d.replaceCooldowns(ctx, states)
 }
 
 func loadHotplugTimeoutPolicy(cfg config.CSIPluginConfig) opennebula.HotplugTimeoutPolicy {
@@ -574,5 +566,48 @@ func (d *Driver) replaceCooldowns(ctx context.Context, states map[string]openneb
 		return err
 	}
 	d.hotplugGuard.states = states
+	return nil
+}
+
+// controllerTerm captures the generation admitted after the leader state reload.
+// The elector cancels lifetime on loss and before admitting a replacement term.
+type controllerTerm struct {
+	generation uint64
+	lifetime   context.Context
+}
+
+type controllerTermKey struct{}
+
+func termFromContext(ctx context.Context) controllerTerm {
+	term, _ := ctx.Value(controllerTermKey{}).(controllerTerm)
+	return term
+}
+
+// bindTerm never upgrades work that began during a previous leadership term.
+func (l *ControllerLeadership) bindTerm(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !l.Enabled() || termFromContext(ctx).lifetime != nil {
+		return ctx, func() {}
+	}
+	l.mu.RLock()
+	term := controllerTerm{generation: l.generation, lifetime: l.termCtx}
+	ready := l.IsLeader() && term.lifetime != nil && term.lifetime.Err() == nil
+	l.mu.RUnlock()
+	bound, cancel := context.WithCancel(context.WithValue(ctx, controllerTermKey{}, term))
+	if !ready {
+		cancel()
+		return bound, cancel
+	}
+	stop := context.AfterFunc(term.lifetime, cancel)
+	return bound, func() { stop(); cancel() }
+}
+
+// Check the lifetime synchronously at dispatch. AfterFunc may still be pending.
+func controllerDispatchError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if term := termFromContext(ctx); term.lifetime != nil {
+		return term.lifetime.Err()
+	}
 	return nil
 }

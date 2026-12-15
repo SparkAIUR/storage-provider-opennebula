@@ -35,6 +35,11 @@ import (
 
 // TODO: Process VolumeCapability, readonly
 func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if err := controllerDispatchError(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	window := &publishFillWindow{node: req.NodeId}
 	resp, err := s.controllerPublishVolume(ctx, req, window, nil)
 	var fill *publishPlacementFill
@@ -506,10 +511,15 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 				if _, err := s.verifyReplacementAttempt(ctx, req, *attempt, false); err != nil {
 					return err
 				}
-				return recheckPublishPVImage(ctx)
+				if err := recheckPublishPVImage(ctx); err != nil {
+					return err
+				}
+				return controllerDispatchError(ctx)
 			})
 		}
-		err = s.volumeProvider.AttachVolume(attachCtx, req.VolumeId, req.NodeId, immutableVolume, params)
+		if err = controllerDispatchError(attachCtx); err == nil {
+			err = s.volumeProvider.AttachVolume(attachCtx, req.VolumeId, req.NodeId, immutableVolume, params)
+		}
 		var cleanupErr error
 		if err != nil && dispatch.DefinitelyIdle() {
 			if attempt != nil {
@@ -648,6 +658,11 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 }
 
 func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if err := controllerDispatchError(ctx); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	ctx = opennebula.WithHotplugTransferConfig(ctx, s.driver.PluginConfig)
 	klog.V(1).InfoS("ControllerUnpublishVolume called", "req", protosanitizer.StripSecrets(req))
 	if req.VolumeId == "" {
@@ -903,6 +918,9 @@ func (s *ControllerServer) ControllerUnpublishVolume(ctx context.Context, req *c
 			"method", "ControllerUnpublishVolume", "volumeID", volumeID, "nodeID", nodeID)
 
 		detachStarted := time.Now()
+		if err := controllerDispatchError(queueCtx); err != nil {
+			return err
+		}
 		accepted, err := s.detachVolumeWithAuthority(queueCtx, req.VolumeId, req.NodeId, physicalDetachIdentity{imageID: volumeID, vmID: nodeID, diskID: -1, ceph: ceph, backend: backend})
 		if err != nil {
 			var transfer *opennebula.HotplugTransferInProgressError
@@ -1242,6 +1260,9 @@ func (s *ControllerServer) publishMutationContext(ctx context.Context, req *csi.
 		if err := recheckPublishPVImage(ctx); err != nil {
 			return err
 		}
+		if err := controllerDispatchError(ctx); err != nil {
+			return err
+		}
 		// Once a provider mutation has been authorized, no later observation
 		// (including a second write in the same operation) may replay Publish.
 		if window, _ := ctx.Value(publishFillWindowKey{}).(*publishFillWindow); window != nil {
@@ -1558,16 +1579,25 @@ func (s *ControllerServer) runStickyDetachReaper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if s.driver != nil && s.driver.controllerLeadership != nil && !s.driver.controllerLeadership.IsLeader() {
-				continue
-			}
-			for _, state := range s.driver.stickyAttachments.ListExpired(time.Now()) {
-				if state.Reason == maintenanceStickyReason && s.driver.maintenanceMode != nil && s.driver.maintenanceMode.Active() {
-					continue
-				}
-				s.expireStickyDetach(ctx, state)
-			}
+			s.reapStickyDetaches(ctx)
 		}
+	}
+}
+
+func (s *ControllerServer) reapStickyDetaches(ctx context.Context) {
+	ctx, cancel := s.driver.controllerLeadership.bindTerm(ctx)
+	defer cancel()
+	if controllerDispatchError(ctx) != nil {
+		return
+	}
+	for _, state := range s.driver.stickyAttachments.ListExpired(time.Now()) {
+		if controllerDispatchError(ctx) != nil {
+			return
+		}
+		if state.Reason == maintenanceStickyReason && s.driver.maintenanceMode != nil && s.driver.maintenanceMode.Active() {
+			continue
+		}
+		s.expireStickyDetach(ctx, state)
 	}
 }
 
@@ -1826,6 +1856,9 @@ func (s *ControllerServer) reuseStickyAttachment(ctx context.Context, req *csi.C
 		return false, nil, nil
 	}
 
+	if err := controllerDispatchError(ctx); err != nil {
+		return true, nil, err
+	}
 	accepted, err := s.detachVolumeWithAuthority(ctx, req.VolumeId, state.NodeID, physicalDetachIdentity{imageID: volumeID, vmID: oldNodeID, diskID: -1, backend: state.Backend})
 	if err != nil {
 		if status.Code(err) != codes.Unknown || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1952,6 +1985,9 @@ func (s *ControllerServer) expireStickyDetach(ctx context.Context, state StickyA
 		}
 
 		detachStarted := time.Now()
+		if err := controllerDispatchError(queueCtx); err != nil {
+			return err
+		}
 		accepted, err := s.detachVolumeWithAuthority(queueCtx, confirmed.VolumeID, confirmed.NodeID, physicalDetachIdentity{
 			imageID: volumeID, vmID: nodeID, diskID: -1, backend: confirmed.Backend, stickyRelease: &confirmed,
 		})
@@ -2010,6 +2046,9 @@ func (s *ControllerServer) deferStickyDetach(ctx context.Context, state StickyAt
 	}
 	if delay <= 0 {
 		delay = time.Minute
+	}
+	if controllerDispatchError(ctx) != nil {
+		return
 	}
 	state.ExpiresAt = time.Now().UTC().Add(delay)
 	if err := s.driver.stickyAttachments.Update(ctx, state); err != nil {

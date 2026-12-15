@@ -1,8 +1,12 @@
 package driver
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestOperationLocksSerializeSameKey(t *testing.T) {
@@ -82,4 +86,31 @@ func TestOperationLocksTryAcquireDifferentKey(t *testing.T) {
 		t.Fatal("try acquire should succeed for a different key")
 	}
 	tryRelease()
+}
+
+func TestAcquireContextCancellationReleasesPartialLocks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		locks := NewOperationLocks()
+		unlock := locks.Acquire("b")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := locks.AcquireContext(ctx, "b", "a", "a", "c")
+			done <- err
+		}()
+		synctest.Wait()
+		_, ok := locks.TryAcquire("a")
+		require.False(t, ok)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Len(t, locks.locks, 1)
+		release, ok := locks.TryAcquire("a")
+		require.True(t, ok)
+		release()
+		unlock()
+		require.Empty(t, locks.locks)
+		_, err := locks.AcquireContext(ctx, "available")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, locks.locks)
+	})
 }

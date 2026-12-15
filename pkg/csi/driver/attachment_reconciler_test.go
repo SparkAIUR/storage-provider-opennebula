@@ -622,3 +622,32 @@ func TestAttachmentReconcilerGraceIsBoundToNodeAndVMIdentity(t *testing.T) {
 	require.Contains(t, reconciler.orphanSeen, orphanAttachmentKey("vol-1", "node-a", "pv-owned", "node-replacement", 101))
 	require.WithinDuration(t, time.Now(), reconciler.orphanSeen[orphanAttachmentKey("vol-1", "node-a", "pv-owned", "node-replacement", 101)], time.Minute)
 }
+
+func TestAttachmentReconcilerDiscardsInventoryOnLeadershipChange(t *testing.T) {
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: hotplugQueueStateConfigMapName, Namespace: namespaceFromServiceAccount()},
+		Data:       map[string]string{"missing-node": "stale"},
+	}
+	d := newAttachmentTestDriver(cm)
+	leader := &ControllerLeadership{enabled: true}
+	d.controllerLeadership = leader
+	provider := new(MockOpenNebulaVolumeProviderTestify)
+	r := NewAttachmentReconciler(&ControllerServer{driver: d, volumeProvider: provider})
+	ctx := t.Context()
+	leader.startedLeading(ctx)
+	provider.On("ListCurrentAttachments", mock.Anything).Run(func(mock.Arguments) {
+		leader.stoppedLeading()
+		leader.startedLeading(ctx)
+	}).Return(nil, nil, nil).Once()
+	require.ErrorIs(t, r.ReconcileOnce(ctx), context.Canceled)
+	current, err := d.kubeRuntime.GetConfigMap(ctx, cm.Namespace, cm.Name)
+	require.NoError(t, err)
+	require.Equal(t, cm.Data, current.Data)
+
+	provider.On("ListCurrentAttachments", mock.Anything).Return(nil, nil, nil).Once()
+	require.NoError(t, r.ReconcileOnce(ctx))
+	current, err = d.kubeRuntime.GetConfigMap(ctx, cm.Namespace, cm.Name)
+	require.NoError(t, err)
+	require.Empty(t, current.Data)
+	provider.AssertExpectations(t)
+}

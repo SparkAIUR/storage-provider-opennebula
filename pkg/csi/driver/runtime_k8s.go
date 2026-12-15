@@ -663,8 +663,19 @@ func (r *KubeRuntime) DeleteConfigMapKey(ctx context.Context, namespace, name, k
 }
 
 func (r *KubeRuntime) deleteConfigMapKeyIfCurrent(ctx context.Context, observed *corev1.ConfigMap, key, value string) error {
+	_, err := r.changeConfigMapKeyIfCurrent(ctx, observed, key, value, nil, nil)
+	return err
+}
+
+// Keep the original UID and bytes across retries. Update carries the latest
+// resourceVersion, so even a refresh between the GET and UPDATE is preserved.
+func (r *KubeRuntime) changeConfigMapKeyIfCurrent(ctx context.Context, observed *corev1.ConfigMap, key, value string, replacement *string, stillCurrent func() bool) (bool, error) {
 	client := r.client.CoreV1().ConfigMaps(observed.Namespace)
-	return retryOnConflict(retry.DefaultRetry, func() error {
+	changed := false
+	err := retryOnConflict(retry.DefaultRetry, func() error {
+		if err := controllerDispatchError(ctx); err != nil {
+			return err
+		}
 		current, err := client.Get(ctx, observed.Name, metav1.GetOptions{})
 		if errors.IsNotFound(err) {
 			return nil
@@ -684,10 +695,22 @@ func (r *KubeRuntime) deleteConfigMapKeyIfCurrent(ctx context.Context, observed 
 			}
 			delete(current.Annotations, annotation)
 		}
-		delete(current.Data, key)
+		if replacement == nil {
+			delete(current.Data, key)
+		} else {
+			current.Data[key] = *replacement
+		}
+		if stillCurrent != nil && !stillCurrent() {
+			return nil
+		}
+		if err := controllerDispatchError(ctx); err != nil {
+			return err
+		}
 		_, err = client.Update(ctx, current, metav1.UpdateOptions{})
+		changed = err == nil
 		return err
 	})
+	return changed, err
 }
 
 func (r *KubeRuntime) DeletePVAnnotation(ctx context.Context, pvName, key string) error {

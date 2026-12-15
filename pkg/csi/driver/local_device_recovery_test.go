@@ -643,3 +643,64 @@ func TestWrongDeviceObservationOrdering(t *testing.T) {
 	require.Equal(t, report, unchangedReport)
 	require.Equal(t, repair, unchangedRepair)
 }
+
+func TestLocalDeviceRecoveryCanceledWaiterReturnsOriginalReport(t *testing.T) {
+	d, _, server, provider, report := recoveryReviewFixture(t)
+	d.PluginConfig.OverrideVal(config.HotplugQueueEnabledVar, true)
+	d.hotplugQueue = NewHotplugQueueManager(nil, "default", d.metrics, time.Minute, time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, finish := make(chan struct{}), make(chan struct{})
+	provider.On("GetVolumeInNode", mock.Anything, 394, 208).Return("", opennebula.ErrAttachmentNotFound).Once()
+	provider.On("InspectVolumeAttachment", mock.Anything, report.VolumeID, report.Node).
+		Return(&opennebula.VolumeAttachmentMetadata{VolumeHandle: report.VolumeID, ImageID: 394, RequestedNodeID: 208}, nil).Once()
+	provider.On("AttachVolume", mock.Anything, report.VolumeID, report.Node, false, mock.Anything).Run(func(mock.Arguments) {
+		close(started)
+		<-finish
+	}).Return(context.Canceled).Once()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		attempt, episode, err := server.executeLocalDeviceRecovery(ctx, report, nil, 394, 208)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, attempt)
+		assert.Equal(t, report, episode)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(finish)
+		t.Fatal("recovery never started")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Error("canceled waiter blocked on callback")
+	}
+	close(finish)
+	require.Eventually(t, func() bool { return len(d.hotplugQueue.Snapshot()) == 0 }, time.Second, time.Millisecond)
+	provider.AssertExpectations(t)
+}
+
+func TestLocalDeviceRecoveryStopsBeforeAttachOnTermLoss(t *testing.T) {
+	d, _, server, provider, report := recoveryReviewFixture(t)
+	leader := &ControllerLeadership{enabled: true}
+	d.controllerLeadership = leader
+	leader.startedLeading(t.Context())
+	provider.On("GetVolumeInNode", mock.Anything, 394, 208).Return("", opennebula.ErrAttachmentNotFound).Once()
+	provider.On("InspectVolumeAttachment", mock.Anything, report.VolumeID, report.Node).
+		Return(&opennebula.VolumeAttachmentMetadata{VolumeHandle: report.VolumeID, ImageID: 394, RequestedNodeID: 208}, nil).Once()
+	d.kubeRuntime.client.(*fake.Clientset).PrependReactor("update", "configmaps", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap).Name == localDeviceStateConfigMapName {
+			leader.stoppedLeading()
+			leader.startedLeading(t.Context())
+		}
+		return false, nil, nil
+	})
+	provider.On("AttachVolume", mock.Anything, report.VolumeID, report.Node, false, mock.Anything).Return(context.Canceled).Maybe()
+	_, _, err := server.executeLocalDeviceRecovery(t.Context(), report, nil, 394, 208)
+	require.ErrorIs(t, err, context.Canceled)
+	provider.AssertNotCalled(t, "AttachVolume", mock.Anything, report.VolumeID, report.Node, false, mock.Anything)
+	provider.AssertExpectations(t)
+}

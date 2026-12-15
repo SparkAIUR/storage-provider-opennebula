@@ -528,7 +528,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			selection.RequiredBytes = requiredBytes
 			selection.DevPrefix = effectiveDevPrefix
 			sourceID := source.Volume.GetVolumeId()
-			release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(sourceID))
+			release, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerVolumeLockKey(sourceID))
+			if lockErr != nil {
+				return nil, status.FromContextError(lockErr).Err()
+			}
 			defer release()
 			pin, err := s.validationImagePinForHandle(ctx, sourceID)
 			if err != nil {
@@ -861,7 +864,10 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		return &csi.DeleteVolumeResponse{}, nil
 	}
 
-	release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
+	release, lockErr := s.driver.operationLocks.AcquireContext(ctx, controllerVolumeLockKey(req.VolumeId))
+	if lockErr != nil {
+		return nil, status.FromContextError(lockErr).Err()
+	}
 	defer release()
 	ctx, err := s.prepareVolumeDeletion(ctx, req.VolumeId)
 	if err != nil {

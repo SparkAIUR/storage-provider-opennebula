@@ -42,6 +42,7 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -4185,7 +4186,7 @@ func TestHotplugGuardCleanupClearsReadyCordonedNodeOutsideMaintenance(t *testing
 	driver.PluginConfig.OverrideVal(config.NodeHotplugGuardRequireOpenNebulaReadyVar, true)
 	driver.maintenanceMode = NewMaintenanceModeManager(driver, "default")
 	driver.maintenanceMode.setState(true, false, false)
-	driver.hotplugGuard.MarkPaused(opennebula.HotplugCooldownState{
+	paused := driver.hotplugGuard.MarkPaused(opennebula.HotplugCooldownState{
 		Node:            "node-1",
 		Operation:       "detach",
 		Volume:          "vol-1",
@@ -4198,6 +4199,7 @@ func TestHotplugGuardCleanupClearsReadyCordonedNodeOutsideMaintenance(t *testing
 	mockProvider.On("NodeReady", mock.Anything, "node-1").Return(true, nil).Twice()
 	cs := getTestControllerServerWithDriver(mockProvider, &MockSharedFilesystemProviderTestify{}, driver)
 
+	cs.persistHotplugStateSnapshot(t.Context(), paused)
 	cs.reconcileHotplugGuardCleanup(context.Background())
 	_, ok := driver.hotplugGuard.Get("node-1")
 	assert.True(t, ok)
@@ -4215,7 +4217,7 @@ func TestHotplugGuardCleanupClearsReadyCordonedNodeOutsideMaintenance(t *testing
 	mockProvider.AssertExpectations(t)
 }
 
-func TestLoadHotplugGuardStateGarbageCollectsExpiredSnapshots(t *testing.T) {
+func TestLoadHotplugGuardStateIsReadOnlyUntilLeaderCleanup(t *testing.T) {
 	expiredState := opennebula.HotplugCooldownState{
 		Node:      "node-expired",
 		Operation: "detach",
@@ -4243,6 +4245,7 @@ func TestLoadHotplugGuardStateGarbageCollectsExpiredSnapshots(t *testing.T) {
 		},
 	}
 	driver := newStickyTestDriver(t, cm)
+	driver.kubeRuntime.client.(*fake.Clientset).ClearActions()
 
 	require.NoError(t, driver.loadHotplugGuardState(context.Background()))
 
@@ -4251,6 +4254,22 @@ func TestLoadHotplugGuardStateGarbageCollectsExpiredSnapshots(t *testing.T) {
 	_, activeLoaded := driver.hotplugGuard.Get("node-active")
 	assert.True(t, activeLoaded)
 	updated, err := driver.kubeRuntime.client.CoreV1().ConfigMaps(namespaceFromServiceAccount()).Get(context.Background(), hotplugStateConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, cm.Data, updated.Data)
+	for _, action := range driver.kubeRuntime.client.(*fake.Clientset).Actions() {
+		require.Equal(t, "get", action.GetVerb())
+	}
+	driver.controllerLeadership = &ControllerLeadership{enabled: true}
+	driver.PluginConfig.OverrideVal(config.NodeHotplugGuardEnabledVar, true)
+	driver.PluginConfig.OverrideVal(config.NodeHotplugGuardRequireKubernetesReadyVar, false)
+	provider := new(MockOpenNebulaVolumeProviderTestify)
+	provider.On("NodeReady", mock.Anything, "node-active").Return(false, nil)
+	server := &ControllerServer{driver: driver, volumeProvider: provider}
+	server.reconcileHotplugGuardCleanup(t.Context())
+	require.Len(t, driver.kubeRuntime.client.(*fake.Clientset).Actions(), 2)
+	driver.controllerLeadership.startedLeading(t.Context())
+	server.reconcileHotplugGuardCleanup(t.Context())
+	updated, err = driver.kubeRuntime.GetConfigMap(t.Context(), cm.Namespace, cm.Name)
 	require.NoError(t, err)
 	assert.NotContains(t, updated.Data, "node-expired")
 	assert.Contains(t, updated.Data, "node-active")
@@ -4810,4 +4829,165 @@ func TestCreateVolumePersistsDefaultSDDevPrefixAndRejectsInvalidDiscard(t *testi
 		require.Error(t, err)
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
+}
+
+func TestCooldownCleanupPreservesConcurrentRefresh(t *testing.T) {
+	for _, mode := range []string{"local", "persisted", "recreated", "update-conflict", "lost-term"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			const node = "node-1"
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: hotplugStateConfigMapName, Namespace: namespaceFromServiceAccount(), UID: "original", ResourceVersion: "1"},
+				Data:       map[string]string{maintenanceModeKey: "false"},
+			}
+			d := newStickyTestDriver(t, cm)
+			d.PluginConfig.OverrideVal(config.NodeHotplugGuardEnabledVar, true)
+			d.PluginConfig.OverrideVal(config.NodeHotplugGuardRequireKubernetesReadyVar, false)
+			d.PluginConfig.OverrideVal(config.NodeHotplugGuardRequireOpenNebulaReadyVar, true)
+			d.controllerLeadership = &ControllerLeadership{enabled: true}
+			d.controllerLeadership.startedLeading(ctx)
+			provider := new(MockOpenNebulaVolumeProviderTestify)
+			server := &ControllerServer{driver: d, volumeProvider: provider}
+			original := d.hotplugGuard.MarkPaused(opennebula.HotplugCooldownState{Node: node, Volume: "old"})
+			server.persistHotplugStateSnapshot(ctx, original)
+			wantLocal := original
+			wantRaw, err := json.Marshal(original)
+			require.NoError(t, err)
+			client := d.kubeRuntime.client.(*fake.Clientset)
+			refreshed := original
+			refreshed.Volume = "fresh"
+			freshRaw, err := json.Marshal(refreshed)
+			require.NoError(t, err)
+			provider.On("NodeReady", mock.Anything, node).Run(func(mock.Arguments) {
+				switch mode {
+				case "local":
+					wantLocal = d.hotplugGuard.MarkPaused(refreshed)
+				case "persisted":
+					server.persistHotplugStateSnapshot(ctx, refreshed)
+					wantRaw = freshRaw
+				case "recreated":
+					cms := client.CoreV1().ConfigMaps(cm.Namespace)
+					require.NoError(t, cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}))
+					replacement := cm.DeepCopy()
+					replacement.UID = "replacement"
+					replacement.Data[node] = string(wantRaw)
+					_, err := cms.Create(ctx, replacement, metav1.CreateOptions{})
+					require.NoError(t, err)
+				case "update-conflict":
+					client.PrependReactor("update", "configmaps", func(a ktesting.Action) (bool, runtime.Object, error) {
+						next := cm.DeepCopy()
+						next.ResourceVersion = "2"
+						next.Data[node] = string(freshRaw)
+						require.NoError(t, client.Tracker().Update(a.GetResource(), next, cm.Namespace))
+						wantRaw = freshRaw
+						return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, errors.New("refreshed"))
+					})
+				case "lost-term":
+					d.controllerLeadership.stoppedLeading()
+					d.controllerLeadership.startedLeading(ctx)
+				}
+			}).Return(true, nil).Once()
+			server.reconcileHotplugGuardCleanup(ctx)
+			provider.AssertExpectations(t)
+			got, err := d.kubeRuntime.GetConfigMap(ctx, cm.Namespace, cm.Name)
+			require.NoError(t, err)
+			require.Equal(t, string(wantRaw), got.Data[node])
+			require.Equal(t, wantLocal, d.hotplugGuard.Snapshot()[node])
+			require.Equal(t, "false", got.Data[maintenanceModeKey])
+		})
+	}
+}
+
+func TestControllerVolumeLockCancellation(t *testing.T) {
+	for _, op := range []string{"clone", "delete", "expand"} {
+		t.Run(op, func(t *testing.T) {
+			provider := new(MockOpenNebulaVolumeProviderTestify)
+			server := getTestControllerServerWithAllowedTypes(provider, nil, "local")
+			provider.On("ResolveProvisioningDatastores", mock.Anything, mock.Anything).Return([]opennebula.Datastore{{ID: 100, Name: "local", Type: "local", Backend: "local", Category: "IMAGE"}}, nil).Maybe()
+			locks := server.driver.operationLocks
+			const id = "source-volume"
+			lock := controllerVolumeLockKey(id)
+			unlock := locks.Acquire(lock)
+			defer unlock()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				var err error
+				capacity := &csi.CapacityRange{RequiredBytes: 1 << 30}
+				switch op {
+				case "clone":
+					_, err = server.CreateVolume(ctx, &csi.CreateVolumeRequest{
+						Name: "clone-volume", CapacityRange: capacity,
+						VolumeCapabilities:  []*csi.VolumeCapability{{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"}}, AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+						Parameters:          map[string]string{storageClassParamDatastoreIDs: "100"},
+						VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: id}}},
+					})
+				case "delete":
+					_, err = server.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
+				case "expand":
+					_, err = server.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: id, CapacityRange: capacity})
+				}
+				result <- err
+			}()
+			require.Eventually(t, func() bool {
+				locks.mu.Lock()
+				defer locks.mu.Unlock()
+				return locks.locks[lock].refs == 2
+			}, time.Second, time.Millisecond)
+			cancel()
+			select {
+			case err := <-result:
+				require.Equal(t, codes.Canceled, status.Code(err))
+			case <-time.After(time.Second):
+				t.Fatal("RPC still waiting on held volume lock")
+			}
+		})
+	}
+}
+
+func TestExpiredCooldownCleanupRechecksCacheAndConfigMap(t *testing.T) {
+	for _, refresh := range []string{"local", "persisted"} {
+		t.Run(refresh, func(t *testing.T) {
+			const node = "node-expired"
+			expired, err := json.Marshal(opennebula.HotplugCooldownState{Node: node, ExpiresAt: time.Now().UTC().Add(-time.Hour)})
+			require.NoError(t, err)
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: hotplugStateConfigMapName, Namespace: namespaceFromServiceAccount(), UID: "original", ResourceVersion: "1"},
+				Data:       map[string]string{node: string(expired)},
+			}
+			d := newStickyTestDriver(t, cm)
+			d.PluginConfig.OverrideVal(config.NodeHotplugGuardEnabledVar, true)
+			server := &ControllerServer{driver: d}
+			client := d.kubeRuntime.client.(*fake.Clientset)
+			reads := 0
+			want := string(expired)
+			client.PrependReactor("get", "configmaps", func(a ktesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads == 2 {
+					fresh := opennebula.HotplugCooldownState{Node: node, PauseUntilReady: true}
+					if refresh == "local" {
+						d.hotplugGuard.MarkPaused(fresh)
+					} else {
+						raw, err := json.Marshal(fresh)
+						require.NoError(t, err)
+						want = string(raw)
+						next := cm.DeepCopy()
+						next.Data[node] = want
+						next.ResourceVersion = "2"
+						require.NoError(t, client.Tracker().Update(a.GetResource(), next, cm.Namespace))
+					}
+				}
+				return false, nil, nil
+			})
+			server.reconcileHotplugGuardCleanup(t.Context())
+			require.Equal(t, 2, reads)
+			current, err := d.kubeRuntime.GetConfigMap(t.Context(), cm.Namespace, cm.Name)
+			require.NoError(t, err)
+			require.Equal(t, want, current.Data[node])
+			if refresh == "local" {
+				require.True(t, d.hotplugGuard.Snapshot()[node].PauseUntilReady)
+			}
+		})
+	}
 }
