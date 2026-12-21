@@ -573,7 +573,8 @@ func (c *admissionInventory) List(ctx context.Context, list ctrlclient.ObjectLis
 
 func compatibleAdmissionDatastores(ctx context.Context, runtime *KubeRuntime, pv *corev1.PersistentVolume) ([]string, string, error) {
 	if opennebula.IsSharedFilesystemVolumeID(pv.Spec.CSI.VolumeHandle) || strings.EqualFold(strings.TrimSpace(pv.Annotations[annotationBackend]), "cephfs") {
-		return nil, "shared filesystem volumes are node-agnostic", nil
+		// Shared filesystems impose no system datastore affinity.
+		return nil, "", nil
 	}
 	datastoreID, err := pvPlacementDatastoreID(pv)
 	if err != nil {

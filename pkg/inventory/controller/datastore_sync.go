@@ -199,7 +199,7 @@ func (s *Syncer) syncDatastores(ctx context.Context) error {
 					prerequisite = candidate
 				}
 				if reason, prereqErr := s.checkDatastoreProvisioningPrerequisites(ctx, prerequisite, &hostPool); prereqErr != nil {
-					nextStatus.Health = inventoryv1alpha1.DatastoreHealthLookupFailed
+					nextStatus.Health = inventoryv1alpha1.DatastoreHealthPrerequisiteFailed
 					nextStatus.Phase = inventoryv1alpha1.DatastorePhaseUnavailable
 					if feasibility != nil {
 						feasibility.Status = metav1.ConditionFalse

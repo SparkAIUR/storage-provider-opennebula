@@ -21,6 +21,8 @@ const (
 type DriverMetrics struct {
 	registry *prometheus.Registry
 
+	handlerTotal                 *prometheus.CounterVec
+	handlerDuration              *prometheus.HistogramVec
 	operationTotal               *prometheus.CounterVec
 	operationDuration            *prometheus.HistogramVec
 	datastoreSelectionTotal      *prometheus.CounterVec
@@ -73,16 +75,26 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
+	operationBuckets := []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300, 600, 900, 960, 1800}
 	metrics := &DriverMetrics{
 		registry: registry,
 		operationTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "opennebula_csi_operation_total",
-			Help: "Total number of CSI driver operations partitioned by operation, backend, and outcome.",
+			Help: "Total number of terminal CSI RPCs partitioned by operation, backend, and outcome.",
 		}, []string{"operation", "backend", "outcome"}),
 		operationDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "opennebula_csi_operation_duration_seconds",
-			Help:    "Duration of CSI driver operations partitioned by operation, backend, and outcome.",
-			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60, 120, 300, 600, 900, 960, 1800},
+			Help:    "Duration of terminal CSI RPCs partitioned by operation, backend, and outcome.",
+			Buckets: operationBuckets,
+		}, []string{"operation", "backend", "outcome"}),
+		handlerTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "opennebula_csi_handler_operation_total",
+			Help: "Total number of CSI handler operations partitioned by operation, backend, and outcome.",
+		}, []string{"operation", "backend", "outcome"}),
+		handlerDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "opennebula_csi_handler_operation_duration_seconds",
+			Help:    "Duration of CSI handler operations partitioned by operation, backend, and outcome.",
+			Buckets: operationBuckets,
 		}, []string{"operation", "backend", "outcome"}),
 		datastoreSelectionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "opennebula_csi_datastore_selection_total",
@@ -256,6 +268,8 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 	}
 
 	registry.MustRegister(
+		metrics.handlerTotal,
+		metrics.handlerDuration,
 		metrics.operationTotal,
 		metrics.operationDuration,
 		metrics.datastoreSelectionTotal,
@@ -306,12 +320,19 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 	return metrics
 }
 
+func (m *DriverMetrics) recordRPC(method, backend, outcome string, duration time.Duration) {
+	m.operationTotal.WithLabelValues(method, backend, outcome).Inc()
+	m.operationDuration.WithLabelValues(method, backend, outcome).Observe(duration.Seconds())
+}
+
+// RecordOperation records handler-level observations separately from the
+// interceptor's one terminal status per RPC.
 func (m *DriverMetrics) RecordOperation(operation, backend, outcome string, duration time.Duration) {
 	if m == nil {
 		return
 	}
-	m.operationTotal.WithLabelValues(operation, backend, outcome).Inc()
-	m.operationDuration.WithLabelValues(operation, backend, outcome).Observe(duration.Seconds())
+	m.handlerTotal.WithLabelValues(operation, backend, outcome).Inc()
+	m.handlerDuration.WithLabelValues(operation, backend, outcome).Observe(duration.Seconds())
 }
 
 func (m *DriverMetrics) RecordDatastoreSelection(policy, backend string, datastoreID int, outcome string) {

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -424,23 +426,135 @@ func TestPhase1NodeStatsBoundaryAndReasons(t *testing.T) {
 	nodeVolumePathStat = func(string) (os.FileInfo, error) { return nil, unix.EIO }
 	_, err = ns.NodeGetVolumeStats(t.Context(), req)
 	requireNodeReason(t, err, codes.FailedPrecondition, "local_disk_stale")
-	release := make(chan struct{})
-	entered := make(chan struct{})
-	nodeVolumePathStat = func(string) (os.FileInfo, error) { close(entered); <-release; return old(path) }
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { _, err := ns.NodeGetVolumeStats(ctx, req); done <- err }()
-	<-entered
-	_, busyErr := ns.NodeGetVolumeStats(t.Context(), req)
-	require.Equal(t, codes.ResourceExhausted, status.Code(busyErr))
-	cancel()
-	defer close(release)
-	select {
-	case err := <-done:
-		require.Equal(t, codes.Canceled, status.Code(err))
-	case <-time.After(time.Second):
-		t.Fatal("stat blocked RPC cancellation")
-	}
+}
+
+func TestNodeGetVolumeStatsCoalescesExactPath(t *testing.T) {
+	path, other := t.TempDir(), t.TempDir()
+	ns := getTestNodeServer([]string{path, other})
+	old := nodeVolumePathStat
+	defer func() { nodeVolumePathStat = old }()
+	synctest.Test(t, func(t *testing.T) {
+		var probes atomic.Int32
+		release := make(chan struct{})
+		nodeVolumePathStat = func(p string) (os.FileInfo, error) {
+			if p == path && probes.Add(1) == 1 {
+				<-release
+			}
+			return old(p)
+		}
+		type result struct {
+			resp *csi.NodeGetVolumeStatsResponse
+			err  error
+		}
+		start := func(ctx context.Context, id, p string) <-chan result {
+			done := make(chan result, 1)
+			go func() {
+				r, err := ns.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{VolumeId: id, VolumePath: p})
+				done <- result{r, err}
+			}()
+			synctest.Wait()
+			return done
+		}
+		const id = "cephfs:shared"
+		leaderCtx, cancel := context.WithCancel(t.Context())
+		first := start(leaderCtx, id, path)
+		second, third := start(t.Context(), id, path), start(t.Context(), id, path)
+		short, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		expired := start(short, id, path)
+		differentPath := start(t.Context(), id, other)
+		differentID := start(t.Context(), "cephfs:other", path)
+		cancel()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		// The blocked syscall must not keep canceled RPCs waiting.
+		leaderReturned, expiredReturned := len(first), len(expired)
+		otherReturned := len(differentPath) + len(differentID)
+		close(release)
+		synctest.Wait()
+		require.Equal(t, 1, leaderReturned)
+		require.Equal(t, 1, expiredReturned)
+		require.Equal(t, codes.Canceled, status.Code((<-first).err))
+		require.Equal(t, codes.DeadlineExceeded, status.Code((<-expired).err))
+		require.Equal(t, 2, otherReturned)
+		require.NoError(t, (<-differentPath).err)
+		require.NoError(t, (<-differentID).err)
+		a, b := <-second, <-third
+		require.NoError(t, a.err)
+		require.NoError(t, b.err)
+		require.EqualValues(t, 2, probes.Load())
+		require.Positive(t, b.resp.Usage[0].Total)
+		a.resp.Usage[0].Total = 0
+		require.Positive(t, b.resp.Usage[0].Total)
+		require.NoError(t, (<-start(t.Context(), id, path)).err)
+		require.EqualValues(t, 3, probes.Load())
+	})
+}
+
+func TestNodeGetVolumeStatsAbandonedProbe(t *testing.T) {
+	path := t.TempDir()
+	ns := getTestNodeServer([]string{path})
+	old := nodeVolumePathStat
+	defer func() { nodeVolumePathStat = old }()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var probes atomic.Int32
+		nodeVolumePathStat = func(p string) (os.FileInfo, error) {
+			if probes.Add(1) == 1 {
+				<-release
+				return nil, unix.ENOTCONN
+			}
+			return old(p)
+		}
+		req := &csi.NodeGetVolumeStatsRequest{VolumeId: "cephfs:abandoned", VolumePath: path}
+		run := func(ctx context.Context, done chan error) { _, err := ns.NodeGetVolumeStats(ctx, req); done <- err }
+		ctx, cancel := context.WithCancel(t.Context())
+		first, next := make(chan error, 1), make(chan error, 1)
+		go run(ctx, first)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		go run(t.Context(), next)
+		synctest.Wait()
+		before := probes.Load()
+		close(release)
+		synctest.Wait()
+		require.Equal(t, codes.Canceled, status.Code(<-first))
+		require.EqualValues(t, 1, before)
+		require.NoError(t, <-next)
+		require.EqualValues(t, 2, probes.Load())
+	})
+}
+
+func TestNodeGetVolumeStatsSaturationStillSharesStaleResult(t *testing.T) {
+	ns := getTestNodeServer(nil)
+	old := nodeVolumePathStat
+	defer func() { nodeVolumePathStat = old }()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var probes atomic.Int32
+		nodeVolumePathStat = func(string) (os.FileInfo, error) { probes.Add(1); <-release; return nil, unix.ENOTCONN }
+		done := make(chan error, cap(volumeStatsSlots)+1)
+		run := func(i int) {
+			_, err := ns.NodeGetVolumeStats(t.Context(), &csi.NodeGetVolumeStatsRequest{VolumeId: "cephfs:shared", VolumePath: fmt.Sprintf("/mount/%d", i)})
+			done <- err
+		}
+		for i := range cap(volumeStatsSlots) {
+			go run(i)
+		}
+		synctest.Wait()
+		go run(0)
+		synctest.Wait()
+		_, busy := ns.NodeGetVolumeStats(t.Context(), &csi.NodeGetVolumeStatsRequest{VolumeId: "cephfs:other", VolumePath: "/mount/0"})
+		close(release)
+		synctest.Wait()
+		require.Equal(t, codes.ResourceExhausted, status.Code(busy))
+		require.EqualValues(t, cap(volumeStatsSlots), probes.Load())
+		for range cap(done) {
+			requireNodeReason(t, <-done, codes.FailedPrecondition, "cephfs_mount_stale")
+		}
+		require.Empty(t, volumeStatsSlots)
+	})
 }
 
 func TestPhase1NodeSharedTeardownContext(t *testing.T) {

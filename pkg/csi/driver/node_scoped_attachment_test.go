@@ -5444,7 +5444,7 @@ func TestControllerPublishRecordsCancellationOutcome(t *testing.T) {
 					driver.hotplugQueue = NewHotplugQueueManager(nil, "default", driver.metrics, 5*time.Second, time.Second)
 					driver.hotplugQueue.Configure(true, 0, 0, 0, server.validateHotplugQueueRequest)
 				}
-				client := reviewControllerClient(t, server)
+				client := reviewControllerClient(t, server, grpc.UnaryInterceptor(logInterceptor))
 				resp, err := client.ControllerPublishVolume(ctx, newPublishReq(volume, node.Name))
 				require.Equal(t, status.FromContextError(cause).Code(), status.Code(err))
 				require.Nil(t, resp)
@@ -5453,7 +5453,7 @@ func TestControllerPublishRecordsCancellationOutcome(t *testing.T) {
 				counts := map[string]uint64{}
 				for _, family := range families {
 					switch family.GetName() {
-					case "opennebula_csi_operation_total", "opennebula_csi_controller_publish_duration_seconds":
+					case "opennebula_csi_operation_total", "opennebula_csi_handler_operation_total", "opennebula_csi_controller_publish_duration_seconds":
 						for _, metric := range family.Metric {
 							count := uint64(metric.GetCounter().GetValue()) + metric.GetHistogram().GetSampleCount()
 							counts[family.GetName()] += count
@@ -5461,7 +5461,7 @@ func TestControllerPublishRecordsCancellationOutcome(t *testing.T) {
 					}
 				}
 				require.Equal(t, map[string]uint64{
-					"opennebula_csi_operation_total": 1, "opennebula_csi_controller_publish_duration_seconds": 1,
+					"opennebula_csi_operation_total": 1, "opennebula_csi_handler_operation_total": 1, "opennebula_csi_controller_publish_duration_seconds": 1,
 				}, counts)
 				wire.mu.Lock()
 				defer wire.mu.Unlock()

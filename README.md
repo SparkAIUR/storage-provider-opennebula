@@ -539,7 +539,9 @@ Examples of PVC object metrics you should expect from `kube-state-metrics`:
 Chart metrics behavior:
 
 - metrics endpoints are enabled by default (`ONE_CSI_METRICS_PATH`, default `/metrics`, configures the driver HTTP scrape path; sidecars scrape at `/metrics` unless overridden independently)
-- the chart creates scrape `Service` objects for controller and node metrics; canonical gRPC operation totals are emitted under `opennebula_csi_operation_total` (`DeleteVolume`, `ControllerPublishVolume`, etc.)
+- the chart creates scrape `Service` objects for controller and node metrics
+- `opennebula_csi_operation_total` and `opennebula_csi_operation_duration_seconds` count and time each terminal RPC once using gRPC method and status names such as `ControllerPublishVolume` and `OK`
+- queries for handler labels such as `controller_publish_volume` and `success` must use `opennebula_csi_handler_operation_total` and `opennebula_csi_handler_operation_duration_seconds` after upgrading from rc.7. Summing both families double-counts requests.
 - optional `ServiceMonitor` objects can be enabled for Prometheus Operator environments
 - standard Prometheus annotation-based scraping can also be used through `metrics.controller.service.annotations` and `metrics.node.service.annotations`
 

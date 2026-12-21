@@ -59,6 +59,13 @@ func TestDatastoreCRDIncludesDisplayColumnsAndTypedStatus(t *testing.T) {
 			} {
 				require.Equal(t, fieldType, crdProperty(t, root, "status", name).Type, name)
 			}
+			var health []string
+			for _, value := range crdProperty(t, root, "status", "health").Enum {
+				var name string
+				require.NoError(t, yaml.UnmarshalStrict(value.Raw, &name))
+				health = append(health, name)
+			}
+			require.ElementsMatch(t, []string{DatastoreHealthHealthy, DatastoreHealthBackendMismatch, DatastoreHealthNotFound, DatastoreHealthLookupFailed, DatastoreHealthInvalid, DatastoreHealthPrerequisiteFailed}, health)
 			classes := crdProperty(t, root, "status", "storageClassDetails")
 			require.Equal(t, "array", classes.Type)
 			require.NotNil(t, classes.Items)

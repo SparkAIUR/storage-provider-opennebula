@@ -87,7 +87,9 @@ spec:
                 phase:
                   type: string
                 health:
+                  description: PrerequisiteFailed means the datastore was found but provisioning prerequisites failed or could not be verified. See the ProvisioningFeasible condition for details.
                   type: string
+                  enum: [Healthy, BackendMismatch, NotFound, LookupFailed, Invalid, PrerequisiteFailed]
                 id:
                   type: integer
                 name:

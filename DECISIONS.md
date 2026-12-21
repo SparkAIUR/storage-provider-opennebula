@@ -1,5 +1,10 @@
 # Decisions
 
+## Post-rc.7 stats and telemetry
+
+- AI chose in-flight sharing by node server, volume ID and exact path. Each caller can cancel independently. A canceled worker holds its slot until the underlying syscall returns. Reusing completed results could conceal a changed bind.
+- AI separated handler observations from terminal gRPC counters and histograms. Relabeling both in place would count the same RPC twice. Consumers using snake-case labels must switch to the handler series.
+
 ## Exact OpenNebula release compatibility
 
 - HUMAN: Retain CSI and Helm release versions and use provider-qualified discovery references for exact OpenNebula patches. Treat 7.4.2 as a new validation target.

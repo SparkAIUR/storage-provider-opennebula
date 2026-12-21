@@ -1215,3 +1215,21 @@ func TestLastNodePreferenceWebhookRejectsDisjointSystemDatastoreAffinity(t *test
 	require.Error(t, err)
 	assert.Empty(t, patch)
 }
+
+func TestAdmissionWebhookSharedVolumeSkipsAffinitySilently(t *testing.T) {
+	for _, handle := range []string{"cephfs:shared", "legacy"} {
+		pv, pvc := newBoundWebhookPVAndPVC("shared", []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, nil)
+		pv.Spec.CSI.VolumeHandle = handle
+		if handle == "legacy" {
+			pv.Annotations[annotationBackend] = "CephFS"
+		}
+		d := newWebhookTestDriver(pv, pvc)
+		d.kubeRuntime.inventoryClient = newInventoryFakeClient(t)
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: pvc.Namespace}}
+		pod.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}}}}
+		patch, warnings, err := NewLastNodePreferenceWebhook(d).buildPatch(t.Context(), pod)
+		require.NoError(t, err)
+		require.Empty(t, patch)
+		require.Empty(t, warnings)
+	}
+}

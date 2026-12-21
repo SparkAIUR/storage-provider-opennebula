@@ -30,11 +30,12 @@ const (
 	DatastorePhaseDisabled    = "Disabled"
 	DatastorePhaseUnavailable = "Unavailable"
 
-	DatastoreHealthHealthy         = "Healthy"
-	DatastoreHealthBackendMismatch = "BackendMismatch"
-	DatastoreHealthNotFound        = "NotFound"
-	DatastoreHealthLookupFailed    = "LookupFailed"
-	DatastoreHealthInvalid         = "Invalid"
+	DatastoreHealthHealthy            = "Healthy"
+	DatastoreHealthBackendMismatch    = "BackendMismatch"
+	DatastoreHealthNotFound           = "NotFound"
+	DatastoreHealthLookupFailed       = "LookupFailed"
+	DatastoreHealthPrerequisiteFailed = "PrerequisiteFailed"
+	DatastoreHealthInvalid            = "Invalid"
 
 	NodePhaseReady    = "Ready"
 	NodePhaseDegraded = "Degraded"

@@ -39,6 +39,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 	mount "k8s.io/mount-utils"
 	utilexec "k8s.io/utils/exec"
@@ -109,6 +110,8 @@ type mountPointMatch struct {
 }
 
 type NodeServer struct {
+	statsMu                  sync.Mutex
+	stats                    map[volumeStatsKey]*volumeStatsCall
 	Driver                   *Driver
 	mounter                  *mount.SafeFormatAndMount
 	deviceResolver           *NodeDeviceResolver
@@ -551,7 +554,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	return resp, nil
 }
 
-func (ns NodeServer) handleBlockVolumePublish(devicePath, targetPath string, volumeCapability *csi.VolumeCapability, options []string) (*csi.NodePublishVolumeResponse, error) {
+func (ns *NodeServer) handleBlockVolumePublish(devicePath, targetPath string, volumeCapability *csi.VolumeCapability, options []string) (*csi.NodePublishVolumeResponse, error) {
 
 	return ns.publishBlockWithIntent(devicePath, targetPath, volumeCapability, options, nil)
 }
@@ -772,47 +775,88 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
-// Bound both RPC latency and the number of outstanding kernel calls that
-// cannot be interrupted when a filesystem stops responding.
-var volumeStatsActive sync.Map
+// A blocked kernel syscall retains its slot until it actually returns.
 var volumeStatsSlots = make(chan struct{}, 32)
+
+type volumeStatsKey struct{ id, path string }
+
+type volumeStatsCall struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	waiters  int
+	done     chan struct{}
+	response *csi.NodeGetVolumeStatsResponse
+	err      error
+}
 
 func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, sharedFilesystemAttemptTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	id := req.GetVolumeId()
-	if _, busy := volumeStatsActive.LoadOrStore(id, struct{}{}); busy {
-		return nil, status.Error(codes.ResourceExhausted, "volume stats already in progress")
-	}
-	select {
-	case volumeStatsSlots <- struct{}{}:
-	default:
-		volumeStatsActive.Delete(id)
-		return nil, status.Error(codes.ResourceExhausted, "volume stats workers busy")
-	}
-	type result struct {
-		response *csi.NodeGetVolumeStatsResponse
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() {
-		response, err := ns.collectVolumeStats(ctx, req)
-		<-volumeStatsSlots
-		volumeStatsActive.Delete(id)
-		done <- result{response, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, status.FromContextError(ctx.Err()).Err()
-	case r := <-done:
+	key := volumeStatsKey{req.GetVolumeId(), req.GetVolumePath()}
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
-		return r.response, r.err
+		ns.statsMu.Lock()
+		call := ns.stats[key]
+		if call == nil {
+			select {
+			case volumeStatsSlots <- struct{}{}:
+			default:
+				ns.statsMu.Unlock()
+				return nil, status.Error(codes.ResourceExhausted, "volume stats workers busy")
+			}
+			if ns.stats == nil {
+				ns.stats = make(map[volumeStatsKey]*volumeStatsCall)
+			}
+			// No caller owns the worker's lifetime. Copy only the two request
+			// fields we consume, since the first RPC can return before the worker.
+			worker, stop := context.WithTimeout(context.Background(), sharedFilesystemAttemptTimeout)
+			call = &volumeStatsCall{ctx: worker, cancel: stop, done: make(chan struct{})}
+			ns.stats[key] = call
+			go ns.runVolumeStats(key, call)
+		}
+		// Drain an abandoned or timed-out probe before retrying. Never use its
+		// result or start a second blocked syscall for the same mount.
+		draining := call.ctx.Err() != nil
+		if !draining {
+			call.waiters++
+		}
+		ns.statsMu.Unlock()
+		select {
+		case <-ctx.Done():
+			if !draining {
+				ns.statsMu.Lock()
+				call.waiters--
+				if call.waiters == 0 {
+					call.cancel()
+				}
+				ns.statsMu.Unlock()
+			}
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-call.done:
+			if draining {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
+			return proto.CloneOf(call.response), call.err
+		}
 	}
+}
+
+func (ns *NodeServer) runVolumeStats(key volumeStatsKey, call *volumeStatsCall) {
+	call.response, call.err = ns.collectVolumeStats(call.ctx, key.id, key.path)
+	ns.statsMu.Lock()
+	defer ns.statsMu.Unlock()
+	if err := call.ctx.Err(); err != nil {
+		call.response, call.err = nil, status.FromContextError(err).Err()
+	}
+	call.cancel()
+	delete(ns.stats, key)
+	<-volumeStatsSlots
+	close(call.done)
 }
 
 func (ns *NodeServer) statsError(ctx context.Context, id, path string, err error, observed *localStatsObservation) error {
@@ -902,13 +946,11 @@ func (ns *NodeServer) verifyStatsMount(ctx context.Context, id, path string, inf
 	return nil
 }
 
-func (ns *NodeServer) collectVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
-	volumeID := req.GetVolumeId()
+func (ns *NodeServer) collectVolumeStats(ctx context.Context, volumeID, volumePath string) (*csi.NodeGetVolumeStatsResponse, error) {
 	if volumeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
 	}
 
-	volumePath := req.GetVolumePath()
 	if volumePath == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume path is required")
 	}

@@ -249,7 +249,7 @@ func logInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, ha
 		// from the handlers' existing snake_case operation series.
 		method := info.FullMethod[strings.LastIndexByte(info.FullMethod, '/')+1:]
 		defer func() {
-			driver.metrics.RecordOperation(method, backend, outcome.String(), time.Since(started))
+			driver.metrics.recordRPC(method, backend, outcome.String(), time.Since(started))
 		}()
 	}
 	klog.V(3).Infof("GRPC call: %s", info.FullMethod)

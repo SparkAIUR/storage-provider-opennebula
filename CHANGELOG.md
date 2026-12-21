@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Concurrent node stats requests for the same volume and path share a bounded probe. Different pod paths keep their own mount verification.
+- CephFS admission silently skips system datastore affinity. Datastore prerequisite errors now report `PrerequisiteFailed` with the detailed reason in `ProvisioningFeasible`.
+- The operation counter and histogram now contain one observation per terminal RPC. Existing snake-case handler labels moved to `opennebula_csi_handler_operation_*`.
+
 ## v0.6.0-rc.7.one.7.4.2, 2026-12-15
 
 Stability, controller failover, CephFS subpath/recovery safety, Sentry signal hygiene, and Spark CI runner remediation on OpenNebula `7.4.2` (`7.4.2-1` numeric package revisions):
