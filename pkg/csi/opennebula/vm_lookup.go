@@ -1,10 +1,12 @@
 package opennebula
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -324,28 +326,85 @@ func decodeVMInfo(data []byte, vmID int, required vmEvidence) (*vmSchema.VM, err
 	return &info, nil
 }
 
+// DecodeInventoryPoolObservation is only for the inventory controller's
+// ID-bounded extended pool read. CSI attachment checks still use full VMInfo.
+func DecodeInventoryPoolObservation(data []byte, vmID int, vmName string) (*vmSchema.VM, error) {
+	// encoding/xml needs an exported embedded field for reflection.
+	type Authority = vmAuthorityXML
+	var pool struct {
+		XMLName xml.Name `xml:"VM_POOL"`
+		VMs     []struct {
+			Authority
+			History []vmHistoryGroup `xml:"HISTORY_RECORDS"`
+		} `xml:"VM"`
+		Other []struct{} `xml:",any"`
+	}
+	conflict := fmt.Errorf("%w: expected exactly one matching extended inventory VM", ErrConflictingAttachmentEvidence)
+	decoder := xml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&pool); err != nil || len(pool.VMs) != 1 || len(pool.Other) != 0 {
+		return nil, conflict
+	}
+	for {
+		tok, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if text, ok := tok.(xml.CharData); err != nil || !ok || len(bytes.TrimSpace(text)) != 0 {
+			return nil, conflict
+		}
+	}
+	row := pool.VMs[0]
+	vm, err := row.vm(vmState | vmDisks)
+	if err != nil {
+		return nil, err
+	}
+	if vm.ID != vmID || !strings.EqualFold(vm.Name, vmName) {
+		return nil, conflict
+	}
+	if state, _, err := vm.State(); err != nil || state == vmSchema.Done {
+		return nil, conflict
+	}
+	if len(row.History) > 0 {
+		record, err := latestVMHistory(row.History)
+		if err != nil {
+			return nil, err
+		}
+		vm.HistoryRecords = []vmSchema.HistoryRecord{record}
+	}
+	return &vm, nil
+}
+
+type vmHistoryScalar struct {
+	Value    string     `xml:",chardata"`
+	Children []struct{} `xml:",any"`
+}
+type vmHistoryRow struct {
+	Seq       []vmHistoryScalar `xml:"SEQ"`
+	Datastore []vmHistoryScalar `xml:"DS_ID"`
+	Host      []vmHistoryScalar `xml:"HID"`
+	Hostname  []vmHistoryScalar `xml:"HOSTNAME"`
+}
+type vmHistoryGroup struct {
+	Rows []vmHistoryRow `xml:"HISTORY"`
+}
+
 func DecodeVMSystemDatastoreHistory(data []byte) (vmSchema.HistoryRecord, error) {
-	type scalar struct {
-		Value    string     `xml:",chardata"`
-		Children []struct{} `xml:",any"`
-	}
-	type row struct {
-		Seq       []scalar `xml:"SEQ"`
-		Datastore []scalar `xml:"DS_ID"`
-		Host      []scalar `xml:"HID"`
-		Hostname  []string `xml:"HOSTNAME"`
-	}
 	var history struct {
-		Groups []struct {
-			Rows []row `xml:"HISTORY"`
-		} `xml:"HISTORY_RECORDS"`
+		Groups []vmHistoryGroup `xml:"HISTORY_RECORDS"`
 	}
+	if err := xml.Unmarshal(data, &history); err != nil {
+		return vmSchema.HistoryRecord{}, fmt.Errorf("%w: VM system datastore history is unverified", ErrConflictingAttachmentEvidence)
+	}
+	return latestVMHistory(history.Groups)
+}
+
+func latestVMHistory(groups []vmHistoryGroup) (vmSchema.HistoryRecord, error) {
 	var record vmSchema.HistoryRecord
 	conflict := fmt.Errorf("%w: VM system datastore history is unverified", ErrConflictingAttachmentEvidence)
-	if err := xml.Unmarshal(data, &history); err != nil || len(history.Groups) != 1 {
+	if len(groups) != 1 {
 		return record, conflict
 	}
-	number := func(fields []scalar) (int, bool) {
+	number := func(fields []vmHistoryScalar) (int, bool) {
 		if len(fields) != 1 || len(fields[0].Children) != 0 {
 			return 0, false
 		}
@@ -353,9 +412,9 @@ func DecodeVMSystemDatastoreHistory(data []byte) (vmSchema.HistoryRecord, error)
 		return id, err == nil && id >= 0
 	}
 	maxSeq := -1
-	var latest row
+	var latest vmHistoryRow
 	unique := false
-	for _, candidate := range history.Groups[0].Rows {
+	for _, candidate := range groups[0].Rows {
 		seq, ok := number(candidate.Seq)
 		if !ok {
 			return record, conflict
@@ -380,7 +439,10 @@ func DecodeVMSystemDatastoreHistory(data []byte) (vmSchema.HistoryRecord, error)
 		record.HID = hostID
 	}
 	if len(latest.Hostname) == 1 {
-		record.Hostname = latest.Hostname[0]
+		if len(latest.Hostname[0].Children) != 0 {
+			return record, conflict
+		}
+		record.Hostname = latest.Hostname[0].Value
 	}
 	return record, nil
 }

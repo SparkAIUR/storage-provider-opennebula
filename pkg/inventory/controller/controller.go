@@ -102,12 +102,15 @@ type Syncer struct {
 	syncDatastoresFn             func(context.Context) error
 	syncNodesFn                  func(context.Context) error
 
-	captureDatastoreError      func(context.Context, error)
-	healthMu                   sync.RWMutex
-	previousDatastoreTransient bool
-	startedAt                  time.Time
-	lastDatastoreSync          time.Time
-	lastNodeSync               time.Time
+	captureDatastoreError               func(context.Context, error)
+	captureNodeErrorFn                  func(context.Context, error, map[string]string)
+	nodeFailures                        *prometheus.CounterVec
+	nodeTransientSince, nodeLastCapture time.Time
+	healthMu                            sync.RWMutex
+	previousDatastoreTransient          bool
+	startedAt                           time.Time
+	lastDatastoreSync                   time.Time
+	lastNodeSync                        time.Time
 }
 
 func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error {
@@ -188,9 +191,15 @@ func Run(ctx context.Context, cfg config.CSIPluginConfig, options Options) error
 		return err
 	}
 	defer metrics.Registry.Unregister(orphanImages)
+	nodeFailures := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "opennebula_csi_inventory_node_sync_failures_total", Help: "Failed node inventory ticks by bounded reason."}, []string{"reason"})
+	if err := metrics.Registry.Register(nodeFailures); err != nil {
+		return err
+	}
+	defer metrics.Registry.Unregister(nodeFailures)
 	syncer := &Syncer{
 		client:                       mgr.GetClient(),
 		orphanImages:                 orphanImages,
+		nodeFailures:                 nodeFailures,
 		bridgeIdentities:             bridgeIdentities,
 		apiReader:                    mgr.GetAPIReader(),
 		scheme:                       scheme,
@@ -327,9 +336,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 	defer nodeTicker.Stop()
 
 	_ = s.syncDatastoresOnce(ctx)
-	if err := s.syncNodesOnce(ctx); err != nil {
-		ctrl.Log.Error(err, "initial node inventory sync failed")
-	}
+	_ = s.syncNodesOnce(ctx)
 
 	for {
 		select {
@@ -338,9 +345,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 		case <-dsTicker.C:
 			_ = s.syncDatastoresOnce(ctx)
 		case <-nodeTicker.C:
-			if err := s.syncNodesOnce(ctx); err != nil {
-				ctrl.Log.Error(err, "node inventory sync failed")
-			}
+			_ = s.syncNodesOnce(ctx)
 		}
 	}
 }
@@ -381,20 +386,99 @@ func (s *Syncer) syncDatastoresOnce(ctx context.Context) error {
 }
 
 func (s *Syncer) syncNodesOnce(ctx context.Context) error {
-	tickCtx, cancel := context.WithTimeout(ctx, s.syncTickTimeout())
+	tickCtx, cancel := context.WithTimeout(ctx, min(nodeTickTimeout, s.syncTickTimeout()))
 	defer cancel()
-	var err error
-	if s != nil && s.syncNodesFn != nil {
-		err = s.syncNodesFn(tickCtx)
-	} else {
-		err = s.syncNodes(tickCtx)
+	syncNodes := s.syncNodesFn
+	if syncNodes == nil {
+		syncNodes = s.syncNodes
+	}
+	err := syncNodes(tickCtx)
+	if err == nil {
+		err = tickCtx.Err()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err == nil {
 		s.recordNodeSyncSuccess()
-	} else if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-		telemetry.CaptureError(ctx, "inventory-controller", "sync_nodes", err, nil)
 	}
+	s.observeNodeSync(ctx, err)
 	return err
+}
+
+func (s *Syncer) reportNodeFailure(ctx context.Context, err error) {
+	if s.nodeFailures != nil {
+		s.nodeFailures.WithLabelValues(telemetry.GRPCErrorReason(err)).Inc()
+	}
+	s.captureNodeError(ctx, err)
+}
+
+func (s *Syncer) captureNodeError(ctx context.Context, err error) {
+	ctrl.Log.Error(err, "Node inventory sync failed")
+	var boundary *telemetry.BoundaryError
+	var tags map[string]string
+	if errors.As(err, &boundary) {
+		tags = map[string]string{"rpc_method": boundary.Operation, "stage": boundary.Stage}
+	}
+	if s.captureNodeErrorFn != nil {
+		s.captureNodeErrorFn(ctx, err, tags)
+		return
+	}
+	telemetry.CaptureError(ctx, "inventory-controller", "sync_nodes", err, tags)
+}
+
+// Start serializes ticks. Aggregate per-node transient failures once per tick,
+// keeping permanent failures out of the suppression window.
+func (s *Syncer) observeNodeSync(ctx context.Context, err error) {
+	var transient, permanent []error
+	var split func(error)
+	split = func(e error) {
+		if e == nil {
+			return
+		}
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, cause := range joined.Unwrap() {
+				split(cause)
+			}
+			return
+		}
+		if errors.Is(e, context.Canceled) {
+			return
+		}
+		if transientInventoryError(e) {
+			transient = append(transient, e)
+		} else {
+			permanent = append(permanent, e)
+		}
+	}
+	split(err)
+	if len(permanent) > 0 {
+		s.reportNodeFailure(ctx, errors.Join(permanent...))
+	}
+	now := s.now()
+	if len(transient) == 0 {
+		if !s.nodeTransientSince.IsZero() {
+			if err == nil {
+				ctrl.Log.Info("Node inventory recovered", "duration", now.Sub(s.nodeTransientSince))
+			}
+			s.nodeTransientSince, s.nodeLastCapture = time.Time{}, time.Time{}
+		}
+		return
+	}
+	failure := errors.Join(transient...)
+	reason := telemetry.GRPCErrorReason(failure)
+	if s.nodeFailures != nil {
+		s.nodeFailures.WithLabelValues(reason).Inc()
+	}
+	if s.nodeTransientSince.IsZero() {
+		s.nodeTransientSince = now
+		klog.Warningf("Transient node inventory failure (%s), will retry on next tick", reason)
+		return
+	}
+	if s.nodeLastCapture.IsZero() || now.Sub(s.nodeLastCapture) >= 15*time.Minute {
+		s.nodeLastCapture = now
+		s.captureNodeError(ctx, failure)
+	}
 }
 
 func hasString(values []string, target string) bool {

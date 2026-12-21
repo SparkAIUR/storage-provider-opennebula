@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"net/http"
@@ -631,4 +632,27 @@ func TestCaptureErrorBoundedFingerprint(t *testing.T) {
 		require.Equal(t, []string{"controller", "startup", want[reason], reason}, ev.Fingerprint)
 		delete(want, reason)
 	}
+}
+
+func TestInventoryBoundaryDeadlineTags(t *testing.T) {
+	clearSentryEnv(t)
+	mock := newMockSentryServer(t)
+	t.Setenv(envSentryDSN, mock.dsn)
+	flush, err := InitFromEnv("inventory-controller", "test")
+	require.NoError(t, err)
+	boundary := &BoundaryError{Source: "opennebula", Operation: "one.vmpool.infoextended", Stage: "rpc", Cause: context.DeadlineExceeded}
+	err = errors.Join(fmt.Errorf("node hplsvcw03 VM 125: %w", boundary))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	CaptureError(t.Context(), "inventory-controller", "sync_nodes", err, map[string]string{"rpc_method": boundary.Operation, "stage": boundary.Stage})
+	flush()
+	events := mock.itemsOfType("event")
+	require.Len(t, events, 1)
+	var ev sentry.Event
+	require.NoError(t, json.Unmarshal(events[0], &ev))
+	require.Equal(t, "sync_nodes", ev.Tags["operation"])
+	require.Equal(t, "opennebula_transport_transient", ev.Tags["error_reason"])
+	require.Equal(t, boundary.Operation, ev.Tags["rpc_method"])
+	require.Equal(t, "rpc", ev.Tags["stage"])
+	require.NotContains(t, strings.Join(ev.Fingerprint, " "), "hplsvcw03")
+	require.NotContains(t, strings.Join(ev.Fingerprint, " "), "125")
 }

@@ -6,6 +6,14 @@ This document uses two words with different meanings. A path is **admitted** on 
 
 Qualification is per exact provider patch. A 7.4.0 receipt does not qualify 7.4.2, and a 7.4.2 receipt will not qualify a later patch.
 
+## Node inventory after rc.7
+
+Every node tick takes one short VM pool snapshot to resolve identities. For each matching VM, the controller requests its template and current history using `one.vmpool.infoextended` with both bounds set to the VM ID. It requires one matching VM and verifies placement against the system datastore pool. Routine inventory no longer downloads every historical placement of a long-lived VM. CSI safety checks that require full history retain their point reads.
+
+The node tick has a 27-second limit. Up to three readers each have four seconds from dequeue, including retries and decoding. Reads stop five seconds before the tick deadline to leave time for serial Kubernetes writes. A late response cannot refresh the heartbeat or clear topology. A contradictory VM identity or invalid placement clears controller-owned topology. The controller checks live Node UIDs and inventory mappings before publication and batches diagnostics once per tick. Results are never reused across ticks.
+
+For a failed read, check `opennebula_csi_inventory_node_sync_failures_total` by `reason`. The first transient tick logs a warning. The second consecutive failure sends an aggregate Sentry event, with further captures limited to one every 15 minutes until recovery. A provider timeout carries `operation=sync_nodes`, `error_reason=opennebula_transport_transient`, `rpc_method` and `stage`. Integrity conflicts report immediately. During rollout, check the observed time, host, system datastore, topology and hotplug diagnosis against the provider. Verify healthy observations advance within the five-minute heartbeat plus one tick.
+
 ## rc.7 stability changes
 
 The planned `v0.6.0-rc.7.one.7.4.2` candidate needs its own native receipts. The identity table below records the original RC1 baseline.

@@ -494,11 +494,34 @@ func expectedCSIRetry(method string, st *status.Status) bool {
 	return false
 }
 
+// BoundaryError preserves the provider operation even when a client timeout
+// reduces the underlying error to a bare context deadline.
+type BoundaryError struct {
+	Source, Operation, Stage string
+	Cause                    error
+	Transient                bool
+}
+
+func (e *BoundaryError) Error() string {
+	return fmt.Sprintf("%s %s %s: %v", e.Source, e.Operation, e.Stage, e.Cause)
+}
+func (e *BoundaryError) Unwrap() error { return e.Cause }
+
 // GRPCErrorReason is shared by logs and Sentry. Only bounded classifications
 // may enter fingerprints, even when the status originates in another service.
 func GRPCErrorReason(err error) string {
 	if err == nil {
 		return "unknown"
+	}
+	var boundary *BoundaryError
+	if errors.As(err, &boundary) && boundary.Source == "opennebula" {
+		if boundary.Transient || IsTransientTransport(boundary.Cause) {
+			return "opennebula_transport_transient"
+		}
+		if boundary.Stage == "decode" {
+			return "opennebula_inventory_invalid"
+		}
+		return "opennebula_rpc_error"
 	}
 	st := status.Convert(err)
 	for _, detail := range st.Details() {

@@ -874,11 +874,15 @@ func TestSyncerBoundedTicksAndHealthzFreshness(t *testing.T) {
 		syncTimeout:      45 * time.Second,
 		nowFn:            func() time.Time { return now },
 		syncDatastoresFn: func(ctx context.Context) error {
-			_, dsDeadline = ctx.Deadline()
+			var deadline time.Time
+			deadline, dsDeadline = ctx.Deadline()
+			require.InDelta(t, 45, time.Until(deadline).Seconds(), 1)
 			return nil
 		},
 		syncNodesFn: func(ctx context.Context) error {
-			_, nodeDeadline = ctx.Deadline()
+			var deadline time.Time
+			deadline, nodeDeadline = ctx.Deadline()
+			require.InDelta(t, 27, time.Until(deadline).Seconds(), 1)
 			return nil
 		},
 	}

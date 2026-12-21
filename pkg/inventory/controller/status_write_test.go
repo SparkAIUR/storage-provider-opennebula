@@ -47,6 +47,7 @@ type statusWriteProvider struct {
 	vmHistory           string
 	vmTemplate          string
 	vmInfoPrefix        string
+	vmRows              map[int]string
 	failMethod          string
 	failures            int
 	validationImages    map[int]string
@@ -103,10 +104,25 @@ func statusWriteFixture(t *testing.T, objects ...ctrlclient.Object) (*Syncer, ct
 			body = `<HOST_POOL><HOST><ID>1</ID><NAME>bridge</NAME><STATE>2</STATE></HOST></HOST_POOL>`
 		case "one.vmpool.info":
 			body = "<VM_POOL>" + vm + "</VM_POOL>"
+			if provider.vmRows != nil {
+				body = "<VM_POOL>"
+				for _, row := range provider.vmRows {
+					body += row
+				}
+				body += "</VM_POOL>"
+			}
 		case "one.imagepool.info":
 			body = provider.imagePoolXML
-		case "one.vm.info":
-			body = strings.Replace(vm, "<VM>", "<VM>"+provider.vmInfoPrefix, 1)
+		case "one.vmpool.infoextended":
+			body = "<VM_POOL>" + strings.Replace(vm, "<VM>", "<VM>"+provider.vmInfoPrefix, 1) + "</VM_POOL>"
+			if provider.vmRows != nil {
+				param := call.Params[2]
+				for _, id := range []*int{param.Int, param.Alt, param.I8} {
+					if id != nil {
+						body = "<VM_POOL>" + provider.vmRows[*id] + "</VM_POOL>"
+					}
+				}
+			}
 		case "one.image.info":
 			require.GreaterOrEqual(t, len(call.Params), 2)
 			param := call.Params[1]
@@ -1011,7 +1027,7 @@ func TestNodeSyncStatusPatchSurvivesConcurrentSpecUpdate(t *testing.T) {
 	*statusWrites = 0
 	require.NoError(t, syncer.syncNodes(ctx))
 	require.True(t, mutated)
-	require.Equal(t, 1, *statusWrites)
+	require.Equal(t, 2, *statusWrites, "conflict followed by a guarded retry after an unrelated annotation edit")
 
 	var current inventoryv1alpha1.OpenNebulaNode
 	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
@@ -1039,21 +1055,21 @@ func TestNodeSyncBatchesVMPoolAndHotplugDiagnosticsAndIsolatesErrors(t *testing.
 		case "one.vmpool.info":
 			vmPoolCalls.Add(1)
 			body = `<VM_POOL><VM><ID>11</ID><NAME>node-a</NAME></VM><VM><ID>12</ID><NAME>node-b</NAME></VM><VM><ID>13</ID><NAME>node-c</NAME></VM></VM_POOL>`
-		case "one.vm.info":
+		case "one.vmpool.infoextended":
 			vmID := 0
-			if len(call.Params) >= 2 {
+			if len(call.Params) >= 3 {
 				switch {
-				case call.Params[1].Int != nil:
-					vmID = *call.Params[1].Int
-				case call.Params[1].Alt != nil:
-					vmID = *call.Params[1].Alt
-				case call.Params[1].I8 != nil:
-					vmID = *call.Params[1].I8
+				case call.Params[2].Int != nil:
+					vmID = *call.Params[2].Int
+				case call.Params[2].Alt != nil:
+					vmID = *call.Params[2].Alt
+				case call.Params[2].I8 != nil:
+					vmID = *call.Params[2].I8
 				}
 			}
 			vmNames := map[int]string{11: "node-a", 12: "node-b", 13: "node-c"}
 			name := vmNames[vmID]
-			body = fmt.Sprintf(`<VM><ID>%d</ID><NAME>%s</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE/><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID><HID>1</HID><HOSTNAME>hv-1</HOSTNAME></HISTORY></HISTORY_RECORDS></VM>`, vmID, name)
+			body = fmt.Sprintf(`<VM_POOL><VM><ID>%d</ID><NAME>%s</NAME><STATE>3</STATE><LCM_STATE>3</LCM_STATE><TEMPLATE/><HISTORY_RECORDS><HISTORY><SEQ>0</SEQ><DS_ID>0</DS_ID><HID>1</HID><HOSTNAME>hv-1</HOSTNAME></HISTORY></HISTORY_RECORDS></VM></VM_POOL>`, vmID, name)
 		default:
 			ok, body, code = 0, "unexpected", 0x800
 		}
@@ -1476,7 +1492,7 @@ func TestNodeSyncHealthyWriteBudget(t *testing.T) {
 }
 
 func TestNodeSyncTransientProviderOutage(t *testing.T) {
-	for _, method := range []string{"one.datastorepool.info", "one.vmpool.info", "one.vm.info"} {
+	for _, method := range []string{"one.datastorepool.info", "one.vmpool.info", "one.vmpool.infoextended"} {
 		t.Run(method, func(t *testing.T) {
 			s, _, p, _ := statusWriteFixture(t)
 			ctx := context.Background()
@@ -1548,4 +1564,47 @@ func TestInventoryReadReservesTickForLaterNodes(t *testing.T) {
 	require.Equal(t, 1, calls)
 	_, err = inventoryRead(ctx, func(call context.Context) (int, error) { return 1, call.Err() })
 	require.NoError(t, err)
+}
+
+func TestNodeSyncRechecksPendingDiagnosticsAfterStatusWrites(t *testing.T) {
+	s, c, p, _ := statusWriteFixture(t)
+	ctx := t.Context()
+	p.beforeStatusPatch = func(ctx context.Context, _ ctrlclient.Client, _ ctrlclient.Object) {
+		nodes := s.kube.CoreV1().Nodes()
+		require.NoError(t, nodes.Delete(ctx, "node-test", metav1.DeleteOptions{}))
+		_, err := nodes.Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-test", UID: "replacement", ResourceVersion: "2"}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	require.ErrorIs(t, s.syncNodes(ctx), errInventoryChanged)
+	obs, err := s.loadHotplugObservationMap(ctx)
+	require.NoError(t, err)
+	require.Empty(t, obs)
+	p.mu.Lock()
+	p.beforeStatusPatch = nil
+	p.mu.Unlock()
+	require.NoError(t, s.syncNodes(ctx))
+	var current inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "node-test"}, &current))
+	require.Equal(t, "replacement", current.Status.Kubernetes.UID)
+}
+
+func TestNodeStatusConflictCannotReplayAcrossRemap(t *testing.T) {
+	s, c, p, writes := statusWriteFixture(t)
+	ctx := t.Context()
+	key := types.NamespacedName{Name: "node-test"}
+	p.beforeStatusPatch = func(ctx context.Context, client ctrlclient.Client, _ ctrlclient.Object) {
+		var current inventoryv1alpha1.OpenNebulaNode
+		require.NoError(t, client.Get(ctx, key, &current))
+		current.Spec.OpenNebulaVMName = "different"
+		require.NoError(t, client.Update(ctx, &current))
+	}
+	require.ErrorIs(t, s.syncNodes(ctx), errInventoryChanged)
+	require.Equal(t, 1, *writes)
+	var current inventoryv1alpha1.OpenNebulaNode
+	require.NoError(t, c.Get(ctx, key, &current))
+	require.Equal(t, "different", current.Spec.OpenNebulaVMName)
+	require.Empty(t, current.Status.Phase)
+	obs, err := s.loadHotplugObservationMap(ctx)
+	require.NoError(t, err)
+	require.Empty(t, obs)
 }

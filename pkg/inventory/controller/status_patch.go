@@ -2,17 +2,56 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
 	inventoryv1alpha1 "github.com/SparkAIUR/storage-provider-opennebula/pkg/inventory/apis/storageprovider/v1alpha1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (s *Syncer) patchStatusMerge(ctx context.Context, obj, base ctrlclient.Object) error {
-	return s.client.Status().Patch(ctx, obj, ctrlclient.MergeFrom(base))
+var errInventoryChanged = errors.New("node inventory changed during VM observation")
+
+func sameNodeMapping(current, base *inventoryv1alpha1.OpenNebulaNode) bool {
+	return current != nil && current.UID == base.UID && current.Generation == base.Generation && current.Spec == base.Spec && current.DeletionTimestamp == nil && current.ResourceVersion != ""
+}
+
+func (s *Syncer) nodeInventoryReader() ctrlclient.Reader {
+	if s.apiReader != nil {
+		return s.apiReader
+	}
+	return s.client
+}
+
+func (s *Syncer) currentNodeInventory(ctx context.Context, base *inventoryv1alpha1.OpenNebulaNode) (*inventoryv1alpha1.OpenNebulaNode, error) {
+	current := &inventoryv1alpha1.OpenNebulaNode{}
+	if err := s.nodeInventoryReader().Get(ctx, ctrlclient.ObjectKeyFromObject(base), current); err != nil {
+		return nil, err
+	}
+	if !sameNodeMapping(current, base) || !apiequality.Semantic.DeepEqual(current.Status, base.Status) {
+		return nil, fmt.Errorf("%w: %s", errInventoryChanged, base.Name)
+	}
+	return current, nil
+}
+
+func (s *Syncer) patchNodeObservation(ctx context.Context, status, base *inventoryv1alpha1.OpenNebulaNode) error {
+	err := s.patchStatusMergeOptimistic(ctx, status, base)
+	if !apierrors.IsConflict(err) {
+		return err
+	}
+	// Allow an unrelated metadata edit. Never replay across replacement,
+	// remapping or another controller's status update.
+	current, readErr := s.currentNodeInventory(ctx, base)
+	if readErr != nil {
+		return readErr
+	}
+	updated := current.DeepCopy()
+	updated.Status = status.Status
+	return s.patchStatusMergeOptimistic(ctx, updated, current)
 }
 
 func (s *Syncer) patchStatusMergeOptimistic(ctx context.Context, obj, base ctrlclient.Object) error {

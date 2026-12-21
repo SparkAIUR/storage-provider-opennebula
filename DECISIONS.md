@@ -1,5 +1,10 @@
 # Decisions
 
+## Node inventory reads
+
+- AI chose an ID-bounded extended pool read for routine node inventory. Full VM history remains available to CSI attachment and placement checks. A single observed VM must match the identity from the current tick's short pool.
+- AI limited concurrency to provider reads and XML decoding. Serial publication checks live Node and inventory identities, tolerates unrelated metadata edits and rejects replacement or remapping. A transient timeout preserves previous evidence. A contradiction invalidates owned topology.
+
 ## CephFS client diagnostics
 
 - AI retained explicit kernel selection and the existing FUSE permission behavior. A per-client opt-in sampler limits the exact group lookup diagnostic while preserving unrelated stderr. A disconnected probe remains a separate recovery signal.
