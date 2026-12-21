@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0-rc.8.one.7.4.2, 2026-12-21
 
 - [Node inventory](docs/opennebula-742-candidate.md#node-inventory-after-rc7) reads current VM history with up to three concurrent readers. A slow VM preserves its last observation while other nodes refresh. Sentry distinguishes provider deadlines from Kubernetes timeouts.
 - CephFS rejects changes to the persisted mounter before unstage and verifies kernel recovery prerequisites before teardown. Operators can opt into [sampling repeated FUSE group lookup diagnostics](docs/cephfs-recovery.md#cephfs-mounter-selection-and-fuse-diagnostics).
