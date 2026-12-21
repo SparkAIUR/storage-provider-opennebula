@@ -1,5 +1,9 @@
 # Decisions
 
+## CephFS client diagnostics
+
+- AI retained explicit kernel selection and the existing FUSE permission behavior. A per-client opt-in sampler limits the exact group lookup diagnostic while preserving unrelated stderr. A disconnected probe remains a separate recovery signal.
+
 ## Post-rc.7 stats and telemetry
 
 - AI chose in-flight sharing by node server, volume ID and exact path. Each caller can cancel independently. A canceled worker holds its slot until the underlying syscall returns. Reusing completed results could conceal a changed bind.

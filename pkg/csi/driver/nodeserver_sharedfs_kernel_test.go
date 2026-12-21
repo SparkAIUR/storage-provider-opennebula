@@ -49,6 +49,7 @@ func TestKernelCephFSMount(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ns, req, _ := kernelStageFixture(t, mode == "helper")
 			req.PublishContext[sharedPublishContextCephFSReadonly] = "true"
+			req.VolumeCapability.GetMount().MountFlags = []string{"nosuid,nodev"}
 			stage := req.StagingTargetPath
 			subpath := req.PublishContext[sharedPublishContextCephFSSubpath]
 			calls := 0
@@ -64,13 +65,13 @@ func TestKernelCephFSMount(t *testing.T) {
 				require.NotContains(t, string(payload), kernelFixtureKey)
 				var got cephFSMountRequest
 				require.NoError(t, json.Unmarshal(payload, &got))
-				require.Equal(t, cephFSMountRequest{"192.0.2.1:6789,[2001:db8::1]:6789:" + subpath, stage, sharedCephFSSecretPath(stage), []string{"name=csi-node", "mds_namespace=cephfs-prod", "noatime", "ro"}}, got)
+				require.Equal(t, cephFSMountRequest{"192.0.2.1:6789,[2001:db8::1]:6789:" + subpath, stage, sharedCephFSSecretPath(stage), []string{"name=csi-node", "mds_namespace=cephfs-prod", "noatime", "nosuid", "nodev", "ro"}}, got)
 				calls++
 				return nil
 			}
 			if mode == "helper" {
 				want = []string{"-t", "ceph", "csi-node@.cephfs-prod=" + subpath, stage, "-o",
-					"mon_addr=192.0.2.1:6789/[2001:db8::1]:6789,secretfile=" + sharedCephFSSecretPath(stage) + ",noatime,ro"}
+					"mon_addr=192.0.2.1:6789/[2001:db8::1]:6789,secretfile=" + sharedCephFSSecretPath(stage) + ",noatime,nosuid,nodev,ro"}
 			}
 			ns.sharedFS.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
 				calls++

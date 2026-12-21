@@ -28,6 +28,7 @@ type DriverMetrics struct {
 	datastoreSelectionTotal      *prometheus.CounterVec
 	attachValidationTotal        *prometheus.CounterVec
 	cephFSSubvolumeTotal         *prometheus.CounterVec
+	fuseGroupEIO                 *prometheus.CounterVec
 	cephFSRecoveryPending        prometheus.Gauge
 	localVolumeHealthTotal       *prometheus.CounterVec
 	snapshotTotal                *prometheus.CounterVec
@@ -108,6 +109,10 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 			Name: "opennebula_csi_cephfs_recovery_pending_volumes",
 			Help: "CephFS volumes with unresolved node recovery failures.",
 		}),
+		fuseGroupEIO: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "opennebula_csi_cephfs_fuse_group_eio_total",
+			Help: "Ceph FUSE supplementary group lookup EIO diagnostics by sampling outcome.",
+		}, []string{"outcome"}),
 		cephFSSubvolumeTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "opennebula_csi_cephfs_subvolume_total",
 			Help: "Total number of CephFS subvolume operations by operation and outcome.",
@@ -275,6 +280,7 @@ func NewDriverMetrics(version, commit string) *DriverMetrics {
 		metrics.datastoreSelectionTotal,
 		metrics.attachValidationTotal,
 		metrics.cephFSSubvolumeTotal,
+		metrics.fuseGroupEIO,
 		metrics.cephFSRecoveryPending,
 		metrics.localVolumeHealthTotal,
 		metrics.snapshotTotal,

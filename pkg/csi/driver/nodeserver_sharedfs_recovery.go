@@ -642,6 +642,17 @@ func (m *sharedFilesystemRecoveryManager) recoverVolumeLocked(ctx context.Contex
 		if session.TransportUnknown {
 			return fmt.Errorf("cannot recover kernel stage without verified transport policy")
 		}
+		// Check everything available locally before removing the old stage
+		// or its binds. The mount still rechecks the credentials at use.
+		if session.Mounter == sharedFilesystemMounterKernel {
+			if err := m.ns.checkKernelPrerequisites(session); err != nil {
+				return err
+			}
+			request := cephFSMountRequest{Target: session.StagingTargetPath, SecretFilePath: session.SecretFilePath}
+			if _, err := request.readKey(); err != nil {
+				return status.Error(codes.FailedPrecondition, "cannot verify CephFS kernel recovery credentials")
+			}
+		}
 		if err := m.ns.prepareKernelEndpoints(ctx, &session); err != nil {
 			return err
 		}
@@ -1411,6 +1422,11 @@ func (ns *NodeServer) ensureSharedFilesystemSessionForPublish(ctx context.Contex
 		}
 		if session.StagingTargetPath != req.GetStagingTargetPath() {
 			return fmt.Errorf("staging path differs from persisted session")
+		}
+		if requested := firstNonEmpty(req.GetPublishContext()[sharedPublishContextCephFSMounter], req.GetVolumeContext()[storageClassParamCephFSMounter]); requested != "" {
+			if mounter, err := normalizeSharedFilesystemMounter(requested); err != nil || mounter != session.Mounter {
+				return status.Error(codes.FailedPrecondition, "CephFS mounter differs from persisted session; complete unstage first")
+			}
 		}
 		infos, err := ns.sharedFS.mountInfo()
 		if err != nil {

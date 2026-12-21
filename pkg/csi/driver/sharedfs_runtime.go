@@ -140,14 +140,15 @@ func (ns *NodeServer) startSharedFilesystemFuse(ctx context.Context, session sha
 	}
 	cmd := exec.Command("ceph-fuse", append([]string{"-f"}, args...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
+	finishDiagnostics, err := ns.Driver.metrics.startFuseClient(cmd)
+	if err != nil {
 		return err
 	}
 	done := make(chan struct{})
 	var exitErr error
 	go func() {
 		exitErr = cmd.Wait()
+		finishDiagnostics()
 		klog.InfoS("CephFS client exited", "volumeID", session.VolumeID, "pid", cmd.Process.Pid, "error", exitErr)
 		close(done)
 		if exitErr != nil && ns.sharedFilesystemRecovery != nil {

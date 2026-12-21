@@ -1,5 +1,22 @@
 # CephFS recovery and v0.5.28 rollout
 
+## CephFS mounter selection and FUSE diagnostics
+
+The kernel feature gate permits kernel mounts. An omitted `cephfsMounter` still selects FUSE. For new claims, use a separate StorageClass with `parameters.cephfsMounter: kernel` after verifying the gate, kernel support and connectivity on every eligible node. Changing a StorageClass does not migrate existing PVs. Never replace a live stage by changing its mounter. Drain all consumers and complete unstage before an independently planned migration. Recovery verifies kernel support, transport policy and credentials before removing the stale stage or its binds.
+
+Without `mount.ceph`, the direct client resolves omitted monitor ports to `:6789` and uses the kernel's messenger v1 default unless a mode is requested. An all-`:3300` monitor list selects `ms_mode=prefer-crc` by default for messenger v2. Mixed lists keep the kernel default. Explicit modes take precedence. Use the appropriate endpoints and an explicit `ms_mode=secure` where encryption is required. Check `nosuid` and `nodev` on both stage and binds when requested.
+
+[Ceph FUSE](https://github.com/ceph/ceph/blob/main/src/client/fuse_ll.cc#L265-L304) can report `get_fuse_groups: getgroups failed: (5) I/O error` when [libfuse](https://github.com/libfuse/libfuse/blob/master/lib/fuse_lowlevel.c#L5225-L5282) cannot read a caller's supplementary groups through procfs. A caller outside the node plugin's PID namespace may be invisible. Check access with workload UIDs and supplementary groups. This diagnostic alone does not prove disconnection or authorize a remount.
+
+Sampling is disabled by default. To opt in for newly started FUSE clients, append this entry to the existing Helm `node.extraEnv` list during a supervised rollout.
+
+```yaml
+- name: ONE_CSI_CEPHFS_SAMPLE_GROUP_EIO
+  value: "true"
+```
+
+Each client forwards one matching diagnostic every five minutes. Other stderr bypasses the sampling queue. Monitor `opennebula_csi_cephfs_fuse_group_eio_total` by `outcome` for `sampled`, `suppressed` and `dropped` (queue full or output failed). Sampling changes logging only. It leaves permission checks and the PID namespace intact.
+
 ## rc.7 recovery checks
 
 For the 7.4.2 candidate, verify that a mismatched backend subpath blocks both delete and resize. During recovery of a legacy kernel mount, check that the recovered mount honors the transport policy, including any required `ms_mode`. Confirm that a failed monitor refresh leaves usable persisted endpoints intact. Record the remount and I/O results separately from the historical rollout below.

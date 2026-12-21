@@ -321,3 +321,57 @@ func TestRecoveryTransientPVListDebounce(t *testing.T) {
 		}
 	}
 }
+
+func TestStageRejectsPersistedMounterChange(t *testing.T) {
+	for _, from := range []string{"kernel", "fuse"} {
+		t.Run(from, func(t *testing.T) {
+			ns, req, _ := kernelStageFixture(t, false)
+			req.VolumeContext[storageClassParamCephFSMounter] = from
+			_, err := ns.NodeStageVolume(t.Context(), req)
+			require.NoError(t, err)
+			before, exists, err := ns.sharedFilesystemRecovery.store.Load(req.VolumeId)
+			require.NoError(t, err)
+			require.True(t, exists)
+			// Even a missing stage must not allow switching the persisted client.
+			require.NoError(t, ns.mounter.Unmount(req.StagingTargetPath))
+			to := "kernel"
+			if from == "kernel" {
+				to = ""
+			}
+			req.VolumeContext[storageClassParamCephFSMounter] = to
+			_, err = ns.NodeStageVolume(t.Context(), req)
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.ErrorContains(t, err, "CephFS mounter differs from persisted session; complete unstage first")
+			after, exists, err := ns.sharedFilesystemRecovery.store.Load(req.VolumeId)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+func TestKernelRecoveryChecksPrerequisitesBeforeUnmount(t *testing.T) {
+	for _, tc := range []string{"disabled", "unsupported", "missing-key", "unsafe-key"} {
+		t.Run(tc, func(t *testing.T) {
+			ns, req, _ := kernelStageFixture(t, false)
+			_, err := ns.NodeStageVolume(t.Context(), req)
+			require.NoError(t, err)
+			key := sharedCephFSSecretPath(req.StagingTargetPath)
+			switch tc {
+			case "disabled":
+				ns.Driver.featureGates.CephFSKernelMounts = false
+			case "unsupported":
+				require.NoError(t, os.WriteFile(sharedFilesystemProcFilesystemsPath, []byte("nodev\text4\n"), 0600))
+			case "missing-key":
+				require.NoError(t, os.Remove(key))
+			case "unsafe-key":
+				require.NoError(t, os.Chmod(key, 0644))
+			}
+			ns.sharedFS.probe = func(context.Context, string) error { return syscall.ENOTCONN }
+			ns.sharedFS.unmount = func(context.Context, string) error { t.Fatal("unmount before kernel prerequisites"); return nil }
+			err = ns.sharedFilesystemRecovery.recoverVolume(t.Context(), req.VolumeId)
+			require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+			require.NotContains(t, err.Error(), kernelFixtureKey)
+		})
+	}
+}

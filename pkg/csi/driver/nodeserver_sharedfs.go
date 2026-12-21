@@ -129,7 +129,10 @@ func (ns *NodeServer) handleSharedFilesystemStage(ctx context.Context, req *csi.
 		if old.StagingTargetPath != session.StagingTargetPath {
 			return nil, status.Error(codes.FailedPrecondition, "staging path differs from persisted session")
 		}
-		if session.Mounter == sharedFilesystemMounterKernel && old.Mounter == session.Mounter {
+		if old.Mounter != session.Mounter {
+			return nil, status.Error(codes.FailedPrecondition, "CephFS mounter differs from persisted session; complete unstage first")
+		}
+		if session.Mounter == sharedFilesystemMounterKernel {
 			requestHasMode := slices.ContainsFunc(session.StageMountOptions, func(o string) bool { return strings.HasPrefix(o, "ms_mode=") })
 			if err := mergeKernelPolicy(&session, old.StageMountOptions); err != nil {
 				return nil, status.Error(codes.FailedPrecondition, err.Error())
@@ -590,7 +593,7 @@ func (ns *NodeServer) commitKernelEndpoints(ctx context.Context, s *sharedFilesy
 	return ns.recordSharedFilesystemSession(*s)
 }
 
-func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session sharedFilesystemSession) error {
+func (ns *NodeServer) checkKernelPrerequisites(session sharedFilesystemSession) error {
 	if err := validateSharedFilesystemSession(session); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -604,6 +607,13 @@ func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session s
 		return status.Error(codes.FailedPrecondition, "CephFS kernel mounts require a secretfile path")
 	}
 
+	return nil
+}
+
+func (ns *NodeServer) mountSharedFilesystemKernel(ctx context.Context, session sharedFilesystemSession) error {
+	if err := ns.checkKernelPrerequisites(session); err != nil {
+		return err
+	}
 	var args, options []string
 	var mountErr error
 	if _, err := ns.mounter.Exec.LookPath("mount.ceph"); err == nil {

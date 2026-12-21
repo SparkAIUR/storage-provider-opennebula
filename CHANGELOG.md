@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CephFS rejects changes to the persisted mounter before unstage and verifies kernel recovery prerequisites before teardown. Operators can opt into [sampling repeated FUSE group lookup diagnostics](docs/cephfs-recovery.md#cephfs-mounter-selection-and-fuse-diagnostics).
+
 - Concurrent node stats requests for the same volume and path share a bounded probe. Different pod paths keep their own mount verification.
 - CephFS admission silently skips system datastore affinity. Datastore prerequisite errors now report `PrerequisiteFailed` with the detailed reason in `ProvisioningFeasible`.
 - The operation counter and histogram now contain one observation per terminal RPC. Existing snake-case handler labels moved to `opennebula_csi_handler_operation_*`.

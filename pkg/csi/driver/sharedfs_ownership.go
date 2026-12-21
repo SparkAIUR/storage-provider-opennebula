@@ -443,7 +443,7 @@ func (ns *NodeServer) verifySharedFilesystemTargetFlags(target sharedFilesystemP
 }
 
 func verifyStageSource(ctx context.Context, session sharedFilesystemSession, stage mount.MountInfo) error {
-	if sharedFilesystemMounterFromMountType(stage.FsType) != session.Mounter {
+	if !isCephFSMount(stage) || sharedFilesystemMounterFromMountType(stage.FsType) != session.Mounter {
 		return fmt.Errorf("CephFS stage mounter mismatch")
 	}
 	if stage.FsType != "ceph" {
