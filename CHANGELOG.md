@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0-rc.9.one.7.4.2, 2026-12-28
 
 - Ceph same-node retention recognizes a single Kubernetes `Unused=False` PVC condition without mistaking it for an unfinished resize. Canceled requests release partial operation locks promptly.
 - Disk publish handler metrics record one outcome after any placement retry. A provider rejection now counts as `failed_precondition` when that is the returned status. Logs and Sentry distinguish PV annotation changes and Ceph retention capacity failures.
