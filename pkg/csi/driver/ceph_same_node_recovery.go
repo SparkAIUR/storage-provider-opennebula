@@ -61,13 +61,11 @@ func (s *ControllerServer) rescueCephSameNodeUnpublish(ctx context.Context, req 
 	if s.driver.operationLocks == nil {
 		return true, nil, cephRetentionUnavailable("operation locks are unavailable", nil)
 	}
-	nodeRelease := s.driver.operationLocks.Acquire(controllerNodeLockKey(req.NodeId))
-	defer nodeRelease()
-	release := s.driver.operationLocks.Acquire(controllerVolumeLockKey(req.VolumeId))
-	defer release()
-	if err := ctx.Err(); err != nil {
+	release, err := s.driver.operationLocks.AcquireContext(ctx, controllerNodeLockKey(req.NodeId), controllerVolumeLockKey(req.VolumeId))
+	if err != nil {
 		return true, nil, status.FromContextError(err).Err()
 	}
+	defer release()
 	desired, err := s.driver.kubeRuntime.DesiredNodeForVolume(ctx, req.VolumeId)
 	if err != nil {
 		return true, nil, cephRetentionUnavailable("desired-node lookup failed", err)
@@ -181,12 +179,25 @@ func cephRetentionAccessMode(modes []corev1.PersistentVolumeAccessMode) bool {
 	return len(modes) == 1 && hasSingleWriterAccessMode(modes)
 }
 
+// Unused=False reports a Pod reference, not resize progress or proof of
+// same-node demand. Ignore at most one such condition. Duplicates, conflicting
+// usage reports and unknown conditions still block retention.
+func retentionCapacityConditions(pvc *corev1.PersistentVolumeClaim) []corev1.PersistentVolumeClaimCondition {
+	conditions := pvc.Status.Conditions
+	for i, condition := range conditions {
+		if condition.Type == corev1.PersistentVolumeClaimUnused && condition.Status == corev1.ConditionFalse {
+			return slices.Delete(slices.Clone(conditions), i, i+1)
+		}
+	}
+	return conditions
+}
+
 func completedRetentionCapacity(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) (int64, string, bool) {
 	completed := pv.Spec.Capacity.Storage()
 	requested := pvc.Spec.Resources.Requests.Storage()
 	capacity := completed.Value()
 	ok := requested.Sign() > 0 && requested.Cmp(*completed) <= 0 && capacity > 0 &&
-		pvc.Status.Capacity.Storage().Cmp(*completed) == 0 && len(pvc.Status.Conditions) == 0 && len(pvc.Status.AllocatedResourceStatuses) == 0
+		pvc.Status.Capacity.Storage().Cmp(*completed) == 0 && len(retentionCapacityConditions(pvc)) == 0 && len(pvc.Status.AllocatedResourceStatuses) == 0
 	return capacity, requested.String(), ok
 }
 
@@ -216,7 +227,13 @@ func (s *ControllerServer) cephRetentionAuthority(ctx context.Context, req *csi.
 	}
 	capacity, requestedCapacity, ok := completedRetentionCapacity(pv, pvc)
 	if !ok {
-		return nil, cephRetentionUnavailable("PVC capacity is pending or inconsistent", nil)
+		// Distinguish a verified filesystem resize wait for diagnostics only.
+		// Ordinary retention still requires fully completed capacity.
+		reason := "ceph_retention_capacity_unverified"
+		if markedFilesystemResizePending(pv, pvc) {
+			reason = "ceph_retention_filesystem_resize_pending"
+		}
+		return nil, csiReasonError(codes.Unavailable, "cannot safely retain Ceph attachment: PVC capacity is pending or inconsistent", reason, nil)
 	}
 	identity, err := runtime.NodeIdentity(ctx, req.NodeId)
 	if err != nil {

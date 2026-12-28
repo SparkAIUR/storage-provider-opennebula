@@ -1,5 +1,10 @@
 # Decisions
 
+## Ceph retention and publish diagnostics
+
+- AI excluded one `Unused=False` report from capacity checks because it describes Pod references. Live Pod, binding, history, device, ownership and capacity proofs remain mandatory. Conflicting or duplicate conditions still block retention.
+- AI kept provider ownership conflicts visible and preserved the existing single pre-mutation placement retry. A later annotation change still returns `Unavailable`. Handler metrics use the final disk publish result, including the retry if one ran.
+
 ## Node inventory reads
 
 - AI chose an ID-bounded extended pool read for routine node inventory. Full VM history remains available to CSI attachment and placement checks. A single observed VM must match the identity from the current tick's short pool.

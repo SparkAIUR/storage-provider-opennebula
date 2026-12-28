@@ -17,6 +17,10 @@ Sampling is disabled by default. To opt in for newly started FUSE clients, appen
 
 Each client forwards one matching diagnostic every five minutes. Other stderr bypasses the sampling queue. Monitor `opennebula_csi_cephfs_fuse_group_eio_total` by `outcome` for `sampled`, `suppressed` and `dropped` (queue full or output failed). Sampling changes logging only. It leaves permission checks and the PID namespace intact.
 
+Sum all three outcomes to measure matching input lines. Only `sampled` measures successful writes to stderr. The driver creates a series on its first observation for that outcome. With sampling disabled, the client inherits stderr directly and the counter stays absent. Check the running node container's environment as well as the DaemonSet template. With `OnDelete`, drain FUSE consumers before replacing a plugin, then verify the new client and its metrics on one node before proceeding.
+
+[Ceph's lookup](https://github.com/ceph/ceph/blob/main/src/client/fuse_ll.cc#L290-L304) checks `fuse_set_user_groups`. Changing `fuse_default_permissions` does not target that lookup. Disabling supplementary groups can change access decisions. Enabling `hostPID` expands process visibility for the whole Pod. Keep both permission behavior and PID isolation intact during a logging rollout. For a kernel canary, verify the actual stage filesystem type, cross-node reads and writes, supplemental-group access and denial for an unrelated user before moving data. Use the driver key `cephfsMounter`. A generic `mounter` key does not select the kernel client.
+
 ## rc.7 recovery checks
 
 For the 7.4.2 candidate, verify that a mismatched backend subpath blocks both delete and resize. During recovery of a legacy kernel mount, check that the recovered mount honors the transport policy, including any required `ms_mode`. Confirm that a failed monitor refresh leaves usable persisted endpoints intact. Record the remount and I/O results separately from the historical rollout below.

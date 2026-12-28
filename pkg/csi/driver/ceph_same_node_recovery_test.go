@@ -12,6 +12,7 @@ import (
 	img "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/image"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/config"
 	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/opennebula"
+	"github.com/SparkAIUR/storage-provider-opennebula/pkg/csi/telemetry"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -554,9 +555,14 @@ func TestControllerUnpublishCephCancellationAfterLockWait(t *testing.T) {
 		}
 	}
 	cancel()
-	release()
+	// The other operation may be stuck. Cancellation must release the partial
+	// node lock even while the volume lock is still held.
+	defer release()
 	select {
 	case err := <-done:
+		unlock, ok := f.server.driver.operationLocks.TryAcquire(controllerNodeLockKey("node-a"))
+		require.True(t, ok)
+		unlock()
 		require.Equal(t, codes.Canceled, status.Code(err))
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled request did not leave operation lock")
@@ -939,6 +945,72 @@ func TestControllerUnpublishCephLegacyVAMetadataNeedsHistoryPin(t *testing.T) {
 				require.Nil(t, response)
 			}
 			f.requireNoProviderMutation(t)
+		})
+	}
+}
+
+func TestCephRetentionCapacityReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*corev1.PersistentVolumeClaim)
+	}{
+		{"request exceeds PV", "ceph_retention_capacity_unverified", func(pvc *corev1.PersistentVolumeClaim) {
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("2Gi")
+		}},
+		{"filesystem pending", "ceph_retention_filesystem_resize_pending", func(pvc *corev1.PersistentVolumeClaim) {
+			pvc.Status.Capacity[corev1.ResourceStorage] = resource.MustParse("512Mi")
+			pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimFileSystemResizePending, Status: corev1.ConditionTrue}}
+		}},
+		{"status mismatch", "ceph_retention_capacity_unverified", func(pvc *corev1.PersistentVolumeClaim) {
+			pvc.Status.Capacity[corev1.ResourceStorage] = resource.MustParse("512Mi")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCephRestartTestFixture(t, false)
+			tc.change(f.pvc)
+			f.syncObjects(t)
+			resp, err := f.unpublish(t)
+			require.Nil(t, resp)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Equal(t, tc.reason, telemetry.GRPCErrorReason(err))
+			require.Zero(t, f.provider.inspections.Load())
+			f.requireNoProviderMutation(t)
+		})
+	}
+}
+
+func TestCephRetentionPVCUsageCondition(t *testing.T) {
+	inUse := corev1.PersistentVolumeClaimCondition{Type: corev1.PersistentVolumeClaimUnused, Status: corev1.ConditionFalse, Reason: "PodUsingPVC"}
+	pending := corev1.PersistentVolumeClaimCondition{Type: corev1.PersistentVolumeClaimFileSystemResizePending, Status: corev1.ConditionTrue}
+	for _, tc := range []struct {
+		name                 string
+		conditions           []corev1.PersistentVolumeClaimCondition
+		retain, markedResize bool
+	}{
+		{"in use", []corev1.PersistentVolumeClaimCondition{inUse}, true, false},
+		{"duplicate", []corev1.PersistentVolumeClaimCondition{inUse, inUse}, false, false},
+		{"unused", []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimUnused, Status: corev1.ConditionTrue}}, false, false},
+		{"unknown", []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimUnused, Status: corev1.ConditionUnknown}}, false, false},
+		{"other", []corev1.PersistentVolumeClaimCondition{inUse, {Type: "UnknownCondition", Status: corev1.ConditionFalse}}, false, false},
+		{"pending first", []corev1.PersistentVolumeClaimCondition{pending, inUse}, false, true},
+		{"pending last", []corev1.PersistentVolumeClaimCondition{inUse, pending}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCephRestartTestFixture(t, true)
+			f.pvc.Status.Conditions = tc.conditions
+			f.syncObjects(t)
+			resp, err := f.unpublish(t)
+			if tc.retain {
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				require.EqualValues(t, 2, f.provider.inspections.Load())
+			} else {
+				require.Nil(t, resp)
+				require.Equal(t, codes.Unavailable, status.Code(err))
+				require.Zero(t, f.provider.inspections.Load())
+			}
+			f.requireNoProviderMutation(t)
+			require.Equal(t, tc.markedResize, markedFilesystemResizePending(f.pv, f.pvc))
 		})
 	}
 }

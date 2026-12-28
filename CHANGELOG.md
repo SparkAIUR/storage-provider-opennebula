@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Ceph same-node retention recognizes a single Kubernetes `Unused=False` PVC condition without mistaking it for an unfinished resize. Canceled requests release partial operation locks promptly.
+- Disk publish handler metrics record one outcome after any placement retry. A provider rejection now counts as `failed_precondition` when that is the returned status. Logs and Sentry distinguish PV annotation changes and Ceph retention capacity failures.
+
 ## v0.6.0-rc.8.one.7.4.2, 2026-12-21
 
 - [Node inventory](docs/opennebula-742-candidate.md#node-inventory-after-rc7) reads current VM history with up to three concurrent readers. A slow VM preserves its last observation while other nodes refresh. Sentry distinguishes provider deadlines from Kubernetes timeouts.

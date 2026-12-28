@@ -10923,6 +10923,7 @@ func TestControllerPublishPlacementReadmission(t *testing.T) {
 			_, err := server.ControllerPublishVolume(ctx, req)
 			if mode == "initial" || mode == "queued" {
 				require.NoError(t, err)
+				requirePublishMetrics(t, driver, "success")
 				if mode == "queued" {
 					require.True(t, changed.Load())
 				}

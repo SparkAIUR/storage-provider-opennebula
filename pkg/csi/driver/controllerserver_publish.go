@@ -40,16 +40,6 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 	if err := controllerDispatchError(ctx); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
-	window := &publishFillWindow{node: req.NodeId}
-	resp, err := s.controllerPublishVolume(ctx, req, window, nil)
-	var fill *publishPlacementFill
-	if errors.As(err, &fill) && fill.window == window && ctx.Err() == nil {
-		return s.controllerPublishVolume(ctx, req, window, fill)
-	}
-	return resp, err
-}
-
-func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest, window *publishFillWindow, retry *publishPlacementFill) (*csi.ControllerPublishVolumeResponse, error) {
 	started := time.Now()
 	klog.V(1).InfoS("ControllerPublishVolume called", "req", protosanitizer.StripSecrets(req))
 	if req.VolumeId == "" {
@@ -76,9 +66,8 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		return nil, status.Error(codes.InvalidArgument, "missing access mode")
 	}
 
-	immutableVolume := req.VolumeCapability.AccessMode.Mode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
-
 	if opennebula.IsSharedFilesystemVolumeID(req.VolumeId) {
+		immutableVolume := req.VolumeCapability.AccessMode.Mode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
 		recordCephFSPublish := func(outcome string) {
 			elapsed := time.Since(started)
 			s.driver.metrics.RecordOperation("controller_publish_volume", "cephfs", outcome, elapsed)
@@ -120,6 +109,47 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		return &csi.ControllerPublishVolumeResponse{PublishContext: publishContext}, nil
 	}
 
+	window := &publishFillWindow{node: req.NodeId}
+	resp, err := s.controllerPublishVolume(ctx, req, window, nil)
+	var fill *publishPlacementFill
+	if errors.As(err, &fill) && fill.window == window && ctx.Err() == nil {
+		resp, err = s.controllerPublishVolume(ctx, req, window, fill)
+	}
+	// Count the result after any bounded placement retry and queue error mapping.
+	elapsed := time.Since(started)
+	outcome := publishHandlerOutcome(err)
+	s.driver.metrics.RecordOperation("controller_publish_volume", "disk", outcome, elapsed)
+	s.driver.metrics.RecordControllerPublishDuration("disk", outcome, elapsed)
+	return resp, err
+}
+
+func publishHandlerOutcome(err error) string {
+	code := status.Code(err)
+	if code == codes.Unknown {
+		code = status.FromContextError(err).Code()
+	}
+	switch code {
+	case codes.OK:
+		return "success"
+	case codes.Canceled, codes.Aborted, codes.Unavailable, codes.Internal, codes.Unknown:
+		return strings.ToLower(code.String())
+	case codes.InvalidArgument:
+		return "invalid_argument"
+	case codes.DeadlineExceeded:
+		return "deadline_exceeded"
+	case codes.NotFound:
+		return "not_found"
+	case codes.FailedPrecondition:
+		return "failed_precondition"
+	case codes.ResourceExhausted:
+		return "resource_exhausted"
+	default:
+		return "unknown"
+	}
+}
+
+func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest, window *publishFillWindow, retry *publishPlacementFill) (*csi.ControllerPublishVolumeResponse, error) {
+	immutableVolume := req.VolumeCapability.AccessMode.Mode == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
 	ctx = opennebula.WithHotplugTransferConfig(ctx, s.driver.PluginConfig)
 	publishNode, err := s.publishNodeIdentity(ctx, req.NodeId)
 	if err != nil {
@@ -131,12 +161,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 	}
 	lookup, imageHistory, runtimeCtx, lookupErr := s.lookupVolumeForPublishWithContext(ctx, req.VolumeId, req.NodeId, prior)
 	if lookupErr != nil {
-		outcome := "not_found"
-		if status.Code(lookupErr) == codes.FailedPrecondition {
-			outcome = "failed_precondition"
-		}
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", outcome, time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", outcome, time.Since(started))
 		klog.V(0).ErrorS(lookupErr, "Volume lookup failed", "method", "ControllerPublishVolume", "volumeID", req.VolumeId)
 		return nil, lookupErr
 	}
@@ -171,12 +195,10 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
 		}
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "unavailable", time.Since(started))
 		klog.V(0).ErrorS(err, "Failed to verify node existence", "method", "ControllerPublishVolume", "nodeID", req.NodeId)
 		return nil, status.Errorf(codes.Unavailable, "failed to verify node %q: %v", req.NodeId, err)
 	}
 	if err != nil || nodeID == -1 {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "not_found", time.Since(started))
 		klog.V(0).ErrorS(err, "Node does not exist", "method", "ControllerPublishVolume", "nodeID", req.NodeId)
 		return nil, status.Error(codes.NotFound, "node not found")
 	}
@@ -204,8 +226,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		ctx = withRuntimeContext(ctx, runtimeCtx)
 	}
 	if protectionErr != nil {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "internal", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "internal", time.Since(started))
 		return nil, protectionErr
 	}
 	if protection.ExplicitRequiredNodeExpired && protection.ExplicitRequiredNodeUntil != nil {
@@ -217,22 +237,16 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 			eventReason = eventReasonRequiredNodeConflict
 		}
 		s.recordPVCWarningFromRuntimeContext(ctx, protection.RuntimeContext, eventReason, protection.Message)
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, status.Error(codes.FailedPrecondition, protection.Message)
 	}
 
 	recoveryControl, recoveryErr := s.recoveryControlState(ctx, req.VolumeId, runtimeCtx)
 	if recoveryErr != nil {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "internal", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "internal", time.Since(started))
 		return nil, recoveryErr
 	}
 	s.recordRecoveryModeExpiryWarning(ctx, runtimeCtx, recoveryControl)
 	if recoveryControl.Invalid {
 		s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonRecoveryAdoptionRejected, recoveryControl.Message)
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, status.Error(codes.FailedPrecondition, recoveryControl.Message)
 	}
 
@@ -247,8 +261,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		if adoptErr != nil {
 			message := adoptErr.Error()
 			s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonRecoveryAdoptionRejected, message)
-			s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-			s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 			return nil, status.Error(codes.FailedPrecondition, message)
 		}
 		if manualTarget != "" {
@@ -264,8 +276,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 			}
 			s.clearStickyReuseState(ctx, req.VolumeId, req.NodeId, "disk")
 			s.recordPVCEventFromRuntimeContext(ctx, runtimeCtx, eventReasonRecoveryAdoptionAccepted, fmt.Sprintf("accepted manual recovery adoption for volume %s on node %s using guest-visible device %s and serial %s", req.VolumeId, req.NodeId, manualTarget, recoveryControl.ConfirmedDeviceSerial))
-			s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "success", time.Since(started))
-			s.driver.metrics.RecordControllerPublishDuration("disk", "success", time.Since(started))
 			ctx = completed.withAdmission(ctx)
 			if err := s.recheckPublishTarget(ctx, req, observation, publishNode); err != nil {
 				return nil, err
@@ -279,14 +289,10 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 	if recoveryControl.ManualActive() {
 		message := recoveryControl.QueueBlockMessage(req.VolumeId, req.NodeId, "attach")
 		s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonRecoveryModeActive, message)
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "unavailable", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "unavailable", time.Since(started))
 		return nil, status.Error(codes.Unavailable, message)
 	}
 
 	if repairErr := s.rejectIfActiveRepairState(ctx, req.VolumeId, runtimeCtx); repairErr != nil {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, repairErr
 	}
 	if quarantine, ok, err := s.activeVolumeQuarantine(ctx, req.VolumeId); err != nil {
@@ -294,13 +300,9 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 	} else if ok {
 		message := volumeQuarantineMessage(quarantine)
 		s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonVolumeQuarantined, message)
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, status.Error(codes.FailedPrecondition, message)
 	}
 	if hostArtifactErr := s.rejectIfHostArtifactQuarantineActive(ctx, req); hostArtifactErr != nil {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, hostArtifactErr
 	}
 	if active, err := s.activeHostArtifactQuarantine(ctx, req.VolumeId); err != nil {
@@ -308,8 +310,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 	} else if active {
 		message := fmt.Sprintf("host artifact quarantine is active for volume %s", req.VolumeId)
 		s.recordPVCWarningFromRuntimeContext(ctx, runtimeCtx, eventReasonHostArtifactQuarantined, message)
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "failed_precondition", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "failed_precondition", time.Since(started))
 		return nil, status.Error(codes.FailedPrecondition, message)
 	}
 
@@ -390,8 +390,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 				return err
 			}
 			if localErr := s.rejectIfLocalDeviceReportBlocksAttachSuccess(queueCtx, req.VolumeId, req.NodeId, target, req.GetVolumeContext(), runtimeCtx); localErr != nil {
-				s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "unavailable", time.Since(started))
-				s.driver.metrics.RecordControllerPublishDuration("disk", "unavailable", time.Since(started))
 				return localErr
 			}
 			observation, err := s.verifyPublishedAttachment(retainedCtx, req.VolumeId, req.NodeId, volumeID, nodeID, target, "", publishNode, readerReleaseProven)
@@ -603,8 +601,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 		return nil
 	})
 	if queueErr != nil {
-		s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "internal", time.Since(started))
-		s.driver.metrics.RecordControllerPublishDuration("disk", "internal", time.Since(started))
 		var pausedQueueErr *HotplugQueuePausedError
 		if errors.As(queueErr, &pausedQueueErr) {
 			s.recordPVCWarningFromParams(ctx, req.GetVolumeContext(), eventReasonHotplugCooldown, pausedQueueErr.Error())
@@ -649,8 +645,6 @@ func (s *ControllerServer) controllerPublishVolume(ctx context.Context, req *csi
 	if completed.move != nil {
 		s.recordCrossNodeOverrideUsed(ctx, completed.admission.binding)
 	}
-	s.driver.metrics.RecordOperation("controller_publish_volume", "disk", "success", time.Since(started))
-	s.driver.metrics.RecordControllerPublishDuration("disk", "success", time.Since(started))
 	if updateMetadata && completed.annotatePlacement {
 		s.finishPublishMetadata(req, completed.admission.binding)
 	}

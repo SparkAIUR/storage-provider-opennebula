@@ -79,6 +79,7 @@ func TestPhase1AttachConflictAcrossGRPC(t *testing.T) {
 	_, err := client.ControllerPublishVolume(t.Context(), newPublishReq("volume-test", node.Name))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	require.Equal(t, "image_already_in_use", telemetry.GRPCErrorReason(err))
+	requirePublishMetrics(t, d, "failed_precondition")
 	wire.mu.Lock()
 	defer wire.mu.Unlock()
 	require.Equal(t, 1, wire.attachAttempts)
@@ -127,6 +128,12 @@ func TestPhase1PublishRecheck(t *testing.T) {
 			_, err = d.kubeRuntime.client.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
 			require.NoError(t, err)
 			err = admission.check(ctx, admission.binding)
+			switch tc.name {
+			case "provider", "provider-alias", "legacy", "csi":
+				require.Equal(t, "publish_pv_annotations_changed", telemetry.GRPCErrorReason(err))
+			case "uid", "claim":
+				require.Equal(t, "publish_identity_changed", telemetry.GRPCErrorReason(err))
+			}
 			if tc.allowed {
 				require.NoError(t, err)
 			} else {
@@ -262,4 +269,27 @@ func TestPhase1StrictTopologyReason(t *testing.T) {
 	_, err := driver.nodeAccessibleTopology(t.Context())
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.Equal(t, "topology_label_missing", telemetry.GRPCErrorReason(err))
+}
+
+func requirePublishMetrics(t *testing.T, d *Driver, want string) {
+	t.Helper()
+	families, err := d.metrics.registry.Gather()
+	require.NoError(t, err)
+	for _, name := range []string{"opennebula_csi_handler_operation_total", "opennebula_csi_handler_operation_duration_seconds", "opennebula_csi_controller_publish_duration_seconds"} {
+		var outcomes []string
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "outcome" {
+						outcomes = append(outcomes, label.GetValue())
+					}
+				}
+				require.EqualValues(t, 1, uint64(metric.GetCounter().GetValue())+metric.GetHistogram().GetSampleCount())
+			}
+		}
+		require.Equal(t, []string{want}, outcomes, name)
+	}
 }

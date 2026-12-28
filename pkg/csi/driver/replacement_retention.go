@@ -93,7 +93,7 @@ func markedFilesystemResizePending(pv *corev1.PersistentVolume, pvc *corev1.Pers
 	if requested.Sign() <= 0 || requested.Cmp(*completed) > 0 || observed.Sign() <= 0 || observed.Cmp(*completed) > 0 {
 		return false
 	}
-	conditions := pvc.Status.Conditions
+	conditions := retentionCapacityConditions(pvc)
 	if len(conditions) != 1 || conditions[0].Type != corev1.PersistentVolumeClaimFileSystemResizePending ||
 		conditions[0].Status != corev1.ConditionTrue {
 		return false

@@ -848,7 +848,7 @@ func (s *ControllerServer) publishPVImageCheck(ctx context.Context, volumeID str
 			if window != nil && !window.authorized.Load() && s.verifiedPublishFill(binding, current, window.node) {
 				return &publishPlacementFill{window: window, binding: volumeRuntimeContextForClaim(current, claim), imageID: imageID}
 			}
-			return attachmentEvidenceUnavailable("Publish PV or claim identity changed", nil)
+			return publishEvidenceStatus("publish_pv_annotations_changed", "Publish PV authority annotations changed").Err()
 		}
 		if err := checkAnnotations(pv); err != nil {
 			return err
